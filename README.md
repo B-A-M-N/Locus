@@ -1,0 +1,204 @@
+# FI Gateway — Local FreeInference Account Traffic Governor
+
+A localhost HTTP gateway that coordinates all local AI client traffic to
+FreeInference. Every physical FI request from this machine passes through
+one admission point, enabling global rate-limit coordination across Claude
+Code, Codex, OpenCode, and other OpenAI/Anthropic-compatible clients.
+
+## Architecture
+
+```
+Claude Code ──┐
+Codex ────────┤──→ FI Gateway (127.0.0.1:18769) ──→ FreeInference
+OpenCode ─────┘
+```
+
+## What it does
+
+- **Global admission control** — shared inflight budget across all clients
+- **Per-model scheduling** — starts each model at one in-flight request and
+  grows only after stable upstream signals
+- **429 backoff** — model-specific only when the provider declares model scope;
+  otherwise enforced conservatively account-wide and labelled unknown
+- **5xx circuit-breaking** — degrades gracefully on upstream failures
+- **Per-client fairness** — no single client can starve others
+- **Priority queueing** — primary inference > required > optional/background
+- **Gateway-owned retries** — one bounded exponential-backoff retry authority
+- **Retry de-prioritization** — retries yield to fresh interactive work
+- **Paced recovery** — additive increase, no thundering herd
+- **Rate-limit diagnostics** — preserve upstream status and safe provider IDs,
+  classify cooldown versus capacity, and fail fast when cooldown exceeds budget
+- **Token diagnostics** — separate wire bytes, usage-calibrated input estimates,
+  and conservative admission cost; repeated large requests use keyed fingerprints
+- **Full observability** — real-time status endpoint
+
+## Supported API dialects
+
+| Endpoint | Client |
+|----------|--------|
+| `POST /v1/chat/completions` | OpenAI-compatible |
+| `POST /v1/messages` | Anthropic-compatible (Claude Code) |
+| `POST /v1/responses` | Codex Responses API |
+| `GET /v1/models` | Model discovery |
+
+## Quick start
+
+```bash
+# Start the gateway
+python3 fi_gateway.py --port 18769 --upstream https://freeinference.org
+
+# Check health
+curl http://127.0.0.1:18769/__fi_gateway_health
+
+# View status
+curl http://127.0.0.1:18769/__fi_gateway_status | python3 -m json.tool
+```
+
+## Configuration
+
+All settings via environment variables (prefix `FI_GW_`):
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `FI_GW_PORT` | 18769 | Listen port |
+| `FI_GW_BIND` | 127.0.0.1 | Bind address (loopback only) |
+| `FI_GW_UPSTREAM` | https://freeinference.org | FI base URL |
+| `FI_GW_PROVIDER_ID` | freeinference | Non-secret provider identity |
+| `FI_GW_MAX_CONCURRENT` | 8 | Max global concurrent requests |
+| `FI_GW_MAX_PER_CLIENT` | 4 | Max concurrent per client |
+| `FI_GW_MAX_PER_MODEL` | 1 | Initial concurrent requests per model |
+| `FI_GW_MODEL_CEILING` | 0 | Adaptive per-model ceiling; 0 uses global max |
+| `FI_GW_CB_THRESHOLD` | 3 | qualifying failures in the sliding window to open a route |
+| `FI_GW_CB_WINDOW` | 10 | Circuit failure window in seconds |
+| `FI_GW_CB_RECOVERY` | 30 | Base OPEN cooldown before a probe |
+| `FI_GW_CB_MAX_RECOVERY` | 300 | Maximum bounded recovery backoff |
+| `FI_GW_CB_PROBE_MAX` | 1 | Maximum concurrent HALF_OPEN probes |
+| `FI_GW_COOLDOWN_BASE` | 5 | Base cooldown seconds after 429 |
+| `FI_GW_COOLDOWN_MAX` | 120 | Max cooldown seconds |
+| `FI_GW_429_STREAK_RESET` | 300 | Idle seconds before a new 429 starts a fresh cooldown streak |
+| `FI_GW_RETRY_BASE` | 1 | Initial gateway retry backoff seconds |
+| `FI_GW_RETRY_MAX` | 30 | Maximum gateway retry backoff seconds |
+| `FI_GW_RETRY_JITTER` | 0.1 | Retry backoff jitter ratio |
+| `FI_GW_LOG_FILE` | (auto) | Path to JSONL request log |
+| `FI_GW_LOG_ENABLED` | 1 | Enable request logging |
+
+## Routing clients through the gateway
+
+### Codex
+
+Create or edit your Codex config (`~/.codex/config.toml` or the profile
+config used by your launch method):
+
+```toml
+model_provider = "freeinference"
+
+[model_providers.freeinference]
+name = "FreeInference"
+base_url = "http://127.0.0.1:18769/v1"
+env_key = "FREEINFERENCE_API_KEY"
+wire_api = "responses"
+```
+
+### Claude Code
+
+Set the Anthropic base URL to the gateway:
+
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:18769/anthropic"
+```
+
+### OpenAI-compatible clients
+
+Set the OpenAI base URL to the gateway:
+
+```bash
+export OPENAI_BASE_URL="http://127.0.0.1:18769/v1"
+```
+
+## Client identity
+
+The gateway identifies clients via the `X-FI-Local-Client` header, which
+is consumed locally and **stripped before sending upstream**. Set it to:
+`claude`, `codex`, `opencode`, or any client name.
+
+If not provided, the gateway logs the client as `unknown`.
+
+## Observability
+
+The status endpoint returns:
+
+```json
+{
+  "health_state": "healthy|degraded|rate_limited",
+  "active_upstream": 3,
+  "active_by_client": {"claude": 2, "codex": 1},
+  "active_by_priority": {"0": 2, "1": 1, "2": 0},
+  "queued": 0,
+  "cooldown": "no",
+  "cooldown_remaining_seconds": 0.0,
+  "total_requests": 42,
+  "total_429s": 1,
+  "total_5xxs": 0,
+  "recent_5xx_count": 0,
+  "recent_429_count": 0,
+  "requests_last_60s": 12,
+  "client_totals": {"claude": 30, "codex": 12}
+}
+```
+
+Every proxied response also carries non-invasive gateway headers so compatible
+clients can observe control-plane decisions without depending on gateway JSON:
+
+```text
+X-FI-Gateway-State: healthy|degraded|cooldown
+X-FI-Gateway-Model: glm-5.3-flash
+X-FI-Gateway-Attempt: 1
+X-FI-Gateway-Retry-Count: 0
+X-FI-Gateway-Queue-Depth: 2
+X-FI-Gateway-Model-Active: 1
+X-FI-Gateway-Model-Limit: 1
+```
+
+Provider response bodies remain unchanged. Final provider headers such as
+`Retry-After`, rate-limit metadata, and `x-request-id` are forwarded; gateway
+admission failures use JSON with a gateway-specific `error_code` and
+`Retry-After`.
+
+## Health states
+
+| State | Trigger | Behavior |
+|-------|---------|----------|
+| `healthy` | Normal operation | Full concurrency allowed |
+| `degraded` | 3+ 5xx in 10s window | Concurrency reduced, P2 background rejected |
+| `rate_limited` | 429 received | P0 only, concurrency = 1, cooldown timer |
+
+States auto-recover after conditions clear.
+
+## Running tests
+
+```bash
+python3 -m pytest test_fi_governor_comprehensive.py test_fi_gateway_integration.py -v
+```
+
+## Security
+
+- Binds to loopback (`127.0.0.1`) by default
+- Never logs raw prompts or credentials
+- `X-FI-Local-*` headers are stripped before upstream forwarding
+- No credentials stored in the gateway — clients pass through their own auth
+
+## Adaptive model capacity
+
+Each model begins at one in-flight upstream request. Stable successful responses
+can add one slot at a time until `FI_GW_MODEL_CEILING`; 429s, 5xx responses,
+provider-route exhaustion, and sustained latency pressure contract that model's
+limit. Paused models retain queued work and recover through a single controlled
+probe before increasing concurrency again.
+
+## Limitations
+
+- **Machine-wide only** — coordinates clients on this machine. If the same
+  FI credential is used from other devices, only FI's own rate limits apply.
+- **Retry ownership is local** — clients should disable their own redundant
+  retry loops where possible. The gateway bounds retries for each request size
+  and reports final upstream errors unchanged.

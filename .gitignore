@@ -1,0 +1,8 @@
+# Gateway runtime logs and compiled caches — never commit these.
+*.jsonl
+*.bak.*
+*.bak
+__pycache__/
+*.pyc
+.pytest_cache/
+*.log
