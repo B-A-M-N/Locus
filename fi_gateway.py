@@ -129,6 +129,31 @@ GUARD_ENABLED = _GuardBridge is not None
 # ===========================================================================
 
 
+def parse_upstream_spec(spec: str) -> Dict[str, str]:
+    """Parse ``name=url,name=url`` into an ordered route table.
+
+    Malformed entries are dropped rather than failing startup: a bad route name
+    simply never becomes selectable, and the primary upstream keeps serving.
+    Blank names and URLs are rejected, and duplicate names keep the first
+    value so the table stays deterministic.
+    """
+    routes: Dict[str, str] = {}
+    for chunk in (spec or "").split(","):
+        chunk = chunk.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        name, _, url = chunk.partition("=")
+        name = name.strip()
+        url = url.strip().rstrip("/")
+        if not name or not url:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+            continue
+        if name not in routes:
+            routes[name] = url
+    return routes
+
+
 @dataclass
 class GatewayConfig:
     """All limits configurable via environment variables (FI_GW_* prefix)."""
@@ -138,6 +163,16 @@ class GatewayConfig:
     bind: str = "127.0.0.1"
     upstream: str = "https://freeinference.org"
     provider_id: str = "freeinference"
+    #: Secondary environments served by this listener, mapping an environment
+    #: name to its upstream base URL. Configured via ``FI_GW_UPSTREAMS`` as
+    #: ``name=url,name=url``; an environment called ``staging`` is then reachable
+    #: under ``/staging/v1/...`` while the primary stays on ``/v1/...``.
+    #: The environment is selected ONLY by path prefix, never by request header
+    #: or body, so a client cannot relabel a request into another environment.
+    #: Each environment owns its own AdmissionController, so a 429, a degraded
+    #: 5xx streak, or an open circuit in one environment cannot throttle or open
+    #: circuits against another.
+    upstreams: Dict[str, str] = field(default_factory=dict)
 
     # --- Concurrency ---
     max_concurrent_global: int = 8
@@ -261,6 +296,7 @@ class GatewayConfig:
             bind=os.environ.get("FI_GW_BIND", "127.0.0.1"),
             upstream=os.environ.get("FI_GW_UPSTREAM", "https://freeinference.org"),
             provider_id=os.environ.get("FI_GW_PROVIDER_ID", "freeinference"),
+            upstreams=parse_upstream_spec(os.environ.get("FI_GW_UPSTREAMS", "")),
             max_concurrent_global=int(os.environ.get("FI_GW_MAX_CONCURRENT", "8")),
             max_concurrent_per_client=int(os.environ.get("FI_GW_MAX_PER_CLIENT", "4")),
             max_concurrent_per_model=int(os.environ.get("FI_GW_MAX_PER_MODEL", "1")),
@@ -368,12 +404,157 @@ def validate_gateway_config(config: GatewayConfig) -> str:
     if config.sse_read_size <= 0:
         raise ValueError("SSE read size must be positive")
     endpoint = endpoint_id_from_url(config.upstream)
-    validate_route_identities([{
-        "model": "__catalog__",
-        "provider": config.provider_id,
-        "endpoint": endpoint,
-    }])
+    # Every configured environment must be a distinct credential-free identity,
+    # so two environments can never share circuit state.
+    envs = resolve_environments(config)
+    validate_route_identities([
+        {"model": "__catalog__", "provider": name, "endpoint": endpoint_id_from_url(url)}
+        for name, url in envs.items()
+    ])
     return endpoint
+
+
+@dataclass(frozen=True)
+class RouteContext:
+    """Immutable result of resolving a request's environment.
+
+    Resolved exactly once at request entry, before any forwarding or retry
+    work, so no retry, failover, or streaming handler can reinterpret the
+    destination or substitute another environment.
+
+    ``forwarded_path`` is the upstream path with the local environment prefix
+    removed, so the same model ID is valid in either environment and the
+    environment is chosen only by the local path prefix.
+    """
+
+    environment: str
+    upstream_root: str
+    forwarded_path: str
+
+    def __post_init__(self) -> None:
+        # Derive the credential-free endpoint identity here so logs and
+        # circuits never see a credential-bearing URL.
+        object.__setattr__(self, "endpoint", endpoint_id_from_url(self.upstream_root))
+
+    endpoint: str = ""
+
+
+#: Local path prefix that selects the primary environment. Requests under this
+#: prefix keep exactly their previous target and authentication behaviour.
+PRIMARY_PREFIX = "/v1"
+#: Local path prefix for the Anthropic-compatible surface of the primary
+#: environment, preserved so existing clients are unaffected.
+PRIMARY_ANTHROPIC_PREFIX = "/anthropic/v1"
+
+
+def parse_upstream_spec(spec: str) -> Dict[str, str]:
+    """Parse ``name=url,name=url`` into an ordered environment table.
+
+    Malformed entries are dropped rather than failing startup: a bad name
+    simply never becomes selectable, and the primary environment keeps serving.
+    Blank names and URLs are rejected, and duplicate names keep the first value
+    so the table stays deterministic.
+    """
+    routes: Dict[str, str] = {}
+    for chunk in (spec or "").split(","):
+        chunk = chunk.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        name, _, url = chunk.partition("=")
+        name = name.strip()
+        url = url.strip().rstrip("/")
+        if not name or not url:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+            continue
+        if name not in routes:
+            routes[name] = url
+    return routes
+
+
+def resolve_environments(config: GatewayConfig) -> Dict[str, str]:
+    """Environment table: the primary environment plus every configured extra.
+
+    The primary environment is always present under ``provider_id``, so a
+    single-upstream deployment is unchanged. A secondary name colliding with
+    ``provider_id`` is skipped so one env edit cannot silently redirect the
+    primary environment.
+    """
+    envs: Dict[str, str] = {config.provider_id: config.upstream}
+    for name, upstream in (config.upstreams or {}).items():
+        if name == config.provider_id:
+            continue
+        envs[name] = upstream
+    return envs
+
+
+class RouteResolutionError(ValueError):
+    """Raised when the requested environment is unknown or not configured."""
+
+    def __init__(self, environment: str, reason: str = "unknown environment"):
+        self.environment = environment
+        self.reason = reason
+        super().__init__(f"{reason}: {environment!r}")
+
+
+def resolve_route(path: str, config: GatewayConfig) -> RouteContext:
+    """Resolve the environment for one local request path.
+
+    Selection is by explicit local path prefix only. A path naming an
+    environment that is not configured raises RouteResolutionError so the
+    request fails locally; it is never forwarded to another environment. A
+    path with no environment prefix belongs to the primary environment and is
+    forwarded unchanged, preserving existing production clients exactly.
+    """
+    # Match on the pathname, but carry the original query text through as an
+    # opaque suffix. Parsing and rebuilding a query changes valid request
+    # targets (duplicate keys, blank values, escapes, ordering, and bare '?').
+    request_target = path or ""
+    pathname, separator, raw_query = request_target.partition("?")
+    query_suffix = f"?{raw_query}" if separator else ""
+    environments = resolve_environments(config)
+
+    # Environment prefixes are only recognised when followed by /v1, so a
+    # configured environment can never shadow the primary /v1 or /anthropic
+    # surfaces by matching a longer unrelated path.
+    for name in config.upstreams or {}:
+        if name == config.provider_id:
+            continue
+        for prefix in (f"/{name}/v1", f"/{name}/anthropic/v1"):
+            if pathname == prefix or pathname.startswith(prefix + "/"):
+                forwarded = pathname[len(f"/{name}"):] or "/"
+                return RouteContext(
+                    environment=name,
+                    upstream_root=environments[name],
+                    forwarded_path=(forwarded or "/") + query_suffix,
+                )
+
+    if pathname in (PRIMARY_PREFIX, PRIMARY_ANTHROPIC_PREFIX) or pathname.startswith(
+        PRIMARY_PREFIX + "/"
+    ) or pathname.startswith(PRIMARY_ANTHROPIC_PREFIX + "/") or pathname.startswith("/anthropic/"):
+        return RouteContext(
+            environment=config.provider_id,
+            upstream_root=config.upstream,
+            forwarded_path=request_target,
+        )
+
+    # An explicit but unrecognised environment prefix fails locally rather than
+    # falling back to the primary environment: silently serving a staging
+    # request from production (or vice versa) is a cross-environment leak.
+    candidate = pathname.strip("/").split("/", 1)[0]
+    if candidate and candidate not in environments and not pathname.startswith("/__fi_gateway"):
+        if len(candidate) <= 64 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", candidate):
+            known = sorted(environments)
+            raise RouteResolutionError(
+                candidate,
+                f"unknown environment {candidate!r} (configured: {', '.join(known)})",
+            )
+
+    return RouteContext(
+        environment=config.provider_id,
+        upstream_root=config.upstream,
+        forwarded_path=request_target,
+    )
 
 
 # ===========================================================================
@@ -1106,9 +1287,18 @@ class AdmissionController:
     Thread-safe. All state protected by a single lock + condition variable.
     """
 
-    def __init__(self, config: GatewayConfig, clock=None):
+    def __init__(self, config: GatewayConfig, clock=None, route: Optional[RouteContext] = None):
         self.config = config
         self._clock = clock or time.monotonic
+        #: The environment this controller governs. A listener serving several
+        #: environments builds one controller each, so a 429, a degraded 5xx
+        #: streak, or an open circuit in one environment cannot throttle or
+        #: open circuits against another.
+        self.route = route or RouteContext(
+            environment=config.provider_id,
+            upstream_root=config.upstream,
+            forwarded_path="/",
+        )
 
         self._lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
@@ -1133,7 +1323,8 @@ class AdmissionController:
         self._health_state = "healthy"
         self._degraded_since = 0.0
 
-        self._endpoint_id = endpoint_id_from_url(config.upstream)
+        self._endpoint_id = self.route.endpoint
+        self._provider_id = self.route.environment
         self._circuits: Dict[str, RouteCircuit] = {}
         self._last_rejection_reason = ""
 
@@ -1195,13 +1386,13 @@ class AdmissionController:
     def _route(self, model: str) -> RouteCircuit:
         canonical = canonical_model_id(model) or "__unknown__"
         circuit_id = build_circuit_id(
-            canonical, self.config.provider_id, self._endpoint_id
+            canonical, self._provider_id, self._endpoint_id
         )
         route = self._circuits.get(circuit_id)
         if route is None:
             route = RouteCircuit(
                 self.config, circuit_id, canonical,
-                self.config.provider_id, self._endpoint_id, clock=self._clock,
+                self._provider_id, self._endpoint_id, clock=self._clock,
             )
             self._circuits[circuit_id] = route
         return route
@@ -1967,8 +2158,9 @@ class AdmissionController:
                 "last_429_time": self._last_429_time,
                 "last_retry_after": self._last_retry_after,
                 "client_totals": dict(self._client_total),
-                "provider_id": self.config.provider_id,
+                "provider_id": self._provider_id,
                 "endpoint_id": self._endpoint_id,
+                "environment": self.route.environment,
                 "availability_state": (
                     "OPEN" if self._any_circuit("OPEN") else
                     "HALF_OPEN" if self._any_circuit("HALF_OPEN") else "CLOSED"
@@ -2363,8 +2555,22 @@ class GatewayHandler(BaseHTTPRequestHandler):
     """HTTP handler for the FI gateway."""
 
     # Class-level references (set by main())
+    #: Primary upstream's controller, kept for backwards compatibility and
+    #: for the status endpoint. Request handling uses _ctl() instead.
     admission_controller: AdmissionController = None
     config: GatewayConfig = None
+    #: One controller per upstream, keyed by route name. Single-upstream
+    #: deployments have exactly one entry under ``provider_id``.
+    admission_controllers: Dict[str, AdmissionController] = {}
+    #: Environment table keyed by environment name. Set by main().
+    environments: Dict[str, str] = {}
+    #: The route selected for the request currently being served. Set in
+    #: _proxy() before any controller or upstream access; threading means each
+    #: handler instance serves exactly one request at a time.
+    active_route: Optional[RouteContext] = None
+    #: Set when _select_route() could not resolve an environment, so the
+    #: request fails locally instead of reaching any upstream.
+    route_error: Optional[RouteResolutionError] = None
     #: Shared-guard bridge for the logical request currently in flight. Created
     #: once per logical request so transient retries keep the same logical turn
     #: and share fingerprint/fuse state.
@@ -2380,28 +2586,159 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
     # ---- routing ----
 
+    @property
+    def route(self) -> RouteContext:
+        """The route this request was assigned, defaulting to the primary."""
+        if self.active_route is not None:
+            return self.active_route
+        return RouteContext(
+            environment=self.config.provider_id,
+            upstream_root=self.config.upstream,
+            forwarded_path=self.path,
+        )
+
+    def _select_route(self) -> Optional[RouteContext]:
+        """Resolve this request's environment, or None when it is unknown.
+
+        Selection is by local path prefix only: an explicit environment prefix
+        that is not configured returns None so the caller fails locally. No
+        request header influences this, so a client cannot relabel a request
+        into another environment.
+        """
+        try:
+            route = resolve_route(self.path, self.config)
+        except RouteResolutionError as exc:
+            self.route_error = exc
+            return None
+        self.active_route = route
+        return route
+
+    def _send_route_error(self) -> None:
+        """Reject a request whose environment is not configured.
+
+        Answered locally with no upstream call and no credential evaluation,
+        so an unknown environment can never be served by another environment.
+        """
+        error = self.route_error or RouteResolutionError(
+            "", "unknown environment (unresolved)"
+        )
+        body = json.dumps(
+            {
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "unknown_environment",
+                    "message": (
+                        f"Unknown FreeInference environment "
+                        f"{error.environment!r}. Configure it with FI_GW_UPSTREAMS "
+                        f"or remove the environment prefix from the request path."
+                    ),
+                }
+            }
+        ).encode("utf-8")
+        try:
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            # Client already went away; nothing further to report.
+            pass
+
+    def _controller_for_route(self, route: RouteContext) -> AdmissionController:
+        """Admission controller owning this environment's budget and circuits."""
+        return self.admission_controllers.get(route.environment) or self.controller
+
+    def _ctl(self) -> AdmissionController:
+        """Admission controller for the request being served.
+
+        Resolved per request from active_route, which _select_route() sets
+        before any controller access. Falls back to the primary controller so
+        a route-less call path still has a valid, primary-scoped controller
+        rather than None.
+        """
+        route = self.active_route
+        if route is not None:
+            controller = self.admission_controllers.get(route.environment)
+            if controller is not None:
+                return controller
+        if len(self.admission_controllers) == 1:
+            return next(iter(self.admission_controllers.values()))
+        primary = self.admission_controllers.get(self.config.provider_id)
+        if primary is not None:
+            return primary
+        if self.admission_controller is not None:
+            return self.admission_controller
+        raise RuntimeError("no admission controller configured")
+
     def do_GET(self):
+        if not self._is_origin_form_target():
+            self._send_invalid_target()
+            return
         path = self.path.split("?", 1)[0]
         if path == "/__fi_gateway_status":
             self._handle_status()
         elif path == "/__fi_gateway_health":
             self._handle_health()
-        elif path in ("/v1/models", "/anthropic/v1/models"):
+        elif self._is_proxy_path(path):
             self._proxy(method="GET")
         else:
             self.send_error(404, "not found")
 
     def do_POST(self):
+        if not self._is_origin_form_target():
+            self._send_invalid_target()
+            return
         path = self.path.split("?", 1)[0]
-        if path in (
-            "/v1/chat/completions", "/v1/messages", "/v1/responses",
-            "/anthropic/v1/messages",
-        ):
+        if self._is_proxy_path(path):
             self._proxy(method="POST")
         else:
             self.send_error(404, "not found")
 
-    # ---- status endpoints ----
+    def _is_origin_form_target(self) -> bool:
+        """Reject absolute-form and authority-form targets before routing."""
+        return self.path.startswith("/") and not self.path.startswith("//")
+
+    def _send_invalid_target(self) -> None:
+        """Return a local error without reflecting an untrusted request target."""
+        body = json.dumps({
+            "error": {
+                "type": "invalid_request_error",
+                "code": "invalid_request_target",
+                "message": "Only origin-form request targets are accepted.",
+            }
+        }).encode("utf-8")
+        self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.close_connection = True
+
+    def _is_proxy_path(self, path: str) -> bool:
+        """True for any path this gateway proxies: primary or an environment.
+
+        Accepts the primary surfaces (/v1..., /anthropic/v1...) and any
+        ``/<segment>/v1...`` shape, where ``<segment>`` names an environment.
+        An explicitly named but unconfigured environment therefore reaches
+        _proxy() and is rejected there with a local configuration error naming
+        the available environments, instead of masquerading as a 404 or being
+        served by the primary environment.
+        """
+        for surface in ("/v1", "/anthropic/v1"):
+            if path == surface or path.startswith(surface + "/"):
+                return True
+        # ``/<segment>/v1`` or ``/<segment>/anthropic/v1`` asks for an
+        # environment; whether it exists is decided in _proxy(), not here.
+        segments = [seg for seg in path.split("/") if seg]
+        if len(segments) >= 2 and re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", segments[0]
+        ):
+            if segments[1] == "v1" or segments[1] == "anthropic":
+                return True
+        return False
 
     def _handle_status(self):
         status = self.admission_controller.get_status()
@@ -2697,7 +3034,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         a provider that is actually healthy. The caller should fix its client
         identity rather than hammer the edge.
         """
-        if category == "edge_rejection":
+        if category in {"edge_rejection", "upstream_redirect_rejected"}:
             return False
         return status == 429 or category in {
             "provider_route_exhausted", "upstream_5xx", "timeout", "tls",
@@ -2711,6 +3048,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
         return bridge
 
     def _proxy(self, method: str):
+        # Environment is resolved exactly once, before anything is forwarded,
+        # and is bound to this request for every retry and streaming attempt.
+        # An unknown environment fails here locally: no upstream is contacted,
+        # so a staging request can never be served from production.
+        route = self._select_route()
+        if route is None:
+            self._send_route_error()
+            return
+        self.active_route = route
         # Bodyless requests (notably GET /v1/models) do not require or expect
         # Content-Length. Only body-bearing methods go through _read_body().
         body = b"" if method in {"GET", "HEAD", "DELETE"} else self._read_body()
@@ -2726,7 +3072,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
         # Estimate tokens and classify
         est_tokens = estimate_tokens(body, self.config.chars_per_token)
-        actual_token_estimate = self.admission_controller.estimate_actual_tokens(
+        actual_token_estimate = self._ctl().estimate_actual_tokens(
             route_model, body, self.config.chars_per_token
         )
         incoming_request_id = _safe_provider_identifier((
@@ -2734,7 +3080,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             or self.headers.get("X-Client-Request-ID")
             or ""
         ), 160)
-        large_request_diagnostic = self.admission_controller.record_large_request(
+        large_request_diagnostic = self._ctl().record_large_request(
             method,
             self.path.split("?", 1)[0],
             route_model,
@@ -2749,7 +3095,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         priority = kind_to_priority(request_kind)
 
         # Acquire admission
-        admission_event = self.admission_controller.acquire(
+        admission_event = self._ctl().acquire(
             client=client,
             priority=priority,
             timeout=self.config.max_queue_wait_seconds,
@@ -2757,8 +3103,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
         )
         if admission_event is None:
             # Rejected — use request-local diagnostic state, not shared mutable status.
-            status = self.admission_controller.get_status()
-            diagnostic = self.admission_controller.admission_diagnostic(
+            status = self._ctl().get_status()
+            diagnostic = self._ctl().admission_diagnostic(
                 client, priority, route_model
             )
             reason = diagnostic.get("rejection_reason", "")
@@ -2788,8 +3134,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "error": error_message,
                 "error_code": error_code,
                 "model": route_model,
-                "provider": self.config.provider_id,
-                "endpoint_id": self.admission_controller._endpoint_id,
+                "provider": self._ctl()._provider_id,
+                "endpoint_id": self._ctl()._endpoint_id,
                 "retry_after_seconds": retry_after,
                 "gateway_state": status["health_state"],
                 "upstream_status": 429 if upstream_rate_limited else None,
@@ -2803,7 +3149,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "repeated_submission_count": large_request_diagnostic.get("repeat_count", 0),
                 "incoming_request_id": _safe_provider_identifier(incoming_request_id, 160),
             }).encode("utf-8")
-            self.admission_controller.record_attempt_diagnostics({
+            self._ctl().record_attempt_diagnostics({
                 "last_upstream_status": status.get("last_upstream_status", 0),
                 "upstream_request_id": status.get("upstream_request_id", ""),
                 "rate_limit_scope": diagnostic.get("rate_limit_scope", ""),
@@ -2860,8 +3206,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             endpoint=self.path.split("?", 1)[0],
             model=raw_model,
             resolved_model=route_model,
-            provider_id=self.config.provider_id,
-            endpoint_id=self.admission_controller._endpoint_id,
+            provider_id=self._ctl()._provider_id,
+            endpoint_id=self._ctl()._endpoint_id,
             request_body_size=len(body),
             wire_payload_bytes=len(body),
             estimated_input_tokens=est_tokens,
@@ -2879,10 +3225,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
             request_kind=request_kind,
             request_priority=priority,
             request_size_bucket=size_bucket,
-            active_upstream_count=self.admission_controller.get_status()["active_upstream"],
-            queue_depth=self.admission_controller.get_status()["queued"],
+            active_upstream_count=self._ctl().get_status()["active_upstream"],
+            queue_depth=self._ctl().get_status()["queued"],
         )
-        route = self.admission_controller._route(route_model)
+        route = self._ctl()._route(route_model)
         log_entry.circuit_id = route.circuit_id
         log_entry.circuit_state = route.state
 
@@ -2903,6 +3249,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     "rate_limited", "authentication", "provider_route_exhausted",
                     "model_unavailable", "upstream_5xx", "timeout", "tls",
                     "connection", "transport", "client_request",
+                    "upstream_redirect_rejected",
                 }
                 failure_category = (
                     error if error in known_categories
@@ -2910,6 +3257,27 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 )
                 retry_after = retry_after_from_headers(resp_headers)
                 provider_metadata: Dict[str, Any] = {}
+                downstream_status = resp_status
+                if failure_category == "upstream_redirect_rejected":
+                    # The upstream redirect is diagnostic input only. Do not
+                    # expose its Location or body, and never follow it with the
+                    # gateway's credentials. Keep the selected endpoint and
+                    # actual redirect status in the attempt log.
+                    resp_headers = {"content-type": "application/json"}
+                    downstream_status = 502
+                    redirect_body = json.dumps({
+                        "error": {
+                            "type": "upstream_error",
+                            "code": "upstream_redirect_rejected",
+                            "message": "Upstream redirect rejected by gateway.",
+                        },
+                        "error_code": "upstream_redirect_rejected",
+                        "gateway_error_code": "upstream_redirect_rejected",
+                        "upstream_status": resp_status,
+                        "downstream_status": 502,
+                        "upstream_failure_category": "upstream_redirect_rejected",
+                    }).encode("utf-8")
+                    body_iter = _iter_bytes(redirect_body)
                 if resp_status == 429:
                     # _forward has already bounded the HTTPError body to 64 KiB.
                     # Consume/replay that small buffer so diagnostics never keep
@@ -2919,22 +3287,22 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     provider_metadata = safe_rate_limit_metadata(resp_headers, error_body)
 
                 if resp_status == 429:
-                    self.admission_controller.report_429(
+                    self._ctl().report_429(
                         retry_after=retry_after, model=route_model,
                         scope=provider_metadata.get("rate_limit_scope", "unknown"),
                         scope_source=provider_metadata.get("rate_limit_scope_source", "unknown"),
                     )
                 elif (resp_status in (500, 502, 503, 504)
                       and failure_category == "upstream_5xx"):
-                    self.admission_controller.report_5xx(
+                    self._ctl().report_5xx(
                         status=resp_status, model=route_model
                     )
                 elif failure_category == "provider_route_exhausted":
-                    self.admission_controller.report_transport_error(
+                    self._ctl().report_transport_error(
                         error, model=route_model
                     )
                 elif resp_status == 0:
-                    self.admission_controller.report_transport_error(
+                    self._ctl().report_transport_error(
                         error, model=route_model
                     )
 
@@ -2982,12 +3350,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     ):
                         if header_name in resp_headers:
                             log_entry.rate_limit_headers[header_name] = str(resp_headers[header_name])[:160]
-                    readiness = self.admission_controller.retry_readiness(
+                    readiness = self._ctl().retry_readiness(
                         client, 1, route_model, retry_started + self.config.retry_total_seconds
                     )
                     log_entry.retry_not_before = readiness.get("retry_not_before", "")
                     log_entry.retry_admission_reason = readiness.get("retry_admission_reason", "")
-                    self.admission_controller.record_attempt_diagnostics({
+                    self._ctl().record_attempt_diagnostics({
                         "last_upstream_status": resp_status,
                         "upstream_request_id": log_entry.upstream_request_id,
                         "rate_limit_scope": log_entry.rate_limit_scope,
@@ -3008,7 +3376,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     log_entry.upstream_request_id = _safe_provider_identifier(
                         resp_headers.get("x-request-id", ""), 160
                     )
-                    self.admission_controller.record_attempt_diagnostics({
+                    self._ctl().record_attempt_diagnostics({
                         "last_upstream_status": resp_status,
                         "upstream_request_id": log_entry.upstream_request_id,
                         "rate_limit_scope": "",
@@ -3033,9 +3401,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     # closed before the next physical attempt is admitted.
                     for _ in body_iter:
                         pass
-                    self.admission_controller.release(client, active_priority, route_model)
+                    self._ctl().release(client, active_priority, route_model)
                     admitted = False
-                    readiness = self.admission_controller.retry_readiness(
+                    readiness = self._ctl().retry_readiness(
                         client, 1, route_model, retry_deadline
                     )
                     remaining = retry_deadline - time.monotonic()
@@ -3101,7 +3469,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         }
                         if status_code == 429:
                             response_headers["Retry-After"] = str(error_payload["retry_after_seconds"])
-                        self.admission_controller.record_attempt_diagnostics({
+                        self._ctl().record_attempt_diagnostics({
                             "last_upstream_status": log_entry.last_upstream_status,
                             "upstream_request_id": log_entry.upstream_request_id,
                             "rate_limit_scope": log_entry.rate_limit_scope,
@@ -3148,7 +3516,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     # the known monotonic cooldown deadline. No second sleep is
                     # needed, and its timeout is this request's remaining budget.
                     admission_result: Dict[str, Any] = {}
-                    admission_event = self.admission_controller.acquire(
+                    admission_event = self._ctl().acquire(
                         client=client,
                         # Fresh requests retain preference, but retries age
                         # into P1 so they cannot starve indefinitely.
@@ -3164,7 +3532,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     if admission_event is None or not admission_event.wait(
                         timeout=max(0.001, retry_deadline - time.monotonic())
                     ):
-                        diagnostic = self.admission_controller.retry_readiness(
+                        diagnostic = self._ctl().retry_readiness(
                             client, 1, route_model, retry_deadline
                         )
                         direct_reason = admission_result.get("rejection_reason", "")
@@ -3218,7 +3586,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     # the controller's authoritative monotonic deadline.
                     for _ in body_iter:
                         pass
-                    self.admission_controller.release(client, active_priority, route_model)
+                    self._ctl().release(client, active_priority, route_model)
                     admitted = False
                     time.sleep(min(self._retry_delay(attempt, retry_after), retry_time_remaining))
                     if time.monotonic() >= retry_deadline:
@@ -3226,7 +3594,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         log_entry.retry_decision = "retry_budget_exhausted"
                         admission_event = None
                     else:
-                        admission_event = self.admission_controller.acquire(
+                        admission_event = self._ctl().acquire(
                             client=client,
                             priority=1,
                             timeout=max(0.001, min(
@@ -3238,7 +3606,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     if admission_event is None or not admission_event.wait(
                         timeout=max(0.001, retry_deadline - time.monotonic())
                     ):
-                        diagnostic = self.admission_controller.retry_readiness(
+                        diagnostic = self._ctl().retry_readiness(
                             client, 1, route_model, retry_deadline
                         )
                         log_entry.retry_admission_reason = diagnostic.get(
@@ -3288,15 +3656,19 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     )
                     attempt_log["retry_decision"] = log_entry.retry_decision
                 log_entry.attempt = attempt + 1
-                log_entry.http_status = resp_status
-                log_entry.downstream_status = resp_status
+                log_entry.http_status = downstream_status
+                log_entry.downstream_status = downstream_status
                 log_entry.upstream_status = resp_status
-                attempt_log["downstream_status"] = resp_status
+                attempt_log["downstream_status"] = downstream_status
                 # Keep physical-attempt header latency independent of the
                 # logical request's queued/retried elapsed time.
                 log_entry.header_latency_ms = (time.monotonic() - attempt_started) * 1000
                 log_entry.error = error
                 log_entry.failure_category = failure_category
+                if failure_category == "upstream_redirect_rejected":
+                    log_entry.gateway_error_code = "upstream_redirect_rejected"
+                    log_entry.final_gateway_outcome = "upstream_redirect_rejected"
+                    attempt_log["gateway_error_code"] = "upstream_redirect_rejected"
                 log_entry.circuit_state = route.state
                 for h in ["retry-after", "x-ratelimit-limit", "x-ratelimit-remaining",
                           "x-ratelimit-reset", "x-ratelimit-scope", "x-request-id"]:
@@ -3321,7 +3693,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 is_sse = "text/event-stream" in content_type
                 stream_metrics, stream_error, client_disconnected = (
                     self._send_stream_response(
-                        resp_status, response_headers, body_iter,
+                        downstream_status, response_headers, body_iter,
                         self.path.split("?", 1)[0], is_sse,
                         estimated_input_tokens=log_entry.estimated_input_tokens,
                     )
@@ -3337,7 +3709,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 log_entry.actual_output_tokens = int(
                     stream_metrics.get("actual_output_tokens", -1)
                 )
-                self.admission_controller.record_attempt_diagnostics({
+                self._ctl().record_attempt_diagnostics({
                     "last_upstream_status": resp_status,
                     "upstream_request_id": attempt_log.get("upstream_request_id", ""),
                     "rate_limit_scope": attempt_log.get("rate_limit_scope", ""),
@@ -3474,7 +3846,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     if log_entry.retry_decision != "stub_budget_exhausted":
                         log_entry.retry_decision = (
                             "retry_eligible" if attempt < max_retries else "exhausted")
-                    self.admission_controller.report_transport_error(
+                    self._ctl().report_transport_error(
                         error_detail, model=route_model
                     )
                     log_entry.circuit_state = route.state
@@ -3530,7 +3902,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             time.monotonic() - retry_started
                         ) > 0
                     ):
-                        self.admission_controller.release(
+                        self._ctl().release(
                             client, active_priority, route_model
                         )
                         admitted = False
@@ -3539,7 +3911,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             log_entry.retry_budget_exhausted = True
                             admission_event = None
                         else:
-                            admission_event = self.admission_controller.acquire(
+                            admission_event = self._ctl().acquire(
                                 client=client,
                                 priority=2,
                                 timeout=self.config.max_queue_wait_seconds,
@@ -3595,12 +3967,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         )
                 elif stream_metrics["body_finished"] and 200 <= resp_status < 300:
                     # Only a fully consumed response is a success signal.
-                    self.admission_controller.report_success(
+                    self._ctl().report_success(
                         model=route_model,
                         latency_seconds=max(0.0, time.time() - log_entry.timestamp_started),
                     )
                     if log_entry.actual_input_tokens > 0:
-                        self.admission_controller.record_token_usage(
+                        self._ctl().record_token_usage(
                             route_model,
                             log_entry.raw_estimated_input_tokens,
                             log_entry.actual_input_tokens,
@@ -3626,7 +3998,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         except Exception as e:
             log_entry.error = str(e)
             log_entry.http_status = 0
-            self.admission_controller.report_transport_error(
+            self._ctl().report_transport_error(
                 str(type(e).__name__), model=route_model
             )
             if not started:
@@ -3639,15 +4011,22 @@ class GatewayHandler(BaseHTTPRequestHandler):
             ) * 1000
             self._log_request(log_entry)
             if admitted:
-                self.admission_controller.release(
+                self._ctl().release(
                     client, active_priority, route_model,
                     cancelled=log_entry.cancellation_cause == "client_disconnected",
                 )
 
     def _forward(self, method: str, body: bytes):
         """Forward one physical request and return an incremental body iterator."""
-        upstream_url = join_upstream_url(self.config.upstream, self.path)
+        route = self.route
+        upstream_url = join_upstream_url(
+            route.upstream_root, route.forwarded_path or self.path
+        )
         headers = {}
+        # Only gateway-local client decoration is stripped. The environment is
+        # selected by the local path prefix and is deliberately NOT accepted
+        # from any header, so no request header can relabel a request into
+        # another environment.
         for key, value in self.headers.items():
             lower = key.lower()
             if lower.startswith("x-fi-local-") or lower in (
@@ -3661,8 +4040,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
         request = urllib.request.Request(
             upstream_url, data=body, method=method, headers=headers
         )
+        class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            """Prevent credentials from crossing the selected route boundary."""
+
+            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                return None
+
+        opener = urllib.request.build_opener(NoRedirectHandler())
         try:
-            response = urllib.request.urlopen(
+            response = opener.open(
                 request, timeout=min(
                     self.config.connect_timeout,
                     self.config.response_header_timeout,
@@ -3670,6 +4056,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 )
             )
         except urllib.error.HTTPError as exc:
+            if 300 <= exc.code < 400:
+                # Do not read an upstream redirect body or retain its Location.
+                # Its only effect is the bounded diagnostic status returned
+                # to _proxy; no second request is made.
+                exc.close()
+                return exc.code, {}, _iter_bytes(b""), "upstream_redirect_rejected"
             raw = exc.read(65_536) if exc.fp else b""
             normalized = {str(k).lower(): v for k, v in (exc.headers or {}).items()}
             detail = raw[:8192].decode("utf-8", errors="replace")
@@ -3686,6 +4078,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return 0, {}, _iter_bytes(b""), str(exc)
 
         status = response.status
+        if 300 <= status < 400:
+            try:
+                response.close()
+            except Exception:
+                pass
+            return status, {}, _iter_bytes(b""), "upstream_redirect_rejected"
         normalized = {str(k).lower(): v for k, v in response.headers.items()}
         encoding = (normalized.get("content-encoding") or "").lower()
         content_type = (normalized.get("content-type") or "").lower()
@@ -3801,8 +4199,23 @@ def main():
         f"[fi-gateway] provider={config.provider_id} endpoint={endpoint_id}",
         file=sys.stderr,
     )
-    controller = AdmissionController(config)
-    GatewayHandler.admission_controller = controller
+    environments = resolve_environments(config)
+    # One controller per environment. Each owns its own concurrency budget,
+    # 429 cooldown, and circuit breakers, so pressure on one environment
+    # cannot throttle or open circuits against another.
+    controllers: Dict[str, AdmissionController] = {}
+    for name, upstream in environments.items():
+        route = RouteContext(
+            environment=name, upstream_root=upstream, forwarded_path="/"
+        )
+        controllers[name] = AdmissionController(config, route=route)
+        print(
+            f"[fi-gateway] environment={name} endpoint={route.endpoint}",
+            file=sys.stderr,
+        )
+    GatewayHandler.environments = environments
+    GatewayHandler.admission_controllers = controllers
+    GatewayHandler.admission_controller = controllers.get(config.provider_id)
     GatewayHandler.config = config
     # The shared guard supplies classification, fingerprinting and the
     # wasted-work fuse. Bridges are created per logical request in _proxy().
@@ -3823,7 +4236,8 @@ def main():
         pass
     finally:
         server.server_close()
-        controller.close()
+        for controller in controllers.values():
+            controller.close()
         if GatewayHandler.log_file_handle:
             GatewayHandler.log_file_handle.close()
 
