@@ -143,6 +143,11 @@ class TestProbeIsNotBlocked:
         )
         controller = AdmissionController(config)
         controller.report_5xx(status=503, model="glm")
+        # A single model's streak is contained by that model's own limit and its
+        # own circuit; environment-wide degradation requires evidence of breadth
+        # (see the concurrency audit), so the environment is still healthy here.
+        assert controller._health_state == "healthy"
+        controller.report_5xx(status=503, model="glm-other")
         assert controller._health_state == "degraded"
 
         time.sleep(0.06)  # let the recovery window elapse

@@ -227,6 +227,20 @@ class GatewayConfig:
     adaptive_probe_concurrency: int = 1
     adaptive_recovery_step: int = 1
     adaptive_recovery_interval_seconds: float = 5.0
+    #: Latency-driven contraction compares the EWMA against a rolling median of
+    #: recent samples instead of the first sample ever observed. A fixed
+    #: first-sample baseline treats a legitimately heavier workload as
+    #: anomalous, and -- while the measured latency still included the gateway
+    #: queue wait -- let queue congestion halve the very limit that caused it.
+    #: The minimum sample count keeps an early outlier from deciding alone.
+    latency_baseline_window: int = 32
+    latency_baseline_min_samples: int = 8
+    latency_contraction_ratio: float = 2.0
+    #: A single model's 5xx streak must not degrade the whole environment.
+    #: Environment-wide degradation requires failures spanning at least this
+    #: many distinct models (or unattributed failures reaching the breaker
+    #: threshold), so one unhealthy route cannot remove capacity from the rest.
+    environment_degradation_min_models: int = 2
 
     # --- Request limits ---
     max_body_size: int = 64 * 1024 * 1024  # 64 MiB
@@ -325,6 +339,13 @@ class GatewayConfig:
             cooldown_jitter=float(os.environ.get("FI_GW_COOLDOWN_JITTER", "0.1")),
             rate_limit_streak_reset_seconds=float(
                 os.environ.get("FI_GW_429_STREAK_RESET", "300")),
+            latency_baseline_window=int(os.environ.get("FI_GW_LATENCY_WINDOW", "32")),
+            latency_baseline_min_samples=int(
+                os.environ.get("FI_GW_LATENCY_MIN_SAMPLES", "8")),
+            latency_contraction_ratio=float(
+                os.environ.get("FI_GW_LATENCY_RATIO", "2.0")),
+            environment_degradation_min_models=int(
+                os.environ.get("FI_GW_DEGRADE_MIN_MODELS", "2")),
             circuit_breaker_threshold=int(os.environ.get("FI_GW_CB_THRESHOLD", "3")),
             circuit_breaker_window_seconds=float(os.environ.get("FI_GW_CB_WINDOW", "10")),
             long_failure_window_seconds=float(os.environ.get("FI_GW_LONG_FAILURE_WINDOW", "180")),
@@ -1196,6 +1217,11 @@ class RequestLogEntry:
     duration_ms: float = 0.0
     admission_state: str = ""
     admission_wait_ms: float = 0.0
+    #: Upstream service time for the final physical attempt, measured from the
+    #: monotonic per-attempt start. Deliberately separate from ``duration_ms``
+    #: (whole logical request) and ``admission_wait_ms`` (queue) so a slow
+    #: request can be attributed to the provider or to the gateway's own queue.
+    upstream_service_ms: float = 0.0
     stream_requested: bool = False
     client: str = ""
     session_id: str = ""
@@ -1337,6 +1363,13 @@ class AdmissionController:
         self._model_successes: Dict[str, int] = defaultdict(int)
         self._model_ewma_latency: Dict[str, float] = {}
         self._model_latency_baseline: Dict[str, float] = {}
+        #: Bounded rolling window of upstream service-time samples per model,
+        #: used to derive the contraction baseline.
+        self._model_latency_samples: Dict[str, deque] = {}
+        #: Count of latency-triggered contractions. Observable so a test (or an
+        #: operator) can tell "the limit never moved" from "it moved and came
+        #: back"; without it the contraction is invisible in telemetry.
+        self._latency_contractions = 0
         self._model_last_recovery: Dict[str, float] = defaultdict(float)
 
         # Health state is account/admission pressure. Per-route availability
@@ -1352,6 +1385,11 @@ class AdmissionController:
 
         # 5xx circuit-breaking
         self._5xx_timestamps: List[float] = []
+        #: 5xx timestamps split by model (and the unattributed remainder) so
+        #: environment-wide degradation can require evidence of breadth rather
+        #: than reacting to one model's streak.
+        self._recent_5xx_by_model: Dict[str, List[float]] = defaultdict(list)
+        self._recent_5xx_unattributed: List[float] = []
 
         # 429 cooldown is tracked independently by declared scope. Unknown
         # provider scope is enforced account-wide but stays labelled unknown.
@@ -1404,6 +1442,15 @@ class AdmissionController:
         self._recent_429_window = [t for t in self._recent_429_window if t > cutoff]
         self._recent_transport_error_window = [t for t in self._recent_transport_error_window if t > cutoff]
         self._recent_request_times = [t for t in self._recent_request_times if t > now - 60.0]
+        for model_key, failures in list(self._recent_5xx_by_model.items()):
+            pruned = [t for t in failures if t > cutoff]
+            if pruned:
+                self._recent_5xx_by_model[model_key] = pruned
+            else:
+                del self._recent_5xx_by_model[model_key]
+        self._recent_5xx_unattributed = [
+            t for t in self._recent_5xx_unattributed if t > cutoff
+        ]
 
     def _route(self, model: str) -> RouteCircuit:
         canonical = canonical_model_id(model) or "__unknown__"
@@ -2062,9 +2109,24 @@ class AdmissionController:
                 model_key = self._model_key(model)
                 self._model_limits[model_key] = 1
                 self._model_successes[model_key] = 0
+                self._recent_5xx_by_model[model_key].append(now)
+            else:
+                self._recent_5xx_unattributed.append(now)
 
-            if (self._health_state == "healthy" and
-                    len(self._recent_5xx_window) >= self.config.circuit_breaker_threshold):
+            # Degrade the whole environment only on evidence that the failure is
+            # broader than one model. A single model's streak is already
+            # contained by that model's own limit and its own circuit; degrading
+            # every other model to ``degraded_max_concurrent`` because one route
+            # is unhealthy removes capacity that was never in question. The
+            # bounded environment-wide cap still applies once breadth is
+            # established, so a genuinely upstream-wide outage is still bounded.
+            models_failing = sum(
+                1 for failures in self._recent_5xx_by_model.values() if failures
+            )
+            if (self._health_state == "healthy" and (
+                    models_failing >= max(1, self.config.environment_degradation_min_models)
+                    or len(self._recent_5xx_unattributed)
+                    >= self.config.circuit_breaker_threshold)):
                 self._health_state = "degraded"
                 self._degraded_since = self._clock()
 
@@ -2131,11 +2193,29 @@ class AdmissionController:
                     self._model_ewma_latency[model_key] = (
                         latency if previous is None else alpha * latency + (1 - alpha) * previous
                     )
-                    self._model_latency_baseline.setdefault(model_key, latency)
-                    baseline = self._model_latency_baseline[model_key]
-                    if self._model_ewma_latency[model_key] > baseline * 2.0:
+                    # Baseline = rolling median of recent samples, not the first
+                    # sample ever observed. The sample itself must already be
+                    # upstream service time (see the report_success call site):
+                    # if it included the gateway queue wait, congestion would
+                    # inflate the EWMA, contract the limit, deepen the queue, and
+                    # never recover.
+                    samples = self._model_latency_samples.setdefault(
+                        model_key,
+                        deque(maxlen=max(1, self.config.latency_baseline_window)),
+                    )
+                    samples.append(latency)
+                    ordered = sorted(samples)
+                    baseline = ordered[len(ordered) // 2]
+                    self._model_latency_baseline[model_key] = baseline
+                    if (
+                        len(samples) >= max(1, self.config.latency_baseline_min_samples)
+                        and baseline > 0
+                        and self._model_ewma_latency[model_key]
+                        > baseline * self.config.latency_contraction_ratio
+                    ):
                         self._model_limits[model_key] = max(1, self._model_limit(model) // 2)
                         self._model_successes[model_key] = 0
+                        self._latency_contractions += 1
                 self._model_successes[model_key] += 1
                 if (
                     self._model_successes[model_key] >= 3
@@ -2262,6 +2342,10 @@ class AdmissionController:
                 "recent_5xx_count": len(self._recent_5xx_window),
                 "recent_429_count": len(self._recent_429_window),
                 "recent_transport_error_count": len(self._recent_transport_error_window),
+                "recent_5xx_models": sorted(
+                    model for model, failures in self._recent_5xx_by_model.items() if failures
+                ),
+                "recent_5xx_unattributed_count": len(self._recent_5xx_unattributed),
                 "requests_last_60s": len(self._recent_request_times),
                 "circuit_breaker_threshold": self.config.circuit_breaker_threshold,
                 "last_429_time": self._last_429_time,
@@ -2287,6 +2371,9 @@ class AdmissionController:
                         "pause_reason": self._model_pause_reason.get(model, ""),
                         "latency_ewma_seconds": self._model_ewma_latency.get(model),
                         "latency_baseline_seconds": self._model_latency_baseline.get(model),
+                        "latency_baseline_basis": "rolling_median",
+                        "latency_samples": len(self._model_latency_samples.get(model, ())),
+                        "latency_contractions": self._latency_contractions,
                     }
                     for model, limit in self._model_limits.items()
                 },
@@ -2938,7 +3025,23 @@ class GatewayHandler(BaseHTTPRequestHandler):
         return False
 
     def _handle_status(self):
-        status = self.admission_controller.get_status()
+        """Diagnostics for every environment, not only the primary one.
+
+        The primary environment's fields stay at the top level so existing
+        consumers keep working; ``environments`` adds the per-environment view,
+        so a staging 429, degraded streak, or open circuit is diagnosable
+        without changing production's numbers.
+        """
+        status = dict(self.admission_controller.get_status())
+        environments: Dict[str, Any] = {}
+        for name, controller in (self.admission_controllers or {}).items():
+            try:
+                environments[name] = controller.get_status()
+            except Exception:
+                continue
+        if not environments:
+            environments[status.get("environment", "primary")] = status
+        status["environments"] = environments
         body = json.dumps(status, indent=2).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -2961,7 +3064,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
         explicit = self.headers.get("X-FI-Local-Client", "").strip()
         if explicit:
             return explicit
-        path = self.path.split("?", 1)[0]
+        # Classify from the environment-resolved upstream path, so the same
+        # surface reached through an environment prefix (/staging/v1/responses)
+        # is identified exactly like the primary one. ``self.route`` is resolved
+        # once at request entry; matching on the raw local path left every
+        # /<environment>/v1/... request classified as "unknown", which silently
+        # disabled per-client attribution for that environment.
+        path = (self.route.forwarded_path or self.path).split("?", 1)[0]
         if path.startswith("/anthropic/") or path == "/v1/messages":
             return "claude"
         if path == "/v1/responses":
@@ -3197,7 +3306,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
     def _gateway_response_headers(self, model: str, attempt: int) -> Dict[str, str]:
         """Expose safe control-plane metadata without changing provider JSON."""
-        status = self.admission_controller.get_status()
+        # The controller for THIS request's environment: reading the primary
+        # controller here reported production's state on staging responses.
+        status = self._ctl().get_status()
         model_status = status.get("model_capacity", {}).get(model, {})
         safe_model = re.sub(r"[^A-Za-z0-9._:-]", "_", model)[:128]
         return {
@@ -4238,9 +4349,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         )
                 elif stream_metrics["body_finished"] and 200 <= resp_status < 300:
                     # Only a fully consumed response is a success signal.
+                    # Upstream service time only: ``attempt_started`` is the
+                    # monotonic start of this physical attempt, so this excludes
+                    # the admission/queue wait and any retry backoff. Passing
+                    # total logical-request time here made queue congestion
+                    # inflate the latency the controller used to decide whether
+                    # to shrink the model's concurrency.
+                    log_entry.upstream_service_ms = max(
+                        0.0, (time.monotonic() - attempt_started) * 1000
+                    )
                     self._ctl().report_success(
                         model=route_model,
-                        latency_seconds=max(0.0, time.time() - log_entry.timestamp_started),
+                        latency_seconds=max(0.0, time.monotonic() - attempt_started),
                     )
                     if log_entry.actual_input_tokens > 0:
                         self._ctl().record_token_usage(
