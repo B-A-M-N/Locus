@@ -39,6 +39,8 @@ import json
 import os
 import random
 import re
+import select
+import socket
 import sys
 import threading
 import time
@@ -53,6 +55,17 @@ from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlsplit
+
+
+# ActiveTab gives model requests 30 seconds end to end. Keep gateway admission
+# below that deadline so clients receive an actionable gateway result before
+# their own timer expires. This applies only to queue admission; upstream
+# generation and visual streams retain their independent longer deadlines.
+ACTIVE_CLIENT_DEADLINE_SECONDS = 30.0
+QUEUE_DEADLINE_MARGIN_SECONDS = 5.0
+MAX_GATEWAY_QUEUE_WAIT_SECONDS = (
+    ACTIVE_CLIENT_DEADLINE_SECONDS - QUEUE_DEADLINE_MARGIN_SECONDS
+)
 
 
 # --- shared runaway/no-progress guard -------------------------------------
@@ -187,7 +200,7 @@ class GatewayConfig:
 
     # --- Queue ---
     max_queue_size: int = 64
-    max_queue_wait_seconds: float = 300.0
+    max_queue_wait_seconds: float = MAX_GATEWAY_QUEUE_WAIT_SECONDS
 
     # --- 429 cooldown ---
     cooldown_base_seconds: float = 5.0
@@ -304,7 +317,8 @@ class GatewayConfig:
             degraded_max_concurrent=int(os.environ.get("FI_GW_DEGRADED_MAX", "2")),
             cooldown_max_concurrent=int(os.environ.get("FI_GW_COOLDOWN_MAX", "1")),
             max_queue_size=int(os.environ.get("FI_GW_MAX_QUEUE", "64")),
-            max_queue_wait_seconds=float(os.environ.get("FI_GW_MAX_QUEUE_WAIT", "300")),
+            max_queue_wait_seconds=float(os.environ.get(
+                "FI_GW_MAX_QUEUE_WAIT", str(MAX_GATEWAY_QUEUE_WAIT_SECONDS))),
             cooldown_base_seconds=float(os.environ.get("FI_GW_COOLDOWN_BASE", "5")),
             cooldown_max_seconds=float(os.environ.get("FI_GW_COOLDOWN_MAX", "120")),
             cooldown_multiplier=float(os.environ.get("FI_GW_COOLDOWN_MULT", "2")),
@@ -938,12 +952,16 @@ class RouteCircuit:
             return True
         return False
 
-    def cancel_attempt(self, now: float):
-        """Release a half-open probe slot when its owner is cancelled."""
+    def release_probe(self, now: float):
+        """Release a half-open slot when its owning request reaches any outcome."""
         if self.state == "HALF_OPEN" and self.half_open_probes > 0:
             self.half_open_probes -= 1
-            self.last_transition_reason = "probe_cancelled"
+            self.last_transition_reason = "probe_released"
             self.last_transition_at = now
+
+    def cancel_attempt(self, now: float):
+        """Compatibility alias for releasing a cancelled half-open probe."""
+        self.release_probe(now)
 
     def record_success(self, now: float):
         self.last_success_at = now
@@ -1006,6 +1024,7 @@ class RouteCircuit:
             "last_failure_at": self.last_failure_at,
             "opened_at": self.opened_at,
             "half_open_at": self.half_open_at,
+            "half_open_probes": self.half_open_probes,
             "next_probe_at": self.next_probe_at,
             "last_success_at": self.last_success_at,
             "open_count": self.open_count,
@@ -1175,6 +1194,9 @@ class RequestLogEntry:
     timestamp_started: float = 0.0
     timestamp_completed: float = 0.0
     duration_ms: float = 0.0
+    admission_state: str = ""
+    admission_wait_ms: float = 0.0
+    stream_requested: bool = False
     client: str = ""
     session_id: str = ""
     endpoint: str = ""
@@ -1681,15 +1703,29 @@ class AdmissionController:
 
     # ---- public API ----
 
-    def acquire(self, client: str, priority: int = 1, timeout: float = 120.0,
-                model: str = "", wait_for_cooldown: bool = False,
-                result_diagnostic: Optional[Dict[str, Any]] = None) -> Optional[threading.Event]:
+    def request_admission(self, client: str, priority: int = 1,
+                          timeout: float = 120.0, model: str = "",
+                          wait_for_cooldown: bool = False,
+                          result_diagnostic: Optional[Dict[str, Any]] = None
+                          ) -> Optional[threading.Event]:
+        """Reserve a slot or enqueue a cancellable admission ticket.
+
+        Unlike :meth:`acquire`, this returns immediately after queue insertion
+        so the HTTP handler can log that transition before waiting.
         """
-        Request admission. Returns an Event that will be set when admitted,
-        or None if rejected.
-        """
-        deadline = self._clock() + timeout
+        deadline = self._clock() + max(0.0, timeout)
         entry = threading.Event()
+        entry._admission_deadline = deadline
+        entry._admission_state = "requesting"
+        entry._rejection_reason = ""
+        entry._was_queued = False
+        entry._queued_monotonic = 0.0
+        entry._queued_timestamp = 0.0
+        entry._queue_entry = None
+        entry._client = client
+        entry._priority = priority
+        entry._model = model
+        entry._recovery_probe = False
 
         with self._condition:
             self._last_rejection_reason = ""
@@ -1698,6 +1734,8 @@ class AdmissionController:
 
             def reject(reason: str):
                 self._last_rejection_reason = reason
+                entry._admission_state = "rejected"
+                entry._rejection_reason = reason
                 if result_diagnostic is not None:
                     result_diagnostic["rejection_reason"] = reason
                 return None
@@ -1727,69 +1765,122 @@ class AdmissionController:
                 and (queued_priority is None or priority < queued_priority)
             ):
                 self._admit(client, priority, model, entry)
+                entry._admission_state = "admitted"
                 entry.set()
                 if result_diagnostic is not None:
                     result_diagnostic["admitted"] = True
                 return entry
 
             # An OPEN circuit whose recovery window has NOT yet elapsed fails
-            # fast for every caller. Previously this was gated on `and not
-            # model`, so a request naming a known model skipped the reject and
-            # fell through to enqueue-and-wait -- parking a thread for the whole
-            # queue wait while holding a queue slot, which contributed to the
-            # saturation that wedged admission.
-            #
-            # A circuit whose window HAS elapsed is probe-ready: letting the
-            # caller through as the probe is how recovery happens, so it is not
-            # rejected here. `_admission_failure_reason` exempts that probe from
-            # the generic capacity/degraded rejections.
+            # fast for every caller. A probe-ready caller is allowed through
+            # so recovery remains possible.
             route = self._route(model)
             if route.state == "OPEN" and not route.can_attempt(self._clock()):
-                # The recovery window has not elapsed. Wait for it only if this
-                # caller will actually be here when it arrives: waiting is the
-                # recovery path, but waiting past the caller's own deadline just
-                # parks a thread and holds a queue slot. That parking is what
-                # saturated admission while circuits were open.
-                #
-                # `timeout` is this caller's patience; comparing against the
-                # global max_queue_wait_seconds instead would let a 30s probe
-                # window swallow a caller that asked to be told sooner.
-                if not model:
-                    # No model means no safe route to resume onto.
-                    return reject("provider_circuit_open")
-                if route.next_probe_at - self._clock() > timeout:
+                if not model or route.next_probe_at - self._clock() > timeout:
                     return reject("provider_circuit_open")
 
-            # During rate_limited/degraded, P2 is rejected immediately
+            # During rate_limited/degraded, P2 is rejected immediately.
             if priority >= 2 and self._health_state in ("rate_limited", "degraded"):
                 return reject(
                     "rate_limit_backoff" if self._health_state == "rate_limited"
                     else "admission_capacity"
                 )
 
-            # Per-client limit reached
             if self._client_inflight[client] >= self.config.max_concurrent_per_client:
                 return reject("admission_capacity")
-
-            # Queue full?
             if len(self._queue) >= self.config.max_queue_size:
                 return reject("admission_capacity")
 
-            # Enqueue and wait
             queue_entry = (entry, client, priority, model)
+            entry._admission_state = "queued"
+            entry._was_queued = True
+            entry._queued_monotonic = self._clock()
+            entry._queued_timestamp = time.time()
+            entry._queue_entry = queue_entry
             self._queue.append(queue_entry)
+            return entry
 
+    def wait_for_admission(self, entry: threading.Event,
+                           timeout: Optional[float] = None,
+                           cancel_check=None,
+                           result_diagnostic: Optional[Dict[str, Any]] = None) -> bool:
+        """Wait for a ticket, removing it if cancelled or timed out."""
+        if entry is None:
+            return False
+        deadline = getattr(entry, "_admission_deadline", self._clock())
+        if timeout is not None:
+            deadline = min(deadline, self._clock() + max(0.0, timeout))
+        diagnostic = result_diagnostic
+
+        def set_rejection(reason: str):
+            entry._admission_state = (
+                "client_disconnected" if reason == "client_disconnected"
+                else "timed_out" if reason == "admission_timeout"
+                else "rejected"
+            )
+            entry._rejection_reason = reason
+            if diagnostic is not None:
+                diagnostic["rejection_reason"] = reason
+
+        with self._condition:
             while True:
-                remaining = deadline - self._clock()
-                if remaining <= 0:
+                if cancel_check is not None:
                     try:
-                        self._queue.remove(queue_entry)
+                        cancelled = bool(cancel_check())
+                    except Exception:
+                        cancelled = False
+                    if cancelled:
+                        if entry.is_set():
+                            return True
+                        queue_entry = getattr(entry, "_queue_entry", None)
+                        try:
+                            if queue_entry is not None:
+                                self._queue.remove(queue_entry)
+                        except ValueError:
+                            pass
+                        set_rejection("client_disconnected")
+                        self._try_admit_next()
+                        self._condition.notify_all()
+                        return False
+
+                if entry.is_set():
+                    entry._admission_state = "admitted"
+                    if diagnostic is not None:
+                        diagnostic["admitted"] = True
+                    return True
+                if self._shutdown:
+                    queue_entry = getattr(entry, "_queue_entry", None)
+                    try:
+                        if queue_entry is not None:
+                            self._queue.remove(queue_entry)
                     except ValueError:
                         pass
-                    reason = self._admission_failure_reason(client, priority, model)
-                    return reject(reason or "admission_timeout")
+                    set_rejection("controller_shutdown")
+                    self._try_admit_next()
+                    return False
 
-                wake_for = min(remaining, 1.0)
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    queue_entry = getattr(entry, "_queue_entry", None)
+                    try:
+                        if queue_entry is not None:
+                            self._queue.remove(queue_entry)
+                    except ValueError:
+                        pass
+                    reason = self._admission_failure_reason(
+                        getattr(entry, "_client", ""),
+                        getattr(entry, "_priority", 1),
+                        getattr(entry, "_model", ""),
+                    )
+                    set_rejection(reason or "admission_timeout")
+                    self._try_admit_next()
+                    self._condition.notify_all()
+                    return False
+
+                wake_for = min(remaining, 0.1 if cancel_check is not None else 1.0)
+                client = getattr(entry, "_client", "")
+                priority = getattr(entry, "_priority", 1)
+                model = getattr(entry, "_model", "")
                 route = self._route(model)
                 now = self._clock()
                 if route.state == "OPEN" and route.next_probe_at > now:
@@ -1805,18 +1896,21 @@ class AdmissionController:
                 self._update_health_state()
                 self._try_admit_next()
 
-                if entry.is_set():
-                    if result_diagnostic is not None:
-                        result_diagnostic["admitted"] = True
-                    return entry
-
-                if self._clock() >= deadline:
-                    try:
-                        self._queue.remove(queue_entry)
-                    except ValueError:
-                        pass
-                    reason = self._admission_failure_reason(client, priority, model)
-                    return reject(reason or "admission_timeout")
+    def acquire(self, client: str, priority: int = 1, timeout: float = 120.0,
+                model: str = "", wait_for_cooldown: bool = False,
+                result_diagnostic: Optional[Dict[str, Any]] = None) -> Optional[threading.Event]:
+        """Request admission and wait, preserving the original blocking API."""
+        entry = self.request_admission(
+            client=client, priority=priority, timeout=timeout, model=model,
+            wait_for_cooldown=wait_for_cooldown,
+            result_diagnostic=result_diagnostic,
+        )
+        if entry is None:
+            return None
+        if self.wait_for_admission(
+                entry, timeout=timeout, result_diagnostic=result_diagnostic):
+            return entry
+        return None
 
     def _admit(self, client: str, priority: int, model: str = "", entry=None):
         self._active_count += 1
@@ -1825,15 +1919,25 @@ class AdmissionController:
         self._client_total[client] += 1
         canonical = self._model_key(model)
         self._active_by_model[canonical] += 1
-        self._route(model).begin_attempt(self._clock())
+        recovery_probe = self._route(model).begin_attempt(self._clock())
+        if entry is not None:
+            entry._recovery_probe = recovery_probe
         self._total_requests += 1
         self._recent_request_times.append(self._clock())
+        if entry is not None:
+            entry._admission_state = "admitted"
+            entry._admitted_monotonic = self._clock()
+            entry._client = client
+            entry._priority = priority
+            entry._model = model
 
-    def release(self, client: str, priority: int = 1, model: str = "", cancelled: bool = False):
-        """Release a completed request and wake next waiter."""
+    def release(self, client: str, priority: int = 1, model: str = "",
+                cancelled: bool = False, ticket=None):
+        """Release request capacity and its owned half-open probe slot."""
         with self._condition:
-            if cancelled:
-                self._route(model).cancel_attempt(self._clock())
+            if ticket is not None and getattr(ticket, "_recovery_probe", False):
+                self._route(model).release_probe(self._clock())
+                ticket._recovery_probe = False
             self._active_count = max(0, self._active_count - 1)
             self._active_by_priority[priority] = max(0, self._active_by_priority[priority] - 1)
             self._client_inflight[client] = max(0, self._client_inflight[client] - 1)
@@ -2080,6 +2184,11 @@ class AdmissionController:
                 "health_state": self._health_state,
                 "active_upstream": self._active_count,
                 "max_concurrent_global": self.config.max_concurrent_global,
+                "max_queue_wait_seconds": self.config.max_queue_wait_seconds,
+                "effective_queue_wait_seconds": min(
+                    max(0.0, self.config.max_queue_wait_seconds),
+                    MAX_GATEWAY_QUEUE_WAIT_SECONDS,
+                ),
                 "effective_max_concurrent": self._effective_max_concurrent(),
                 "active_by_priority": dict(self._active_by_priority),
                 "active_by_client": dict(self._client_inflight),
@@ -2198,6 +2307,20 @@ def _iter_bytes(data: bytes):
         yield data
 
 
+def _transport_socket(resp):
+    """Return http.client's owned socket used to read the upstream body."""
+    fp = getattr(resp, "fp", None)
+    if fp is None:
+        return None
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is None:
+        # Some Python builds expose the SocketIO through a private owner.
+        owner = getattr(fp, "raw", None)
+        sock = getattr(owner, "_sock", None)
+    return sock
+
+
 def _set_transport_timeout(resp, timeout: float):
     """Apply a socket deadline to http.client's owned transport.
 
@@ -2207,43 +2330,113 @@ def _set_transport_timeout(resp, timeout: float):
     """
     if timeout <= 0:
         raise TimeoutError("upstream stream deadline exceeded")
-    fp = getattr(resp, "fp", None)
-    if fp is None:
-        return
-    raw = getattr(fp, "raw", None)
-    sock = getattr(raw, "_sock", None)
+    sock = _transport_socket(resp)
     if sock is None:
-        # Some Python builds expose the SocketIO through a private owner.
-        owner = getattr(fp, "raw", None)
-        sock = getattr(owner, "_sock", None)
+        return None
     settimeout = getattr(sock, "settimeout", None)
     if not callable(settimeout):
         raise RuntimeError("streaming transport does not expose an enforceable socket timeout")
     settimeout(timeout)
+    return sock
+
+
+class DownstreamClientDisconnected(ConnectionError):
+    """Raised while reading upstream data after the downstream has closed."""
 
 
 def _iter_read(resp, chunk_size: int = 16 * 1024, deadline: Optional[float] = None,
               first_byte_timeout: Optional[float] = None,
-              read_idle_timeout: Optional[float] = None):
-    """Yield true transport chunks using read1 with enforceable socket deadlines."""
+              read_idle_timeout: Optional[float] = None,
+              disconnect_check=None):
+    """Yield transport chunks while enforcing deadlines and caller cancellation."""
     first = True
+    phase_deadline = None
     while True:
+        now = time.monotonic()
         if deadline is not None:
-            remaining = deadline - time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 raise TimeoutError("stream overall deadline exceeded")
-            phase_timeout = first_byte_timeout if first else read_idle_timeout
-            active = min(remaining, phase_timeout) if phase_timeout is not None else remaining
         else:
-            active = first_byte_timeout if first else read_idle_timeout
-        if active is not None:
-            _set_transport_timeout(resp, max(0.001, active))
+            remaining = None
+        phase_timeout = first_byte_timeout if first else read_idle_timeout
+        if phase_deadline is None and phase_timeout is not None:
+            phase_deadline = now + max(0.0, phase_timeout)
+        phase_remaining = (
+            max(0.0, phase_deadline - now) if phase_deadline is not None else None
+        )
+        if phase_remaining is not None and phase_remaining <= 0:
+            raise TimeoutError(
+                "upstream first-byte timeout" if first else "upstream read-idle timeout"
+            )
+        active_limits = [value for value in (remaining, phase_remaining) if value is not None]
+        active = min(active_limits) if active_limits else None
+        socket_timeout = active
+        if socket_timeout is not None:
+            transport = _set_transport_timeout(resp, max(0.001, socket_timeout))
+        else:
+            transport = _transport_socket(resp)
+        if disconnect_check is not None and transport is not None:
+            # Poll readiness before reading so downstream cancellation remains
+            # responsive without triggering SocketIO's irreversible
+            # "cannot read from timed out object" state. A short socket timeout
+            # on each read is unsafe: Python marks the buffered stream unusable
+            # after the first timeout. Keep the socket deadline at the full
+            # phase/overall limit and use select only while no upstream bytes
+            # are ready.
+            pending = getattr(transport, "pending", None)
+            has_pending = callable(pending) and pending() > 0
+            if not has_pending:
+                poll_interval = 0.25
+                poll_timeout = min(active, poll_interval) if active is not None else poll_interval
+                try:
+                    readable, _, _ = select.select([transport], [], [], poll_timeout)
+                except (OSError, ValueError):
+                    readable = [transport]
+                if not readable:
+                    try:
+                        if disconnect_check():
+                            raise DownstreamClientDisconnected(
+                                "downstream client disconnected while awaiting upstream data"
+                            )
+                    except DownstreamClientDisconnected:
+                        raise
+                    except Exception:
+                        pass
+                    now = time.monotonic()
+                    if deadline is not None and now >= deadline:
+                        raise TimeoutError("stream overall deadline exceeded")
+                    if phase_deadline is not None and now >= phase_deadline:
+                        raise TimeoutError(
+                            "upstream first-byte timeout" if first
+                            else "upstream read-idle timeout"
+                        )
+                    continue
         read1 = getattr(resp, "read1", None)
         if not callable(read1):
             raise RuntimeError("streaming transport does not expose read1()")
         try:
             chunk = read1(min(max(1, chunk_size), 16 * 1024))
         except TimeoutError as exc:
+            if disconnect_check is not None:
+                try:
+                    if disconnect_check():
+                        raise DownstreamClientDisconnected(
+                            "downstream client disconnected while awaiting upstream data"
+                        ) from exc
+                except DownstreamClientDisconnected:
+                    raise
+                except Exception:
+                    pass
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    raise TimeoutError("stream overall deadline exceeded") from exc
+                if phase_deadline is not None and now >= phase_deadline:
+                    raise TimeoutError(
+                        "upstream first-byte timeout" if first
+                        else "upstream read-idle timeout"
+                    ) from exc
+                continue
             raise TimeoutError(
                 "upstream first-byte timeout" if first else "upstream read-idle timeout"
             ) from exc
@@ -2255,6 +2448,10 @@ def _iter_read(resp, chunk_size: int = 16 * 1024, deadline: Optional[float] = No
         if not chunk:
             return
         first = False
+        phase_deadline = (
+            time.monotonic() + max(0.0, read_idle_timeout)
+            if read_idle_timeout is not None else None
+        )
         yield chunk
 
 
@@ -2466,7 +2663,7 @@ def _upstream_body(resp, encoding: str, expected_length: Optional[int] = None,
                    stream_deadline: Optional[float] = None,
                    first_byte_timeout: Optional[float] = None,
                    read_idle_timeout: Optional[float] = None,
-                   sse_aware: bool = False,
+                   sse_aware: bool = False, disconnect_check=None,
 ):
     """Yield body chunks, validating completion before buffered responses."""
     bytes_read = 0
@@ -2476,7 +2673,7 @@ def _upstream_body(resp, encoding: str, expected_length: Optional[int] = None,
         nonlocal bytes_read
         chunks = _iter_read(
             resp, 16 * 1024, stream_deadline,
-            first_byte_timeout, read_idle_timeout,
+            first_byte_timeout, read_idle_timeout, disconnect_check,
         )
         if sse_aware:
             chunks = _iter_sse_events(chunks)
@@ -2993,6 +3190,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             self.close_connection = True
+        if isinstance(stream_error, DownstreamClientDisconnected):
+            client_disconnected = True
+            metrics["cancellation_cause"] = "client_disconnected"
         return metrics, stream_error, client_disconnected
 
     def _gateway_response_headers(self, model: str, attempt: int) -> Dict[str, str]:
@@ -3094,106 +3294,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
         )
         priority = kind_to_priority(request_kind)
 
-        # Acquire admission
-        admission_event = self._ctl().acquire(
-            client=client,
-            priority=priority,
-            timeout=self.config.max_queue_wait_seconds,
-            model=route_model,
-        )
-        if admission_event is None:
-            # Rejected — use request-local diagnostic state, not shared mutable status.
-            status = self._ctl().get_status()
-            diagnostic = self._ctl().admission_diagnostic(
-                client, priority, route_model
-            )
-            reason = diagnostic.get("rejection_reason", "")
-            rate_limited = reason == "rate_limit_backoff"
-            circuit_open = reason == "provider_circuit_open"
-            model_capacity = status.get("model_capacity", {}).get(route_model, {})
-            model_paused = reason == "model_paused"
-            retry_after = max(1, int(float(diagnostic.get("retry_after_seconds", 0)) + 0.999))
-            model_rate_limited = model_paused and diagnostic.get("model_pause_reason") == "429"
-            upstream_rate_limited = rate_limited or model_rate_limited
-            if circuit_open:
-                error_message = "all provider circuits are open"
-                error_code = "ALL_PROVIDER_CIRCUITS_OPEN"
-            elif rate_limited:
-                error_message = "upstream rate limit cooldown is active"
-                error_code = "UPSTREAM_RATE_LIMITED_COOLDOWN"
-            elif model_rate_limited:
-                error_message = "upstream model rate limit cooldown is active"
-                error_code = "UPSTREAM_MODEL_RATE_LIMITED_COOLDOWN"
-            elif model_paused:
-                error_message = "model capacity is paused"
-                error_code = "MODEL_CAPACITY_PAUSED"
-            else:
-                error_message = "gateway at capacity"
-                error_code = "GATEWAY_AT_CAPACITY"
-            resp_body = json.dumps({
-                "error": error_message,
-                "error_code": error_code,
-                "model": route_model,
-                "provider": self._ctl()._provider_id,
-                "endpoint_id": self._ctl()._endpoint_id,
-                "retry_after_seconds": retry_after,
-                "gateway_state": status["health_state"],
-                "upstream_status": 429 if upstream_rate_limited else None,
-                "downstream_status": 429 if upstream_rate_limited else 503,
-                "gateway_error_code": error_code,
-                "rate_limit_scope": diagnostic.get("rate_limit_scope", ""),
-                "rate_limit_scope_source": diagnostic.get("rate_limit_scope_source", ""),
-                "retry_not_before": diagnostic.get("retry_not_before", ""),
-                "retry_admission_reason": diagnostic.get("retry_admission_reason", reason),
-                "request_fingerprint": large_request_diagnostic.get("fingerprint", ""),
-                "repeated_submission_count": large_request_diagnostic.get("repeat_count", 0),
-                "incoming_request_id": _safe_provider_identifier(incoming_request_id, 160),
-            }).encode("utf-8")
-            self._ctl().record_attempt_diagnostics({
-                "last_upstream_status": status.get("last_upstream_status", 0),
-                "upstream_request_id": status.get("upstream_request_id", ""),
-                "rate_limit_scope": diagnostic.get("rate_limit_scope", ""),
-                "rate_limit_scope_source": diagnostic.get("rate_limit_scope_source", ""),
-                "retry_not_before": diagnostic.get("retry_not_before", ""),
-                "retry_admission_reason": diagnostic.get("retry_admission_reason", reason),
-                "physical_attempt_count": status.get("physical_attempt_count", 0),
-                "estimated_tokens_basis": status.get("estimated_tokens_basis", ""),
-                "provider_error_code": status.get("last_attempt", {}).get(
-                    "provider_error_code", ""
-                ),
-                "provider_error_type": status.get("last_attempt", {}).get(
-                    "provider_error_type", ""
-                ),
-                "remaining_retry_budget_ms": None,
-                "upstream_failure_category": "rate_limited" if upstream_rate_limited else "",
-                "gateway_error_code": error_code,
-            })
-            self.send_response(429 if upstream_rate_limited else 503)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Retry-After", str(retry_after))
-            for key, value in self._gateway_response_headers(route_model, 1).items():
-                self.send_header(key, value)
-            self.send_header("Connection", "close")
-            self.send_header("Content-Length", str(len(resp_body)))
-            self.end_headers()
-            self.wfile.write(resp_body)
-            self.close_connection = True
-            return
-
-        # Wait for admission
-        if not admission_event.wait(timeout=self.config.max_queue_wait_seconds):
-            self.send_error(504, "gateway admission timeout")
-            return
-
-        # Build log entry
+        # Build a payload-free request record before admission so queued and
+        # rejected requests have the same correlation identity as upstream work.
         request_id = hashlib.sha256(
             f"{time.time()}{random.random()}".encode()
         ).hexdigest()[:12]
         self._gateway_request_id = request_id
-        # One shared-guard bridge per logical request. Every provider retry for
-        # this request reuses it, so transient recovery stays inside a single
-        # logical turn and shares fingerprint/fuse accounting.
-        self._new_guard_bridge(request_id)
         logical_monotonic_started = time.monotonic()
         log_entry = RequestLogEntry(
             request_id=request_id,
@@ -3225,6 +3331,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             request_kind=request_kind,
             request_priority=priority,
             request_size_bucket=size_bucket,
+            stream_requested=self._extract_stream_requested(body),
             active_upstream_count=self._ctl().get_status()["active_upstream"],
             queue_depth=self._ctl().get_status()["queued"],
         )
@@ -3232,10 +3339,133 @@ class GatewayHandler(BaseHTTPRequestHandler):
         log_entry.circuit_id = route.circuit_id
         log_entry.circuit_state = route.state
 
+        admission_result: Dict[str, Any] = {}
+        admission_budget = self._effective_queue_wait_seconds()
+        admission_event = self._admit_request(
+            log_entry,
+            client,
+            priority,
+            route_model,
+            timeout=admission_budget,
+            result_diagnostic=admission_result,
+        )
+        if admission_event is None:
+            reason = admission_result.get("rejection_reason", "")
+            if reason == "client_disconnected":
+                log_entry.cancellation_cause = "client_disconnected"
+                log_entry.downstream_outcome = "disconnected"
+                log_entry.downstream_status = 499
+                log_entry.http_status = 499
+                log_entry.gateway_error_code = "CLIENT_DISCONNECTED_BEFORE_ADMISSION"
+                log_entry.error = "client disconnected while waiting for admission"
+                log_entry.final_gateway_outcome = "client_disconnected"
+                self.close_connection = True
+                self._complete_request_log(log_entry)
+                return
+
+            # Rejected — use request-local diagnostics, not shared mutable status.
+            status = self._ctl().get_status()
+            diagnostic = self._ctl().admission_diagnostic(
+                client, priority, route_model
+            )
+            diagnostic.update(admission_result)
+            reason = diagnostic.get("rejection_reason", "")
+            rate_limited = reason == "rate_limit_backoff"
+            circuit_open = reason == "provider_circuit_open"
+            model_paused = reason == "model_paused"
+            retry_after = max(1, int(float(diagnostic.get("retry_after_seconds", 0)) + 0.999))
+            model_rate_limited = model_paused and diagnostic.get("model_pause_reason") == "429"
+            upstream_rate_limited = rate_limited or model_rate_limited
+            if circuit_open:
+                error_message = "the requested provider route is temporarily unavailable"
+                error_code = "ALL_PROVIDER_CIRCUITS_OPEN"
+            elif rate_limited:
+                error_message = "upstream rate limit cooldown is active"
+                error_code = "UPSTREAM_RATE_LIMITED_COOLDOWN"
+            elif model_rate_limited:
+                error_message = "upstream model rate limit cooldown is active"
+                error_code = "UPSTREAM_MODEL_RATE_LIMITED_COOLDOWN"
+            elif model_paused:
+                error_message = "model capacity is paused"
+                error_code = "MODEL_CAPACITY_PAUSED"
+            elif reason == "admission_timeout":
+                error_message = "gateway queue wait exceeded its request budget"
+                error_code = "GATEWAY_QUEUE_TIMEOUT"
+            else:
+                error_message = "gateway at capacity"
+                error_code = "GATEWAY_AT_CAPACITY"
+            downstream_status = 429 if upstream_rate_limited else 503
+            log_entry.http_status = downstream_status
+            log_entry.downstream_status = downstream_status
+            log_entry.gateway_error_code = error_code
+            log_entry.retry_admission_reason = reason
+            log_entry.error = error_message
+            log_entry.failure_category = "gateway_capacity"
+            log_entry.final_gateway_outcome = error_code
+            resp_body = json.dumps({
+                "error": error_message,
+                "error_code": error_code,
+                "model": route_model,
+                "provider": self._ctl()._provider_id,
+                "endpoint_id": self._ctl()._endpoint_id,
+                "retry_after_seconds": retry_after,
+                "gateway_state": status["health_state"],
+                "upstream_status": 429 if upstream_rate_limited else None,
+                "downstream_status": downstream_status,
+                "gateway_error_code": error_code,
+                "rate_limit_scope": diagnostic.get("rate_limit_scope", ""),
+                "rate_limit_scope_source": diagnostic.get("rate_limit_scope_source", ""),
+                "retry_not_before": diagnostic.get("retry_not_before", ""),
+                "retry_admission_reason": diagnostic.get("retry_admission_reason", reason),
+                "request_fingerprint": large_request_diagnostic.get("fingerprint", ""),
+                "repeated_submission_count": large_request_diagnostic.get("repeat_count", 0),
+                "incoming_request_id": _safe_provider_identifier(incoming_request_id, 160),
+            }).encode("utf-8")
+            self._ctl().record_attempt_diagnostics({
+                "last_upstream_status": status.get("last_upstream_status", 0),
+                "upstream_request_id": status.get("upstream_request_id", ""),
+                "rate_limit_scope": diagnostic.get("rate_limit_scope", ""),
+                "rate_limit_scope_source": diagnostic.get("rate_limit_scope_source", ""),
+                "retry_not_before": diagnostic.get("retry_not_before", ""),
+                "retry_admission_reason": diagnostic.get("retry_admission_reason", reason),
+                "physical_attempt_count": status.get("physical_attempt_count", 0),
+                "estimated_tokens_basis": status.get("estimated_tokens_basis", ""),
+                "provider_error_code": status.get("last_attempt", {}).get(
+                    "provider_error_code", ""
+                ),
+                "provider_error_type": status.get("last_attempt", {}).get(
+                    "provider_error_type", ""
+                ),
+                "remaining_retry_budget_ms": None,
+                "upstream_failure_category": "rate_limited" if upstream_rate_limited else "",
+                "gateway_error_code": error_code,
+            })
+            try:
+                self.send_response(downstream_status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", str(retry_after))
+                for key, value in self._gateway_response_headers(route_model, 1).items():
+                    self.send_header(key, value)
+                self.send_header("Connection", "close")
+                self.send_header("Content-Length", str(len(resp_body)))
+                self.end_headers()
+                self.wfile.write(resp_body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                log_entry.cancellation_cause = "client_disconnected"
+                log_entry.downstream_outcome = "disconnected"
+            finally:
+                self.close_connection = True
+                self._complete_request_log(log_entry)
+            return
+
+        # One shared-guard bridge per logical request: retries share its state.
+        self._new_guard_bridge(request_id)
+
         # Forward to upstream. Retries are owned here so a logical client
         # request cannot multiply through independent client/SDK retry loops.
         started = False
         admitted = True
+        client_disconnected = False
         active_priority = priority
         attempt = 0
         max_retries = max_retries_for_size(size_bucket, self.config)
@@ -3401,7 +3631,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     # closed before the next physical attempt is admitted.
                     for _ in body_iter:
                         pass
-                    self._ctl().release(client, active_priority, route_model)
+                    self._ctl().release(
+                        client, active_priority, route_model, ticket=admission_event
+                    )
                     admitted = False
                     readiness = self._ctl().retry_readiness(
                         client, 1, route_model, retry_deadline
@@ -3516,22 +3748,29 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     # the known monotonic cooldown deadline. No second sleep is
                     # needed, and its timeout is this request's remaining budget.
                     admission_result: Dict[str, Any] = {}
-                    admission_event = self._ctl().acquire(
+                    admission_event = self._admit_request(
+                        log_entry,
                         client=client,
                         # Fresh requests retain preference, but retries age
                         # into P1 so they cannot starve indefinitely.
-                        priority=1,
+                        priority=1, model=route_model,
                         timeout=max(0.001, min(
-                            self.config.max_queue_wait_seconds,
+                            self._effective_queue_wait_seconds(),
                             remaining,
                         )),
-                        model=route_model,
+                        attempt=attempt + 2,
                         wait_for_cooldown=True,
                         result_diagnostic=admission_result,
                     )
-                    if admission_event is None or not admission_event.wait(
-                        timeout=max(0.001, retry_deadline - time.monotonic())
-                    ):
+                    if admission_event is None:
+                        if admission_result.get("rejection_reason") == "client_disconnected":
+                            client_disconnected = True
+                            log_entry.cancellation_cause = "client_disconnected"
+                            log_entry.downstream_outcome = "disconnected"
+                            log_entry.final_gateway_outcome = "client_disconnected"
+                            log_entry.retry_decision = "cancelled_client_disconnected"
+                            attempt_log["retry_decision"] = log_entry.retry_decision
+                            break
                         diagnostic = self._ctl().retry_readiness(
                             client, 1, route_model, retry_deadline
                         )
@@ -3586,26 +3825,38 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     # the controller's authoritative monotonic deadline.
                     for _ in body_iter:
                         pass
-                    self._ctl().release(client, active_priority, route_model)
+                    self._ctl().release(
+                        client, active_priority, route_model, ticket=admission_event
+                    )
                     admitted = False
                     time.sleep(min(self._retry_delay(attempt, retry_after), retry_time_remaining))
+                    admission_result: Dict[str, Any] = {}
                     if time.monotonic() >= retry_deadline:
                         log_entry.retry_budget_exhausted = True
                         log_entry.retry_decision = "retry_budget_exhausted"
                         admission_event = None
                     else:
-                        admission_event = self._ctl().acquire(
+                        admission_result: Dict[str, Any] = {}
+                        admission_event = self._admit_request(
+                            log_entry,
                             client=client,
                             priority=1,
                             timeout=max(0.001, min(
-                                self.config.max_queue_wait_seconds,
+                                self._effective_queue_wait_seconds(),
                                 retry_deadline - time.monotonic(),
                             )),
                             model=route_model,
+                            attempt=attempt + 2,
+                            result_diagnostic=admission_result,
                         )
-                    if admission_event is None or not admission_event.wait(
-                        timeout=max(0.001, retry_deadline - time.monotonic())
-                    ):
+                    if admission_event is None:
+                        if admission_result.get("rejection_reason") == "client_disconnected":
+                            client_disconnected = True
+                            log_entry.cancellation_cause = "client_disconnected"
+                            log_entry.downstream_outcome = "disconnected"
+                            log_entry.final_gateway_outcome = "client_disconnected"
+                            log_entry.retry_decision = "cancelled_client_disconnected"
+                            break
                         diagnostic = self._ctl().retry_readiness(
                             client, 1, route_model, retry_deadline
                         )
@@ -3760,8 +4011,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     # while its body is being read or decoded. Count that as
                     # an upstream transport failure; otherwise the adaptive
                     # controller would incorrectly learn from a partial 200.
-                    error_detail = f"response body: {stream_error}"
-                    failure_category = classify_failure(0, error_detail)
+                    error_detail = (
+                        "downstream client disconnected"
+                        if client_disconnected else f"response body: {stream_error}"
+                    )
+                    failure_category = (
+                        "client_disconnected" if client_disconnected
+                        else classify_failure(0, error_detail)
+                    )
                     log_entry.error = error_detail
                     log_entry.failure_category = failure_category
                     # A non-progressing completion is a provider semantic
@@ -3843,12 +4100,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         "overall" if "overall deadline" in error_detail else
                         "connect" if resp_status == 0 and "timed out" in error_detail.lower() else ""
                     )
-                    if log_entry.retry_decision != "stub_budget_exhausted":
+                    if client_disconnected:
+                        log_entry.retry_decision = "cancelled_client_disconnected"
+                    elif log_entry.retry_decision != "stub_budget_exhausted":
                         log_entry.retry_decision = (
                             "retry_eligible" if attempt < max_retries else "exhausted")
-                    self._ctl().report_transport_error(
-                        error_detail, model=route_model
-                    )
+                    if not client_disconnected:
+                        self._ctl().report_transport_error(
+                            error_detail, model=route_model
+                        )
                     log_entry.circuit_state = route.state
                     log_entry.upstream_outcome = "interrupted"
                     log_entry.final_gateway_outcome = (
@@ -3903,23 +4163,34 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         ) > 0
                     ):
                         self._ctl().release(
-                            client, active_priority, route_model
+                            client, active_priority, route_model,
+                            ticket=admission_event,
                         )
                         admitted = False
                         time.sleep(self._retry_delay(attempt, None))
                         if time.monotonic() - retry_started >= self.config.retry_total_seconds:
                             log_entry.retry_budget_exhausted = True
                             admission_event = None
+                            admission_result = {"rejection_reason": "admission_timeout"}
                         else:
-                            admission_event = self._ctl().acquire(
+                            admission_result: Dict[str, Any] = {}
+                            admission_event = self._admit_request(
+                                log_entry,
                                 client=client,
                                 priority=2,
-                                timeout=self.config.max_queue_wait_seconds,
+                                timeout=self._effective_queue_wait_seconds(),
                                 model=route_model,
+                                attempt=attempt + 2,
+                                result_diagnostic=admission_result,
                             )
-                        if admission_event is None or not admission_event.wait(
-                            timeout=self.config.max_queue_wait_seconds
-                        ):
+                        if admission_event is None:
+                            if admission_result.get("rejection_reason") == "client_disconnected":
+                                client_disconnected = True
+                                log_entry.cancellation_cause = "client_disconnected"
+                                log_entry.downstream_outcome = "disconnected"
+                                log_entry.final_gateway_outcome = "client_disconnected"
+                                log_entry.retry_decision = "cancelled_client_disconnected"
+                                break
                             gateway_body = json.dumps({
                                 "error": "gateway retry admission timeout",
                                 "error_code": "GATEWAY_RETRY_ADMISSION_TIMEOUT",
@@ -3998,22 +4269,19 @@ class GatewayHandler(BaseHTTPRequestHandler):
         except Exception as e:
             log_entry.error = str(e)
             log_entry.http_status = 0
-            self._ctl().report_transport_error(
-                str(type(e).__name__), model=route_model
-            )
+            if not client_disconnected:
+                self._ctl().report_transport_error(
+                    str(type(e).__name__), model=route_model
+                )
             if not started:
                 self.send_error(502, "upstream request failed")
         finally:
-            log_entry.monotonic_completed = time.monotonic()
-            log_entry.timestamp_completed = time.time()
-            log_entry.duration_ms = (
-                log_entry.monotonic_completed - log_entry.monotonic_started
-            ) * 1000
-            self._log_request(log_entry)
+            self._complete_request_log(log_entry)
             if admitted:
                 self._ctl().release(
                     client, active_priority, route_model,
                     cancelled=log_entry.cancellation_cause == "client_disconnected",
+                    ticket=admission_event,
                 )
 
     def _forward(self, method: str, body: bytes):
@@ -4113,6 +4381,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             first_byte_timeout=self.config.first_byte_timeout if is_sse else None,
             read_idle_timeout=(self.config.read_idle_timeout or self.config.client_timeout) if is_sse else None,
             sse_aware=is_sse,
+            disconnect_check=self._client_is_disconnected,
         ), ""
 
     def _read_body(self) -> Optional[bytes]:
@@ -4153,6 +4422,144 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return ""
         model = request.get("model") if isinstance(request, dict) else ""
         return model if isinstance(model, str) else ""
+
+    @staticmethod
+    def _extract_stream_requested(body: bytes) -> bool:
+        """Return only the stream flag; never retain or log visual input data."""
+        try:
+            request = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return False
+        return isinstance(request, dict) and request.get("stream") is True
+
+    def _client_is_disconnected(self) -> bool:
+        """Check for a closed downstream socket without consuming request data."""
+        connection = getattr(self, "connection", None)
+        if connection is None:
+            return True
+        try:
+            readable, _, _ = select.select([connection], [], [], 0)
+            if not readable:
+                return False
+            try:
+                return connection.recv(1, socket.MSG_PEEK) == b""
+            except (BlockingIOError, InterruptedError):
+                return False
+        except (OSError, ValueError):
+            return True
+
+    def _effective_queue_wait_seconds(self, requested: Optional[float] = None) -> float:
+        """Keep queue admission inside ActiveTab's client-side deadline."""
+        configured = max(0.0, float(self.config.max_queue_wait_seconds))
+        budget = min(configured, MAX_GATEWAY_QUEUE_WAIT_SECONDS)
+        if requested is not None:
+            budget = min(budget, max(0.0, float(requested)))
+        return budget
+
+    def _log_admission_event(self, entry: RequestLogEntry,
+                             ticket: threading.Event, attempt: int,
+                             timeout: float):
+        """Persist a payload-free queue-entry record before the wait begins."""
+        if not getattr(ticket, "_was_queued", False):
+            return
+        status = self._ctl().get_status()
+        queued_at = float(getattr(ticket, "_queued_timestamp", time.time()))
+        record = {
+            "event_type": "admission_queued" if attempt <= 1 else "retry_admission_queued",
+            "request_id": entry.request_id,
+            "logical_request_id": entry.logical_request_id,
+            "incoming_request_id": entry.incoming_request_id,
+            "attempt": attempt,
+            "timestamp": datetime.fromtimestamp(queued_at).astimezone().isoformat(),
+            "client": entry.client,
+            "endpoint": entry.endpoint,
+            "model": entry.resolved_model,
+            "provider_id": entry.provider_id,
+            "endpoint_id": entry.endpoint_id,
+            "request_kind": entry.request_kind,
+            "request_priority": entry.request_priority,
+            "request_size_bucket": entry.request_size_bucket,
+            "stream_requested": entry.stream_requested,
+            "queue_depth": status.get("queued", 0),
+            "active_upstream_count": status.get("active_upstream", 0),
+            "queue_wait_budget_seconds": round(max(0.0, timeout), 3),
+        }
+        if not self.log_file_handle or not self.config.log_enabled:
+            return
+        try:
+            with self.log_lock:
+                self.log_file_handle.write(json.dumps(record) + "\n")
+        except Exception:
+            pass
+
+    def _admit_request(self, entry: RequestLogEntry, client: str,
+                       priority: int, model: str, timeout: float,
+                       attempt: int = 1, wait_for_cooldown: bool = False,
+                       result_diagnostic: Optional[Dict[str, Any]] = None
+                       ) -> Optional[threading.Event]:
+        """Queue, log, wait, and withdraw admission if the caller disconnects."""
+        controller = self._ctl()
+        budget = self._effective_queue_wait_seconds(timeout)
+        wait_started = time.monotonic()
+        ticket = controller.request_admission(
+            client=client,
+            priority=priority,
+            timeout=budget,
+            model=model,
+            wait_for_cooldown=wait_for_cooldown,
+            result_diagnostic=result_diagnostic,
+        )
+        if ticket is None:
+            return None
+        if getattr(ticket, "_was_queued", False):
+            if attempt <= 1:
+                entry.admission_state = "queued"
+            entry.queue_depth = controller.get_status().get("queued", 0)
+            self._log_admission_event(entry, ticket, attempt, budget)
+
+        admitted = controller.wait_for_admission(
+            ticket,
+            timeout=budget,
+            cancel_check=self._client_is_disconnected,
+            result_diagnostic=result_diagnostic,
+        )
+        entry.admission_wait_ms += max(0.0, time.monotonic() - wait_started) * 1000
+        if not admitted:
+            if attempt <= 1:
+                entry.admission_state = ticket._admission_state
+            if result_diagnostic is not None:
+                entry.retry_admission_reason = result_diagnostic.get(
+                    "rejection_reason", "")
+            return None
+
+        # The ticket can win the release/disconnect race. Account for the
+        # admission and release it before any upstream bytes are sent.
+        if self._client_is_disconnected():
+            controller.release(
+                client, priority, model, cancelled=True, ticket=ticket
+            )
+            ticket._admission_state = "client_disconnected"
+            ticket._rejection_reason = "client_disconnected"
+            if result_diagnostic is not None:
+                result_diagnostic["rejection_reason"] = "client_disconnected"
+            if attempt <= 1:
+                entry.admission_state = "client_disconnected"
+            return None
+
+        if attempt <= 1:
+            entry.admission_state = "admitted"
+        return ticket
+
+    def _complete_request_log(self, entry: RequestLogEntry):
+        """Finalize once, including requests rejected or cancelled in the queue."""
+        if entry.timestamp_completed:
+            return
+        entry.monotonic_completed = time.monotonic()
+        entry.timestamp_completed = time.time()
+        entry.duration_ms = max(
+            0.0, (entry.monotonic_completed - entry.monotonic_started) * 1000
+        )
+        self._log_request(entry)
 
     def _log_request(self, entry: RequestLogEntry):
         if not self.log_file_handle or not self.config.log_enabled:

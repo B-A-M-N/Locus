@@ -67,6 +67,7 @@ All settings via environment variables (prefix `FI_GW_`):
 | `FI_GW_MAX_CONCURRENT` | 8 | Max global concurrent requests |
 | `FI_GW_MAX_PER_CLIENT` | 4 | Max concurrent per client |
 | `FI_GW_MAX_PER_MODEL` | 1 | Initial concurrent requests per model |
+| `FI_GW_MAX_QUEUE_WAIT` | 25 | Queue wait seconds; values above 25 are capped |
 | `FI_GW_MODEL_CEILING` | 0 | Adaptive per-model ceiling; 0 uses global max |
 | `FI_GW_CB_THRESHOLD` | 3 | qualifying failures in the sliding window to open a route |
 | `FI_GW_CB_WINDOW` | 10 | Circuit failure window in seconds |
@@ -163,6 +164,14 @@ Provider response bodies remain unchanged. Final provider headers such as
 `Retry-After`, rate-limit metadata, and `x-request-id` are forwarded; gateway
 admission failures use JSON with a gateway-specific `error_code` and
 `Retry-After`.
+
+Admission requests are logged as soon as they enter the queue, with a stable
+gateway request ID and payload-free queue metadata. A disconnected caller's
+queued request is withdrawn before it can reach FreeInference. Queue admission
+wait is capped at 25 seconds, leaving five seconds of margin under ActiveTab's
+30-second model deadline. This cap does not shorten upstream generation or SSE
+stream deadlines; active streams retain their configured limits and close the
+upstream response promptly when the downstream client disconnects.
 
 ## Health states
 

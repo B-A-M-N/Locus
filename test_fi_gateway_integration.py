@@ -381,6 +381,7 @@ class TestStreamingIntegrity(unittest.TestCase):
         finally:
             controller.close()
 
+
     def test_conservative_estimate_includes_tool_heavy_serialized_body(self):
         body = json.dumps({
             "model": "deepseek-v4-flash",
@@ -535,6 +536,77 @@ class TestStreamingIntegrity(unittest.TestCase):
             controller.close()
             SSEMockUpstreamHandler.lower_content_type = False
             SSEMockUpstreamHandler.event_delay = 0.02
+
+    def test_downstream_close_is_detected_while_sse_upstream_is_idle(self):
+        client_closed = threading.Event()
+        original_check = GatewayHandler._client_is_disconnected
+
+        class DelayedSSEHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                first = b"data: first\n\n"
+                self.wfile.write(f"{len(first):X}\r\n".encode() + first + b"\r\n")
+                self.wfile.flush()
+                time.sleep(1.0)
+                second = b"data: second\n\n"
+                try:
+                    self.wfile.write(f"{len(second):X}\r\n".encode() + second + b"\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+
+            def log_message(self, *args, **kwargs):
+                pass
+
+        def observe_disconnect(handler):
+            disconnected = original_check(handler)
+            if disconnected:
+                client_closed.set()
+            return disconnected
+
+        upstream = HTTPServer(("127.0.0.1", 0), DelayedSSEHandler)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        config = GatewayConfig(
+            upstream=f"http://127.0.0.1:{upstream.server_port}",
+            log_enabled=False,
+            first_byte_timeout=0.5,
+            read_idle_timeout=2.0,
+        )
+        controller = AdmissionController(config)
+        GatewayHandler.admission_controller = controller
+        GatewayHandler.config = config
+        GatewayHandler._client_is_disconnected = observe_disconnect
+        server = HTTPServer(("127.0.0.1", 0), GatewayHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            body = json.dumps({"model": "deepseek-v4-flash", "input": "x"}).encode()
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}/v1/responses",
+                data=body, method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            response = urllib.request.urlopen(request, timeout=2)
+            self.assertEqual(response.readline(), b"data: first\n")
+            self.assertEqual(response.readline(), b"\n")
+            response.close()
+            self.assertTrue(client_closed.wait(0.75))
+        finally:
+            GatewayHandler._client_is_disconnected = original_check
+            server.shutdown()
+            upstream.shutdown()
+            controller.close()
+
+
+class TestGatewayQueueDeadline(unittest.TestCase):
+    def test_admission_wait_is_capped_below_active_client_deadline(self):
+        handler = GatewayHandler.__new__(GatewayHandler)
+        handler.config = GatewayConfig(max_queue_wait_seconds=90.0)
+        self.assertEqual(handler._effective_queue_wait_seconds(), 25.0)
+        self.assertEqual(handler._effective_queue_wait_seconds(3.0), 3.0)
 
 
 class TestRouteIdentity(unittest.TestCase):
@@ -1549,7 +1621,13 @@ class TestGatewayRateLimitRetryIntegration(unittest.TestCase):
             log_file.flush()
             with open(log_file.name) as handle:
                 log_text = handle.read()
-            log_entry = json.loads(log_text.splitlines()[0])
+            records = [json.loads(line) for line in log_text.splitlines() if line.strip()]
+            # Queue lifecycle events precede the final request summary. Keep
+            # this helper focused on the completed request record.
+            log_entry = next(
+                record for record in records
+                if "physical_attempt_count" in record
+            )
             return status, headers, payload, elapsed, log_entry, log_text
 
     def test_long_cooldown_returns_prompt_causal_429_without_second_attempt(self):

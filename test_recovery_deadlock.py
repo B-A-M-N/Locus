@@ -96,6 +96,38 @@ class TestOpenCircuitFailsFast:
         controller.close()
 
 
+class TestQueuedAdmissionCancellation:
+    def test_disconnected_waiter_is_removed_before_slot_release(self):
+        config = GatewayConfig(
+            max_concurrent_global=1,
+            max_concurrent_per_model=1,
+            max_queue_wait_seconds=1.0,
+            log_enabled=False,
+        )
+        controller = AdmissionController(config)
+        active = controller.acquire(
+            client="codex", priority=1, timeout=0.2, model="glm"
+        )
+        queued = controller.request_admission(
+            client="codex", priority=1, timeout=1.0, model="glm"
+        )
+
+        assert active is not None and active.is_set()
+        assert queued is not None and queued._was_queued
+        assert controller.get_status()["queued"] == 1
+
+        admitted = controller.wait_for_admission(
+            queued, timeout=1.0, cancel_check=lambda: True
+        )
+
+        assert admitted is False
+        assert queued._admission_state == "client_disconnected"
+        assert controller.get_status()["queued"] == 0
+        controller.release("codex", priority=1, model="glm")
+        assert controller.get_status()["active_upstream"] == 0
+        controller.close()
+
+
 class TestProbeIsNotBlocked:
     """The breaker must never reject the request that would close it."""
 
