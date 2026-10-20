@@ -1366,10 +1366,10 @@ class AdmissionController:
         #: Bounded rolling window of upstream service-time samples per model,
         #: used to derive the contraction baseline.
         self._model_latency_samples: Dict[str, deque] = {}
-        #: Count of latency-triggered contractions. Observable so a test (or an
-        #: operator) can tell "the limit never moved" from "it moved and came
-        #: back"; without it the contraction is invisible in telemetry.
-        self._latency_contractions = 0
+        #: Count of latency-triggered contractions, per model. Observable so a
+        #: test (or an operator) can tell "the limit never moved" from "it moved
+        #: and came back"; without it the contraction is invisible in telemetry.
+        self._latency_contractions: Dict[str, int] = defaultdict(int)
         self._model_last_recovery: Dict[str, float] = defaultdict(float)
 
         # Health state is account/admission pressure. Per-route availability
@@ -2213,9 +2213,13 @@ class AdmissionController:
                         and self._model_ewma_latency[model_key]
                         > baseline * self.config.latency_contraction_ratio
                     ):
+                        # Halve the limit, but do NOT zero the success counter.
+                        # Zeroing made the growth gate (>=3 successes)
+                        # unreachable while the EWMA stayed above 2x baseline,
+                        # so a heavy-tailed latency distribution pinned the
+                        # limit at 1 against a ceiling of 8 and never recovered.
                         self._model_limits[model_key] = max(1, self._model_limit(model) // 2)
-                        self._model_successes[model_key] = 0
-                        self._latency_contractions += 1
+                        self._latency_contractions[model_key] += 1
                 self._model_successes[model_key] += 1
                 if (
                     self._model_successes[model_key] >= 3
@@ -2373,7 +2377,7 @@ class AdmissionController:
                         "latency_baseline_seconds": self._model_latency_baseline.get(model),
                         "latency_baseline_basis": "rolling_median",
                         "latency_samples": len(self._model_latency_samples.get(model, ())),
-                        "latency_contractions": self._latency_contractions,
+                        "latency_contractions": self._latency_contractions.get(model, 0),
                     }
                     for model, limit in self._model_limits.items()
                 },

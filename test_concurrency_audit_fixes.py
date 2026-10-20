@@ -178,6 +178,60 @@ class TestContractionBaseline(HandlerStateMixin):
         finally:
             controller.close()
 
+    def test_latency_contraction_does_not_block_recovery(self):
+        """A slow response may halve the limit; it must not stop it climbing back.
+
+        Pre-fix the contraction zeroed the success counter, so while the EWMA
+        stayed above 2x baseline the >=3-success growth gate was unreachable and
+        the limit was pinned -- which is what held glm-5.3-flash at 1 with the
+        ceiling at 8.
+        """
+        clock = Clock(0.0)
+        controller = self._controller(clock)
+        try:
+            controller._model_limit(MODEL)  # materialise so it appears in the status view
+            for _ in range(40):
+                controller.report_success(model=MODEL, latency_seconds=0.30)
+                clock.advance(0.1)
+            self.assertEqual(
+                controller.get_status()["model_capacity"][MODEL]["concurrency_limit"], 4
+            )
+            # A genuinely slow response contracts the limit...
+            controller.report_success(model=MODEL, latency_seconds=3.0)
+            clock.advance(0.1)
+            self.assertEqual(
+                controller.get_status()["model_capacity"][MODEL]["concurrency_limit"], 2
+            )
+            # ...and the next success must be able to grow it back.
+            clock.advance(6.0)
+            controller.report_success(model=MODEL, latency_seconds=3.0)
+            self.assertGreater(
+                controller.get_status()["model_capacity"][MODEL]["concurrency_limit"], 1,
+                "growth was still blocked after a latency contraction",
+            )
+        finally:
+            controller.close()
+
+    def test_contraction_counter_is_per_model(self):
+        """The contraction counter is exposed per model, not as a controller total."""
+        clock = Clock(0.0)
+        controller = self._controller(clock)
+        try:
+            controller._model_limit(MODEL)
+            controller._model_limit("other-model")
+            for _ in range(40):
+                controller.report_success(model=MODEL, latency_seconds=0.30)
+                clock.advance(0.1)
+            controller.report_success(model=MODEL, latency_seconds=3.0)
+            clock.advance(0.1)
+            controller.report_success(model="other-model", latency_seconds=0.05)
+            clock.advance(0.1)
+            capacity = controller.get_status()["model_capacity"]
+            self.assertEqual(capacity[MODEL]["latency_contractions"], 1)
+            self.assertEqual(capacity["other-model"]["latency_contractions"], 0)
+        finally:
+            controller.close()
+
     def test_sustained_step_up_still_contracts(self):
         """The contraction mechanism survives: this is not 'disable it'."""
         clock = Clock(0.0)
