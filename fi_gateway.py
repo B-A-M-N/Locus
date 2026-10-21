@@ -167,6 +167,44 @@ def parse_upstream_spec(spec: str) -> Dict[str, str]:
     return routes
 
 
+@dataclass(frozen=True)
+class ClientCredential:
+    """One operator-managed client credential for authenticated identity mode."""
+
+    name: str
+    secret: str
+
+
+#: Header carrying the gateway client credential. Distinct from the FI upstream
+#: API key, and stripped before the request is forwarded upstream.
+GATEWAY_CREDENTIAL_HEADER = "X-FI-Gateway-Credential"
+
+
+def parse_client_credentials(raw: str) -> Tuple[ClientCredential, ...]:
+    """Parse comma-separated ``name:secret`` pairs.
+
+    Raises ``ValueError`` on a malformed entry so a typo in the operator
+    configuration fails at startup instead of silently disabling authentication.
+    """
+    credentials: List[ClientCredential] = []
+    seen_names = set()
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        name, separator, secret = entry.partition(":")
+        name = name.strip()
+        if not separator or not name or not secret:
+            raise ValueError(
+                "FI_GW_CLIENT_CREDENTIALS entries must be 'name:secret' pairs"
+            )
+        if name in seen_names:
+            raise ValueError(f"duplicate client credential name {name!r}")
+        seen_names.add(name)
+        credentials.append(ClientCredential(name=name, secret=secret))
+    return tuple(credentials)
+
+
 @dataclass
 class GatewayConfig:
     """All limits configurable via environment variables (FI_GW_* prefix)."""
@@ -204,7 +242,25 @@ class GatewayConfig:
     #: Queued tickets one client may hold. Independent of
     #: ``max_concurrent_per_client``: a client with nothing in flight can
     #: otherwise occupy most of the shared queue and starve the rest.
+    #:
+    #: These are COOPERATIVE fairness limits, not process isolation: the label is
+    #: caller-supplied, so a client can mint a new identity per request and take a
+    #: fresh budget. The enforced protection against that is the global and
+    #: per-model concurrency and queue limits.
     max_queued_per_client: int = 16
+    #: Identity mode. ``cooperative`` (default) validates the caller's label and
+    #: uses it as a grouping hint among cooperating local clients. ``authenticated``
+    #: discards the caller's label and resolves identity from a gateway credential
+    #: verified server-side, so a caller cannot mint a new identity by changing
+    #: its label. A missing or invalid credential is rejected rather than falling
+    #: back to cooperative mode.
+    client_identity_mode: str = "cooperative"
+    #: Operator-managed ``name:secret`` pairs, separate from the FI upstream key.
+    #: Never logged, and stripped before forwarding upstream.
+    client_credentials: Tuple[ClientCredential, ...] = ()
+    #: Bound on the historical per-client request-total dictionary. Statistics
+    #: may be evicted to honour this; active admission state never is.
+    max_client_history: int = 256
 
     # --- 429 cooldown ---
     cooldown_base_seconds: float = 5.0
@@ -348,6 +404,13 @@ class GatewayConfig:
             max_queued_per_client=int(
                 os.environ.get("FI_GW_MAX_QUEUED_PER_CLIENT", "16")
             ),
+            max_client_history=int(os.environ.get("FI_GW_MAX_CLIENT_HISTORY", "256")),
+            client_identity_mode=os.environ.get(
+                "FI_GW_CLIENT_IDENTITY_MODE", "cooperative"
+            ),
+            client_credentials=parse_client_credentials(
+                os.environ.get("FI_GW_CLIENT_CREDENTIALS", "")
+            ),
             max_queue_wait_seconds=float(os.environ.get(
                 "FI_GW_MAX_QUEUE_WAIT", str(MAX_GATEWAY_QUEUE_WAIT_SECONDS))),
             cooldown_base_seconds=float(os.environ.get("FI_GW_COOLDOWN_BASE", "5")),
@@ -425,6 +488,14 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         raise ValueError("non-loopback gateway binding requires an explicitly authenticated deployment")
     if not config.provider_id.strip():
         raise ValueError("FI_GW_PROVIDER_ID must be nonempty")
+    if config.client_identity_mode not in {"cooperative", "authenticated"}:
+        raise ValueError(
+            "FI_GW_CLIENT_IDENTITY_MODE must be 'cooperative' or 'authenticated'"
+        )
+    if config.client_identity_mode == "authenticated" and not config.client_credentials:
+        raise ValueError(
+            "authenticated identity mode requires FI_GW_CLIENT_CREDENTIALS"
+        )
     if config.circuit_breaker_threshold <= 0:
         raise ValueError("circuit breaker threshold must be positive")
     if config.circuit_breaker_window_seconds <= 0:
@@ -562,6 +633,8 @@ ENVIRONMENT_SETTING_SUFFIXES: Dict[str, str] = {
     "LATENCY_HOLD": "latency_contraction_hold_seconds",
     "DEGRADE_MIN_MODELS": "environment_degradation_min_models",
     "MAX_QUEUED_PER_CLIENT": "max_queued_per_client",
+    "MAX_CLIENT_HISTORY": "max_client_history",
+    "CLIENT_IDENTITY_MODE": "client_identity_mode",
 }
 
 
@@ -582,10 +655,20 @@ def environment_overrides(name: str, config: GatewayConfig) -> Dict[str, Any]:
         if raw is None or raw == "":
             continue
         current = getattr(config, field_name)
-        try:
-            value: Any = int(raw) if isinstance(current, int) else float(raw)
-        except ValueError:
+        if isinstance(current, bool):
             continue
+        if isinstance(current, int):
+            try:
+                value: Any = int(raw)
+            except ValueError:
+                continue
+        elif isinstance(current, float):
+            try:
+                value = float(raw)
+            except ValueError:
+                continue
+        else:
+            value = raw
         overrides[field_name] = value
     return overrides
 
@@ -607,6 +690,8 @@ def _validate_environment_config(config: GatewayConfig, environment: str) -> Non
         ("cooldown_max_concurrent", lambda v: v >= 0),
         ("max_queue_size", lambda v: v >= 1),
         ("max_queued_per_client", lambda v: v >= 1),
+        ("max_client_history", lambda v: v >= 1),
+        ("client_identity_mode", lambda v: v in {"cooperative", "authenticated"}),
         ("max_queue_wait_seconds", lambda v: v > 0),
         ("latency_contraction_ratio", lambda v: v > 0),
         ("latency_contraction_hold_seconds", lambda v: v >= 0),
@@ -1673,7 +1758,13 @@ class AdmissionController:
         #: Queued tickets per client, maintained alongside ``_queue`` so the
         #: admission guard does not have to scan the deque on every request.
         self._client_queued: Dict[str, int] = defaultdict(int)
+        #: Historical request totals per client. Statistics, not admission state,
+        #: so they may be evicted once the dictionary reaches ``max_client_history``.
         self._client_total: Dict[str, int] = defaultdict(int)
+        #: Releases that matched no outstanding admission. Non-zero means the
+        #: release accounting has a caller bug, which must not be hidden by
+        #: clamping a counter to zero.
+        self._accounting_anomalies: int = 0
 
         # Adaptive recovery
         self._last_recovery_attempt = 0.0
@@ -1798,7 +1889,7 @@ class AdmissionController:
         max_conc = self._effective_max_concurrent()
         if model and self._active_by_model[model_key] >= min(max_conc, self._model_limit(model)):
             return "model_capacity"
-        if self._active_count >= max_conc or self._client_inflight[client] >= self.config.max_concurrent_per_client:
+        if self._active_count >= max_conc or self._client_inflight.get(client, 0) >= self.config.max_concurrent_per_client:
             return "admission_capacity"
         return ""
 
@@ -2094,7 +2185,7 @@ class AdmissionController:
                     else "admission_capacity"
                 )
 
-            if self._client_inflight[client] >= self.config.max_concurrent_per_client:
+            if self._client_inflight.get(client, 0) >= self.config.max_concurrent_per_client:
                 return reject("admission_capacity")
             if len(self._queue) >= self.config.max_queue_size:
                 return reject("admission_capacity")
@@ -2252,7 +2343,7 @@ class AdmissionController:
         self._active_count += 1
         self._active_by_priority[priority] += 1
         self._client_inflight[client] += 1
-        self._client_total[client] += 1
+        self._record_client_total(client)
         canonical = self._model_key(model)
         self._active_by_model[canonical] += 1
         recovery_probe = self._route(model).begin_attempt(self._clock())
@@ -2276,10 +2367,41 @@ class AdmissionController:
                 ticket._recovery_probe = False
             self._active_count = max(0, self._active_count - 1)
             self._active_by_priority[priority] = max(0, self._active_by_priority[priority] - 1)
-            self._client_inflight[client] = max(0, self._client_inflight[client] - 1)
+            # Prune the identity when its last admitted request completes, so the
+            # dictionary cannot grow one entry per client ever seen. Reading a
+            # defaultdict key inserts it, so the lookup above must stay .get().
+            current_inflight = self._client_inflight.get(client, 0)
+            if current_inflight > 1:
+                self._client_inflight[client] = current_inflight - 1
+            elif current_inflight == 1:
+                self._client_inflight.pop(client, None)
+            else:
+                # A release with no matching admission is an accounting error.
+                # Count it rather than silently creating a zero-valued key.
+                self._accounting_anomalies += 1
             canonical = self._model_key(model)
             self._active_by_model[canonical] = max(0, self._active_by_model[canonical] - 1)
             self._try_admit_next()
+
+    #: Aggregate bucket for client identities evicted from ``_client_total``.
+    OTHER_CLIENT = "__other__"
+
+    def _record_client_total(self, client: str) -> None:
+        """Record one historical request for a client, keeping the dict bounded.
+
+        Historical totals are statistics rather than admission state, so they may
+        be evicted once the dictionary reaches ``max_client_history``; evicted
+        identities are folded into an aggregate bucket so the recorded totals
+        still reconcile. Global request totals (``_total_requests``) stay exact.
+        """
+        history = self._client_total
+        if client not in history and len(history) >= self.config.max_client_history:
+            victim = next((key for key in history if key != self.OTHER_CLIENT), None)
+            if victim is not None:
+                history[self.OTHER_CLIENT] = (
+                    history.get(self.OTHER_CLIENT, 0) + history.pop(victim)
+                )
+        history[client] = history.get(client, 0) + 1
 
     def _try_admit_next(self):
         """Try to admit the next queued request."""
@@ -2601,6 +2723,7 @@ class AdmissionController:
                 "effective_max_concurrent": self._effective_max_concurrent(),
                 "active_by_priority": dict(self._active_by_priority),
                 "active_by_client": dict(self._client_inflight),
+                "accounting_anomalies": self._accounting_anomalies,
                 "active_by_model": dict(self._active_by_model),
                 "queued": len(self._queue),
                 "queued_by_client": {
@@ -3176,6 +3299,41 @@ def _upstream_body(resp, encoding: str, expected_length: Optional[int] = None,
 # ===========================================================================
 
 
+#: Client label constraints for cooperative identity mode. The label is
+#: caller-supplied, so it identifies a cooperating local client -- it does not
+#: authenticate one. Validated rather than truncated: truncation collapsed two
+#: labels sharing a prefix into a single fairness bucket.
+MAX_CLIENT_LABEL_BYTES = 64
+CLIENT_LABEL_PATTERN = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+class ClientIdentityError(ValueError):
+    """Raised when a caller-supplied client label cannot be used as an identity."""
+
+
+def _validate_client_label(label: str) -> str:
+    """Validate a caller-supplied client label for cooperative identity mode.
+
+    Returns the label unchanged, or raises :class:`ClientIdentityError`. The check
+    is deliberately conservative: a label that cannot be represented safely is a
+    client error, not a silent identity collision.
+    """
+    if not label:
+        raise ClientIdentityError("client label must not be empty")
+    encoded_length = len(label.encode("utf-8", errors="replace"))
+    if encoded_length > MAX_CLIENT_LABEL_BYTES:
+        raise ClientIdentityError(
+            f"client label exceeds {MAX_CLIENT_LABEL_BYTES} UTF-8 bytes"
+        )
+    if not CLIENT_LABEL_PATTERN.match(label):
+        raise ClientIdentityError(
+            "client label may contain only letters, digits, '.', '_' and '-', "
+            "must start with a letter or digit, and be at most "
+            f"{MAX_CLIENT_LABEL_BYTES} characters"
+        )
+    return label
+
+
 class GatewayHandler(BaseHTTPRequestHandler):
     """HTTP handler for the FI gateway."""
 
@@ -3342,6 +3500,27 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.close_connection = True
 
+    def _send_client_error(self, status: int, code: str, message: str) -> None:
+        """Send a JSON error response for a request the gateway itself rejects."""
+        body = json.dumps({
+            "error": {
+                "type": "invalid_request_error",
+                "code": code,
+                "message": message,
+            }
+        }).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            # Client already went away; nothing further to report.
+            pass
+        self.close_connection = True
+
     def _is_proxy_path(self, path: str) -> bool:
         """True for any path this gateway proxies: primary or an environment.
 
@@ -3401,15 +3580,39 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
     # ---- proxy logic ----
 
+    def _resolve_authenticated_client(self) -> Optional[str]:
+        """Resolve the trusted client identity from the gateway credential.
+
+        Returns the configured client name, or ``None`` when the credential is
+        absent or does not match. Comparison is constant-time, and the caller's
+        claimed identity is discarded, so rotating labels cannot change the
+        allowance a request consumes.
+        """
+        presented = self.headers.get(GATEWAY_CREDENTIAL_HEADER, "")
+        if not presented:
+            return None
+        for credential in self.config.client_credentials:
+            if hmac.compare_digest(presented, credential.secret):
+                return credential.name
+        return None
+
     def _identify_client(self) -> str:
+        if self.config.client_identity_mode == "authenticated":
+            trusted = self._resolve_authenticated_client()
+            if trusted is None:
+                # Never fall back to cooperative mode: that would let a caller
+                # opt out of authentication simply by omitting the credential.
+                raise ClientIdentityError(
+                    "a valid gateway client credential is required when "
+                    "client_identity_mode is 'authenticated'"
+                )
+            return trusted
         explicit = self.headers.get("X-FI-Local-Client", "").strip()
         if explicit:
-            # Bounded: this label is client-supplied, so an unbounded value would
-            # let one local caller grow the per-client accounting dictionaries
-            # without limit. The listener is loopback-bound, which is what keeps
-            # an arbitrary label from acting as a cross-process trust signal --
-            # it groups local clients, it does not authenticate them.
-            return explicit[:64]
+            # Validated, never truncated: truncation collapsed two labels sharing
+            # a 64-character prefix into one fairness bucket. An unusable label is
+            # a client error, reported before admission.
+            return _validate_client_label(explicit)
         # Classify from the environment-resolved upstream path, so the same
         # surface reached through an environment prefix (/staging/v1/responses)
         # is identified exactly like the primary one. ``self.route`` is resolved
@@ -3729,8 +3932,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return
         body, sanitized_patterns = sanitize_unsupported_schema_patterns(body)
 
-        # Identify client
-        client = self._identify_client()
+        # Identify client. In cooperative mode the label is caller-supplied, so it
+        # is validated rather than trusted: an unusable label is a client error,
+        # reported before admission or any upstream I/O.
+        try:
+            client = self._identify_client()
+        except ClientIdentityError as exc:
+            self._send_client_error(400, "invalid_client_identity", str(exc))
+            return
         session_id = self.headers.get("X-FI-Local-Session", "")
         raw_model = self._extract_model(body)
         route_model = canonical_model_id(raw_model)
@@ -4800,8 +5009,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
         # another environment.
         for key, value in self.headers.items():
             lower = key.lower()
-            if lower.startswith("x-fi-local-") or lower in (
-                "connection", "transfer-encoding", "content-length", "host", "accept-encoding"
+            if (
+                lower.startswith("x-fi-local-")
+                or lower == GATEWAY_CREDENTIAL_HEADER.lower()
+                or lower in (
+                    "connection", "transfer-encoding", "content-length", "host", "accept-encoding"
+                )
             ):
                 continue
             headers[key] = value

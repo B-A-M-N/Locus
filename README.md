@@ -116,6 +116,8 @@ replaced by underscores:
 | `LATENCY_RATIO` / `LATENCY_HOLD` | the contraction settings |
 | `DEGRADE_MIN_MODELS` | `environment_degradation_min_models` |
 | `MAX_QUEUED_PER_CLIENT` | `max_queued_per_client` |
+| `MAX_CLIENT_HISTORY` | `max_client_history` |
+| `CLIENT_IDENTITY_MODE` | `client_identity_mode` |
 
 Only variables actually set are overridden, so an environment with no settings is
 unchanged, and a value that will not parse is dropped rather than crashing
@@ -124,6 +126,39 @@ startup. Example — give staging its own policy without touching production:
 ```
 Environment=FI_GW_STAGING_MAX_PER_MODEL=4
 ```
+
+### Client identity: cooperative by default, authenticated opt-in
+
+`max_concurrent_per_client` and `max_queued_per_client` are **cooperative
+fairness limits**, not process isolation. The client label comes from the
+caller-supplied `X-FI-Local-Client` header, so a client can mint a new identity
+per request and take a fresh budget each time. The limits still hold against a
+client that keeps a stable label, and rotating labels can never exceed the
+enforced `max_concurrent_global` or `max_queue_size` — those are the real
+protection against arbitrary identity rotation.
+
+Labels are validated, never truncated. Truncation used to collapse two labels
+sharing a 64-character prefix into one fairness bucket; an overlong or malformed
+label is now a `400 invalid_client_identity` before admission.
+
+For mutually untrusted local processes, enable authenticated mode:
+
+```
+Environment=FI_GW_CLIENT_IDENTITY_MODE=authenticated
+Environment=FI_GW_CLIENT_CREDENTIALS=codex:SECRET_A,claude:SECRET_B
+```
+
+Authenticated mode discards the caller's label and resolves identity from the
+`X-FI-Gateway-Credential` header, compared in constant time against the
+operator-managed pairs. The credential is separate from the FI upstream API key
+and is stripped before the request is forwarded upstream. A missing or invalid
+credential is rejected — it never falls back to cooperative mode, which would let
+a caller opt out of authentication by omitting the header.
+
+Per-client accounting is bounded: `_client_inflight` and `_client_queued` drop an
+identity once it reaches zero, and `_client_total` evicts historical identities
+past `max_client_history` into an aggregate bucket while keeping global request
+totals exact.
 
 ## Routing clients through the gateway
 
