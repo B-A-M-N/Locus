@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fi_gateway import _cache_ratio, _cached_input_tokens, _provider_usage
+from fi_gateway import _cache_evidence, _cache_ratio, _provider_usage
 
 
 def json_body(usage):
@@ -31,32 +31,61 @@ def sse_event(usage):
     return b"data: " + json.dumps({"usage": usage}).encode() + b"\n\n"
 
 
-class TestCachedInputTokens(unittest.TestCase):
+class TestCacheEvidence(unittest.TestCase):
     def test_absent_fields_return_none_not_zero(self):
         """ABSENT is not a miss: returning 0 would invent a measurement."""
-        self.assertIsNone(_cached_input_tokens({"prompt_tokens": 100}))
-        self.assertIsNone(_cached_input_tokens({}))
+        self.assertEqual(_cache_evidence({"prompt_tokens": 100}), (None, ""))
+        self.assertEqual(_cache_evidence({}), (None, ""))
 
     def test_reported_zero_is_returned_as_zero(self):
-        self.assertEqual(_cached_input_tokens({"cached_tokens": 0}), 0)
+        self.assertEqual(_cache_evidence({"cached_tokens": 0}), (0, ""))
 
     def test_reported_value_is_returned(self):
-        self.assertEqual(_cached_input_tokens({"cached_tokens": 768}), 768)
+        self.assertEqual(_cache_evidence({"cached_tokens": 768}), (768, ""))
 
-    def test_alternate_and_nested_field_names(self):
-        self.assertEqual(_cached_input_tokens({"cache_read_tokens": 512}), 512)
+    def test_deepseek_native_counter(self):
+        """DeepSeek's own counter, which the previous parser did not know."""
         self.assertEqual(
-            _cached_input_tokens({"prompt_tokens_details": {"cached_tokens": 321}}), 321
+            _cache_evidence({"prompt_cache_hit_tokens": 4096, "prompt_cache_miss_tokens": 512}),
+            (4096, ""),
         )
 
-    def test_non_numeric_values_are_ignored(self):
-        self.assertIsNone(_cached_input_tokens({"cached_tokens": "768"}))
-        self.assertIsNone(_cached_input_tokens({"cached_tokens": None}))
-        self.assertIsNone(_cached_input_tokens({"prompt_tokens_details": "nope"}))
+    def test_responses_api_nested_input_details(self):
+        self.assertEqual(
+            _cache_evidence({"input_tokens_details": {"cached_tokens": 321}}), (321, "")
+        )
+
+    def test_every_supported_field_name(self):
+        for field, value in (
+            ("cached_tokens", 1),
+            ("cache_read_tokens", 2),
+            ("cache_read_input_tokens", 3),
+            ("prompt_cache_hit_tokens", 4),
+        ):
+            self.assertEqual(_cache_evidence({field: value}), (value, ""), field)
+
+    def test_disagreeing_authoritative_fields_are_flagged(self):
+        """Two authoritative counters that disagree are not trustworthy evidence."""
+        cached, anomaly = _cache_evidence({"cached_tokens": 768, "cache_read_tokens": 512})
+        self.assertEqual(cached, 768)
+        self.assertEqual(anomaly, "cache_fields_disagree")
+
+    def test_redundant_equal_fields_are_not_an_anomaly(self):
+        self.assertEqual(
+            _cache_evidence({"cached_tokens": 768, "cache_read_tokens": 768}), (768, "")
+        )
+
+    def test_non_numeric_and_negative_values_are_ignored(self):
+        self.assertEqual(_cache_evidence({"cached_tokens": "768"}), (None, ""))
+        self.assertEqual(_cache_evidence({"cached_tokens": None}), (None, ""))
+        self.assertEqual(_cache_evidence({"cached_tokens": -1}), (None, ""))
+        self.assertEqual(_cache_evidence({"cached_tokens": True}), (None, ""))
+        self.assertEqual(_cache_evidence({"prompt_tokens_details": "nope"}), (None, ""))
 
 
 class TestCacheRatio(unittest.TestCase):
     def test_unreported_is_minus_one(self):
+        self.assertEqual(_cache_ratio(None, 1000), -1.0)
         self.assertEqual(_cache_ratio(-1, 1000), -1.0)
 
     def test_measured_miss_is_zero(self):
@@ -65,10 +94,11 @@ class TestCacheRatio(unittest.TestCase):
     def test_fraction_of_input(self):
         self.assertAlmostEqual(_cache_ratio(768, 1000), 0.768)
 
-    def test_more_cached_than_total_is_clamped(self):
-        self.assertEqual(_cache_ratio(1200, 1000), 1.0)
+    def test_more_cached_than_total_is_unavailable_not_a_perfect_hit(self):
+        """Clamping to 1.0 would fabricate a 100% hit from a broken counter."""
+        self.assertEqual(_cache_ratio(1200, 1000), -1.0)
 
-    def test_no_total_is_unreported(self):
+    def test_no_total_is_unavailable(self):
         self.assertEqual(_cache_ratio(768, 0), -1.0)
 
 
@@ -77,6 +107,7 @@ class TestProviderUsageCacheExtraction(unittest.TestCase):
         usage = _provider_usage(json_body({"prompt_tokens": 1000, "cached_tokens": 768}), False)
         self.assertEqual(usage["cached_input_tokens"], 768)
         self.assertEqual(usage["actual_input_tokens"], 1000)
+        self.assertNotIn("cache_usage_anomaly", usage)
 
     def test_json_body_without_cache_block_omits_the_key(self):
         usage = _provider_usage(json_body({"prompt_tokens": 1000}), False)
@@ -94,12 +125,19 @@ class TestProviderUsageCacheExtraction(unittest.TestCase):
         usage = _provider_usage(sse_event({"input_tokens": 900}), True)
         self.assertNotIn("cached_input_tokens", usage)
 
-    def test_nested_details_block_is_read(self):
+    def test_deepseek_native_counter_is_captured(self):
         usage = _provider_usage(
-            json_body({"prompt_tokens": 900, "prompt_tokens_details": {"cached_tokens": 512}}),
+            json_body({"prompt_tokens": 5000, "prompt_cache_hit_tokens": 4096}), False
+        )
+        self.assertEqual(usage["cached_input_tokens"], 4096)
+
+    def test_disagreeing_fields_reach_the_metrics(self):
+        usage = _provider_usage(
+            json_body({"prompt_tokens": 1000, "cached_tokens": 768, "cache_read_tokens": 512}),
             False,
         )
-        self.assertEqual(usage["cached_input_tokens"], 512)
+        self.assertEqual(usage["cached_input_tokens"], 768)
+        self.assertEqual(usage["cache_usage_anomaly"], "cache_fields_disagree")
 
 
 if __name__ == "__main__":
