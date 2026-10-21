@@ -70,6 +70,7 @@ All settings via environment variables (prefix `FI_GW_`):
 | `FI_GW_LATENCY_WINDOW` | 32 | Samples in the rolling latency baseline |
 | `FI_GW_LATENCY_MIN_SAMPLES` | 8 | Samples required before latency can contract capacity |
 | `FI_GW_LATENCY_RATIO` | 2.0 | EWMA / baseline ratio that triggers contraction |
+| `FI_GW_LATENCY_HOLD` | 10 | Minimum seconds between contractions of one model |
 | `FI_GW_DEGRADE_MIN_MODELS` | 2 | Distinct models failing before the whole environment degrades |
 | `FI_GW_MAX_QUEUE_WAIT` | 25 | Queue wait seconds; values above 25 are capped |
 | `FI_GW_MODEL_CEILING` | 0 | Adaptive per-model ceiling; 0 uses global max |

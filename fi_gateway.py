@@ -236,6 +236,10 @@ class GatewayConfig:
     latency_baseline_window: int = 32
     latency_baseline_min_samples: int = 8
     latency_contraction_ratio: float = 2.0
+    #: Minimum seconds between latency-triggered contractions of one model.
+    #: Without a hold-down, a heavy-tailed latency distribution re-triggers the
+    #: contraction on nearly every completion and the limit cannot settle.
+    latency_contraction_hold_seconds: float = 10.0
     #: A single model's 5xx streak must not degrade the whole environment.
     #: Environment-wide degradation requires failures spanning at least this
     #: many distinct models (or unattributed failures reaching the breaker
@@ -352,6 +356,8 @@ class GatewayConfig:
                 os.environ.get("FI_GW_LATENCY_MIN_SAMPLES", "8")),
             latency_contraction_ratio=float(
                 os.environ.get("FI_GW_LATENCY_RATIO", "2.0")),
+            latency_contraction_hold_seconds=float(
+                os.environ.get("FI_GW_LATENCY_HOLD", "10")),
             environment_degradation_min_models=int(
                 os.environ.get("FI_GW_DEGRADE_MIN_MODELS", "2")),
             circuit_breaker_threshold=int(os.environ.get("FI_GW_CB_THRESHOLD", "3")),
@@ -1378,6 +1384,12 @@ class AdmissionController:
         #: test (or an operator) can tell "the limit never moved" from "it moved
         #: and came back"; without it the contraction is invisible in telemetry.
         self._latency_contractions: Dict[str, int] = defaultdict(int)
+        #: Last latency-triggered contraction time per model, for the hold-down.
+        #: ``-inf`` means "never", so the first contraction is never blocked by
+        #: the hold-down regardless of where the clock starts.
+        self._model_last_contraction: Dict[str, float] = defaultdict(
+            lambda: float("-inf")
+        )
         self._model_last_recovery: Dict[str, float] = defaultdict(float)
 
         # Health state is account/admission pressure. Per-route availability
@@ -2194,6 +2206,7 @@ class AdmissionController:
                     model_state.failure_streak = max(0, model_state.failure_streak - 1)
             self._route(model).record_success(now)
             if model:
+                contract = False
                 if latency_seconds is not None and latency_seconds >= 0:
                     latency = float(latency_seconds)
                     previous = self._model_ewma_latency.get(model_key)
@@ -2215,22 +2228,29 @@ class AdmissionController:
                     ordered = sorted(samples)
                     baseline = ordered[len(ordered) // 2]
                     self._model_latency_baseline[model_key] = baseline
-                    if (
+                    contract = (
                         len(samples) >= max(1, self.config.latency_baseline_min_samples)
                         and baseline > 0
                         and self._model_ewma_latency[model_key]
                         > baseline * self.config.latency_contraction_ratio
-                    ):
+                        and now - self._model_last_contraction[model_key]
+                        >= self.config.latency_contraction_hold_seconds
+                    )
+                    if contract:
                         # Halve the limit, but do NOT zero the success counter.
                         # Zeroing made the growth gate (>=3 successes)
                         # unreachable while the EWMA stayed above 2x baseline,
                         # so a heavy-tailed latency distribution pinned the
                         # limit at 1 against a ceiling of 8 and never recovered.
                         self._model_limits[model_key] = max(1, self._model_limit(model) // 2)
+                        self._model_last_contraction[model_key] = now
                         self._latency_contractions[model_key] += 1
                 self._model_successes[model_key] += 1
                 if (
-                    self._model_successes[model_key] >= 3
+                    # One capacity transition per observation: a request that
+                    # just contracted must not also grow the limit.
+                    not contract
+                    and self._model_successes[model_key] >= 3
                     and now - self._model_last_recovery[model_key]
                     >= self.config.adaptive_recovery_interval_seconds
                 ):

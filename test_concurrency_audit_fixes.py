@@ -212,6 +212,74 @@ class TestContractionBaseline(HandlerStateMixin):
         finally:
             controller.close()
 
+    def test_one_capacity_transition_per_observation(self):
+        """A completion that just contracted must not also grow the limit.
+
+        Pre-fix a single slow response could halve the limit and then raise it
+        again in the same report_success call, which is how the limit bounced
+        between 1 and 6 under a healthy workload.
+        """
+        clock = Clock(0.0)
+        controller = self._controller(clock)
+        try:
+            controller._model_limit(MODEL)
+            for _ in range(40):
+                controller.report_success(model=MODEL, latency_seconds=0.30)
+                clock.advance(0.1)
+            clock.advance(2.0)  # satisfy the growth time gate
+            controller.report_success(model=MODEL, latency_seconds=3.0)
+            self.assertEqual(
+                controller.get_status()["model_capacity"][MODEL]["concurrency_limit"], 2,
+                "the same completion both contracted and grew the limit",
+            )
+        finally:
+            controller.close()
+
+    def test_contraction_hold_down(self):
+        """A contractible response cannot contract again inside the hold window."""
+        clock = Clock(0.0)
+        controller = self._controller(clock)
+        try:
+            controller._model_limit(MODEL)
+            for _ in range(40):
+                controller.report_success(model=MODEL, latency_seconds=0.30)
+                clock.advance(0.1)
+            clock.advance(2.0)
+            controller.report_success(model=MODEL, latency_seconds=3.0)
+            clock.advance(1.0)
+            controller.report_success(model=MODEL, latency_seconds=3.0)
+            self.assertEqual(
+                controller.get_status()["model_capacity"][MODEL]["latency_contractions"], 1,
+                "a second contraction fired inside the hold window",
+            )
+            clock.advance(20.0)  # hold window has elapsed
+            controller.report_success(model=MODEL, latency_seconds=3.0)
+            self.assertEqual(
+                controller.get_status()["model_capacity"][MODEL]["latency_contractions"], 2,
+                "contraction never fired again after the hold window elapsed",
+            )
+        finally:
+            controller.close()
+
+    def test_contraction_hold_down_is_configurable(self):
+        """With a zero hold the contraction fires on every eligible response."""
+        clock = Clock(0.0)
+        controller = self._controller(clock, latency_contraction_hold_seconds=0.0)
+        try:
+            controller._model_limit(MODEL)
+            for _ in range(40):
+                controller.report_success(model=MODEL, latency_seconds=0.30)
+                clock.advance(0.1)
+            clock.advance(2.0)
+            controller.report_success(model=MODEL, latency_seconds=3.0)
+            clock.advance(1.0)
+            controller.report_success(model=MODEL, latency_seconds=3.0)
+            self.assertEqual(
+                controller.get_status()["model_capacity"][MODEL]["latency_contractions"], 2
+            )
+        finally:
+            controller.close()
+
     def test_contraction_counter_is_per_model(self):
         """The contraction counter is exposed per model, not as a controller total."""
         clock = Clock(0.0)
