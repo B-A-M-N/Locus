@@ -130,6 +130,21 @@ class TestGlobalLimitsUnderRotation(unittest.TestCase):
 
 
 class TestReleaseAccounting(unittest.TestCase):
+    def test_a_ticket_releases_exactly_once(self):
+        """Once-only release ownership: a ticket cannot free capacity twice."""
+        c = controller()
+        try:
+            ticket = c.request_admission("once", priority=1, model=MODEL)
+            self.assertTrue(c.wait_for_admission(ticket, timeout=1))
+            c.release("once", priority=1, model=MODEL, ticket=ticket)
+            c.release("once", priority=1, model=MODEL, ticket=ticket)
+
+            self.assertEqual(c._active_count, 0, "duplicate release decremented twice")
+            self.assertEqual(c._accounting_anomalies, 1)
+            self.assertEqual(dict(c._client_inflight), {})
+        finally:
+            c.close()
+
     def test_duplicate_release_is_counted_and_never_negative(self):
         c = controller()
         try:

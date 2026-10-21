@@ -2360,11 +2360,23 @@ class AdmissionController:
 
     def release(self, client: str, priority: int = 1, model: str = "",
                 cancelled: bool = False, ticket=None):
-        """Release request capacity and its owned half-open probe slot."""
+        """Release request capacity and its owned half-open probe slot.
+
+        A ticket grants once-only release ownership. Releasing the same ticket
+        twice would otherwise decrement shared counters that were only ever
+        incremented once, so the second call is counted as an accounting error
+        and returns without touching capacity. The flag lives on the ticket
+        itself, so it is collected with it rather than accumulating here.
+        """
         with self._condition:
-            if ticket is not None and getattr(ticket, "_recovery_probe", False):
-                self._route(model).release_probe(self._clock())
-                ticket._recovery_probe = False
+            if ticket is not None:
+                if getattr(ticket, "_released", False):
+                    self._accounting_anomalies += 1
+                    return
+                ticket._released = True
+                if getattr(ticket, "_recovery_probe", False):
+                    self._route(model).release_probe(self._clock())
+                    ticket._recovery_probe = False
             self._active_count = max(0, self._active_count - 1)
             self._active_by_priority[priority] = max(0, self._active_by_priority[priority] - 1)
             # Prune the identity when its last admitted request completes, so the
