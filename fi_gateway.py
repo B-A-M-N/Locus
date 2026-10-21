@@ -1202,6 +1202,39 @@ def estimate_serialized_input_tokens(body: bytes, chars_per_token: float = 3.5) 
     return max(1, int(len(body) / chars_per_token))
 
 
+def _cached_input_tokens(usage: dict) -> Optional[int]:
+    """Cached-token count from an upstream usage block, or None if unreported.
+
+    A backend that omits the cache fields entirely is NOT the same as one that
+    reports zero. Absent means the cache behaviour is unobservable (and the cost
+    is estimated at full input rate); 0 means a measured miss. Returning None for
+    absent -- rather than 0 -- is what keeps those two states distinguishable in
+    the log instead of collapsing into one number.
+    """
+    details = usage.get("prompt_tokens_details")
+    candidates = (
+        usage.get("cached_tokens"),
+        usage.get("cache_read_tokens"),
+        details.get("cached_tokens") if isinstance(details, dict) else None,
+    )
+    for value in candidates:
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    return None
+
+
+def _cache_ratio(cached_tokens: int, total_tokens: int) -> float:
+    """Fraction of the input served from cache, or -1.0 when unreported.
+
+    -1.0 for "not reported" is what keeps a missing measurement distinct from a
+    measured miss (0.0) in the log. Clamped to 1.0 so a backend that reports
+    more cached than total cannot produce a ratio above 100%.
+    """
+    if cached_tokens < 0 or total_tokens <= 0:
+        return -1.0
+    return min(1.0, cached_tokens / total_tokens)
+
+
 def _provider_usage(chunk: bytes, is_sse: bool) -> Dict[str, int]:
     """Read only numeric usage counters from one JSON body or SSE event."""
     try:
@@ -1229,6 +1262,9 @@ def _provider_usage(chunk: bytes, is_sse: bool) -> Dict[str, int]:
         result["actual_input_tokens"] = input_tokens
     if isinstance(output_tokens, int) and not isinstance(output_tokens, bool) and output_tokens >= 0:
         result["actual_output_tokens"] = output_tokens
+    cached_tokens = _cached_input_tokens(usage)
+    if cached_tokens is not None:
+        result["cached_input_tokens"] = cached_tokens
     return result
 
 
@@ -1726,6 +1762,7 @@ class AdmissionController:
             "provider_error_type", "retry_after_seconds", "remaining_retry_budget_ms",
             "upstream_failure_category", "gateway_error_code",
             "actual_token_estimate_basis", "actual_input_tokens", "actual_output_tokens",
+            "cached_input_tokens", "cache_ratio",
             "wire_payload_bytes",
         }
         with self._condition:
@@ -2443,6 +2480,8 @@ class AdmissionController:
                 "actual_token_estimate_basis": last_attempt.get("actual_token_estimate_basis", ""),
                 "actual_input_tokens": last_attempt.get("actual_input_tokens", -1),
                 "actual_output_tokens": last_attempt.get("actual_output_tokens", -1),
+                "cached_input_tokens": last_attempt.get("cached_input_tokens", -1),
+                "cache_ratio": last_attempt.get("cache_ratio", -1.0),
                 "wire_payload_bytes": last_attempt.get("wire_payload_bytes", 0),
                 "gateway_error_code": last_attempt.get("gateway_error_code", ""),
                 "last_attempt": last_attempt,
@@ -3217,6 +3256,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             "guard_tripped": False, "guard_retry": False,
             "guard_wasted_tokens": 0, "guard_reason": "",
             "actual_input_tokens": -1, "actual_output_tokens": -1,
+            "cached_input_tokens": -1,
         }
         stream_error = None
         client_disconnected = False
@@ -3260,6 +3300,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 metrics["actual_input_tokens"] = usage["actual_input_tokens"]
             if "actual_output_tokens" in usage:
                 metrics["actual_output_tokens"] = usage["actual_output_tokens"]
+            if "cached_input_tokens" in usage:
+                metrics["cached_input_tokens"] = usage["cached_input_tokens"]
             self.wfile.write(("%X\r\n" % len(chunk)).encode("ascii"))
             self.wfile.write(chunk)
             self.wfile.write(b"\r\n")
@@ -4194,6 +4236,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 log_entry.actual_output_tokens = int(
                     stream_metrics.get("actual_output_tokens", -1)
                 )
+                log_entry.cached_input_tokens = int(
+                    stream_metrics.get("cached_input_tokens", -1)
+                )
+                log_entry.cache_ratio = _cache_ratio(
+                    log_entry.cached_input_tokens, log_entry.actual_input_tokens
+                )
                 self._ctl().record_attempt_diagnostics({
                     "last_upstream_status": resp_status,
                     "upstream_request_id": attempt_log.get("upstream_request_id", ""),
@@ -4211,6 +4259,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     "actual_token_estimate_basis": log_entry.actual_token_estimate_basis,
                     "actual_input_tokens": log_entry.actual_input_tokens,
                     "actual_output_tokens": log_entry.actual_output_tokens,
+                    "cached_input_tokens": log_entry.cached_input_tokens,
+                    "cache_ratio": log_entry.cache_ratio,
                     "wire_payload_bytes": log_entry.wire_payload_bytes,
                 })
                 log_entry.headers_committed = stream_metrics["headers_committed"]
