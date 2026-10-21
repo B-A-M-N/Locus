@@ -97,6 +97,33 @@ in effect, so the exposed EWMA and baseline figures are always interpretable.
 Raw duration alone cannot distinguish a 60s generation that produced 2700 tokens
 from a 30s stall that produced 50, which is why the normalisation exists.
 
+### Per-environment limits
+
+Environments otherwise share one `GatewayConfig`, so they get separate circuits
+and cooldowns but **one concurrency policy** — a slower upstream receives exactly
+the same slots as a fast one. `FI_GW_<NAME>_<SETTING>` overrides any limit for a
+single environment, where `<NAME>` is the environment name uppercased with hyphens
+replaced by underscores:
+
+| Suffix | Overrides |
+|---|---|
+| `MAX_CONCURRENT` | `max_concurrent_global` |
+| `MAX_PER_MODEL` | `max_concurrent_per_model` |
+| `MODEL_CEILING` | `model_max_concurrent` |
+| `MAX_QUEUE_WAIT` | `max_queue_wait_seconds` |
+| `DEGRADED_MAX` | `degraded_max_concurrent` |
+| `COOLDOWN_MAX_CONCURRENT` / `COOLDOWN_MAX_SECONDS` | the cooldown settings |
+| `LATENCY_RATIO` / `LATENCY_HOLD` | the contraction settings |
+| `DEGRADE_MIN_MODELS` | `environment_degradation_min_models` |
+
+Only variables actually set are overridden, so an environment with no settings is
+unchanged, and a value that will not parse is dropped rather than crashing
+startup. Example — give staging its own policy without touching production:
+
+```
+Environment=FI_GW_STAGING_MAX_PER_MODEL=4
+```
+
 ## Routing clients through the gateway
 
 ### Codex
