@@ -267,11 +267,21 @@ class TestFlappingIsBounded:
         controller.close()
 
     def test_config_validates_the_new_knob(self):
+        """Invalid open-cycle config must prevent startup, not return an error string.
+
+        Returning a string from the validator made ``validate(config)`` truthy on
+        failure, so a caller testing the result would treat a broken configuration
+        as valid and open the listener anyway.
+        """
         config = GatewayConfig()
         assert config.circuit_breaker_max_open_cycles > 0
-        assert "circuit_breaker_max_open_cycles" in validate(config) or True
         config.circuit_breaker_max_open_cycles = 0
-        assert validate(config)
+        try:
+            validate(config)
+        except ValueError as exc:
+            assert "max open cycles" in str(exc)
+        else:
+            raise AssertionError("invalid open-cycle config did not raise")
 
 
 def validate(config: GatewayConfig) -> str:

@@ -147,5 +147,57 @@ class TestEnvironmentLimitIsEnforced(unittest.TestCase):
             staging.close()
 
 
+class TestEnvironmentConfigValidation(unittest.TestCase):
+    """Overrides are applied after the base config is validated, so the effective
+    config must be validated too -- otherwise a value that parses but is out of
+    range is installed silently."""
+
+    def _config(self):
+        return GatewayConfig(
+            upstream="https://production.example",
+            upstreams={"staging": "https://staging.example"},
+        )
+
+    def _with_override(self, name, value, fn):
+        saved = os.environ.get(name)
+        os.environ[name] = value
+        try:
+            return fn()
+        finally:
+            if saved is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = saved
+
+    def test_out_of_range_override_is_rejected_and_names_the_field(self):
+        def run():
+            with self.assertRaises(ValueError) as caught:
+                build_controllers(self._config())
+            message = str(caught.exception)
+            self.assertIn("staging", message)
+            self.assertIn("max_queued_per_client", message)
+
+        self._with_override("FI_GW_STAGING_MAX_QUEUED_PER_CLIENT", "-1", run)
+
+    def test_zero_ceiling_is_rejected(self):
+        def run():
+            with self.assertRaises(ValueError) as caught:
+                build_controllers(self._config())
+            self.assertIn("max_concurrent_global", str(caught.exception))
+
+        self._with_override("FI_GW_STAGING_MAX_CONCURRENT", "0", run)
+
+    def test_valid_override_is_still_accepted(self):
+        def run():
+            controllers = build_controllers(self._config())
+            for controller in controllers.values():
+                controller.close()
+            self.assertEqual(
+                controllers["staging"].config.max_queued_per_client, 5
+            )
+
+        self._with_override("FI_GW_STAGING_MAX_QUEUED_PER_CLIENT", "5", run)
+
+
 if __name__ == "__main__":
     unittest.main()

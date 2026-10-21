@@ -20,7 +20,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from fi_gateway import _cache_evidence, _cache_ratio, _provider_usage
+from fi_gateway import (
+    CacheEvidence,
+    _cache_evidence,
+    _cache_ratio,
+    _cache_usage_anomaly,
+    _provider_usage,
+)
 
 
 def json_body(usage):
@@ -32,28 +38,33 @@ def sse_event(usage):
 
 
 class TestCacheEvidence(unittest.TestCase):
-    def test_absent_fields_return_none_not_zero(self):
+    def test_absent_fields_are_unreported_not_a_miss(self):
         """ABSENT is not a miss: returning 0 would invent a measurement."""
-        self.assertEqual(_cache_evidence({"prompt_tokens": 100}), (None, ""))
-        self.assertEqual(_cache_evidence({}), (None, ""))
+        evidence = _cache_evidence({"prompt_tokens": 100})
+        self.assertIsNone(evidence.authoritative)
+        self.assertEqual(evidence.anomaly, "")
 
-    def test_reported_zero_is_returned_as_zero(self):
-        self.assertEqual(_cache_evidence({"cached_tokens": 0}), (0, ""))
+    def test_reported_zero_is_a_measured_miss(self):
+        evidence = _cache_evidence({"cached_tokens": 0})
+        self.assertEqual(evidence.authoritative, 0)
+        self.assertEqual(evidence.anomaly, "")
 
-    def test_reported_value_is_returned(self):
-        self.assertEqual(_cache_evidence({"cached_tokens": 768}), (768, ""))
+    def test_reported_value_is_authoritative(self):
+        evidence = _cache_evidence({"cached_tokens": 768})
+        self.assertEqual(evidence.authoritative, 768)
+        self.assertEqual(evidence.anomaly, "")
+        self.assertIsNone(evidence.raw)
 
     def test_deepseek_native_counter(self):
         """DeepSeek's own counter, which the previous parser did not know."""
-        self.assertEqual(
-            _cache_evidence({"prompt_cache_hit_tokens": 4096, "prompt_cache_miss_tokens": 512}),
-            (4096, ""),
+        evidence = _cache_evidence(
+            {"prompt_cache_hit_tokens": 4096, "prompt_cache_miss_tokens": 512}
         )
+        self.assertEqual(evidence.authoritative, 4096)
 
     def test_responses_api_nested_input_details(self):
-        self.assertEqual(
-            _cache_evidence({"input_tokens_details": {"cached_tokens": 321}}), (321, "")
-        )
+        evidence = _cache_evidence({"input_tokens_details": {"cached_tokens": 321}})
+        self.assertEqual(evidence.authoritative, 321)
 
     def test_every_supported_field_name(self):
         for field, value in (
@@ -62,25 +73,44 @@ class TestCacheEvidence(unittest.TestCase):
             ("cache_read_input_tokens", 3),
             ("prompt_cache_hit_tokens", 4),
         ):
-            self.assertEqual(_cache_evidence({field: value}), (value, ""), field)
+            self.assertEqual(
+                _cache_evidence({field: value}).authoritative, value, field
+            )
 
-    def test_disagreeing_authoritative_fields_are_flagged(self):
-        """Two authoritative counters that disagree are not trustworthy evidence."""
-        cached, anomaly = _cache_evidence({"cached_tokens": 768, "cache_read_tokens": 512})
-        self.assertEqual(cached, 768)
-        self.assertEqual(anomaly, "cache_fields_disagree")
+    def test_disagreeing_fields_publish_nothing_and_keep_the_raw_count(self):
+        """Contradictory counters must not become a clean-looking cache hit."""
+        evidence = _cache_evidence({"cached_tokens": 768, "cache_read_tokens": 512})
+        self.assertIsNone(evidence.authoritative)
+        self.assertEqual(evidence.raw, 768, "the raw count is kept for diagnostics")
+        self.assertEqual(evidence.anomaly, "cache_fields_disagree")
 
     def test_redundant_equal_fields_are_not_an_anomaly(self):
-        self.assertEqual(
-            _cache_evidence({"cached_tokens": 768, "cache_read_tokens": 768}), (768, "")
-        )
+        evidence = _cache_evidence({"cached_tokens": 768, "cache_read_tokens": 768})
+        self.assertEqual(evidence.authoritative, 768)
+        self.assertEqual(evidence.anomaly, "")
 
     def test_non_numeric_and_negative_values_are_ignored(self):
-        self.assertEqual(_cache_evidence({"cached_tokens": "768"}), (None, ""))
-        self.assertEqual(_cache_evidence({"cached_tokens": None}), (None, ""))
-        self.assertEqual(_cache_evidence({"cached_tokens": -1}), (None, ""))
-        self.assertEqual(_cache_evidence({"cached_tokens": True}), (None, ""))
-        self.assertEqual(_cache_evidence({"prompt_tokens_details": "nope"}), (None, ""))
+        for bad in ("768", None, -1, True):
+            self.assertIsNone(_cache_evidence({"cached_tokens": bad}).authoritative)
+        self.assertIsNone(
+            _cache_evidence({"prompt_tokens_details": "nope"}).authoritative
+        )
+
+
+class TestCacheUsageAnomaly(unittest.TestCase):
+    def test_over_total_input_is_its_own_reason(self):
+        self.assertEqual(
+            _cache_usage_anomaly(1200, 1000), "cached_exceeds_total_input"
+        )
+
+    def test_compatible_pair_has_no_anomaly(self):
+        self.assertEqual(_cache_usage_anomaly(900, 1000), "")
+
+    def test_unreported_is_not_an_anomaly(self):
+        self.assertEqual(_cache_usage_anomaly(-1, 1000), "")
+
+    def test_missing_total_is_flagged(self):
+        self.assertEqual(_cache_usage_anomaly(500, 0), "total_input_unavailable")
 
 
 class TestCacheRatio(unittest.TestCase):
@@ -136,7 +166,10 @@ class TestProviderUsageCacheExtraction(unittest.TestCase):
             json_body({"prompt_tokens": 1000, "cached_tokens": 768, "cache_read_tokens": 512}),
             False,
         )
-        self.assertEqual(usage["cached_input_tokens"], 768)
+        self.assertNotIn(
+            "cached_input_tokens", usage, "contradictory counters must not be published"
+        )
+        self.assertEqual(usage["raw_cached_input_tokens"], 768)
         self.assertEqual(usage["cache_usage_anomaly"], "cache_fields_disagree")
 
 

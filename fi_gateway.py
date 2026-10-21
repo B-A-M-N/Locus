@@ -436,7 +436,7 @@ def validate_gateway_config(config: GatewayConfig) -> str:
     if config.circuit_breaker_max_recovery_seconds < config.circuit_breaker_recovery_seconds:
         raise ValueError("circuit breaker max recovery must cover the base recovery")
     if config.circuit_breaker_max_open_cycles <= 0:
-        return "circuit_breaker_max_open_cycles must be positive"
+        raise ValueError("circuit breaker max open cycles must be positive")
     if config.circuit_breaker_probe_max <= 0:
         raise ValueError("circuit breaker probe limit must be positive")
     if config.max_concurrent_per_model < 0:
@@ -590,6 +590,35 @@ def environment_overrides(name: str, config: GatewayConfig) -> Dict[str, Any]:
     return overrides
 
 
+def _validate_environment_config(config: GatewayConfig, environment: str) -> None:
+    """Validate one environment's effective configuration before it is installed.
+
+    ``environment_overrides`` applies ``dataclasses.replace`` AFTER the base
+    config has been validated, so an override that parses but is out of range --
+    a negative queue allowance, a zero ceiling -- would otherwise be installed
+    silently and surface only as surprising runtime behaviour. Every rejection
+    names the environment and the field.
+    """
+    checks = (
+        ("max_concurrent_global", lambda v: v >= 1),
+        ("max_concurrent_per_model", lambda v: v >= 0),
+        ("model_max_concurrent", lambda v: v >= 0),
+        ("degraded_max_concurrent", lambda v: v >= 0),
+        ("cooldown_max_concurrent", lambda v: v >= 0),
+        ("max_queue_size", lambda v: v >= 1),
+        ("max_queued_per_client", lambda v: v >= 1),
+        ("max_queue_wait_seconds", lambda v: v > 0),
+        ("latency_contraction_ratio", lambda v: v > 0),
+        ("latency_contraction_hold_seconds", lambda v: v >= 0),
+    )
+    for field, allowed in checks:
+        value = getattr(config, field)
+        if not allowed(value):
+            raise ValueError(
+                f"environment={environment} {field}={value!r} is outside the allowed range"
+            )
+
+
 def build_controllers(config: GatewayConfig) -> Dict[str, AdmissionController]:
     """One controller per environment, each carrying that environment's own config.
 
@@ -606,6 +635,9 @@ def build_controllers(config: GatewayConfig) -> Dict[str, AdmissionController]:
         )
         overrides = environment_overrides(name, config)
         environment_config = replace(config, **overrides) if overrides else config
+        # The base config was validated before this point; an override can still
+        # have moved a limit out of range, so validate the effective config too.
+        _validate_environment_config(environment_config, name)
         controllers[name] = AdmissionController(environment_config, route=route)
         print(
             f"[fi-gateway] environment={name} endpoint={route.endpoint}"
@@ -1225,20 +1257,33 @@ CACHE_TOKEN_FIELDS: Tuple[str, ...] = (
 )
 
 
-def _cache_evidence(usage: dict) -> Tuple[Optional[int], str]:
+@dataclass(frozen=True)
+class CacheEvidence:
+    """Cache-token evidence extracted from one upstream usage block.
+
+    ``authoritative`` is ``None`` when nothing may be published as a cache count:
+    either the backend reported no measurement, or the reported counters
+    contradict each other. ``raw`` preserves whichever count was reported first
+    so a contradiction stays diagnosable instead of being silently resolved by
+    whichever field happened to come first.
+    """
+
+    authoritative: Optional[int]
+    anomaly: str = ""
+    raw: Optional[int] = None
+
+
+def _cache_evidence(usage: dict) -> CacheEvidence:
     """Cached-token evidence from an upstream usage block.
 
-    Returns ``(cached_tokens, anomaly)``:
+    ``authoritative`` is the first reported count, unless two authoritative
+    fields disagree -- then no count is authoritative, because publishing either
+    one would present contradictory evidence as a clean cache hit. ``raw`` keeps
+    the first count for diagnostics either way.
 
-    * ``cached_tokens`` is the first authoritative count, or ``None`` when the
-      backend reported no cache measurement at all. ``None`` (unreported) is
-      deliberately distinct from ``0`` (a measured miss): collapsing the two
-      would make a backend that cannot be observed look like one that measured
-      nothing.
-    * ``anomaly`` is ``""`` when the counters are compatible, or a short reason
-      when they are not -- two authoritative fields disagreeing, or more cached
-      tokens than total input. A contradictory measurement must not be recorded
-      as a valid-looking value.
+    An absent measurement is ``CacheEvidence(None)``, deliberately distinct from
+    a measured miss ``CacheEvidence(0)``: collapsing the two would make a backend
+    that cannot be observed look like one that measured nothing.
 
     Field names, in descending order of authority: ``cached_tokens`` is the
     OpenAI/Anthropic flat form, ``prompt_cache_hit_tokens`` is DeepSeek's native
@@ -1257,9 +1302,33 @@ def _cache_evidence(usage: dict) -> Tuple[Optional[int], str]:
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             reported.append(value)
     if not reported:
-        return None, ""
-    anomaly = "cache_fields_disagree" if len(set(reported)) > 1 else ""
-    return reported[0], anomaly
+        return CacheEvidence(authoritative=None)
+    if len(set(reported)) > 1:
+        # Contradictory counters: keep the first for diagnostics, publish nothing.
+        return CacheEvidence(authoritative=None, anomaly="cache_fields_disagree",
+                             raw=reported[0])
+    return CacheEvidence(authoritative=reported[0])
+
+
+def _cache_usage_anomaly(cached_tokens: int, total_tokens: int) -> str:
+    """Anomaly reason for a cached/total pair, or ``""`` when the counts are usable.
+
+    ``cached_tokens`` is the persisted count (-1 when unreported). Only the
+    relationship between the two is checked here; field disagreement is detected
+    during extraction.
+
+    Some providers account cache reads separately from uncached input, so the raw
+    input counter is not always a total-input denominator. That is a documented
+    provider semantic, not a gateway guess -- callers that know the provider's
+    accounting should pass its total.
+    """
+    if cached_tokens < 0:
+        return ""
+    if total_tokens <= 0:
+        return "total_input_unavailable"
+    if cached_tokens > total_tokens:
+        return "cached_exceeds_total_input"
+    return ""
 
 
 def _cache_ratio(cached_tokens: Optional[int], total_tokens: int) -> float:
@@ -1307,11 +1376,13 @@ def _provider_usage(chunk: bytes, is_sse: bool) -> Dict[str, Any]:
         result["actual_input_tokens"] = input_tokens
     if isinstance(output_tokens, int) and not isinstance(output_tokens, bool) and output_tokens >= 0:
         result["actual_output_tokens"] = output_tokens
-    cached_tokens, cache_anomaly = _cache_evidence(usage)
-    if cached_tokens is not None:
-        result["cached_input_tokens"] = cached_tokens
-    if cache_anomaly:
-        result["cache_usage_anomaly"] = cache_anomaly
+    evidence = _cache_evidence(usage)
+    if evidence.authoritative is not None:
+        result["cached_input_tokens"] = evidence.authoritative
+    if evidence.raw is not None and evidence.raw != evidence.authoritative:
+        result["raw_cached_input_tokens"] = evidence.raw
+    if evidence.anomaly:
+        result["cache_usage_anomaly"] = evidence.anomaly
     return result
 
 
@@ -1474,6 +1545,7 @@ class RequestLogEntry:
     guard_fingerprint: str = ""
     guard_reason: str = ""
     cached_input_tokens: int = -1
+    raw_cached_input_tokens: int = -1
     output_tokens: int = -1
     cache_ratio: float = -1.0
     cache_usage_anomaly: str = ""
@@ -1813,7 +1885,8 @@ class AdmissionController:
             "provider_error_type", "retry_after_seconds", "remaining_retry_budget_ms",
             "upstream_failure_category", "gateway_error_code",
             "actual_token_estimate_basis", "actual_input_tokens", "actual_output_tokens",
-            "cached_input_tokens", "cache_ratio", "cache_usage_anomaly",
+            "cached_input_tokens", "raw_cached_input_tokens", "cache_ratio",
+            "cache_usage_anomaly",
             "wire_payload_bytes",
         }
         with self._condition:
@@ -1971,6 +2044,13 @@ class AdmissionController:
             self._prune_windows()
             self._update_health_state()
 
+            # Terminal-state guard: a closed controller must not accept new work.
+            # Without this, a request arriving between close() and the listener
+            # stopping would be admitted or enqueued into a controller whose
+            # queue is never drained again.
+            if self._shutdown:
+                return reject("controller_shutdown")
+
             initial_reason = self._admission_failure_reason(client, priority, model)
             if initial_reason in {"rate_limit_backoff", "model_paused"} and not wait_for_cooldown:
                 # New client submissions fail fast during known throttles.
@@ -2032,17 +2112,25 @@ class AdmissionController:
             return entry
 
     def _release_queued_slot(self, client: str) -> None:
-        """Return one per-client queue slot, clamped so a double-release cannot go negative."""
+        """Return one per-client queue slot, clamped so a double-release cannot go negative.
+
+        The entry is dropped once it reaches zero: without that, the dictionary
+        keeps one key per client identifier ever seen, so a long-running process
+        accumulates identity state without bound.
+        """
         if self._client_queued.get(client, 0) > 0:
             self._client_queued[client] -= 1
+        if self._client_queued.get(client, 0) == 0:
+            self._client_queued.pop(client, None)
 
     def _dequeue(self, entry: threading.Event) -> bool:
         """Remove a queued entry and release its per-client slot exactly once.
 
-        Centralising removal here is what keeps the per-client queued counter
-        from leaking: every path that takes a ticket out of the queue -- admission,
-        timeout, cancellation, disconnect, shutdown -- goes through this one
-        function, so no exit path can forget to release.
+        Must be called with ``self._condition`` held. Centralising removal here
+        is what keeps the per-client queued counter from leaking: every path
+        that takes a ticket out of the queue -- admission, timeout,
+        cancellation, disconnect, shutdown -- goes through this one function, so
+        no exit path can forget to release.
         """
         queue_entry = getattr(entry, "_queue_entry", None)
         if queue_entry is None:
@@ -2069,11 +2157,18 @@ class AdmissionController:
         diagnostic = result_diagnostic
 
         def set_rejection(reason: str):
-            entry._admission_state = (
-                "client_disconnected" if reason == "client_disconnected"
-                else "timed_out" if reason == "admission_timeout"
-                else "rejected"
-            )
+            # Shutdown gets its own state rather than the generic "rejected":
+            # a set Event means admitted, and a shutdown rejection must be
+            # distinguishable from an ordinary capacity rejection by anything
+            # reading the ticket afterwards.
+            if reason == "client_disconnected":
+                entry._admission_state = "client_disconnected"
+            elif reason == "controller_shutdown":
+                entry._admission_state = "controller_shutdown"
+            elif reason == "admission_timeout":
+                entry._admission_state = "timed_out"
+            else:
+                entry._admission_state = "rejected"
             entry._rejection_reason = reason
             if diagnostic is not None:
                 diagnostic["rejection_reason"] = reason
@@ -2218,9 +2313,9 @@ class AdmissionController:
             return
 
         entry, client, priority, model = self._queue[best_idx]
-        del self._queue[best_idx]
-        entry._queue_entry = None
-        self._release_queued_slot(client)
+        # Route through _dequeue() so admission shares one removal authority with
+        # timeout/cancellation/shutdown; _dequeue() releases the per-client slot.
+        self._dequeue(entry)
         self._admit(client, priority, model, entry)
         entry.set()
 
@@ -2459,9 +2554,20 @@ class AdmissionController:
             self._condition.notify_all()
 
     def close(self):
-        """Shut down the admission controller."""
+        """Shut down the admission controller and release every queued ticket."""
         with self._condition:
             self._shutdown = True
+            # Drain the queue so tickets with no active waiter do not keep their
+            # per-client slot allocated, and so a waiter that wakes observes a
+            # shutdown rejection rather than a stale admission. Entries are not
+            # set(): a set event means "admitted", and a shutdown rejection must
+            # never be misread as success. The waiter sees _shutdown and returns
+            # False; its _dequeue() then finds _queue_entry already cleared, so
+            # no slot is released twice.
+            while self._queue:
+                entry = self._queue[0][0]
+                self._dequeue(entry)
+                entry._admission_state = "controller_shutdown"
             self._condition.notify_all()
 
     def get_status(self) -> Dict[str, Any]:
@@ -2550,6 +2656,9 @@ class AdmissionController:
                 "actual_input_tokens": last_attempt.get("actual_input_tokens", -1),
                 "actual_output_tokens": last_attempt.get("actual_output_tokens", -1),
                 "cached_input_tokens": last_attempt.get("cached_input_tokens", -1),
+                "raw_cached_input_tokens": last_attempt.get(
+                    "raw_cached_input_tokens", -1
+                ),
                 "cache_ratio": last_attempt.get("cache_ratio", -1.0),
                 "cache_usage_anomaly": last_attempt.get("cache_usage_anomaly", ""),
                 "wire_payload_bytes": last_attempt.get("wire_payload_bytes", 0),
@@ -3295,7 +3404,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
     def _identify_client(self) -> str:
         explicit = self.headers.get("X-FI-Local-Client", "").strip()
         if explicit:
-            return explicit
+            # Bounded: this label is client-supplied, so an unbounded value would
+            # let one local caller grow the per-client accounting dictionaries
+            # without limit. The listener is loopback-bound, which is what keeps
+            # an arbitrary label from acting as a cross-process trust signal --
+            # it groups local clients, it does not authenticate them.
+            return explicit[:64]
         # Classify from the environment-resolved upstream path, so the same
         # surface reached through an environment prefix (/staging/v1/responses)
         # is identified exactly like the primary one. ``self.route`` is resolved
@@ -3326,7 +3440,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             "guard_tripped": False, "guard_retry": False,
             "guard_wasted_tokens": 0, "guard_reason": "",
             "actual_input_tokens": -1, "actual_output_tokens": -1,
-            "cached_input_tokens": -1, "cache_usage_anomaly": "",
+            "cached_input_tokens": -1, "raw_cached_input_tokens": -1,
+            "cache_usage_anomaly": "",
         }
         stream_error = None
         client_disconnected = False
@@ -3372,6 +3487,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 metrics["actual_output_tokens"] = usage["actual_output_tokens"]
             if "cached_input_tokens" in usage:
                 metrics["cached_input_tokens"] = usage["cached_input_tokens"]
+            if "raw_cached_input_tokens" in usage:
+                metrics["raw_cached_input_tokens"] = usage["raw_cached_input_tokens"]
             if usage.get("cache_usage_anomaly"):
                 metrics["cache_usage_anomaly"] = usage["cache_usage_anomaly"]
             self.wfile.write(("%X\r\n" % len(chunk)).encode("ascii"))
@@ -4315,11 +4432,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 log_entry.cached_input_tokens = int(
                     stream_metrics.get("cached_input_tokens", -1)
                 )
+                log_entry.raw_cached_input_tokens = int(
+                    stream_metrics.get("raw_cached_input_tokens", -1)
+                )
                 log_entry.cache_ratio = _cache_ratio(
                     log_entry.cached_input_tokens, log_entry.actual_input_tokens
                 )
-                log_entry.cache_usage_anomaly = stream_metrics.get(
-                    "cache_usage_anomaly", ""
+                log_entry.cache_usage_anomaly = (
+                    _cache_usage_anomaly(
+                        log_entry.cached_input_tokens, log_entry.actual_input_tokens
+                    )
+                    or stream_metrics.get("cache_usage_anomaly", "")
                 )
                 self._ctl().record_attempt_diagnostics({
                     "last_upstream_status": resp_status,
@@ -4339,6 +4462,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     "actual_input_tokens": log_entry.actual_input_tokens,
                     "actual_output_tokens": log_entry.actual_output_tokens,
                     "cached_input_tokens": log_entry.cached_input_tokens,
+                    "raw_cached_input_tokens": log_entry.raw_cached_input_tokens,
                     "cache_ratio": log_entry.cache_ratio,
                     "cache_usage_anomaly": log_entry.cache_usage_anomaly,
                     "wire_payload_bytes": log_entry.wire_payload_bytes,

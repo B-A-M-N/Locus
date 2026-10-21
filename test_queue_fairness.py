@@ -155,5 +155,80 @@ class TestPerClientQueueCap(unittest.TestCase):
             c.close()
 
 
+class TestShutdownLifecycle(unittest.TestCase):
+    def test_admission_after_close_is_rejected(self):
+        c = controller()
+        try:
+            c.close()
+            ticket = c.request_admission("A", priority=1, model=MODEL)
+            self.assertIsNone(ticket, "a closed controller admitted new work")
+            self.assertEqual(c.get_status()["active_by_client"], {})
+        finally:
+            c.close()
+
+    def test_close_drains_unattended_queued_tickets(self):
+        c = controller()
+        try:
+            c.request_admission("A", priority=1, model=MODEL)  # holds the only slot
+            for _ in range(2):
+                self.assertIsNotNone(c.request_admission("A", priority=1, model=MODEL))
+            self.assertEqual(c.get_status()["queued"], 2)
+
+            c.close()
+            self.assertEqual(c.get_status()["queued"], 0)
+            self.assertEqual(c._client_queued.get("A", 0), 0)
+        finally:
+            c.close()
+
+    def test_waiter_wakes_with_shutdown_not_success(self):
+        c = controller()
+        try:
+            c.request_admission("A", priority=1, model=MODEL)
+            entry = c.request_admission("B", priority=1, model=MODEL)
+            self.assertIsNotNone(entry)
+            c.close()
+            self.assertFalse(c.wait_for_admission(entry, timeout=0.05))
+            self.assertEqual(entry._admission_state, "controller_shutdown")
+        finally:
+            c.close()
+
+    def test_shutdown_then_wait_does_not_double_release(self):
+        c = controller()
+        try:
+            c.request_admission("A", priority=1, model=MODEL)
+            entry = c.request_admission("A", priority=1, model=MODEL)
+            c.close()
+            self.assertFalse(c.wait_for_admission(entry, timeout=0.05))
+            self.assertEqual(c._client_queued.get("A", 0), 0)
+            self.assertGreaterEqual(c._client_queued.get("A", 0), 0)
+        finally:
+            c.close()
+
+    def test_queued_client_b_is_admitted_when_capacity_frees(self):
+        c = controller()
+        try:
+            self.assertIsNotNone(c.request_admission("A", priority=1, model=MODEL))
+            b = c.request_admission("B", priority=1, model=MODEL)
+            self.assertIsNotNone(b)
+            self.assertFalse(b.is_set(), "B was admitted while the only slot was held")
+
+            c.release("A", priority=1, model=MODEL)
+            self.assertTrue(b.is_set(), "B was never admitted after capacity freed")
+            self.assertEqual(c._client_queued.get("B", 0), 0)
+        finally:
+            c.close()
+
+    def test_zero_counters_are_dropped_not_retained(self):
+        c = controller()
+        try:
+            c._client_queued["A"] = 1
+            c._release_queued_slot("A")
+            self.assertNotIn(
+                "A", c._client_queued, "zero-valued identity state was retained"
+            )
+        finally:
+            c.close()
+
+
 if __name__ == "__main__":
     unittest.main()
