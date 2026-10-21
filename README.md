@@ -90,6 +90,13 @@ All settings via environment variables (prefix `FI_GW_`):
 | `FI_GW_LOG_FILE` | (auto) | Path to JSONL request log |
 | `FI_GW_LOG_ENABLED` | 1 | Enable request logging |
 
+Latency samples are normalised to **seconds per output token** when the provider
+reports a token count, and fall back to raw service seconds when it does not.
+`model_capacity.<model>.latency_basis` in `/__fi_gateway_status` reports which is
+in effect, so the exposed EWMA and baseline figures are always interpretable.
+Raw duration alone cannot distinguish a 60s generation that produced 2700 tokens
+from a 30s stall that produced 50, which is why the normalisation exists.
+
 ## Routing clients through the gateway
 
 ### Codex

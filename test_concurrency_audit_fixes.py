@@ -280,6 +280,72 @@ class TestContractionBaseline(HandlerStateMixin):
         finally:
             controller.close()
 
+    def test_healthy_long_generation_does_not_contract(self):
+        """A long generation is not pressure if it produced proportionally more.
+
+        Raw duration cannot distinguish a 20s generation that produced 1500
+        tokens from a 20s stall that produced 50. Normalising by output tokens
+        can, which is the whole point of the workload-normalised signal.
+        """
+        clock = Clock(0.0)
+        controller = self._controller(clock)
+        try:
+            controller._model_limit(MODEL)
+            # Baseline: ~0.01 seconds per output token.
+            for _ in range(40):
+                controller.report_success(
+                    model=MODEL, latency_seconds=1.0, output_tokens=100
+                )
+                clock.advance(0.1)
+            controller.report_success(
+                model=MODEL, latency_seconds=20.0, output_tokens=1500
+            )
+            clock.advance(0.1)
+            capacity = controller.get_status()["model_capacity"][MODEL]
+            self.assertEqual(capacity["latency_basis"], "seconds_per_output_token")
+            self.assertEqual(
+                capacity["latency_contractions"], 0,
+                "a 20s generation producing 1500 tokens was read as pressure",
+            )
+        finally:
+            controller.close()
+
+    def test_stall_on_few_tokens_still_contracts(self):
+        """The mechanism still fires when the provider genuinely stalls."""
+        clock = Clock(0.0)
+        controller = self._controller(clock)
+        try:
+            controller._model_limit(MODEL)
+            for _ in range(40):
+                controller.report_success(
+                    model=MODEL, latency_seconds=1.0, output_tokens=100
+                )
+                clock.advance(0.1)
+            controller.report_success(
+                model=MODEL, latency_seconds=30.0, output_tokens=20
+            )
+            clock.advance(0.1)
+            capacity = controller.get_status()["model_capacity"][MODEL]
+            self.assertGreaterEqual(capacity["latency_contractions"], 1)
+        finally:
+            controller.close()
+
+    def test_raw_duration_is_used_when_token_count_is_unknown(self):
+        clock = Clock(0.0)
+        controller = self._controller(clock)
+        try:
+            controller._model_limit(MODEL)
+            for _ in range(40):
+                controller.report_success(model=MODEL, latency_seconds=0.30)
+                clock.advance(0.1)
+            controller.report_success(model=MODEL, latency_seconds=0.30)
+            clock.advance(0.1)
+            capacity = controller.get_status()["model_capacity"][MODEL]
+            self.assertEqual(capacity["latency_basis"], "service_seconds")
+            self.assertEqual(capacity["latency_contractions"], 0)
+        finally:
+            controller.close()
+
     def test_contraction_counter_is_per_model(self):
         """The contraction counter is exposed per model, not as a controller total."""
         clock = Clock(0.0)

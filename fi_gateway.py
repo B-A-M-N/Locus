@@ -1390,6 +1390,9 @@ class AdmissionController:
         self._model_last_contraction: Dict[str, float] = defaultdict(
             lambda: float("-inf")
         )
+        #: Whether each model's latency sample is normalised to seconds per
+        #: output token, so the exposed EWMA and baseline are interpretable.
+        self._model_latency_basis: Dict[str, str] = {}
         self._model_last_recovery: Dict[str, float] = defaultdict(float)
 
         # Health state is account/admission pressure. Per-route availability
@@ -2186,8 +2189,16 @@ class AdmissionController:
                 self._degraded_since = self._degraded_since or self._clock()
             self._condition.notify_all()
 
-    def report_success(self, model: str = "", latency_seconds: Optional[float] = None):
-        """Report a successful response."""
+    def report_success(self, model: str = "", latency_seconds: Optional[float] = None,
+                       output_tokens: Optional[int] = None):
+        """Report a successful response.
+
+        ``latency_seconds`` is upstream service time, with the gateway queue wait
+        excluded. When ``output_tokens`` is known, the sample is normalised to
+        seconds per generated token, because raw duration cannot distinguish a
+        60s generation that produced 2700 tokens from a 30s stall that produced
+        50. Without a token count the raw duration is used.
+        """
         with self._condition:
             now = self._clock()
             reset_after = max(0.0, self.config.rate_limit_streak_reset_seconds)
@@ -2209,6 +2220,13 @@ class AdmissionController:
                 contract = False
                 if latency_seconds is not None and latency_seconds >= 0:
                     latency = float(latency_seconds)
+                    if output_tokens and int(output_tokens) > 0 and latency > 0:
+                        latency /= float(output_tokens)
+                        self._model_latency_basis[model_key] = (
+                            "seconds_per_output_token"
+                        )
+                    else:
+                        self._model_latency_basis[model_key] = "service_seconds"
                     previous = self._model_ewma_latency.get(model_key)
                     alpha = 0.2
                     self._model_ewma_latency[model_key] = (
@@ -2403,6 +2421,9 @@ class AdmissionController:
                         "pause_reason": self._model_pause_reason.get(model, ""),
                         "latency_ewma_seconds": self._model_ewma_latency.get(model),
                         "latency_baseline_seconds": self._model_latency_baseline.get(model),
+                        "latency_basis": self._model_latency_basis.get(
+                            model, "service_seconds"
+                        ),
                         "latency_baseline_basis": "rolling_median",
                         "latency_samples": len(self._model_latency_samples.get(model, ())),
                         "latency_contractions": self._latency_contractions.get(model, 0),
@@ -4393,6 +4414,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     self._ctl().report_success(
                         model=route_model,
                         latency_seconds=max(0.0, time.monotonic() - attempt_started),
+                        output_tokens=(
+                            log_entry.actual_output_tokens
+                            if log_entry.actual_output_tokens
+                            and log_entry.actual_output_tokens > 0
+                            else None
+                        ),
                     )
                     if log_entry.actual_input_tokens > 0:
                         self._ctl().record_token_usage(
