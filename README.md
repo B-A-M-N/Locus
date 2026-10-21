@@ -115,6 +115,7 @@ replaced by underscores:
 | `COOLDOWN_MAX_CONCURRENT` / `COOLDOWN_MAX_SECONDS` | the cooldown settings |
 | `LATENCY_RATIO` / `LATENCY_HOLD` | the contraction settings |
 | `DEGRADE_MIN_MODELS` | `environment_degradation_min_models` |
+| `MAX_QUEUED_PER_CLIENT` | `max_queued_per_client` |
 
 Only variables actually set are overridden, so an environment with no settings is
 unchanged, and a value that will not parse is dropped rather than crashing

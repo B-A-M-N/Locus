@@ -6,3 +6,9 @@ __pycache__/
 *.pyc
 .pytest_cache/
 *.log
+
+# Local secrets. The runtime .env holds provider keys; it must never be
+# committed, while .env.example is the safe template that should be.
+.env
+.env.*
+!.env.example

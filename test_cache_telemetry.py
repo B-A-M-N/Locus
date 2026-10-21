@@ -140,5 +140,73 @@ class TestProviderUsageCacheExtraction(unittest.TestCase):
         self.assertEqual(usage["cache_usage_anomaly"], "cache_fields_disagree")
 
 
+FIELD_SHAPES = [
+    {"cached_tokens": 768},
+    {"cache_read_tokens": 768},
+    {"cache_read_input_tokens": 768},
+    {"prompt_cache_hit_tokens": 768},
+    {"input_tokens_details": {"cached_tokens": 768}},
+    {"prompt_tokens_details": {"cached_tokens": 768}},
+]
+MISSING_SHAPES = [{}, {"prompt_tokens": 1000}]
+CONFLICTING_SHAPES = [{"cached_tokens": 768, "cache_read_tokens": 512}]
+MALFORMED_SHAPES = [
+    {"cached_tokens": "768"},
+    {"cached_tokens": None},
+    {"cached_tokens": -1},
+    {"cached_tokens": True},
+]
+
+
+class TestFixturesThroughBothWireFormats(unittest.TestCase):
+    """The same usage shape must yield the same evidence whether it arrives as a
+    nonstreaming JSON body or as an SSE terminal event. A field the JSON path
+    reads but the SSE path drops would silently under-report cache."""
+
+    def evidence(self, usage, is_sse):
+        payload = sse_event(usage) if is_sse else json_body(usage)
+        return _provider_usage(payload, is_sse)
+
+    def test_every_supported_shape_in_both_formats(self):
+        for shape in FIELD_SHAPES:
+            for is_sse in (False, True):
+                usage = self.evidence(shape, is_sse)
+                self.assertEqual(
+                    usage.get("cached_input_tokens"), 768, f"{shape} sse={is_sse}"
+                )
+
+    def test_missing_fields_in_both_formats(self):
+        for shape in MISSING_SHAPES:
+            for is_sse in (False, True):
+                usage = self.evidence(shape, is_sse)
+                self.assertNotIn("cached_input_tokens", usage, f"{shape} sse={is_sse}")
+                # The log entry reads this with .get(..., -1); that -1 is what
+                # keeps unreported distinct from a measured miss.
+                self.assertEqual(int(usage.get("cached_input_tokens", -1)), -1)
+
+    def test_explicit_zero_in_both_formats(self):
+        for is_sse in (False, True):
+            usage = self.evidence({"cached_tokens": 0}, is_sse)
+            self.assertEqual(usage.get("cached_input_tokens"), 0)
+
+    def test_conflicting_values_in_both_formats(self):
+        for is_sse in (False, True):
+            usage = self.evidence(CONFLICTING_SHAPES[0], is_sse)
+            self.assertEqual(usage.get("cache_usage_anomaly"), "cache_fields_disagree")
+
+    def test_malformed_values_in_both_formats(self):
+        for shape in MALFORMED_SHAPES:
+            for is_sse in (False, True):
+                usage = self.evidence(shape, is_sse)
+                self.assertNotIn("cached_input_tokens", usage, f"{shape} sse={is_sse}")
+
+    def test_valid_ratio_is_unchanged(self):
+        """900/1000 must still report 0.9 -- the anomaly guard must not over-reach."""
+        self.assertAlmostEqual(_cache_ratio(900, 1000), 0.9)
+
+    def test_incompatible_ratio_is_an_anomaly_not_a_perfect_hit(self):
+        self.assertEqual(_cache_ratio(1200, 1000), -1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

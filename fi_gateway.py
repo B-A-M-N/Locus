@@ -201,6 +201,10 @@ class GatewayConfig:
     # --- Queue ---
     max_queue_size: int = 64
     max_queue_wait_seconds: float = MAX_GATEWAY_QUEUE_WAIT_SECONDS
+    #: Queued tickets one client may hold. Independent of
+    #: ``max_concurrent_per_client``: a client with nothing in flight can
+    #: otherwise occupy most of the shared queue and starve the rest.
+    max_queued_per_client: int = 16
 
     # --- 429 cooldown ---
     cooldown_base_seconds: float = 5.0
@@ -341,6 +345,9 @@ class GatewayConfig:
             cooldown_max_concurrent=int(
                 os.environ.get("FI_GW_COOLDOWN_MAX_CONCURRENT", "1")),
             max_queue_size=int(os.environ.get("FI_GW_MAX_QUEUE", "64")),
+            max_queued_per_client=int(
+                os.environ.get("FI_GW_MAX_QUEUED_PER_CLIENT", "16")
+            ),
             max_queue_wait_seconds=float(os.environ.get(
                 "FI_GW_MAX_QUEUE_WAIT", str(MAX_GATEWAY_QUEUE_WAIT_SECONDS))),
             cooldown_base_seconds=float(os.environ.get("FI_GW_COOLDOWN_BASE", "5")),
@@ -554,6 +561,7 @@ ENVIRONMENT_SETTING_SUFFIXES: Dict[str, str] = {
     "LATENCY_RATIO": "latency_contraction_ratio",
     "LATENCY_HOLD": "latency_contraction_hold_seconds",
     "DEGRADE_MIN_MODELS": "environment_degradation_min_models",
+    "MAX_QUEUED_PER_CLIENT": "max_queued_per_client",
 }
 
 
@@ -1590,6 +1598,9 @@ class AdmissionController:
 
         # Per-client tracking
         self._client_inflight: Dict[str, int] = defaultdict(int)
+        #: Queued tickets per client, maintained alongside ``_queue`` so the
+        #: admission guard does not have to scan the deque on every request.
+        self._client_queued: Dict[str, int] = defaultdict(int)
         self._client_total: Dict[str, int] = defaultdict(int)
 
         # Adaptive recovery
@@ -2007,6 +2018,8 @@ class AdmissionController:
                 return reject("admission_capacity")
             if len(self._queue) >= self.config.max_queue_size:
                 return reject("admission_capacity")
+            if self._client_queued[client] >= self.config.max_queued_per_client:
+                return reject("admission_capacity")
 
             queue_entry = (entry, client, priority, model)
             entry._admission_state = "queued"
@@ -2015,7 +2028,33 @@ class AdmissionController:
             entry._queued_timestamp = time.time()
             entry._queue_entry = queue_entry
             self._queue.append(queue_entry)
+            self._client_queued[client] += 1
             return entry
+
+    def _release_queued_slot(self, client: str) -> None:
+        """Return one per-client queue slot, clamped so a double-release cannot go negative."""
+        if self._client_queued.get(client, 0) > 0:
+            self._client_queued[client] -= 1
+
+    def _dequeue(self, entry: threading.Event) -> bool:
+        """Remove a queued entry and release its per-client slot exactly once.
+
+        Centralising removal here is what keeps the per-client queued counter
+        from leaking: every path that takes a ticket out of the queue -- admission,
+        timeout, cancellation, disconnect, shutdown -- goes through this one
+        function, so no exit path can forget to release.
+        """
+        queue_entry = getattr(entry, "_queue_entry", None)
+        if queue_entry is None:
+            return False
+        client = queue_entry[1]
+        try:
+            self._queue.remove(queue_entry)
+        except ValueError:
+            return False
+        entry._queue_entry = None
+        self._release_queued_slot(client)
+        return True
 
     def wait_for_admission(self, entry: threading.Event,
                            timeout: Optional[float] = None,
@@ -2049,12 +2088,7 @@ class AdmissionController:
                     if cancelled:
                         if entry.is_set():
                             return True
-                        queue_entry = getattr(entry, "_queue_entry", None)
-                        try:
-                            if queue_entry is not None:
-                                self._queue.remove(queue_entry)
-                        except ValueError:
-                            pass
+                        self._dequeue(entry)
                         set_rejection("client_disconnected")
                         self._try_admit_next()
                         self._condition.notify_all()
@@ -2066,24 +2100,14 @@ class AdmissionController:
                         diagnostic["admitted"] = True
                     return True
                 if self._shutdown:
-                    queue_entry = getattr(entry, "_queue_entry", None)
-                    try:
-                        if queue_entry is not None:
-                            self._queue.remove(queue_entry)
-                    except ValueError:
-                        pass
+                    self._dequeue(entry)
                     set_rejection("controller_shutdown")
                     self._try_admit_next()
                     return False
 
                 remaining = deadline - self._clock()
                 if remaining <= 0:
-                    queue_entry = getattr(entry, "_queue_entry", None)
-                    try:
-                        if queue_entry is not None:
-                            self._queue.remove(queue_entry)
-                    except ValueError:
-                        pass
+                    self._dequeue(entry)
                     reason = self._admission_failure_reason(
                         getattr(entry, "_client", ""),
                         getattr(entry, "_priority", 1),
@@ -2195,6 +2219,8 @@ class AdmissionController:
 
         entry, client, priority, model = self._queue[best_idx]
         del self._queue[best_idx]
+        entry._queue_entry = None
+        self._release_queued_slot(client)
         self._admit(client, priority, model, entry)
         entry.set()
 
@@ -2471,6 +2497,9 @@ class AdmissionController:
                 "active_by_client": dict(self._client_inflight),
                 "active_by_model": dict(self._active_by_model),
                 "queued": len(self._queue),
+                "queued_by_client": {
+                    client: count for client, count in self._client_queued.items() if count
+                },
                 "queued_by_model": {
                     canonical_model_id(item[3]) or "__unknown__": sum(
                         1 for queued in self._queue
