@@ -1,0 +1,56 @@
+# fi-gateway.service -- template for the local FI gateway (systemd --user)
+#
+# The live unit lives outside the repository, at
+# ~/.config/systemd/user/fi-gateway.service. This template is what makes that
+# configuration reproducible from the repo.
+#
+# Install with:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/fi-gateway.service.template ~/.config/systemd/user/fi-gateway.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now fi-gateway.service
+#
+# Adjust the upstream URL and the concurrency values for the deployment. No
+# credentials belong in this file: the gateway reads its API key from
+# FREEINFERENCE_API_KEY in its own environment.
+
+[Unit]
+Description=FreeInference Local Traffic Governor (fi_gateway.py)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 /home/bamn/FI-gateway-release/fi_gateway.py --port 18769 --upstream https://freeinference.org
+
+# Per-client concurrency. NOTE: above the global limit this is nonbinding --
+# one busy client cannot be isolated from another because the global ceiling
+# is reached first. Lower it below the global limit to actually fence clients.
+Environment=FI_GW_MAX_PER_CLIENT=16
+
+# Initial per-model concurrency. The adaptive controller grows this toward the
+# global ceiling after stable successes and halves it on latency evidence.
+# Both environments share this value: production and staging share one config
+# object even though their runtime admission state is separate.
+Environment=FI_GW_MAX_PER_MODEL=2
+
+# Second environment on the same listener. Requests to /staging/v1/... are
+# routed to staging; everything else keeps going to production unchanged.
+# Each environment has its own admission controller, so a staging 429,
+# degraded streak, or open circuit cannot throttle production traffic.
+Environment=FI_GW_UPSTREAMS=staging=https://staging.freeinference.org
+
+# Cooldown duration keeps its legacy name; concurrency has its own variable.
+# Environment=FI_GW_COOLDOWN_MAX_SECONDS=120
+# Environment=FI_GW_COOLDOWN_MAX_CONCURRENT=1
+
+WorkingDirectory=/home/bamn/FI-gateway-release
+Restart=always
+RestartSec=3
+
+# Log to journal
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

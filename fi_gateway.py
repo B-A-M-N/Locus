@@ -329,12 +329,20 @@ class GatewayConfig:
             max_concurrent_per_model=int(os.environ.get("FI_GW_MAX_PER_MODEL", "1")),
             model_max_concurrent=int(os.environ.get("FI_GW_MODEL_CEILING", "0")),
             degraded_max_concurrent=int(os.environ.get("FI_GW_DEGRADED_MAX", "2")),
-            cooldown_max_concurrent=int(os.environ.get("FI_GW_COOLDOWN_MAX", "1")),
+            # `FI_GW_COOLDOWN_MAX` historically meant the cooldown *duration* in
+            # seconds (README). It must not also set concurrency: the two are
+            # independent parameters, and sharing a name meant setting one
+            # silently rewrote the other. Concurrency has its own variable, and
+            # the duration accepts an explicit spelling for new deployments.
+            cooldown_max_concurrent=int(
+                os.environ.get("FI_GW_COOLDOWN_MAX_CONCURRENT", "1")),
             max_queue_size=int(os.environ.get("FI_GW_MAX_QUEUE", "64")),
             max_queue_wait_seconds=float(os.environ.get(
                 "FI_GW_MAX_QUEUE_WAIT", str(MAX_GATEWAY_QUEUE_WAIT_SECONDS))),
             cooldown_base_seconds=float(os.environ.get("FI_GW_COOLDOWN_BASE", "5")),
-            cooldown_max_seconds=float(os.environ.get("FI_GW_COOLDOWN_MAX", "120")),
+            cooldown_max_seconds=float(os.environ.get(
+                "FI_GW_COOLDOWN_MAX_SECONDS",
+                os.environ.get("FI_GW_COOLDOWN_MAX", "120"))),
             cooldown_multiplier=float(os.environ.get("FI_GW_COOLDOWN_MULT", "2")),
             cooldown_jitter=float(os.environ.get("FI_GW_COOLDOWN_JITTER", "0.1")),
             rate_limit_streak_reset_seconds=float(

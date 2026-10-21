@@ -66,7 +66,11 @@ All settings via environment variables (prefix `FI_GW_`):
 | `FI_GW_PROVIDER_ID` | freeinference | Non-secret provider identity |
 | `FI_GW_MAX_CONCURRENT` | 8 | Max global concurrent requests |
 | `FI_GW_MAX_PER_CLIENT` | 4 | Max concurrent per client |
-| `FI_GW_MAX_PER_MODEL` | 1 | Initial concurrent requests per model |
+| `FI_GW_MAX_PER_MODEL` | 1 | Initial concurrent requests per model (adaptive) |
+| `FI_GW_LATENCY_WINDOW` | 32 | Samples in the rolling latency baseline |
+| `FI_GW_LATENCY_MIN_SAMPLES` | 8 | Samples required before latency can contract capacity |
+| `FI_GW_LATENCY_RATIO` | 2.0 | EWMA / baseline ratio that triggers contraction |
+| `FI_GW_DEGRADE_MIN_MODELS` | 2 | Distinct models failing before the whole environment degrades |
 | `FI_GW_MAX_QUEUE_WAIT` | 25 | Queue wait seconds; values above 25 are capped |
 | `FI_GW_MODEL_CEILING` | 0 | Adaptive per-model ceiling; 0 uses global max |
 | `FI_GW_CB_THRESHOLD` | 3 | qualifying failures in the sliding window to open a route |
@@ -75,7 +79,9 @@ All settings via environment variables (prefix `FI_GW_`):
 | `FI_GW_CB_MAX_RECOVERY` | 300 | Maximum bounded recovery backoff |
 | `FI_GW_CB_PROBE_MAX` | 1 | Maximum concurrent HALF_OPEN probes |
 | `FI_GW_COOLDOWN_BASE` | 5 | Base cooldown seconds after 429 |
-| `FI_GW_COOLDOWN_MAX` | 120 | Max cooldown seconds |
+| `FI_GW_COOLDOWN_MAX` | 120 | Max cooldown seconds (legacy spelling; still the duration) |
+| `FI_GW_COOLDOWN_MAX_SECONDS` | 120 | Max cooldown seconds (explicit spelling, wins if both set) |
+| `FI_GW_COOLDOWN_MAX_CONCURRENT` | 1 | Max concurrent requests during cooldown |
 | `FI_GW_429_STREAK_RESET` | 300 | Idle seconds before a new 429 starts a fresh cooldown streak |
 | `FI_GW_RETRY_BASE` | 1 | Initial gateway retry backoff seconds |
 | `FI_GW_RETRY_MAX` | 30 | Maximum gateway retry backoff seconds |
