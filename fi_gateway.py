@@ -49,7 +49,7 @@ import urllib.error
 import urllib.request
 import zlib
 from collections import OrderedDict, defaultdict, deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -535,6 +535,76 @@ def resolve_environments(config: GatewayConfig) -> Dict[str, str]:
             continue
         envs[name] = upstream
     return envs
+
+
+#: Per-environment limit overrides. Each entry maps an ``FI_GW_<NAME>_<SUFFIX>``
+#: variable to the GatewayConfig field it overrides. Environments otherwise share
+#: one GatewayConfig object (see the controller loop in ``main``), so a slower
+#: upstream gets exactly the same slots as a fast one -- two endpoints with one
+#: scheduler policy. These overrides give an environment its own policy without a
+#: second config object or a second process.
+ENVIRONMENT_SETTING_SUFFIXES: Dict[str, str] = {
+    "MAX_CONCURRENT": "max_concurrent_global",
+    "MAX_PER_MODEL": "max_concurrent_per_model",
+    "MODEL_CEILING": "model_max_concurrent",
+    "MAX_QUEUE_WAIT": "max_queue_wait_seconds",
+    "DEGRADED_MAX": "degraded_max_concurrent",
+    "COOLDOWN_MAX_CONCURRENT": "cooldown_max_concurrent",
+    "COOLDOWN_MAX_SECONDS": "cooldown_max_seconds",
+    "LATENCY_RATIO": "latency_contraction_ratio",
+    "LATENCY_HOLD": "latency_contraction_hold_seconds",
+    "DEGRADE_MIN_MODELS": "environment_degradation_min_models",
+}
+
+
+def environment_overrides(name: str, config: GatewayConfig) -> Dict[str, Any]:
+    """Overrides for one environment, read from ``FI_GW_<NAME>_<SETTING>``.
+
+    ``<NAME>`` is the environment name uppercased with hyphens replaced by
+    underscores (environment names may contain hyphens, env var names cannot).
+    A variable that is unset or empty is ignored, so an environment with no
+    settings inherits the shared config unchanged. The type is taken from the
+    existing field value, so an unparseable value is dropped rather than
+    crashing startup.
+    """
+    prefix = f"FI_GW_{name.upper().replace('-', '_')}_"
+    overrides: Dict[str, Any] = {}
+    for suffix, field_name in ENVIRONMENT_SETTING_SUFFIXES.items():
+        raw = os.environ.get(prefix + suffix)
+        if raw is None or raw == "":
+            continue
+        current = getattr(config, field_name)
+        try:
+            value: Any = int(raw) if isinstance(current, int) else float(raw)
+        except ValueError:
+            continue
+        overrides[field_name] = value
+    return overrides
+
+
+def build_controllers(config: GatewayConfig) -> Dict[str, AdmissionController]:
+    """One controller per environment, each carrying that environment's own config.
+
+    Environments share a single GatewayConfig by default, which gives them
+    separate circuits, cooldowns and rate-limit state but ONE concurrency policy.
+    ``FI_GW_<NAME>_<SETTING>`` overrides give an environment its own limits;
+    only the variables actually set are overridden, so an environment with no
+    settings behaves exactly as before.
+    """
+    controllers: Dict[str, AdmissionController] = {}
+    for name, upstream in resolve_environments(config).items():
+        route = RouteContext(
+            environment=name, upstream_root=upstream, forwarded_path="/"
+        )
+        overrides = environment_overrides(name, config)
+        environment_config = replace(config, **overrides) if overrides else config
+        controllers[name] = AdmissionController(environment_config, route=route)
+        print(
+            f"[fi-gateway] environment={name} endpoint={route.endpoint}"
+            + (f" overrides={overrides}" if overrides else ""),
+            file=sys.stderr,
+        )
+    return controllers
 
 
 class RouteResolutionError(ValueError):
@@ -4785,21 +4855,8 @@ def main():
         f"[fi-gateway] provider={config.provider_id} endpoint={endpoint_id}",
         file=sys.stderr,
     )
-    environments = resolve_environments(config)
-    # One controller per environment. Each owns its own concurrency budget,
-    # 429 cooldown, and circuit breakers, so pressure on one environment
-    # cannot throttle or open circuits against another.
-    controllers: Dict[str, AdmissionController] = {}
-    for name, upstream in environments.items():
-        route = RouteContext(
-            environment=name, upstream_root=upstream, forwarded_path="/"
-        )
-        controllers[name] = AdmissionController(config, route=route)
-        print(
-            f"[fi-gateway] environment={name} endpoint={route.endpoint}",
-            file=sys.stderr,
-        )
-    GatewayHandler.environments = environments
+    controllers = build_controllers(config)
+    GatewayHandler.environments = resolve_environments(config)
     GatewayHandler.admission_controllers = controllers
     GatewayHandler.admission_controller = controllers.get(config.provider_id)
     GatewayHandler.config = config
