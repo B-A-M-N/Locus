@@ -32,6 +32,13 @@ public surface.
 Per-wave gates: `pytest -q`, `verify/run_all.py` 11/11, `git diff --check` +
 `--cached --check` clean, `python3 -m build`, clean-env wheel import.
 
+| Wave (Oct-28 re-review) | Commit | What landed |
+|---|---|---|
+| 1+4+6 module-side | `377631f` | `with_policy` policy-view sharing via shared counter cell (fixes int-rebind divergence); frozen installed config copies (`freeze_config`) at build/prepare/legacy-pin/adopt; stale-base install rejection; `RequestResources` close-guard + release-error diagnostics; typed `PreDispatchValidationError` (bare `ValueError` → UNKNOWN); finite stream/buffered byte bounds; observe/enforce budget split with validated price files + composite ambiguity fail-closed; `IdempotencyConflictError`; versioned usage-detail persistence; derived-guard cross-visibility covered by test |
+| Full suite at commit | — | **1104 passed + 132 subtests, 0 failed**; `verify/run_all.py` 11/11; build + clean-env wheel ok |
+
+Still monolith-blocked (unchanged, needs operator authorization): live `main()` composition root, `execute_logical_request` cutover, live `_proxy`/`_forward` retirement, admin-body reader unification, TOML catalog compilation, transport budget/commit wiring, quota end-to-end proofs, shutdown/retirement.
+
 ### 1.1 What has been extracted (each step kept the suite green)
 
 | # | Extracted | Now owned by | Size |
