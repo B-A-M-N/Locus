@@ -233,7 +233,10 @@ def test_budget_reservation_settles_on_every_exit():
                                      evidence=OutcomeEvidence.UNKNOWN),
                    reservation=FakeReservation())
     assert outcome.status == "uncertain"
-    assert settled == ["uncertain"]
+    # P0-4: the logical "uncertain" settles as the typed
+    # UNCERTAIN_EXECUTION outcome -- generic strings never reach the
+    # accounting service.
+    assert settled == ["uncertain_execution"]
 
 
 def test_wasted_retry_attempts_are_marked():
@@ -273,3 +276,186 @@ def test_outcome_is_immutable_value():
     outcome = _run(_plan(), lambda **kw: _ok())
     with pytest.raises(Exception):
         outcome.status = "failed"
+
+
+def _real_service(ledger=None):
+    from decimal import Decimal
+
+    from gateway.accounting import (
+        AccountingService,
+        BudgetGuard,
+        BudgetPeriod,
+        BudgetScope,
+        PriceTable,
+        SpendLedger,
+    )
+    from gateway.accounting.budgets import _Limit
+    from gateway.accounting.pricing import ModelPrice
+
+    ledger = ledger if ledger is not None else SpendLedger()
+    guard = BudgetGuard(
+        ledger,
+        (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                Decimal("1.00")),),
+    )
+    table = PriceTable(
+        provider="openai", version="2026-03",
+        rates={"gpt-test": ModelPrice(
+            input_rate=Decimal("0.001"),
+            output_rate=Decimal("0.002"))},
+    )
+    return AccountingService(ledger, guard, table, strict_unpriced=True)
+
+
+def _serviced_plan(service, logical_id="lreq-settle"):
+    generation = SimpleNamespace(accounting_service=service, config=None)
+    return RequestPlan(
+        logical_request_id=logical_id,
+        generation=generation,
+        route=SimpleNamespace(environment="test-env"),
+        principal=SimpleNamespace(name="client-a", permissions=()),
+    )
+
+
+def test_all_not_sent_settles_proven_nonexecution():
+    # P0-4: every attempt refused pre-dispatch (no socket opened) must
+    # settle CONFIRMED_NOT_EXECUTED -- no retained liability -- and the
+    # hold must be released on every path.
+    from gateway.accounting import BudgetGuard
+
+    service = _real_service()
+    plan = _serviced_plan(service)
+    reservation = service.preflight(
+        client_identity="client-a", provider="openai", account="a",
+        route_id="test-env", model="gpt-test", estimate=__import__(
+            "decimal").Decimal("0.40"), attempt_id="p0-4-ns")
+
+    def refuse(**kw):
+        raise AdapterCapabilitiesError("nope")
+
+    outcome = _run(plan, refuse, reservation=reservation)
+    assert outcome.status == "failed"
+    assert outcome.attempts == 1
+    guard = service._guard
+    assert guard._holds == []
+    assert guard._liabilities == []
+
+
+def test_unknown_failure_retains_liability_and_marker():
+    # P0-4: an attempt that may have executed settles UNCERTAIN (the
+    # estimate stays counted) and keeps its dispatch marker for
+    # crash recovery instead of silently releasing.
+    from decimal import Decimal
+
+    service = _real_service()
+    plan = _serviced_plan(service)
+    reservation = service.preflight(
+        client_identity="client-a", provider="openai", account="a",
+        route_id="test-env", model="gpt-test", estimate=Decimal("0.40"),
+        attempt_id="p0-4-un")
+
+    def unknown(**kw):
+        return _err(0, ProviderErrorKind.UPSTREAM_OUTAGE,
+                    evidence=OutcomeEvidence.UNKNOWN)
+
+    outcome = _run(plan, unknown, reservation=reservation)
+    assert outcome.status == "uncertain"
+    guard = service._guard
+    assert guard._holds == []
+    assert len(guard._liabilities) == 1
+    assert guard._liabilities[0].amount == Decimal("0.40")
+    # The physical attempt's books landed ($0 recorded) so its marker
+    # reads completed; the logical liability marker carries the
+    # retained $0.40 estimate durably for restart recovery.
+    assert service._ledger.attempt_state("lreq-settle#a1") == "completed"
+    assert service._ledger.attempt_state("p0-4-un") == "uncertain"
+    assert service.reconcile_unsettled() == []
+    outstanding = service._ledger.outstanding_liabilities()
+    assert [row["attempt_id"] for row in outstanding] == ["p0-4-un"]
+    assert outstanding[0]["estimate_usd"] == Decimal("0.40")
+
+
+def test_cancel_before_dispatch_releases_cleanly():
+    # P0-4: cancellation with zero attempts dispatched settles
+    # CONFIRMED_NOT_EXECUTED -- no liability, no marker, hold freed.
+    # The generic "cancelled" string must never reach the service.
+    from decimal import Decimal
+
+    seen = []
+    service = _real_service()
+
+    real_settle = service.settle
+
+    def spy_settle(reservation, outcome):
+        seen.append(outcome)
+        return real_settle(reservation, outcome)
+
+    service.settle = spy_settle
+    plan = _serviced_plan(service)
+    reservation = service.preflight(
+        client_identity="client-a", provider="openai", account="a",
+        route_id="test-env", model="gpt-test", estimate=Decimal("0.40"),
+        attempt_id="p0-4-cx")
+    outcome = _run(plan, lambda **kw: _ok(), reservation=reservation,
+                   cancel_check=lambda: True)
+    assert outcome.status == "cancelled"
+    assert outcome.attempts == 0
+    assert seen == ["confirmed_not_executed"]
+    assert service._guard._holds == []
+    assert service._guard._liabilities == []
+    assert service._ledger.attempt_state("lreq-settle#a1") is None
+
+
+def test_settlement_error_is_audited_not_raised():
+    # P0-4: a settlement failure must never replace the request's
+    # actual outcome. The coordinator audits (best effort) and the
+    # completed LogicalOutcome still stands.
+    audited = []
+
+    class AuditLog:
+        def record(self, action, **fields):
+            audited.append((action, fields))
+
+    service = _real_service()
+    service._ledger._audit_log = AuditLog()
+
+    real_settle = service.settle
+
+    def broken_settle(reservation, outcome):
+        raise RuntimeError("ledger disk on fire")
+
+    service.settle = broken_settle
+    plan = _serviced_plan(service)
+    outcome = _run(plan, lambda **kw: _ok(), reservation=object())
+    assert outcome.status == "completed"
+    assert [a for a, _ in audited] == ["settle_failed"]
+    assert audited[0][1]["outcome"] == "completed"
+    service.settle = real_settle
+
+
+def test_not_sent_marker_reconciles_without_quarantine():
+    # P0-4: a dispatch marker for a proven non-dispatch settles to
+    # confirmed_not_executed, so restart recovery does not quarantine
+    # the scope for money that provably never moved.
+    import tempfile
+
+    from gateway.accounting import SqliteSpendLedger
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ledger = SqliteSpendLedger(tmp + "/spend.db")
+        service = _real_service(ledger)
+        attempt_id = "lreq-marker#a1"
+        service.note_dispatch(
+            attempt_id, provider="openai", account="a",
+            model="gpt-test", estimate=__import__(
+                "decimal").Decimal("0.40"))
+        assert ledger.attempt_state(attempt_id) == "dispatched"
+        service.settle_attempt(attempt_id, OutcomeEvidence.NOT_SENT)
+        assert ledger.attempt_state(
+            attempt_id) == "confirmed_not_executed"
+        assert service.reconcile_unsettled() == []
+        # Completed books are monotonic: settling again never reopens.
+        service.settle_attempt(attempt_id, OutcomeEvidence.EXECUTED)
+        assert ledger.attempt_state(
+            attempt_id) == "confirmed_not_executed"
+        ledger.close()

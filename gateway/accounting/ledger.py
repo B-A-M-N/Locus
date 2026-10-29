@@ -232,6 +232,41 @@ class SpendLedger:
         if attempt_id:
             self._lifecycle[attempt_id] = self._COMPLETED
 
+    _TERMINAL_LIFECYCLE_STATES = frozenset({
+        "completed", "confirmed_not_executed", "uncertain",
+    })
+
+    def settle_attempt_lifecycle(self, attempt_id: str, state: str) -> None:
+        """Settle a dispatch marker to a terminal state.
+
+        ``state`` is ``completed`` (executed with recorded usage),
+        ``confirmed_not_executed`` (proven non-dispatch: pre-dispatch
+        refusal or authoritative upstream non-execution), or
+        ``uncertain``. Transitions are monotonic toward conservatism:
+        a fresh/``dispatched`` marker accepts any terminal; a
+        ``completed`` marker (spend entry landed) reopens ONLY to
+        ``uncertain`` when liability is retained against it, never
+        toward release; ``confirmed_not_executed`` (proven
+        non-dispatch) and ``uncertain`` never move via this path --
+        ``uncertain`` resolves to ``completed`` only through
+        :meth:`record`, which writes the reconciling books. Unknown
+        states raise :class:`ValueError`; there is no safe default
+        terminal.
+        """
+        if state not in self._TERMINAL_LIFECYCLE_STATES:
+            raise ValueError(
+                "unknown lifecycle state %r; expected one of: %s"
+                % (state, sorted(self._TERMINAL_LIFECYCLE_STATES)))
+        if not attempt_id:
+            return
+        with self._lock:
+            current = self._lifecycle.get(attempt_id)
+            if current in ("confirmed_not_executed", "uncertain"):
+                return
+            if current == self._COMPLETED and state != "uncertain":
+                return
+            self._lifecycle[attempt_id] = state
+
     def record(self, entry: SpendEntry) -> SpendEntry:
         """Append one priced entry. Returns the entry for chaining."""
         with self._lock:
@@ -1045,6 +1080,41 @@ class SqliteSpendLedger:
                 (attempt_id,),
             ).fetchone()
         return row[0] if row is not None else None
+
+    def settle_attempt_lifecycle(self, attempt_id: str, state: str) -> None:
+        """Settle a dispatch marker to a terminal state (durable twin of
+        :meth:`SpendLedger.settle_attempt_lifecycle`).
+
+        Proven non-dispatch (pre-dispatch refusal, authoritative
+        upstream non-execution) settles to ``confirmed_not_executed``
+        so a later restart does NOT reconcile the marker to
+        ``uncertain`` and quarantine a scope for money that provably
+        never moved. Transition rules mirror
+        :meth:`SpendLedger.settle_attempt_lifecycle` (monotonic toward
+        conservatism: ``completed`` reopens only to ``uncertain``;
+        ``confirmed_not_executed`` and ``uncertain`` never move here).
+        """
+        if state not in SpendLedger._TERMINAL_LIFECYCLE_STATES:
+            raise ValueError(
+                "unknown lifecycle state %r; expected one of: %s"
+                % (state, sorted(
+                    SpendLedger._TERMINAL_LIFECYCLE_STATES)))
+        if not attempt_id:
+            return
+        with self._lock:
+            self._ensure_open()
+            assert self._conn is not None
+            row = self._conn.execute(
+                "SELECT state FROM attempt_lifecycle WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+            current = row[0] if row is not None else None
+            if current in ("confirmed_not_executed", "uncertain"):
+                return
+            if current == "completed" and state != "uncertain":
+                return
+            self._set_lifecycle_locked(attempt_id, state)
+            self._conn.commit()
 
     def outstanding_liabilities(
         self,

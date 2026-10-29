@@ -318,6 +318,48 @@ class AccountingService:
                 logical_id=logical_id,
             )
 
+    def audit(self, action: str, **fields: Any) -> None:
+        """Record an accounting anomaly without breaking the request.
+
+        Forwards to the ledger's audit sink when one is configured;
+        never raises. Settlement-error paths use this so a broken
+        audit trail cannot replace the request's actual outcome either.
+        """
+        try:
+            log = getattr(self._ledger, "_audit_log", None)
+            record = getattr(log, "record", None)
+            if callable(record):
+                record(action, **fields)
+        except Exception:
+            pass
+
+    def settle_attempt(self, attempt_id: str, evidence: Any) -> None:
+        """Reconcile one attempt's dispatch marker from its evidence.
+
+        Proven non-dispatch (``NOT_SENT``: pre-dispatch refusal, or
+        ``NOT_EXECUTED``: authoritative upstream non-execution) settles
+        the marker to ``confirmed_not_executed`` so crash recovery does
+        not quarantine the scope. Executed attempts are already settled
+        to ``completed`` by :meth:`record_attempt`; settling them again
+        is a monotonic no-op. ``UNKNOWN`` (or unrecognized) evidence
+        leaves the attempt marker ``dispatched`` here: the live
+        liability is retained by :meth:`settle`, which durably marks
+        the reservation marker ``uncertain``, and a restart
+        reconciles any leftover ``dispatched`` attempt marker to
+        ``uncertain``. No-op when the ledger has no
+        lifecycle tracking.
+        """
+        name = getattr(evidence, "name", evidence)
+        if name in ("NOT_SENT", "NOT_EXECUTED"):
+            state: Optional[str] = "confirmed_not_executed"
+        elif name in ("EXECUTED", "executed"):
+            state = "completed"
+        else:
+            return
+        settle = getattr(self._ledger, "settle_attempt_lifecycle", None)
+        if callable(settle):
+            settle(attempt_id, state)
+
     def reconcile_unsettled(self) -> List[str]:
         """Mark dispatched-but-unsettled attempts UNCERTAIN; return them.
 
@@ -345,18 +387,48 @@ class AccountingService:
         :class:`SettlementOutcome` for the contract.
         """
         normalized = SettlementOutcome.normalize(outcome)
-        if normalized in SettlementOutcome._RETAIN:
-            self._guard.retain_liability(
-                reservation_id=reservation.reservation_id,
-                attempt_id=(reservation.attempt_id
-                            or reservation.reservation_id),
-                client_identity=reservation.client_identity,
-                provider=reservation.provider,
-                account=reservation.account,
-                amount=reservation.amount,
-                note=normalized,
-            )
-        reservation.release()
+        attempt_id = (reservation.attempt_id
+                      or reservation.reservation_id)
+        try:
+            if normalized in SettlementOutcome._RETAIN:
+                self._guard.retain_liability(
+                    reservation_id=reservation.reservation_id,
+                    attempt_id=attempt_id,
+                    client_identity=reservation.client_identity,
+                    provider=reservation.provider,
+                    account=reservation.account,
+                    amount=reservation.amount,
+                    note=normalized,
+                )
+                # The spend entry (if any) was recorded at zero cost,
+                # so the lifecycle marker may read "completed": reopen
+                # it to "uncertain" WITH the retained estimate, or a
+                # restart would see settled books and lose the
+                # liability with the dead process. note_dispatch first
+                # ensures the row exists with scope/estimate metadata
+                # (it only fills NULL columns, never moves state), then
+                # the flip to uncertain carries the quantified
+                # liability durably. Marker writes propagate on
+                # failure -- the coordinator audits and keeps the
+                # request outcome, and the hold below is still
+                # released.
+                self.note_dispatch(
+                    attempt_id,
+                    provider=reservation.provider,
+                    account=reservation.account,
+                    model=getattr(reservation, "model", None),
+                    estimate=reservation.amount,
+                    price_version=self.price_version or None,
+                    client_identity=reservation.client_identity,
+                )
+                marker = getattr(
+                    self._ledger, "settle_attempt_lifecycle", None)
+                if callable(marker):
+                    marker(attempt_id, "uncertain")
+        finally:
+            # The hold must never leak because liability retention
+            # failed: release is idempotent and outcome-independent.
+            reservation.release()
 
     # -- estimates with explicit provenance ---------------------------------
 

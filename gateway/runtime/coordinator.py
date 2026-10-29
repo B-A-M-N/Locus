@@ -466,8 +466,42 @@ class RequestCoordinator:
             attempt=attempt,
             wasted=wasted,
         )
-        return self.record_attempt_usage(
+        recorded = self.record_attempt_usage(
             plan, observation, attempt_id=attempt_id)
+        # Proven non-dispatch must reconcile the dispatch marker the
+        # coordinator wrote before the attempt: without this, a later
+        # restart would reconcile a pre-dispatch refusal to UNCERTAIN
+        # and quarantine a scope for money that provably never moved.
+        # UNKNOWN evidence deliberately leaves the marker dispatched.
+        evidence = getattr(result, "evidence", None)
+        evidence_name = getattr(evidence, "name", evidence)
+        if evidence_name in ("NOT_SENT", "NOT_EXECUTED"):
+            service = self._accounting_service(plan)
+            settle_attempt = getattr(service, "settle_attempt", None)
+            if callable(settle_attempt):
+                settle_attempt(attempt_id, evidence)
+        return recorded
+
+    @staticmethod
+    def _settlement_for(outcome: str, may_have_executed: bool) -> str:
+        """Map a logical outcome to a typed accounting settlement.
+
+        ``completed`` used recorded actuals; ``uncertain`` keeps its
+        conservative liability. ``failed``/``cancelled`` settle as
+        proven non-execution only when no attempt may have executed --
+        otherwise they retain the estimate as uncertain liability.
+        Every return is a :class:`SettlementOutcome` member, so the
+        service never sees a legacy/generic string it must guess at.
+        """
+        from gateway.accounting.service import SettlementOutcome
+
+        if outcome == "completed":
+            return SettlementOutcome.COMPLETED
+        if outcome == "uncertain":
+            return SettlementOutcome.UNCERTAIN_EXECUTION
+        if not may_have_executed:
+            return SettlementOutcome.CONFIRMED_NOT_EXECUTED
+        return SettlementOutcome.UNCERTAIN_EXECUTION
 
     def settle_budget(self, plan: RequestPlan, reservation: Any,
                       outcome: str = "completed") -> None:
@@ -480,7 +514,23 @@ class RequestCoordinator:
             if callable(release):
                 release()
             return
-        service.settle(reservation, outcome)
+        try:
+            service.settle(reservation, outcome)
+        except Exception as exc:
+            # Settlement must never replace the request's actual
+            # outcome: audit the failure (best effort, never raising)
+            # and let the already-determined LogicalOutcome stand. The
+            # hold itself is released by the service even when
+            # liability retention fails, so nothing leaks here.
+            audit = getattr(service, "audit", None)
+            if callable(audit):
+                audit(
+                    "settle_failed",
+                    reservation_id=getattr(
+                        reservation, "reservation_id", ""),
+                    outcome=outcome,
+                    error_type=type(exc).__name__,
+                )
 
     def acquire_credential(self, plan: RequestPlan,
                            resources: RequestResources,
@@ -754,6 +804,12 @@ class RequestCoordinator:
         reason = "no attempts executed"
         last_result: Any = None
         attempt_ids: list = []
+        # Provenance for the terminal settlement: money may have moved
+        # only when an attempt's evidence is not proven non-dispatch.
+        # Unknown/None evidence counts as possibly executed (the
+        # conservative direction); only NOT_SENT/NOT_EXECUTED prove
+        # the provider never ran.
+        may_have_executed = False
         try:
             while True:
                 if cancel_check is not None and cancel_check():
@@ -813,6 +869,11 @@ class RequestCoordinator:
                         evidence=ExecutionOutcome.UNKNOWN,
                     )
                 last_result = result
+                evidence_name = getattr(
+                    getattr(result, "evidence", None), "name",
+                    getattr(result, "evidence", None))
+                if evidence_name not in ("NOT_SENT", "NOT_EXECUTED"):
+                    may_have_executed = True
                 category = _attempt_category(result)
                 succeeded = (
                     result.error is None
@@ -889,7 +950,9 @@ class RequestCoordinator:
                 outcome = "failed"
                 break
         finally:
-            self.settle_budget(plan, reservation, outcome)
+            self.settle_budget(
+                plan, reservation,
+                self._settlement_for(outcome, may_have_executed))
         return LogicalOutcome(
             status=outcome,
             result=last_result,

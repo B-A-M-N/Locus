@@ -748,6 +748,56 @@ class DerivedGuardTests(unittest.TestCase):
         second.release()
 
 
+class LifecycleMarkerTests(unittest.TestCase):
+    """settle_attempt_lifecycle on both backends (P0-4)."""
+
+    def test_memory_markers_settle_without_quarantine(self):
+        ledger = SpendLedger()
+        service = AccountingService(
+            ledger,
+            BudgetGuard(
+                ledger,
+                (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                         Decimal("1.00")),),
+                now=lambda: AT,
+            ),
+            make_table(),
+            strict_unpriced=False,
+        )
+        aid = "m#a1"
+        service.note_dispatch(aid, provider="openai")
+        service.settle_attempt(aid, "NOT_SENT")
+        self.assertEqual(ledger.attempt_state(aid),
+                         "confirmed_not_executed")
+        self.assertEqual(service.reconcile_unsettled(), [])
+        # Terminal markers never reopen toward release.
+        service.settle_attempt(aid, "EXECUTED")
+        self.assertEqual(ledger.attempt_state(aid),
+                         "confirmed_not_executed")
+        with self.assertRaises(ValueError):
+            ledger.settle_attempt_lifecycle(aid, "bogus")
+
+    def test_unknown_evidence_leaves_marker_dispatched(self):
+        ledger = SpendLedger()
+        service = AccountingService(
+            ledger,
+            BudgetGuard(
+                ledger,
+                (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                         Decimal("1.00")),),
+                now=lambda: AT,
+            ),
+            make_table(),
+            strict_unpriced=False,
+        )
+        aid = "m#a2"
+        service.note_dispatch(aid, provider="openai")
+        service.settle_attempt(aid, "UNKNOWN")
+        self.assertEqual(ledger.attempt_state(aid), "dispatched")
+        self.assertEqual(service.reconcile_unsettled(), [aid])
+        self.assertEqual(ledger.attempt_state(aid), "uncertain")
+
+
 class WithPolicyTests(unittest.TestCase):
     """with_policy replaces limits over shared live state (P0-2).
 
