@@ -1374,3 +1374,130 @@ class ExclusiveLedgerTests(unittest.TestCase):
             second.close()
         finally:
             first.close()
+
+    def test_same_process_exclusive_open_shares_holder(self):
+        first = SqliteSpendLedger(self.path, exclusive=True)
+        try:
+            second = SqliteSpendLedger(self.path, exclusive=True)
+            try:
+                self.assertIs(second, first)
+                self.assertEqual(len(second), 0)
+            finally:
+                second.close()
+            # Closing the shared handle does not release the database
+            # while the first handle is still open.
+            self.assertEqual(len(first), 0)
+            import sqlite3
+            conn = sqlite3.connect(self.path)
+            try:
+                row = conn.execute(
+                    "SELECT pid FROM gateway_process_lock WHERE id = 1"
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertIsNotNone(row)
+            self.assertEqual(int(row[0]), os.getpid())
+        finally:
+            first.close()
+        # Last close releases the claim row.
+        import sqlite3
+        conn = sqlite3.connect(self.path)
+        try:
+            row = conn.execute(
+                "SELECT pid FROM gateway_process_lock WHERE id = 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNone(row)
+
+    def test_stale_owner_close_preserves_takeover_row(self):
+        ledger = SqliteSpendLedger(self.path, exclusive=True)
+        try:
+            import sqlite3
+            conn = sqlite3.connect(self.path)
+            try:
+                conn.execute(
+                    "UPDATE gateway_process_lock SET claim = 'takeover', "
+                    "pid = 2147483647 WHERE id = 1")
+                conn.commit()
+            finally:
+                conn.close()
+        finally:
+            ledger.close()
+        import sqlite3
+        conn = sqlite3.connect(self.path)
+        try:
+            row = conn.execute(
+                "SELECT claim FROM gateway_process_lock WHERE id = 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row[0], "takeover")
+
+    def test_pid_reuse_with_new_start_is_taken_over(self):
+        import sqlite3
+        init = SqliteSpendLedger(self.path)
+        init.close()
+        conn = sqlite3.connect(self.path)
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS gateway_process_lock ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                "pid INTEGER NOT NULL, started_at TEXT NOT NULL)")
+            # Our own live PID but a foreign start-time: a recycled PID
+            # from a dead holder, not the current process.
+            conn.execute(
+                "INSERT OR REPLACE INTO gateway_process_lock "
+                "(id, pid, started_at) VALUES (1, %d, "
+                "'2026-01-01T00:00:00')" % os.getpid())
+            conn.commit()
+        finally:
+            conn.close()
+        ledger = SqliteSpendLedger(self.path, exclusive=True)
+        try:
+            self.assertEqual(len(ledger), 0)
+        finally:
+            ledger.close()
+
+    def test_two_real_processes_race_for_claim(self):
+        import subprocess
+        import sys
+        import time
+        holder_script = (
+            "import sys, time; sys.path.insert(0, %r); "
+            "from gateway.accounting.ledger import SqliteSpendLedger; "
+            "ledger = SqliteSpendLedger(sys.argv[1], exclusive=True); "
+            "print('HELD', flush=True); time.sleep(15)"
+            % os.path.abspath(".")
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder_script, self.path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            line = proc.stdout.readline().strip()
+            self.assertEqual(line, "HELD")
+            # Live foreign holder: exclusive open must fail closed.
+            with self.assertRaises(RuntimeError):
+                SqliteSpendLedger(self.path, exclusive=True)
+            # Non-exclusive observe opens stay allowed throughout.
+            observer = SqliteSpendLedger(self.path)
+            observer.close()
+        finally:
+            proc.kill()
+            proc.wait(timeout=30)
+        # Dead holder (killed process): the claim is taken over.
+        deadline = time.time() + 30
+        while True:
+            try:
+                ledger = SqliteSpendLedger(self.path, exclusive=True)
+                break
+            except RuntimeError:
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.2)
+        try:
+            self.assertEqual(len(ledger), 0)
+        finally:
+            ledger.close()

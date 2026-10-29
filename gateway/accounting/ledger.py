@@ -17,6 +17,8 @@ import json
 import os
 import sqlite3
 import threading
+import uuid
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -24,6 +26,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Union
 
 __all__ = ["SpendEntry", "SpendQuery", "SpendLedger", "SqliteSpendLedger"]
+
+
+#: Same-process exclusive-claim registry: ``realpath -> weakref`` of the
+#: live holder. A second exclusive open of the same file in this process
+#: shares the holder (reference counted) instead of creating an
+#: independently enforced second handle whose in-process state would
+#: silently split limits.
+_EXCLUSIVE_HOLDERS: Dict[str, Any] = {}
+_EXCLUSIVE_HOLDERS_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -627,8 +638,57 @@ class SqliteSpendLedger:
     _PROCESS_LOCK_SCHEMA = (
         "CREATE TABLE IF NOT EXISTS gateway_process_lock ("
         "id INTEGER PRIMARY KEY CHECK (id = 1), "
-        "pid INTEGER NOT NULL, started_at TEXT NOT NULL)"
+        "pid INTEGER NOT NULL, started_at TEXT NOT NULL, "
+        "claim TEXT, proc_start TEXT)"
     )
+
+    def __new__(
+        cls,
+        path: Union[str, Path, None] = None,
+        *,
+        in_memory: bool = False,
+        audit_log: Any = None,
+        exclusive: bool = False,
+    ) -> "SqliteSpendLedger":
+        if exclusive and not (
+            in_memory or path is None or str(path) == ":memory:"
+        ):
+            key = os.path.realpath(os.fspath(path))
+            with _EXCLUSIVE_HOLDERS_LOCK:
+                ref = _EXCLUSIVE_HOLDERS.get(key)
+                inst = ref() if ref is not None else None
+                if inst is not None and not inst._closed:
+                    inst._shared_refcount += 1
+                    inst._shared_reused = True
+                    return inst
+                if ref is not None:
+                    del _EXCLUSIVE_HOLDERS[key]
+        return super().__new__(cls)
+
+    @staticmethod
+    def _proc_start_time(pid: Any) -> Optional[str]:
+        """Opaque process-start evidence for ``pid`` (``/proc`` based).
+
+        Returns the raw starttime field so two observations of the same
+        PID can be distinguished across PID reuse. ``None`` when the
+        platform (or the target process) does not expose it; callers
+        fall back to signal-based liveness in that case.
+        """
+        try:
+            with open("/proc/%d/stat" % int(pid), "rb") as handle:
+                data = handle.read()
+        except (OSError, ValueError, OverflowError):
+            return None
+        rparen = data.rfind(b")")
+        if rparen < 0:
+            return None
+        fields = data[rparen + 2:].split()
+        if len(fields) < 20:
+            return None
+        try:
+            return fields[19].decode("ascii")
+        except (UnicodeDecodeError, ValueError):
+            return None
 
     def __init__(
         self,
@@ -651,12 +711,23 @@ class SqliteSpendLedger:
         silently split limits. A second live process opening the same
         file exclusively fails closed instead. A dead holder's row is
         taken over (crash recovery then marks its dispatches uncertain
-        through the normal reconcile path). Same-process reopens and
-        non-exclusive opens are unaffected.
+        through the normal reconcile path). A second exclusive open of
+        the same file in the SAME process shares the live holder
+        (reference counted) instead of splitting enforcement.
+        Non-exclusive opens are unaffected.
         """
+        if getattr(self, "_shared_reused", False):
+            # __new__ attached us to the live same-process holder:
+            # __init__ must not touch the shared connection.
+            self._shared_reused = False
+            return
+        self._shared_reused = False
+        self._shared_refcount = 1
         self._audit_log = audit_log
         self._lock = threading.RLock()
         self._exclusive_path: Optional[str] = None
+        self._exclusive_key: Optional[str] = None
+        self._claim_token: Optional[str] = None
         if in_memory or path is None or str(path) == ":memory:":
             name = ":memory:"
         else:
@@ -729,31 +800,100 @@ class SqliteSpendLedger:
     def _claim_exclusive_locked(self, name: str) -> None:
         """Claim single-process ownership of this ledger file.
 
-        Caller holds ``self._lock`` during ``__init__``. A row held by
-        another live process fails closed; a dead holder's row is
-        replaced (its dispatches become uncertain via reconcile, never
-        silently released).
+        Caller holds ``self._lock`` during ``__init__``. The claim
+        runs as one ``BEGIN IMMEDIATE`` transaction: concurrent
+        claimants serialize on the database lock instead of racing a
+        read-then-write. Ownership carries a unique claim token plus
+        process-start evidence, so PID reuse can never be mistaken
+        for a live holder, and ``close()`` only releases the row
+        carrying our own token.
         """
         assert self._conn is not None
         self._conn.execute(self._PROCESS_LOCK_SCHEMA)
-        row = self._conn.execute(
-            "SELECT pid FROM gateway_process_lock WHERE id = 1"
-        ).fetchone()
-        holder = row[0] if row else None
-        if (holder is not None and int(holder) != os.getpid()
-                and self._process_alive(holder)):
-            raise RuntimeError(
-                "spend ledger %r is already owned by live process %s; "
-                "enforced multi-process operation is not supported "
-                "(spend holds are process-local)" % (name, holder))
-        self._conn.execute(
-            "INSERT OR REPLACE INTO gateway_process_lock "
-            "(id, pid, started_at) VALUES (1, ?, "
-            "strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-            (os.getpid(),),
-        )
+        lock_columns = {
+            row[1] for row in self._conn.execute(
+                "PRAGMA table_info(gateway_process_lock)")
+        }
+        for missing in ("claim", "proc_start"):
+            if missing not in lock_columns:
+                self._conn.execute(
+                    "ALTER TABLE gateway_process_lock "
+                    f"ADD COLUMN {missing} TEXT")
         self._conn.commit()
+        my_pid = os.getpid()
+        my_start = self._proc_start_time(my_pid)
+        my_claim = "%d:%s:%s" % (my_pid, my_start or "-", uuid.uuid4().hex)
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT pid, claim, proc_start FROM gateway_process_lock "
+                "WHERE id = 1"
+            ).fetchone()
+            if row is not None:
+                holder_pid, _holder_claim, holder_start = row
+                if self._holder_is_live(
+                        holder_pid, holder_start, my_pid, my_start):
+                    self._conn.execute("ROLLBACK")
+                    raise RuntimeError(
+                        "spend ledger %r is already owned by live process "
+                        "%s; enforced multi-process operation is not "
+                        "supported (spend holds are process-local)"
+                        % (name, holder_pid))
+            self._conn.execute(
+                "INSERT OR REPLACE INTO gateway_process_lock "
+                "(id, pid, started_at, claim, proc_start) VALUES (1, ?, "
+                "strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?, ?)",
+                (my_pid, my_claim, my_start),
+            )
+            self._conn.commit()
+        except Exception:
+            try:
+                self._conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
         self._exclusive_path = name
+        self._exclusive_key = os.path.realpath(name)
+        self._claim_token = my_claim
+        with _EXCLUSIVE_HOLDERS_LOCK:
+            _EXCLUSIVE_HOLDERS[self._exclusive_key] = weakref.ref(self)
+
+    def _holder_is_live(
+        self,
+        holder_pid: Any,
+        holder_start: Any,
+        my_pid: int,
+        my_start: Optional[str],
+    ) -> bool:
+        """True when the lock row names a process that is still us/other-live.
+
+        Process-start evidence defeats PID reuse: a row whose recorded
+        start differs from the named PID's current start is a dead
+        holder even when the PID itself is alive again. Rows without
+        start evidence (pre-token databases) fall back to signal-based
+        liveness. Our own PID is always live — same-process reopens
+        share the holder through the registry instead of racing here.
+        """
+        try:
+            holder_int = int(holder_pid)
+        except (TypeError, ValueError):
+            return False
+        if holder_int == my_pid:
+            # A live same-process holder is always reached through the
+            # claim registry, never through a fresh claim. Our own PID
+            # here means a stale row (previous unclean shutdown whose
+            # PID number got recycled onto us, or a collected handle),
+            # so only positively matching start evidence counts as live.
+            return (holder_start is not None and my_start is not None
+                    and str(holder_start) == str(my_start))
+        if holder_start is not None:
+            current_start = self._proc_start_time(holder_int)
+            if current_start is None:
+                return False
+            if str(current_start) != str(holder_start):
+                return False
+            return self._process_alive(holder_int)
+        return self._process_alive(holder_int)
 
     # -- internal -----------------------------------------------------------
 
@@ -1103,25 +1243,42 @@ class SqliteSpendLedger:
             return int(count)
 
     def close(self) -> None:
-        """Close the database connection. Idempotent."""
+        """Close the database connection. Idempotent.
+
+        Exclusive holders are reference counted: closing one shared
+        same-process handle only releases the database when the last
+        handle closes. The ownership row is deleted only when it still
+        carries our claim token — a takeover row from a newer owner is
+        never removed by a stale closer.
+        """
         with self._lock:
             if self._closed or self._conn is None:
                 self._conn = None
                 self._closed = True
                 return
+            if (self._exclusive_key is not None
+                    and self._shared_refcount > 1):
+                self._shared_refcount -= 1
+                return
             try:
-                if self._exclusive_path is not None:
-                    # Release only our own claim: a takeover row from a
-                    # newer owner must never be deleted by a stale closer.
+                if (self._exclusive_path is not None
+                        and self._claim_token is not None):
                     self._conn.execute(
                         "DELETE FROM gateway_process_lock "
-                        "WHERE id = 1 AND pid = ?",
-                        (os.getpid(),),
+                        "WHERE id = 1 AND claim = ?",
+                        (self._claim_token,),
                     )
                 self._conn.commit()
             finally:
+                key = self._exclusive_key
+                if key is not None:
+                    with _EXCLUSIVE_HOLDERS_LOCK:
+                        if (_EXCLUSIVE_HOLDERS.get(key) or (lambda: None))() is self:
+                            del _EXCLUSIVE_HOLDERS[key]
                 self._conn.close()
                 self._conn = None
+                self._exclusive_key = None
+                self._claim_token = None
                 self._closed = True
 
     def __enter__(self) -> "SqliteSpendLedger":
