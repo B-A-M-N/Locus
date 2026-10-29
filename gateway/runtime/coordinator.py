@@ -1,0 +1,135 @@
+"""gateway.runtime.coordinator — request orchestration stages.
+
+Coordinates existing subsystems. Implements no model-selection rules,
+credential-store mechanics, circuit-breaker transitions, or pricing
+formulas. Wave 1: stage boundaries + generation pinning; the live
+_handler still executes through these stages so behavior is unchanged.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from typing import Any, Optional
+
+from gateway.runtime.context import (
+    RequestPlan,
+    RequestResources,
+    RuntimeGeneration,
+    new_logical_request_id,
+)
+
+
+class RequestCoordinator:
+    """Bounded orchestration stages for one logical request."""
+
+    def __init__(self, handler: Any):
+        self.handler = handler
+
+    # -- stage 1: pin the runtime generation for this request ------------
+    def prepare_request(self) -> RuntimeGeneration:
+        """Pin one generation for the whole logical request.
+
+        Returns the active RuntimeGeneration, falling back to a snapshot
+        built from the handler's legacy class attributes when no Runtime
+        has been installed yet (migration period).
+        """
+        runtime = getattr(self.handler, "runtime", None)
+        if runtime is not None:
+            generation = runtime.generation
+            # Shadow as an instance attribute so a mid-flight reload can
+            # never mix two generations inside one logical request.
+            self.handler.config = generation.config
+            return generation
+        manager = getattr(self.handler, "config_manager", None)
+        if manager is not None:
+            try:
+                snapshot = manager.snapshot
+                self.handler.config = snapshot.config
+            except Exception:
+                pass
+        return self._legacy_generation()
+
+    # -- stage 2: resolve plan (route + principal, pre-body) -------------
+    def resolve_plan(self, generation: RuntimeGeneration) -> Any:
+        """Resolve inbound route and authenticate/authorize the caller.
+
+        Returns a RequestPlan on success or a tuple
+        ("error", status, code, message) when the request must fail
+        before any body is read.
+        """
+        handler = self.handler
+        route = handler._select_route()
+        if route is None:
+            return ("route_error", None)
+        try:
+            route_provider = handler._route_provider_fn(
+                handler.config, route.environment)
+        except Exception as exc:
+            status = getattr(exc, "status", 500)
+            code = getattr(exc, "code", "gateway_configuration_error")
+            return ("error", status, code, str(exc))
+        try:
+            principal = handler._identify_client()
+        except Exception as exc:
+            status = getattr(exc, "status", 400)
+            code = getattr(exc, "code", "invalid_client_identity")
+            return ("error", status, code, str(exc))
+        try:
+            handler.principal_resolver.authorize(principal)
+            handler._authorize_destination(principal, route)
+            handler.principal_resolver.check_rate_limit(principal)
+        except Exception as exc:
+            status = getattr(exc, "status", 403)
+            code = getattr(exc, "code", "forbidden")
+            return ("error", status, code, str(exc))
+        return RequestPlan(
+            logical_request_id=new_logical_request_id(),
+            generation=generation,
+            route=route,
+            principal=principal,
+            route_provider=route_provider,
+        )
+
+    # -- stage 3: reserve scoped resources --------------------------------
+    def reserve_resources(self, plan: RequestPlan) -> RequestResources:
+        """Create the scoped resource owner for this logical request.
+
+        Wave 1: ownership container only. Lease/ticket acquisition stays
+        in the handler until R3 wires CredentialLease into this scope.
+        """
+        return RequestResources()
+
+    # -- stage 4/5: execute + settle (delegated in Wave 1) ----------------
+    def execute_logical_request(self, plan: RequestPlan,
+                                resources: RequestResources) -> Any:
+        """Execute the already-authorized plan (Wave 1: handler-owned)."""
+        raise NotImplementedError(
+            "Wave 1: _proxy() still drives execution; full move lands in R2b")
+
+    def settle_request(self, outcome: Any, resources: RequestResources) -> None:
+        """Release every acquired resource exactly once."""
+        try:
+            resources.close()
+        except Exception:
+            pass
+
+    # -- internals ---------------------------------------------------------
+    def _legacy_generation(self) -> RuntimeGeneration:
+        handler = self.handler
+        config = getattr(handler, "config", None)
+        return RuntimeGeneration(
+            generation=getattr(config, "generation", 0) or 0,
+            config=config,
+            environments=dict(getattr(handler, "environments", {}) or {}),
+            controllers=dict(getattr(handler, "admission_controllers", {}) or {}),
+            principal_resolver=getattr(handler, "principal_resolver", None),
+            credential_manager=getattr(handler, "credential_manager", None),
+            model_router=getattr(handler, "model_router", None),
+            provider_adapter=getattr(handler, "provider_adapter", None),
+            environment_adapters=dict(
+                getattr(handler, "environment_adapters", None) or {}),
+            operational_views=getattr(handler, "operational_views", None),
+            health_service=getattr(handler, "health_service", None),
+            shared_budget=None,
+            source="legacy-handler",
+        )

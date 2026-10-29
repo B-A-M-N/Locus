@@ -68,6 +68,7 @@ packages = [
     "gateway.observability",
     "gateway.providers",
     "gateway.router",
+    "gateway.runtime",
     "gateway.security",
 ]
 py-modules = ["fi_gateway"]

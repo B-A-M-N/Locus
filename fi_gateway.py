@@ -192,6 +192,12 @@ from gateway.observability.health import (
 _seed_health_providers = seed_provider_health
 from gateway.observability.views import OperationalViews
 from gateway.observability.audit import OperationalAuditLog
+from gateway.observability.logging import WatchedLogFile as _RuntimeWatchedLogFile
+from gateway.runtime.server import (
+    BoundedThreadingHTTPServer as _RuntimeBoundedServer,
+)
+from gateway.runtime import coordinator as _runtime_coordinator_mod
+from gateway.runtime import http as _runtime_http_mod
 
 logger = logging.getLogger("fi_gateway")
 
@@ -495,58 +501,12 @@ def _validate_client_label(label: str) -> str:
 
 
 
-class BoundedThreadingHTTPServer(ThreadingHTTPServer):
-    """Cap request workers before parsing headers or reading request bodies."""
-
-    daemon_threads = True
-
-    def __init__(self, server_address, handler_class, *, max_workers: int,
-                 header_timeout: float = 15.0):
-        self._worker_slots = threading.BoundedSemaphore(max(1, int(max_workers)))
-        self._header_timeout = max(0.1, float(header_timeout))
-        super().__init__(server_address, handler_class)
-
-    def process_request(self, request, client_address):
-        if not self._worker_slots.acquire(blocking=False):
-            request.close()
-            return
-        try:
-            request.settimeout(self._header_timeout)
-            super().process_request(request, client_address)
-        except Exception:
-            self._worker_slots.release()
-            raise
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._worker_slots.release()
-
-
-class WatchedLogFile:
-    """Append JSONL and reopen after external rename-and-create rotation."""
-
-    def __init__(self, path: str):
-        self.path = os.path.abspath(path)
-        self._handle = open(self.path, "a", buffering=1)
-
-    def write(self, text: str) -> int:
-        current = os.stat(self.path)
-        opened = os.fstat(self._handle.fileno())
-        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
-            replacement = open(self.path, "a", buffering=1)
-            old, self._handle = self._handle, replacement
-            old.close()
-        written = self._handle.write(text)
-        self._handle.flush()
-        return written
-
-    def flush(self):
-        self._handle.flush()
-
-    def close(self):
-        self._handle.close()
+# Ownership moved: BoundedThreadingHTTPServer lives in
+# gateway.runtime.server; WatchedLogFile lives in
+# gateway.observability.logging. Backward-compatible names are kept here so
+# `from fi_gateway import ...` keeps working during the migration.
+BoundedThreadingHTTPServer = _RuntimeBoundedServer
+WatchedLogFile = _RuntimeWatchedLogFile
 
 
 class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
@@ -640,6 +600,13 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
     #: model it.
     lifecycle_v2: bool = False
 
+    #: Installed gateway.runtime.Runtime (Wave 1+: set by composition-aware
+    #: startup). When None the handler uses legacy class attributes.
+    runtime = None
+    #: Route-provider lookup owned by gateway.config; indirection point so
+    #: gateway.runtime.coordinator can resolve the plan without importing
+    #: fi_gateway as an implementation dependency.
+    _route_provider_fn = staticmethod(_route_provider)
     #: OPT-IN operational views (gateway.observability.views.OperationalViews).
     #: When None (the default) nothing is recorded and the status payload has
     #: no ``operational_views`` key. When set, the live path feeds it:
