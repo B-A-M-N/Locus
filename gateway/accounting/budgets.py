@@ -444,6 +444,46 @@ class BudgetGuard:
             liab_start, liab_end = period_bounds(limit.period, liability.at)
             if liab_start < end and start < liab_end:
                 total += liability.amount
+        # Durable post-recovery liabilities: dispatched-but-unsettled
+        # attempts the ledger flipped to UNCERTAIN at startup. In-memory
+        # holds/liabilities are gone after a restart, so these rows are
+        # the only record that the spend may already have happened.
+        # Live ``dispatched`` rows are deliberately excluded -- their
+        # in-memory hold is still open and counting both would
+        # double-reserve (see the ledger contract). Ledgers without
+        # lifecycle tracking simply contribute nothing here.
+        outstanding = getattr(
+            self._ledger, "outstanding_liabilities", None
+        )
+        if callable(outstanding):
+            for row in outstanding():
+                if (
+                    query.client_identity is not None
+                    and row.get("client_identity")
+                    != query.client_identity
+                ):
+                    continue
+                if (
+                    query.provider is not None
+                    and row.get("provider") != query.provider
+                ):
+                    continue
+                if (
+                    query.account is not None
+                    and row.get("account") != query.account
+                ):
+                    continue
+                created = row.get("created_at")
+                if created is None:
+                    # Unknown dispatch time: count conservatively in
+                    # every window until an operator reconciles it.
+                    total += row.get("estimate_usd", Decimal("0"))
+                    continue
+                row_start, row_end = period_bounds(
+                    limit.period, created
+                )
+                if row_start < end and start < row_end:
+                    total += row.get("estimate_usd", Decimal("0"))
         return total
 
     def _release_hold(self, hold: BudgetHold) -> None:

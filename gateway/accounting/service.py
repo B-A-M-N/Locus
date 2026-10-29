@@ -263,17 +263,41 @@ class AccountingService:
             return record(entry)
         return self._ledger.record(entry)
 
-    def note_dispatch(self, attempt_id: str) -> None:
+    def note_dispatch(
+        self,
+        attempt_id: str,
+        *,
+        provider: Optional[str] = None,
+        account: Optional[str] = None,
+        model: Optional[str] = None,
+        estimate: Optional[Decimal] = None,
+        price_version: Optional[str] = None,
+        client_identity: Optional[str] = None,
+        logical_id: Optional[str] = None,
+    ) -> None:
         """Record an attempt dispatch on the underlying ledger, if supported.
 
         Called BEFORE the upstream call so a crash between dispatch and
         settlement leaves a recoverable marker. Ledgers without lifecycle
         tracking ignore it. This is the only path execution should use --
         callers must not reach past the service into the ledger.
+
+        The keyword metadata quantifies the uncertain liability: it is
+        persisted with the dispatch marker so post-restart capacity
+        stays conservative until an operator reconciles it.
         """
         note = getattr(self._ledger, "note_dispatch", None)
         if callable(note):
-            note(attempt_id)
+            note(
+                attempt_id,
+                provider=provider,
+                account=account,
+                model=model,
+                estimate_usd=estimate,
+                price_version=price_version,
+                client_identity=client_identity,
+                logical_id=logical_id,
+            )
 
     def reconcile_unsettled(self) -> List[str]:
         """Mark dispatched-but-unsettled attempts UNCERTAIN; return them.

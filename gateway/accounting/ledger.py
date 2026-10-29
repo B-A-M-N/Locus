@@ -96,6 +96,7 @@ class SpendLedger:
         self._lock = threading.RLock()
         self._entries: List[SpendEntry] = []
         self._lifecycle: Dict[str, str] = {}
+        self._lifecycle_meta: Dict[str, Dict[str, Any]] = {}
         # Optional audit sink for accounting anomalies (idempotency
         # conflicts). Must expose ``record(action, ...)``; failures
         # are swallowed so auditing can never break accounting.
@@ -103,7 +104,18 @@ class SpendLedger:
 
     # -- writes -------------------------------------------------------------
 
-    def note_dispatch(self, attempt_id: str) -> None:
+    def note_dispatch(
+        self,
+        attempt_id: str,
+        *,
+        provider: Optional[str] = None,
+        account: Optional[str] = None,
+        model: Optional[str] = None,
+        estimate_usd: Optional[Decimal] = None,
+        price_version: Optional[str] = None,
+        client_identity: Optional[str] = None,
+        logical_id: Optional[str] = None,
+    ) -> None:
         """Record that an attempt was dispatched (durable intent marker).
 
         Called BEFORE the upstream call. A crash between dispatch and
@@ -111,11 +123,32 @@ class SpendLedger:
         so recovery can mark it UNCERTAIN rather than assume unspent.
         Never overwrites a terminal state (a replayed dispatch after
         completion stays completed).
+
+        The keyword metadata quantifies the uncertain liability: after
+        recovery, :meth:`outstanding_liabilities` reports the retained
+        estimate with its scope identities so budget capacity stays
+        conservative until an operator reconciles it. Metadata fills
+        only previously-unset fields; it never overwrites recorded
+        values.
         """
         if not attempt_id:
             return
         with self._lock:
             self._lifecycle.setdefault(attempt_id, self._DISPATCHED)
+            meta = self._lifecycle_meta.setdefault(attempt_id, {})
+            if "created_at" not in meta:
+                meta["created_at"] = datetime.now(timezone.utc)
+            for key, value in (
+                ("provider", provider),
+                ("account", account),
+                ("model", model),
+                ("estimate_usd", estimate_usd),
+                ("price_version", price_version),
+                ("client_identity", client_identity),
+                ("logical_id", logical_id),
+            ):
+                if value is not None and meta.get(key) is None:
+                    meta[key] = value
 
     def reconcile_unsettled(self) -> List[str]:
         """Mark dispatched-but-unsettled attempts UNCERTAIN; return them.
@@ -138,6 +171,48 @@ class SpendLedger:
         """Lifecycle state for an attempt, or None when unknown."""
         with self._lock:
             return self._lifecycle.get(attempt_id)
+
+    def outstanding_liabilities(
+        self,
+        *,
+        states: tuple = ("uncertain",),
+    ) -> List[Dict[str, Any]]:
+        """Unsettled attempts in ``states`` with their retained estimates.
+
+        Each item carries ``attempt_id``, ``state``, scope identities
+        (``provider``/``account``/``client_identity``), ``model``,
+        ``estimate_usd`` (:class:`Decimal`, ``0`` when unquantified),
+        ``price_version``, ``logical_id`` and ``created_at``. Only
+        post-recovery ``uncertain`` rows are reported by default:
+        live ``dispatched`` rows belong to attempts whose in-memory
+        hold is still open, and counting both would double-reserve.
+        Callers must therefore run :meth:`reconcile_unsettled` once at
+        startup -- before serving -- and never mid-process.
+        """
+        with self._lock:
+            out = []
+            for attempt_id, state in self._lifecycle.items():
+                if state not in states:
+                    continue
+                meta = self._lifecycle_meta.get(attempt_id, {})
+                estimate = meta.get("estimate_usd")
+                out.append({
+                    "attempt_id": attempt_id,
+                    "state": state,
+                    "provider": meta.get("provider"),
+                    "account": meta.get("account"),
+                    "model": meta.get("model"),
+                    "estimate_usd": (
+                        estimate if isinstance(estimate, Decimal)
+                        else Decimal(str(estimate))
+                        if estimate is not None else Decimal("0")
+                    ),
+                    "price_version": meta.get("price_version"),
+                    "client_identity": meta.get("client_identity"),
+                    "logical_id": meta.get("logical_id"),
+                    "created_at": meta.get("created_at"),
+                })
+        return out
 
     def _mark_completed(self, attempt_id: str) -> None:
         if attempt_id:
@@ -522,8 +597,28 @@ class SqliteSpendLedger:
         "CREATE TABLE IF NOT EXISTS attempt_lifecycle ("
         "attempt_id TEXT PRIMARY KEY, "
         "state TEXT NOT NULL, "
-        "updated_at TEXT NOT NULL"
+        "updated_at TEXT NOT NULL, "
+        "provider TEXT, "
+        "account TEXT, "
+        "model TEXT, "
+        "estimate_usd TEXT, "
+        "price_version TEXT, "
+        "client_identity TEXT, "
+        "logical_id TEXT, "
+        "created_at TEXT"
         ")"
+    )
+    # Nullable metadata columns added after the base lifecycle table;
+    # pre-existing databases gain them via ALTER TABLE on open.
+    _LIFECYCLE_META_COLUMNS = (
+        "provider",
+        "account",
+        "model",
+        "estimate_usd",
+        "price_version",
+        "client_identity",
+        "logical_id",
+        "created_at",
     )
 
     def __init__(
@@ -568,6 +663,15 @@ class SqliteSpendLedger:
                 self._conn.execute(
                     "ALTER TABLE spend_entries "
                     "ADD COLUMN usage_detail TEXT")
+            lifecycle_columns = {
+                row[1] for row in
+                self._conn.execute("PRAGMA table_info(attempt_lifecycle)")
+            }
+            for meta_col in self._LIFECYCLE_META_COLUMNS:
+                if meta_col not in lifecycle_columns:
+                    self._conn.execute(
+                        "ALTER TABLE attempt_lifecycle "
+                        f"ADD COLUMN {meta_col} TEXT")
             self._conn.commit()
         self._closed = False
 
@@ -622,7 +726,18 @@ class SqliteSpendLedger:
             (state, now, attempt_id),
         )
 
-    def note_dispatch(self, attempt_id: str) -> None:
+    def note_dispatch(
+        self,
+        attempt_id: str,
+        *,
+        provider: Optional[str] = None,
+        account: Optional[str] = None,
+        model: Optional[str] = None,
+        estimate_usd: Optional[Decimal] = None,
+        price_version: Optional[str] = None,
+        client_identity: Optional[str] = None,
+        logical_id: Optional[str] = None,
+    ) -> None:
         """Record that an attempt was dispatched (durable intent marker).
 
         Called BEFORE the upstream call so a crash between dispatch and
@@ -630,6 +745,12 @@ class SqliteSpendLedger:
         marks it UNCERTAIN instead of assuming unspent. Never overwrites a
         terminal state: a replayed dispatch after completion stays
         completed.
+
+        The keyword metadata quantifies the uncertain liability (see the
+        in-memory :meth:`SpendLedger.note_dispatch`): it is stored on
+        first dispatch and fills only NULL columns afterwards, so
+        :meth:`outstanding_liabilities` can keep budget capacity
+        conservative across a restart.
         """
         if not attempt_id:
             return
@@ -637,11 +758,35 @@ class SqliteSpendLedger:
             self._ensure_open()
             assert self._conn is not None
             now = _store_ts(datetime.now(timezone.utc))
+            estimate = (
+                None if estimate_usd is None else str(estimate_usd)
+            )
             self._conn.execute(
                 "INSERT OR IGNORE INTO attempt_lifecycle "
-                "(attempt_id, state, updated_at) VALUES (?, ?, ?)",
-                (attempt_id, "dispatched", now),
+                "(attempt_id, state, updated_at, provider, account, "
+                "model, estimate_usd, price_version, client_identity, "
+                "logical_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (attempt_id, "dispatched", now, provider, account,
+                 model, estimate, price_version, client_identity,
+                 logical_id, now),
             )
+            for column, value in (
+                ("provider", provider),
+                ("account", account),
+                ("model", model),
+                ("estimate_usd", estimate),
+                ("price_version", price_version),
+                ("client_identity", client_identity),
+                ("logical_id", logical_id),
+            ):
+                if value is not None:
+                    self._conn.execute(
+                        "UPDATE attempt_lifecycle SET "
+                        f"{column} = ? WHERE attempt_id = ? "
+                        f"AND {column} IS NULL",
+                        (value, attempt_id),
+                    )
             self._conn.commit()
 
     def reconcile_unsettled(self) -> List[str]:
@@ -680,6 +825,60 @@ class SqliteSpendLedger:
                 (attempt_id,),
             ).fetchone()
         return row[0] if row is not None else None
+
+    def outstanding_liabilities(
+        self,
+        *,
+        states: tuple = ("uncertain",),
+    ) -> List[Dict[str, Any]]:
+        """Unsettled attempts in ``states`` with their retained estimates.
+
+        Same contract as :meth:`SpendLedger.outstanding_liabilities`:
+        post-recovery ``uncertain`` rows only, so live attempts whose
+        in-memory hold is still open are never double-counted. Rows
+        settled via :meth:`record` are ``completed`` and excluded.
+        """
+        if not states:
+            return []
+        with self._lock:
+            self._ensure_open()
+            assert self._conn is not None
+            placeholders = ", ".join("?" for _ in states)
+            rows = self._conn.execute(
+                "SELECT attempt_id, state, provider, account, model, "
+                "estimate_usd, price_version, client_identity, "
+                "logical_id, created_at, updated_at "
+                "FROM attempt_lifecycle WHERE state IN "
+                f"({placeholders}) ORDER BY attempt_id",
+                tuple(states),
+            ).fetchall()
+        out = []
+        for row in rows:
+            (attempt_id, state, provider, account, model, estimate,
+             price_version, client_identity, logical_id,
+             created_at, updated_at) = row
+            try:
+                amount = Decimal(estimate) if estimate is not None else Decimal("0")
+            except Exception:
+                amount = Decimal("0")
+            stamp = created_at or updated_at
+            try:
+                at = _parse_stored_ts(stamp) if stamp else None
+            except Exception:
+                at = None
+            out.append({
+                "attempt_id": attempt_id,
+                "state": state,
+                "provider": provider,
+                "account": account,
+                "model": model,
+                "estimate_usd": amount,
+                "price_version": price_version,
+                "client_identity": client_identity,
+                "logical_id": logical_id,
+                "created_at": at,
+            })
+        return out
 
     def record(self, entry: SpendEntry) -> SpendEntry:
         """Append one priced entry. Returns the entry for chaining."""

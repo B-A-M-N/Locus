@@ -1069,5 +1069,196 @@ def make_entry(attempt_id: str):
     )
 
 
+class RestartRecoveryTests(unittest.TestCase):
+    """Crash between dispatch and settlement: liability survives restart.
+
+    The dispatch marker persists the estimated liability with its scope
+    identities BEFORE the upstream call. After a kill, a fresh guard on
+    the same database reconciles the attempt to UNCERTAIN and capacity
+    stays conservative until an operator explicitly resolves it -- an
+    uncertain attempt is never silently reconciled as zero spending.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="fi-acct-")
+        self.path = str(Path(self.tmp.name) / "ledger.db")
+        # Dispatch markers stamp real wall-clock time, so the guard
+        # clock must also be real time: a liability only constrains
+        # windows overlapping its own creation.
+        self.now = datetime.now(timezone.utc)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _stack(self, ledger):
+        guard = BudgetGuard(
+            ledger,
+            (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                     Decimal("1.00")),),
+            now=lambda: self.now,
+        )
+        return AccountingService(ledger, guard, make_table()), guard
+
+    def test_crash_retains_liability_until_operator_resolves(self):
+        service1, _ = self._stack(SqliteSpendLedger(self.path))
+        reservation = service1.preflight(
+            client_identity="client-1", provider="openai",
+            account="acct-1", route_id="route-a", model="gpt-test",
+            estimate=Decimal("0.60"), attempt_id="req-crash",
+        )
+        service1.note_dispatch(
+            "att-crash-1", provider="openai", account="acct-1",
+            model="gpt-test", estimate=reservation.amount,
+            price_version="2026-03", client_identity="client-1",
+        )
+        # Simulated kill: the process dies before settle() ever runs.
+        # The in-memory hold dies with it; the ledger row must not.
+        service1._ledger.close()
+
+        ledger2 = SqliteSpendLedger(self.path)
+        service2, guard2 = self._stack(ledger2)
+        try:
+            self.assertEqual(
+                service2.reconcile_unsettled(), ["att-crash-1"])
+            self.assertEqual(
+                ledger2.attempt_state("att-crash-1"), "uncertain")
+            rows = ledger2.outstanding_liabilities()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["estimate_usd"], Decimal("0.60"))
+            self.assertEqual(rows[0]["provider"], "openai")
+            # Retained 0.60 + new 0.60 exceeds the 1.00 daily ceiling.
+            with self.assertRaises(BudgetExceededError):
+                service2.preflight(
+                    client_identity="client-1", provider="openai",
+                    account="acct-1", route_id="route-a",
+                    model="gpt-test", estimate=Decimal("0.60"),
+                    attempt_id="req-after",
+                )
+            # Operator review finds the actual usage and records it:
+            # the row completes, the liability clears, capacity returns.
+            # (DB-backed uncertainty resolves through the ledger -- by
+            # recording what actually happened -- not through the
+            # in-memory guard holds, which died with the old process.)
+            self.assertEqual(guard2.resolve_liability("att-crash-1"), 0)
+            service2.record_attempt(make_obs(), attempt_id="att-crash-1")
+            self.assertEqual(ledger2.outstanding_liabilities(), [])
+            fresh = service2.preflight(
+                client_identity="client-1", provider="openai",
+                account="acct-1", route_id="route-a", model="gpt-test",
+                estimate=Decimal("0.60"), attempt_id="req-after",
+            )
+            service2.settle(fresh, "completed")
+        finally:
+            ledger2.close()
+
+    def test_settled_attempt_leaves_no_post_restart_liability(self):
+        ledger1 = SqliteSpendLedger(self.path)
+        service1, _ = self._stack(ledger1)
+        reservation = service1.preflight(
+            client_identity="client-1", provider="openai",
+            account="acct-1", route_id="route-a", model="gpt-test",
+            estimate=Decimal("0.60"), attempt_id="req-ok",
+        )
+        service1.note_dispatch("att-ok-1", provider="openai")
+        service1.record_attempt(make_obs(), attempt_id="att-ok-1")
+        service1.settle(reservation, "completed")
+        ledger1.close()
+
+        ledger2 = SqliteSpendLedger(self.path)
+        service2, _ = self._stack(ledger2)
+        try:
+            self.assertEqual(service2.reconcile_unsettled(), [])
+            self.assertEqual(ledger2.outstanding_liabilities(), [])
+            # Full limit still available: nothing retained, no double
+            # count of the settled 0.60-estimate spend entry either.
+            fresh = service2.preflight(
+                client_identity="client-1", provider="openai",
+                account="acct-1", route_id="route-a", model="gpt-test",
+                estimate=Decimal("0.40"), attempt_id="req-next",
+            )
+            service2.settle(fresh, "completed")
+        finally:
+            ledger2.close()
+
+    def test_uncertain_liability_is_scope_matched(self):
+        ledger = SpendLedger()
+        scope_now = datetime.now(timezone.utc)
+        guard = BudgetGuard(
+            ledger,
+            (
+                _Limit(BudgetScope.PROVIDER, BudgetPeriod.DAILY,
+                       Decimal("1.00"), provider="openai"),
+                _Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                       Decimal("10.00")),
+            ),
+            now=lambda: scope_now,
+        )
+        service = AccountingService(ledger, guard, make_table())
+        service.note_dispatch(
+            "att-scope-1", provider="openai", account="acct-1",
+            model="gpt-test", estimate=Decimal("0.60"),
+            price_version="2026-03", client_identity="client-1",
+        )
+        self.assertEqual(service.reconcile_unsettled(), ["att-scope-1"])
+        # The openai provider ceiling sees the retained 0.60 ...
+        with self.assertRaises(BudgetExceededError):
+            service.preflight(
+                client_identity="client-1", provider="openai",
+                account="acct-1", route_id="route-a", model="gpt-test",
+                estimate=Decimal("0.60"), attempt_id="req-scope",
+            )
+        # ... but an unrelated provider is unaffected (global has room).
+        other = service.preflight(
+            client_identity="client-1", provider="anthropic",
+            account="acct-9", route_id="route-a", model="gpt-test",
+            estimate=Decimal("5.00"), attempt_id="req-other",
+        )
+        service.settle(other, "completed")
+
+    def test_dispatch_metadata_never_overwrites(self):
+        ledger = SqliteSpendLedger(":memory:")
+        try:
+            ledger.note_dispatch(
+                "att-meta", provider="openai",
+                estimate_usd=Decimal("0.60"))
+            ledger.note_dispatch(
+                "att-meta", provider="other",
+                estimate_usd=Decimal("9.99"))
+            rows = ledger.outstanding_liabilities(
+                states=("dispatched",))
+            self.assertEqual(rows[0]["provider"], "openai")
+            self.assertEqual(
+                rows[0]["estimate_usd"], Decimal("0.60"))
+            # A recorded attempt completes the lifecycle; a replayed
+            # dispatch must not revive it to unsettled.
+            ledger.record_observation(make_obs(), Decimal("0.01"),
+                                      "2026-03")
+            ledger.close()
+        finally:
+            try:
+                ledger.close()
+            except Exception:
+                pass
+
+    def test_replayed_dispatch_after_completion_stays_completed(self):
+        ledger = SqliteSpendLedger(":memory:")
+        try:
+            ledger.note_dispatch("att-done", provider="openai")
+            service = AccountingService(
+                ledger,
+                BudgetGuard.unbounded_global(
+                    ledger, now=datetime.now(timezone.utc)),
+                make_table(),
+            )
+            service.record_attempt(make_obs(), attempt_id="att-done")
+            self.assertEqual(ledger.attempt_state("att-done"), "completed")
+            ledger.note_dispatch("att-done", provider="openai")
+            self.assertEqual(ledger.attempt_state("att-done"), "completed")
+            self.assertEqual(service.reconcile_unsettled(), [])
+            self.assertEqual(ledger.outstanding_liabilities(), [])
+        finally:
+            ledger.close()
+
+
 if __name__ == "__main__":
     unittest.main()
