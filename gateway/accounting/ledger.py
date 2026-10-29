@@ -14,6 +14,7 @@ under one re-entrant lock.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from dataclasses import dataclass, field
@@ -623,12 +624,19 @@ class SqliteSpendLedger:
         "created_at",
     )
 
+    _PROCESS_LOCK_SCHEMA = (
+        "CREATE TABLE IF NOT EXISTS gateway_process_lock ("
+        "id INTEGER PRIMARY KEY CHECK (id = 1), "
+        "pid INTEGER NOT NULL, started_at TEXT NOT NULL)"
+    )
+
     def __init__(
         self,
         path: Union[str, Path, None] = None,
         *,
         in_memory: bool = False,
         audit_log: Any = None,
+        exclusive: bool = False,
     ) -> None:
         """Open (creating if needed) the ledger database at ``path``.
 
@@ -636,9 +644,19 @@ class SqliteSpendLedger:
         in-memory database with the same semantics. ``audit_log`` is an
         optional audit sink for idempotency conflicts (see
         :func:`_audit_conflict`); it never affects accounting behavior.
+
+        ``exclusive=True`` claims single-process ownership of a FILE
+        ledger: in-process spend holds are invisible to other processes
+        sharing the file, so enforced multi-process operation would
+        silently split limits. A second live process opening the same
+        file exclusively fails closed instead. A dead holder's row is
+        taken over (crash recovery then marks its dispatches uncertain
+        through the normal reconcile path). Same-process reopens and
+        non-exclusive opens are unaffected.
         """
         self._audit_log = audit_log
         self._lock = threading.RLock()
+        self._exclusive_path: Optional[str] = None
         if in_memory or path is None or str(path) == ":memory:":
             name = ":memory:"
         else:
@@ -675,7 +693,67 @@ class SqliteSpendLedger:
                         "ALTER TABLE attempt_lifecycle "
                         f"ADD COLUMN {meta_col} TEXT")
             self._conn.commit()
+            if exclusive and name != ":memory:":
+                try:
+                    self._claim_exclusive_locked(name)
+                except Exception:
+                    # A refused claim must not leak the connection the
+                    # failed constructor opened.
+                    try:
+                        self._conn.close()
+                    except Exception:
+                        pass
+                    self._conn = None
+                    raise
         self._closed = False
+
+    @staticmethod
+    def _process_alive(pid: Any) -> bool:
+        """True when ``pid`` names a running process (ESRCH-safe)."""
+        try:
+            pid_int = int(pid)
+        except (TypeError, ValueError):
+            return False
+        if pid_int <= 0:
+            return False
+        try:
+            os.kill(pid_int, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    def _claim_exclusive_locked(self, name: str) -> None:
+        """Claim single-process ownership of this ledger file.
+
+        Caller holds ``self._lock`` during ``__init__``. A row held by
+        another live process fails closed; a dead holder's row is
+        replaced (its dispatches become uncertain via reconcile, never
+        silently released).
+        """
+        assert self._conn is not None
+        self._conn.execute(self._PROCESS_LOCK_SCHEMA)
+        row = self._conn.execute(
+            "SELECT pid FROM gateway_process_lock WHERE id = 1"
+        ).fetchone()
+        holder = row[0] if row else None
+        if (holder is not None and int(holder) != os.getpid()
+                and self._process_alive(holder)):
+            raise RuntimeError(
+                "spend ledger %r is already owned by live process %s; "
+                "enforced multi-process operation is not supported "
+                "(spend holds are process-local)" % (name, holder))
+        self._conn.execute(
+            "INSERT OR REPLACE INTO gateway_process_lock "
+            "(id, pid, started_at) VALUES (1, ?, "
+            "strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+            (os.getpid(),),
+        )
+        self._conn.commit()
+        self._exclusive_path = name
 
     # -- internal -----------------------------------------------------------
 
@@ -1032,6 +1110,14 @@ class SqliteSpendLedger:
                 self._closed = True
                 return
             try:
+                if self._exclusive_path is not None:
+                    # Release only our own claim: a takeover row from a
+                    # newer owner must never be deleted by a stale closer.
+                    self._conn.execute(
+                        "DELETE FROM gateway_process_lock "
+                        "WHERE id = 1 AND pid = ?",
+                        (os.getpid(),),
+                    )
                 self._conn.commit()
             finally:
                 self._conn.close()

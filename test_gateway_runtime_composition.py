@@ -903,3 +903,32 @@ def test_declared_spec_unknown_environment_fails_generation():
     """)
     with _pytest.raises(Exception):
         build_generation(config, generation_number=1, source="test")
+
+
+def test_enforce_sqlite_claims_exclusive_ledger():
+    import os as _os
+    import sqlite3
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _enforce_env(tmp, _one_dollar_prices(),
+                             FI_GW_GLOBAL_DAILY_SPEND_USD="100.00")
+        try:
+            gen = build_generation(_minimal_config(),
+                                   generation_number=1, source="test")
+            ledger_path = _os.path.join(tmp, "spend.db")
+            conn = sqlite3.connect(ledger_path)
+            try:
+                (holder,) = conn.execute(
+                    "SELECT pid FROM gateway_process_lock WHERE id = 1"
+                ).fetchone()
+            finally:
+                conn.close()
+            assert holder == _os.getpid()
+            # A reload in the same process reuses the ledger: no conflict.
+            gen2 = build_generation(_minimal_config(),
+                                    generation_number=2, source="test",
+                                    previous=gen.generation)
+            assert gen2.accounting_service is not None
+        finally:
+            _restore_env(saved)

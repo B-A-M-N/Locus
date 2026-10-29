@@ -1300,3 +1300,77 @@ class RestartRecoveryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExclusiveLedgerTests(unittest.TestCase):
+    """Enforced operation is single-process: a second live process
+    sharing the SQLite ledger must fail closed, never silently split
+    the in-process spend holds across two coordinators."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="fi-acct-xcl-")
+        self.path = str(Path(self.tmp.name) / "ledger.db")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_same_process_reopen_is_allowed(self):
+        first = SqliteSpendLedger(self.path, exclusive=True)
+        try:
+            second = SqliteSpendLedger(self.path, exclusive=True)
+            second.close()
+        finally:
+            first.close()
+
+    def test_live_foreign_process_is_rejected(self):
+        import sqlite3
+        init = SqliteSpendLedger(self.path)
+        init.close()
+        conn = sqlite3.connect(self.path)
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS gateway_process_lock ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                "pid INTEGER NOT NULL, started_at TEXT NOT NULL)")
+            # PID 1 (init) is alive for the life of the machine and is
+            # never this test process: a deterministic foreign holder.
+            conn.execute(
+                "INSERT OR REPLACE INTO gateway_process_lock "
+                "(id, pid, started_at) VALUES (1, 1, '2026-01-01T00:00:00')")
+            conn.commit()
+        finally:
+            conn.close()
+        with self.assertRaises(RuntimeError):
+            SqliteSpendLedger(self.path, exclusive=True)
+
+    def test_stale_holder_is_taken_over(self):
+        import sqlite3
+        init = SqliteSpendLedger(self.path)
+        init.close()
+        conn = sqlite3.connect(self.path)
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS gateway_process_lock ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                "pid INTEGER NOT NULL, started_at TEXT NOT NULL)")
+            # A PID that cannot exist: dead holders never block startup.
+            conn.execute(
+                "INSERT OR REPLACE INTO gateway_process_lock "
+                "(id, pid, started_at) VALUES (1, 2147483647, "
+                "'2026-01-01T00:00:00')")
+            conn.commit()
+        finally:
+            conn.close()
+        ledger = SqliteSpendLedger(self.path, exclusive=True)
+        try:
+            self.assertEqual(len(ledger), 0)
+        finally:
+            ledger.close()
+
+    def test_non_exclusive_double_open_stays_allowed(self):
+        first = SqliteSpendLedger(self.path)
+        try:
+            second = SqliteSpendLedger(self.path)
+            second.close()
+        finally:
+            first.close()

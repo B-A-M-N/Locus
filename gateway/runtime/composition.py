@@ -822,7 +822,12 @@ def _build_accounting_service(config: Any, previous: Any = None) -> Any:
     elif mode in ("durable", "sqlite"):
         from gateway.accounting.ledger import SqliteSpendLedger
 
-        ledger = SqliteSpendLedger(ledger_path)
+        # Spend holds are process-local: enforced multi-process
+        # operation would silently split limits, so the exclusive claim
+        # fails a second live process closed instead. Observe-mode and
+        # memory ledgers are unaffected.
+        ledger = SqliteSpendLedger(
+            ledger_path, exclusive=(budget == "enforce"))
         fresh_open = True
     elif mode in ("memory", ""):
         from gateway.accounting.ledger import SpendLedger
