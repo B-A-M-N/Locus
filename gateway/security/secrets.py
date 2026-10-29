@@ -27,7 +27,77 @@ REDACTED = "[redacted]"
 #: offering no real credential protection. Real API keys are far longer than
 #: this bound, and value-based redaction exists to stop the upstream ECHOING
 #: a whole credential, not to scrub fragments.
+#:
+#: SHORT-CREDENTIAL COMPATIBILITY POLICY (documented where the exception
+#: lives): value-based redaction CANNOT protect a credential shorter than
+#: this bound — such a value is dropped from the redactable set, so an
+#: upstream echo of it would cross the gateway->client boundary UNREDACTED.
+#: That silent exception is closed by credential VALIDATION, not by weaker
+#: redaction:
+#:
+#: - REAL credentials MUST be at least `MIN_CREDENTIAL_SECRET_LENGTH`
+#:   characters (8). Startup validation (`validate_gateway_config`) rejects
+#:   shorter ones with a `ValueError` naming the offending client.
+#: - SHORT values are accepted ONLY as explicitly marked test/placeholder
+#:   credentials: the secret must start with one of
+#:   `TEST_CREDENTIAL_SECRET_PREFIXES` (e.g. ``test-...``). The marker is
+#:   part of the VALUE so it survives config dumps, audits and rotation;
+#:   an unmarked short secret is never assumed to be a test credential.
+#: - Test/placeholder credentials MUST NOT protect real traffic: they exist
+#:   for offline tests and local bring-up, and any deployment serving real
+#:   upstream traffic must use full-length secrets (which value redaction
+#:   then covers).
 MIN_REDACTABLE_SECRET_LENGTH = 8
+
+#: Minimum length for a REAL credential secret. Kept identical to
+#: `MIN_REDACTABLE_SECRET_LENGTH` deliberately: a credential shorter than
+#: the redaction bound could be echoed upstream-to-client unredacted, so it
+#: must never be admitted as a real credential in the first place.
+MIN_CREDENTIAL_SECRET_LENGTH = 8
+
+#: Explicit markers for short test/placeholder credential secrets. A short
+#: secret carrying one of these prefixes is an acknowledged test value; a
+#: short secret WITHOUT such a prefix is rejected by validation.
+TEST_CREDENTIAL_SECRET_PREFIXES = (
+    "test-",
+    "test_",
+    "placeholder-",
+    "placeholder_",
+    "example-",
+    "dev-",
+)
+
+
+def is_test_credential_secret(secret: str) -> bool:
+    """Whether `secret` is explicitly marked as a test/placeholder value."""
+    return (
+        isinstance(secret, str)
+        and secret.startswith(TEST_CREDENTIAL_SECRET_PREFIXES)
+    )
+
+
+def validate_credential_secret(secret: str, *, field: str = "credential") -> None:
+    """Validate one credential secret against the compatibility policy.
+
+    Raises `ValueError` when a REAL (unmarked) secret is shorter than
+    `MIN_CREDENTIAL_SECRET_LENGTH`, or when the secret is empty. Short
+    secrets explicitly marked with a `TEST_CREDENTIAL_SECRET_PREFIXES`
+    prefix pass: they are acknowledged test/placeholder values, usable for
+    offline tests and local bring-up but never for real traffic.
+    """
+    if not isinstance(secret, str) or not secret:
+        raise ValueError(f"{field} secret must be non-empty")
+    if len(secret) >= MIN_CREDENTIAL_SECRET_LENGTH:
+        return
+    if is_test_credential_secret(secret):
+        return
+    raise ValueError(
+        f"{field} secret is {len(secret)} characters, below the minimum "
+        f"{MIN_CREDENTIAL_SECRET_LENGTH} for a real credential: short "
+        "values cannot be protected by value-based redaction and are "
+        "accepted only as explicitly marked test/placeholder credentials "
+        f"(prefix one of {', '.join(TEST_CREDENTIAL_SECRET_PREFIXES)})"
+    )
 
 #: Header names (lowercase) whose values must never leave a secret context.
 SENSITIVE_HEADER_NAMES = frozenset({

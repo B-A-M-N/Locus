@@ -2,9 +2,12 @@
 
 Owner: ``gateway.providers``. Which adapter serves which environment is a
 PROVIDER decision: it is the registry's own lookup applied to the gateway's
-environment table, and it is where an unregistered provider name is
-tolerated (the route keeps the legacy outbound scheme and terminal rule)
-rather than crashing startup.
+environment table. Binding is STRICT by default: an environment whose
+configured provider has no registered adapter raises
+``UnknownProviderError`` at startup instead of silently serving the route
+with the legacy outbound scheme and terminal rule. Legacy passthrough for
+such routes is available ONLY through the explicit opt-in flag
+``FI_GW_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH=1``.
 """
 
 from __future__ import annotations
@@ -18,7 +21,29 @@ from gateway.providers.registry import get
 
 logger = logging.getLogger("fi_gateway")
 
-__all__ = ["bind_provider_adapters"]
+__all__ = [
+    "LEGACY_PASSTHROUGH_ENV_VAR",
+    "bind_provider_adapters",
+    "legacy_passthrough_opted_in",
+]
+
+
+#: Explicit opt-in flag for legacy passthrough. When set to a truthy value
+#: (``1``/``true``/``yes``/``on``), an environment whose configured provider
+#: has no registered adapter keeps the legacy outbound scheme and terminal
+#: rule (with a warning) instead of failing startup. Default (unset/empty):
+#: strict — the missing adapter raises `UnknownProviderError`.
+LEGACY_PASSTHROUGH_ENV_VAR = "FI_GW_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH"
+
+
+def legacy_passthrough_opted_in() -> bool:
+    """Whether the operator explicitly opted into legacy passthrough."""
+    return os.environ.get(LEGACY_PASSTHROUGH_ENV_VAR, "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -48,11 +73,13 @@ def bind_provider_adapters(handler, config=None) -> None:
       binding table, every configured environment whose provider is a
       REGISTERED provider name gets the shared registry adapter instance in
       ``handler.environment_adapters``. An environment whose provider is
-      NOT registered does not crash startup: its provider identity still
-      drives credentials and provider scope authorization, but the route
-      simply has no adapter of its own (the legacy outbound scheme and
-      terminal rule apply unless the global binding covers it) and the fact
-      is logged. With the table unset the map stays EMPTY, so startup is
+      NOT registered raises ``UnknownProviderError`` (strict by default):
+      a missing configured adapter must never silently degrade to the
+      legacy outbound scheme and terminal rule. The ONLY exception is the
+      explicit legacy-passthrough opt-in
+      (``FI_GW_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH=1``), under which
+      the route keeps the legacy scheme/terminal rule and the fact is
+      logged. With the table unset the map stays EMPTY, so startup is
       byte-for-byte identical to the single-provider gateway.
     """
     raw = os.environ.get("FI_GW_PROVIDER_ADAPTER", "").strip()
@@ -84,9 +111,12 @@ def bind_provider_adapters(handler, config=None) -> None:
         try:
             handler.environment_adapters[name] = get(provider)
         except UnknownProviderError:
+            if not legacy_passthrough_opted_in():
+                raise
             logger.warning(
                 "environment %r is bound to provider %r, which is not a "
-                "registered provider adapter; the route keeps the legacy "
-                "outbound auth scheme and terminal rule",
-                name, provider,
+                "registered provider adapter; legacy passthrough "
+                "explicitly opted in via %s, so the route keeps the "
+                "legacy outbound auth scheme and terminal rule",
+                name, provider, LEGACY_PASSTHROUGH_ENV_VAR,
             )

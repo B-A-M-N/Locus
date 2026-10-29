@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Dict, Mapping, Optional, Tuple
 
 from gateway.providers.base import (
     AdapterCapabilitiesError,
@@ -61,6 +61,12 @@ from gateway.providers.openai_compatible import (
     OpenAICompatibleConfig,
 )
 
+#: Suffix the OpenRouter catalog uses for its free-variant model ids
+#: (e.g. ``openai/gpt-...:free``). It is a NAMING convention only: a suffix
+#: match alone never proves a target is free, so free-only enforcement
+#: always consults the approved list below, never the suffix.
+FREE_MODEL_ID_SUFFIX = ":free"
+
 CHAT_COMPLETIONS_PATH = "/chat/completions"
 MODELS_PATH = "/models"
 API_VERSION_SEGMENT = "/api/v1"
@@ -81,6 +87,15 @@ class OpenRouterConfig(OpenAICompatibleConfig):
     auth_scheme: AuthScheme = AuthScheme.BEARER
     context_window: Optional[int] = None
     protocol_family: str = "openai-chat-completions"
+    #: Explicit free-only usage policy. Off by default: the adapter NEVER
+    #: assumes every target is free. When True, `build_request` refuses any
+    #: model that is not provably free (see `check_free_only_policy`).
+    free_only: bool = False
+    #: Approved free model ids for the free-only policy. This is the
+    #: deployment's explicit allowlist (from the OpenRouter catalog / price
+    #: information), NOT a suffix guess: membership here is what proves a
+    #: target is free.
+    allowed_free_models: Tuple[str, ...] = ()
 
 
 class OpenRouterAdapter(OpenAICompatibleAdapter):
@@ -157,6 +172,43 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
         headers.update(self.outbound_extra_headers())
         return headers
 
+    # -- free-only policy ------------------------------------------------------------
+
+    def check_free_only_policy(
+        self,
+        model: str,
+        approved_free_models: Tuple[str, ...] = (),
+        model_prices: Optional[Mapping[str, float]] = None,
+    ) -> None:
+        """Enforce the explicit free-only usage policy for one model id.
+
+        No-op unless `free_only` is configured. When it is, the model is
+        allowed ONLY when it is provably free: either it appears in the
+        approved free-model information (the config's `allowed_free_models`
+        plus any caller-supplied `approved_free_models`, e.g. from the live
+        ``GET /models`` catalog) or `model_prices` carries an explicit zero
+        price for it. A ``:free`` SUFFIX ALONE never approves a model — the
+        suffix is a naming convention, not price information — and an empty
+        or unpriced model id is refused (fail closed). Violations raise
+        `AdapterCapabilitiesError` before any bytes are serialized or sent.
+        """
+        if not self.config.free_only:
+            return
+        approved = set(self.config.allowed_free_models) | set(
+            approved_free_models or ()
+        )
+        if model and model in approved:
+            return
+        if model and model_prices is not None:
+            price = model_prices.get(model)
+            if price is not None and price == 0:
+                return
+        raise AdapterCapabilitiesError(
+            f"{self.name}: free-only usage policy refuses model "
+            f"{model!r}: not an approved free model",
+            feature="free-only",
+        )
+
     # -- request -------------------------------------------------------------------
 
     def build_request(
@@ -181,6 +233,12 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
             raise AdapterCapabilitiesError(
                 f"{self.name}: chat request carries no serializable payload"
             )
+        # Explicit free-only enforcement on the effective model id: never
+        # assume the target is free just because the deployment talks to
+        # OpenRouter. No-op unless `free_only` is configured.
+        self.check_free_only_policy(
+            str(payload.get("model", "") or request.model or "")
+        )
         if request.model and "model" not in payload:
             payload["model"] = request.model
         if request.stream:

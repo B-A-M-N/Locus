@@ -591,18 +591,30 @@ class CredentialManager:
         The provider-side revocation is attempted only when the provider's
         adapter supports it, and the outcome — performed or honestly NOT
         performed, with the reason — is recorded in the audit trail.
+
+        LOCK DISCIPLINE: revocation runs in three phases. Phase 1 takes the
+        manager lock, transitions every version to REVOKED (so selection
+        stops immediately), snapshots the secrets needed for provider-side
+        revocation, and deletes the local secrets for emergency revocation.
+        Phase 2 runs LOCK-FREE: the provider-side revocation network I/O
+        executes with the lock released, so a slow or hanging provider
+        cannot stall selection, promotion or any other manager operation.
+        Phase 3 re-acquires the lock and audits each provider-side outcome.
+        The lock is NEVER held across provider I/O.
         """
-        now = self._now()
         with self._lock:
             by_version = self._records.get(credential_id)
             if not by_version:
                 raise CredentialNotFound(
                     f"cannot revoke unknown credential id {credential_id!r}"
                 )
+            pending: List[
+                Tuple[CredentialRecord, str, Optional[SecretValue]]
+            ] = []
             for record in sorted(by_version.values(), key=lambda r: r.version):
                 if record.status == STATUS_REVOKED:
                     continue
-                self._apply_status_locked(
+                updated = self._apply_status_locked(
                     record, STATUS_REVOKED,
                     detail=(
                         "emergency revocation (immediate, drains nothing)"
@@ -614,17 +626,35 @@ class CredentialManager:
                 )
                 if not emergency:
                     continue
-                # Emergency: cancel in-flight use. Attempt the provider-side
-                # revocation while the secret still exists, then delete the
-                # local secret.
+                # Emergency: cancel in-flight use. Snapshot the secret now
+                # (a cheap local store read under the lock) so the
+                # provider-side call in phase 2 needs no shared state, then
+                # delete the local secret immediately.
+                try:
+                    snapshot = self._store.get_secret(updated.secret_ref)
+                except CredentialUnavailable:
+                    snapshot = None
+                self._store.delete_secret(updated.secret_ref)
                 # The adapter belongs to the record's OWN provider.  A
                 # credential id that holds versions from more than one
                 # provider must never have one provider's key revoked at
                 # another provider, so the adapter is resolved per
                 # record rather than once for the whole credential id.
-                adapter = self.provider_adapter(record.provider)
-                self._revoke_at_provider_locked(record, adapter, actor)
-                self._store.delete_secret(record.secret_ref)
+                # Resolution itself is lock-free (phase 2); only the
+                # provider NAME is captured here.
+                pending.append((updated, updated.provider, snapshot))
+        # Phase 2 (lock released): provider-side network I/O. The manager
+        # lock is never held across this loop.
+        outcomes: List[Tuple[CredentialRecord, ProviderOperationOutcome]] = []
+        for record, provider, snapshot in pending:
+            adapter = self.provider_adapter(provider)
+            outcomes.append(
+                (record, self._revoke_at_provider(record, adapter, snapshot))
+            )
+        # Phase 3 (lock re-acquired): finalize by auditing every outcome.
+        with self._lock:
+            for record, outcome in outcomes:
+                self._audit_provider_revocation(record, outcome, actor)
 
     def quarantine(
         self, credential_id: str, *, reason: str, actor: str = ""
@@ -822,15 +852,22 @@ class CredentialManager:
         )
         return updated
 
-    def _revoke_at_provider_locked(
+    def _revoke_at_provider(
         self,
         record: CredentialRecord,
         adapter: ProviderCredentialAdapter,
-        actor: str,
-    ) -> None:
-        """Attempt provider-side revocation, recording the honest outcome."""
+        secret: Optional[SecretValue],
+    ) -> ProviderOperationOutcome:
+        """Attempt provider-side revocation and return the honest outcome.
+
+        LOCK-FREE: this performs provider network I/O and must be called
+        WITHOUT the manager lock held (phase 2 of :meth:`revoke`). The
+        secret is passed in as a snapshot — this method never touches the
+        store — and the outcome is returned for the caller to audit under
+        the lock in phase 3.
+        """
         if not adapter.supports_revoke():
-            outcome = ProviderOperationOutcome(
+            return ProviderOperationOutcome(
                 performed=False,
                 detail=(
                     "provider does not expose a supported "
@@ -838,21 +875,28 @@ class CredentialManager:
                     "at the provider"
                 ),
             )
-        else:
-            try:
-                secret = self._store.get_secret(record.secret_ref)
-            except CredentialUnavailable:
-                secret = None
-            try:
-                outcome = adapter.revoke(record, secret)
-            except Exception as exc:
-                outcome = ProviderOperationOutcome(
-                    performed=False,
-                    detail=(
-                        "provider-side revocation attempt failed: "
-                        f"{type(exc).__name__}"
-                    ),
-                )
+        try:
+            return adapter.revoke(record, secret)
+        except Exception as exc:
+            return ProviderOperationOutcome(
+                performed=False,
+                detail=(
+                    "provider-side revocation attempt failed: "
+                    f"{type(exc).__name__}"
+                ),
+            )
+
+    def _audit_provider_revocation(
+        self,
+        record: CredentialRecord,
+        outcome: ProviderOperationOutcome,
+        actor: str,
+    ) -> None:
+        """Audit one provider-side revocation outcome.
+
+        Manager lock MUST be held (phase 3 of :meth:`revoke`); pure
+        bookkeeping, never I/O.
+        """
         if outcome.performed:
             self._audit.append(
                 ts=self._now(),

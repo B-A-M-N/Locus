@@ -75,12 +75,24 @@ class HealthService:
 
     # -- reporting ---------------------------------------------------------
 
-    def report_provider(self, name: str, role: str, usable: bool) -> None:
-        """Upsert the observed usability of provider `name` (role core/optional)."""
+    def report_provider(self, name: str, role: str, usable: bool,
+                        *, verified: bool = True) -> None:
+        """Upsert the observed usability of provider `name` (role core/optional).
+
+        `verified` marks whether any live upstream outcome has confirmed
+        this report. Startup seeding passes ``verified=False``: a configured
+        provider is assumed usable until proven otherwise, but the payload
+        says so explicitly instead of presenting an unverified route as
+        confirmed healthy.
+        """
         if role not in (ROLE_CORE, ROLE_OPTIONAL):
             raise ValueError("role must be 'core' or 'optional'")
         with self._lock:
-            self._providers[name] = {"role": role, "usable": bool(usable)}
+            self._providers[name] = {
+                "role": role,
+                "usable": bool(usable),
+                "verified": bool(verified),
+            }
 
     def report_process_stopping(self, stopping: bool = True) -> None:
         """Explicitly mark the process as shutting down (liveness only)."""
@@ -129,11 +141,21 @@ class HealthService:
         else:
             status = UNREADY
             ready = False
+        unverified = sorted(
+            name for name, state in providers.items()
+            if not state.get("verified", False)
+        )
         return {
             "status": status,
             "ready": ready,
             "core_usable": core_usable,
             "degraded_providers": degraded,
+            # Explicit readiness policy: configured-but-unverified
+            # providers are assumed usable until a live outcome proves
+            # otherwise (so the gateway is ready before first traffic),
+            # but they are listed here rather than presented as confirmed
+            # healthy. A live report flips its provider to verified.
+            "unverified_providers": unverified,
         }
 
 # ---------------------------------------------------------------------------
@@ -152,7 +174,7 @@ def seed_provider_health(health_service, environments, core_name) -> None:
     """
     for name in environments:
         role = ROLE_CORE if name == core_name else ROLE_OPTIONAL
-        health_service.report_provider(name, role, True)
+        health_service.report_provider(name, role, True, verified=False)
 
 class ProviderHealthReporter:
     """Mirrors one upstream attempt outcome into the health service.

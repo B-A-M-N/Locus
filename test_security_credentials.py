@@ -1172,7 +1172,21 @@ class ConcurrentRevocationThreadTests(unittest.TestCase):
                 elif revoke_done.is_set():
                     pass  # correct: nothing assignable after revocation
                 else:
-                    errors.append("selection returned None before revocation")
+                    # Revocation runs in phases: phase 1 flips every
+                    # version to REVOKED under the lock (selection must
+                    # stop immediately), then provider-side I/O runs
+                    # LOCK-FREE before revoke() returns. A None observed
+                    # while the record already shows REVOKED is that
+                    # benign in-flight window, not a selection bug; a
+                    # None while the record is still ACTIVE is genuine.
+                    try:
+                        current = manager.get_record(
+                            record.credential_id)
+                    except Exception:
+                        current = None
+                    if current is None or current.status == "active":
+                        errors.append(
+                            "selection returned None before revocation")
 
         threads = [threading.Thread(target=reader) for _ in range(thread_count)]
         for thread in threads:

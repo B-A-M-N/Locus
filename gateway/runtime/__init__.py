@@ -10,13 +10,19 @@ from gateway.runtime.context import (
     RuntimeGeneration,
     new_logical_request_id,
 )
-from gateway.runtime.composition import Runtime, build_generation, build_runtime
+from gateway.runtime.composition import (
+    Runtime,
+    adopt_handler_runtime,
+    build_generation,
+    build_runtime,
+)
 
 __all__ = [
     "Runtime",
     "RuntimeGeneration",
     "RequestPlan",
     "RequestResources",
+    "adopt_handler_runtime",
     "build_generation",
     "build_runtime",
     "new_logical_request_id",

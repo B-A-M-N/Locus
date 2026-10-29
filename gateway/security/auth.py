@@ -83,6 +83,35 @@ class AuthenticationFailed(PrincipalError):
     code = "gateway_authentication_required"
 
 
+class AuthenticationThrottled(AuthenticationFailed):
+    """Too many failed authentications from one identity in a short window.
+
+    Subclasses `AuthenticationFailed` so existing `except
+    AuthenticationFailed` handlers keep working; the 429 status and distinct
+    code let the HTTP layer report throttling instead of a plain 401.
+    """
+
+    status = 429
+    code = "gateway_authentication_throttled"
+
+
+#: Failed-authentication throttle: at most this many failures per identity
+#: inside the sliding window before further attempts are refused. Small on
+#: purpose: the gateway binds loopback, so the threat model is a local
+#: process guessing client credentials, not a distributed botnet.
+AUTH_FAILURE_LIMIT = 5
+
+#: Sliding window (seconds) for failed-authentication counting. Failures
+#: older than this decay away, so a throttle can never lock an identity out
+#: forever.
+AUTH_FAILURE_WINDOW_SECONDS = 60.0
+
+#: Hard bound on distinct identities tracked for failed authentication. The
+#: presented identity is caller-controlled, so this map must not grow with
+#: attacker-chosen labels; the least-recently-seen identity is evicted.
+MAX_TRACKED_AUTH_FAILURES = 1024
+
+
 class AuthorizationDenied(PrincipalError):
     status = 403
     code = "gateway_forbidden"
@@ -125,6 +154,7 @@ class PrincipalResolver:
         }
         self._audit: OrderedDict[str, PrincipalAudit] = OrderedDict()
         self._rate_windows: OrderedDict[str, Deque[float]] = OrderedDict()
+        self._auth_failures: OrderedDict[str, Deque[float]] = OrderedDict()
         self._rate_lock = Lock()
 
     # -- resolution ----------------------------------------------------
@@ -245,6 +275,65 @@ class PrincipalResolver:
             return False  # entirely stale: it would enforce nothing anyway
         quota = self._quotas.get(identity)
         return quota is not None and quota.max_requests_per_minute > 0
+
+    # -- failed-authentication throttling ----------------------------------
+
+    def check_auth_throttle(self, identity: str) -> None:
+        """Raise `AuthenticationThrottled` when `identity` is throttled.
+
+        Refuses authentication past `AUTH_FAILURE_LIMIT` failures inside
+        `AUTH_FAILURE_WINDOW_SECONDS`. Failures decay with time, so a
+        throttle expires on its own and never locks an identity out
+        forever. Unknown identities (or fully decayed ones) pass.
+        """
+        now = self._now()
+        with self._rate_lock:
+            failures = self._auth_failures.get(identity)
+            if not failures:
+                return
+            cutoff = now - AUTH_FAILURE_WINDOW_SECONDS
+            while failures and failures[0] <= cutoff:
+                failures.popleft()
+            if not failures:
+                self._auth_failures.pop(identity, None)
+                return
+            if len(failures) >= AUTH_FAILURE_LIMIT:
+                raise AuthenticationThrottled(
+                    f"too many failed authentications for {identity!r}; "
+                    "retry after the throttle window expires"
+                )
+
+    def record_auth_failure(self, identity: str) -> None:
+        """Record one failed authentication for `identity`.
+
+        Prunes decayed failures first so the per-identity window reflects
+        only the live window. The map is hard-bounded at
+        `MAX_TRACKED_AUTH_FAILURES`: when a new identity would exceed it,
+        the least-recently-seen identity is evicted (oldest first), so
+        caller-controlled labels cannot grow gateway memory without limit.
+        """
+        now = self._now()
+        with self._rate_lock:
+            failures = self._auth_failures.pop(identity, None)
+            if failures is None:
+                failures = deque()
+            else:
+                cutoff = now - AUTH_FAILURE_WINDOW_SECONDS
+                while failures and failures[0] <= cutoff:
+                    failures.popleft()
+            failures.append(now)
+            self._auth_failures[identity] = failures
+            while len(self._auth_failures) > MAX_TRACKED_AUTH_FAILURES:
+                self._auth_failures.popitem(last=False)
+
+    def reset_auth_failures(self, identity: str) -> None:
+        """Clear the failure count after a successful authentication.
+
+        A success proves possession of the credential, so past failures
+        must not keep counting toward a throttle.
+        """
+        with self._rate_lock:
+            self._auth_failures.pop(identity, None)
 
     # -- policy --------------------------------------------------------
 

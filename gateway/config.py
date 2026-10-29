@@ -572,6 +572,21 @@ def validate_gateway_config(config: GatewayConfig) -> str:
                 f"duplicate client credential name {credential.name!r}"
             )
         credential_names.add(credential.name)
+        # A REAL credential secret must meet the minimum length from the
+        # short-credential compatibility policy documented on
+        # `gateway.security.secrets.MIN_REDACTABLE_SECRET_LENGTH`: shorter
+        # unmarked values cannot be protected by value-based redaction, so
+        # they fail closed here. Short values explicitly marked as
+        # test/placeholder (a TEST_CREDENTIAL_SECRET_PREFIXES prefix) pass
+        # for offline tests and local bring-up.
+        from gateway.security.secrets import validate_credential_secret
+
+        try:
+            validate_credential_secret(
+                credential.secret, field=f"client {credential.name!r}"
+            )
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
         # A credential SECRET is owned by exactly one client identity. Two
         # clients sharing one secret would let the second client present the
         # credential of the first client and launder that identity, so the

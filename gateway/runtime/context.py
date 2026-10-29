@@ -10,6 +10,7 @@ import contextlib
 import threading
 import uuid
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Dict, Optional
 
 
@@ -39,7 +40,24 @@ class RuntimeGeneration:
     health_service: Any = None
     shared_budget: Any = None
     accounting_service: Any = None
+    adapter_terminal_detection: bool = False
     source: str = ""
+
+    def __post_init__(self) -> None:
+        # Frozen dataclass stops field reassignment, not in-place mutation
+        # of the nested binding maps. Proxy them so a published generation
+        # can never gain, lose, or swap components. (Controllers and the
+        # config object itself stay live domain objects; the generation
+        # owns the installed SET, not their internals.)
+        object.__setattr__(
+            self, "environments",
+            MappingProxyType(dict(self.environments or {})))
+        object.__setattr__(
+            self, "controllers",
+            MappingProxyType(dict(self.controllers or {})))
+        object.__setattr__(
+            self, "environment_adapters",
+            MappingProxyType(dict(self.environment_adapters or {})))
 
 
 @dataclass(frozen=True)

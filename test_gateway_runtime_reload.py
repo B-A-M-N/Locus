@@ -171,8 +171,17 @@ class RuntimeInstallGuardTests(unittest.TestCase):
         self.assertEqual(prepared.generation, before.generation + 1)
         installed = runtime.install_generation(
             prepared, expected=before.generation)
-        self.assertIs(installed, prepared)
-        self.assertIs(runtime.generation, prepared)
+        # The published reference carries the authoritative install number
+        # (from the manager transaction) with the prepared bindings; it is
+        # a re-stamp, not necessarily the identical prepared object.
+        self.assertEqual(installed.generation, before.generation + 1)
+        # Frozen maps are re-wrapped on re-stamp: equal content, same
+        # underlying components; non-map fields keep their identity.
+        self.assertEqual(installed.controllers, prepared.controllers)
+        self.assertEqual(installed.environments, prepared.environments)
+        self.assertIs(installed.principal_resolver,
+                      prepared.principal_resolver)
+        self.assertIs(runtime.generation, installed)
 
 
 if __name__ == "__main__":

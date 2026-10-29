@@ -40,12 +40,19 @@ class Runtime:
                            expected: int | None = None) -> RuntimeGeneration:
         """Atomically publish a prepared generation.
 
-        ``expected`` is the caller's precondition on the active generation:
-        a mismatch raises :class:`GenerationConflict` and installs nothing,
-        so conflicting concurrent administrative updates cannot interleave.
-        Old-generation resources are NOT closed here: in-flight requests
-        hold their own references (pinned generation) and drain naturally.
+        The ONLY publication API: the manager transaction and the runtime
+        reference swap happen under one installation lock, so the manager
+        and the runtime can never publish independently (no mixed
+        generations). ``expected`` is the caller's precondition on the
+        active generation: a mismatch raises :class:`GenerationConflict`
+        and installs nothing. The authoritative generation number comes
+        from the manager transaction; the prepared bindings are re-stamped
+        with it before publication. Old-generation resources are NOT
+        closed here: in-flight requests hold their own references (pinned
+        generation) and drain naturally.
         """
+        from dataclasses import replace as _replace
+
         from gateway.config import GenerationConflict
 
         with self._lock:
@@ -53,12 +60,22 @@ class Runtime:
                     and expected != self.generation.generation):
                 raise GenerationConflict(
                     expected, self.generation.generation)
-            self.generation = prepared
             if self.manager is not None:
-                try:
-                    self.manager._snapshot = _snapshot_for(prepared)  # type: ignore[attr-defined]
-                except Exception:
-                    pass
+                # Supported manager transaction (owns its lock, counter,
+                # and validation): never assign manager internals directly.
+                installed_number = self.manager.install(
+                    prepared.config,
+                    source=prepared.source or "reload",
+                    expected_generation=expected,
+                )
+                published = _replace(
+                    prepared, generation=installed_number)
+            else:
+                published = _replace(
+                    prepared,
+                    generation=self.generation.generation + 1,
+                )
+            self.generation = published
         return self.generation
 
 
@@ -120,6 +137,9 @@ def rebuild_runtime_bindings(config: Any, *, previous: Any = None) -> dict:
         shared_budget = SharedAdmissionBudget.from_config(config)
     controllers = build_controllers_for_config(config)
     if shared_budget is not None:
+        # Same retained-budget discipline as build_generation: keep
+        # in-flight reservations, enforce the new limits going forward.
+        shared_budget.config = config
         for name, controller in controllers.items():
             controller.shared_budget = shared_budget
             controller.account = controller.account or name
@@ -176,16 +196,26 @@ def build_generation(
     controllers = build_controllers_for_config(config)
 
     principal_resolver = _build_principal_resolver(config)
+    # Previous generation supplies ONLY intentionally stateful objects
+    # (credential/model handles, views, health). Declarative decisions --
+    # adapter bindings, controller set, budget attachment -- are rebuilt
+    # from the candidate every time so a removed binding disappears.
     credential_manager = getattr(previous, "credential_manager", None)
     model_router = getattr(previous, "model_router", None)
-    provider_adapter = getattr(previous, "provider_adapter", None)
-    environment_adapters = dict(getattr(previous, "environment_adapters", None) or {})
 
     shared_budget = getattr(previous, "shared_budget", None)
-    if _shared_admission_requested() and shared_budget is None:
-        from gateway.admission import SharedAdmissionBudget
+    if _shared_admission_requested():
+        if shared_budget is None:
+            from gateway.admission import SharedAdmissionBudget
 
-        shared_budget = SharedAdmissionBudget.from_config(config)
+            shared_budget = SharedAdmissionBudget.from_config(config)
+        else:
+            # Retained budget keeps in-flight reservations; repoint it at
+            # the new config so reloaded limits apply to NEW admissions.
+            # The budget reads limits dynamically per admission, and the
+            # swap is a single attribute store, so in-flight checks see
+            # either the old or the new valid config, never a mix.
+            shared_budget.config = config
         for name, controller in controllers.items():
             controller.shared_budget = shared_budget
             controller.account = controller.account or name
@@ -205,12 +235,18 @@ def build_generation(
 
     # Bind provider adapters without mutating shared class state here; the
     # caller installs the returned mapping atomically with the generation.
+    # Rebuilt from the candidate every time: no inheritance from the
+    # previous generation, so an explicitly removed binding disappears
+    # instead of surviving as a stale adapter.
+    provider_adapter = None
+    environment_adapters = {}
+    terminal_detection = False
     try:
-        env_adapters, global_adapter = _bind_adapters(config)
-        if env_adapters:
-            environment_adapters = env_adapters
-        if global_adapter is not None:
-            provider_adapter = global_adapter
+        env_adapters, global_adapter, bound_terminal = _bind_adapters(
+            config)
+        environment_adapters = dict(env_adapters or {})
+        provider_adapter = global_adapter
+        terminal_detection = bool(bound_terminal)
     except Exception as exc:
         # Unknown configured adapter names fail startup loudly; unregistered
         # per-environment providers fall back to legacy behavior inside the
@@ -235,6 +271,7 @@ def build_generation(
         operational_views=operational_views,
         health_service=health_service,
         shared_budget=shared_budget,
+        adapter_terminal_detection=bool(terminal_detection),
         source=source,
     )
 
@@ -263,6 +300,49 @@ def build_runtime(config: Any, source: str = "startup") -> Runtime:
         except Exception:
             audit_log = None
     return Runtime(generation=generation, manager=manager, audit_log=audit_log)
+
+
+def adopt_handler_runtime(handler: Any, manager: Any = None,
+                          audit_log: Any = None) -> Runtime:
+    """Adopt live handler-class bindings into a Runtime.
+
+    For reload paths that predate the composition root (tests and
+    fixtures that wire ``GatewayHandler`` attributes directly): build a
+    RuntimeGeneration from the CURRENTLY INSTALLED components instead of
+    rebuilding them, so controller identity -- and with it the shared
+    admission budget and in-flight reservations -- survives adoption.
+    Subsequent reloads go through ``prepare_generation`` /
+    ``install_generation`` like any other runtime.
+    """
+    controllers = dict(getattr(handler, "admission_controllers", None) or {})
+    shared_budget = None
+    for controller in controllers.values():
+        candidate = getattr(controller, "shared_budget", None)
+        if candidate is not None:
+            shared_budget = candidate
+            break
+    generation = RuntimeGeneration(
+        generation=(manager.generation if manager is not None
+                    else int(getattr(getattr(handler, "config", None),
+                                     "generation", 0) or 0)),
+        config=getattr(handler, "config", None),
+        environments=dict(getattr(handler, "environments", None) or {}),
+        controllers=controllers,
+        principal_resolver=getattr(handler, "principal_resolver", None),
+        credential_manager=getattr(handler, "credential_manager", None),
+        model_router=getattr(handler, "model_router", None),
+        provider_adapter=getattr(handler, "provider_adapter", None),
+        environment_adapters=dict(
+            getattr(handler, "environment_adapters", None) or {}),
+        operational_views=getattr(handler, "operational_views", None),
+        health_service=getattr(handler, "health_service", None),
+        shared_budget=shared_budget,
+        adapter_terminal_detection=bool(
+            getattr(handler, "adapter_terminal_detection", False)),
+        source="adopted",
+    )
+    return Runtime(generation=generation, manager=manager,
+                   audit_log=audit_log)
 
 
 def _build_principal_resolver(config: Any) -> Any:
@@ -298,4 +378,5 @@ def _bind_adapters(config: Any) -> Any:
     return (
         getattr(sink, "environment_adapters", None),
         getattr(sink, "provider_adapter", None),
+        bool(getattr(sink, "adapter_terminal_detection", False)),
     )

@@ -233,6 +233,14 @@ class OperationalViews:
         """
         if phase == "headers":
             return
+        # A completed observation supersedes an earlier accepted-headers
+        # observation of the same attempt: the attempt leaves the
+        # accepted-but-incomplete bucket exactly once. Double completions
+        # cannot double-decrement because the record phase advances below.
+        if (record.get("phase") == "headers"
+                and not record.get("counted_error")):
+            state["accepted"] = max(0, int(state.get("accepted", 0)) - 1)
+        record["phase"] = phase
         if ok:
             state["state"] = "healthy"
             state["last_error"] = None

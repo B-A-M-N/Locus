@@ -110,3 +110,98 @@ if _RG is not None:
 #: True when the reusable guard is active. When False the gateway falls back to
 #: its legacy inline classification path.
 GUARD_ENABLED = _GuardBridge is not None
+
+
+class GuardUnavailableError(Exception):
+    """A REQUIRED guard is unavailable.
+
+    Raised by `ensure_guard_available` when the deployment requires the
+    shared runaway guard but it could not be loaded. Carries `status` and
+    `code` so the HTTP/startup layer can map the failure without string
+    matching. A required guard that cannot load must fail LOUDLY here —
+    never silently disappear into the legacy fallback.
+    """
+
+    status = 500
+    code = "guard_unavailable"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+#: Explicit opt-in that makes the shared guard REQUIRED: when the
+#: environment variable ``FI_GW_REQUIRE_GUARD`` is truthy
+#: (``1``/``true``/``yes``/``on``), startup must call
+#: `ensure_guard_available`, which raises `GuardUnavailableError` if the
+#: guard could not be loaded. Default (unset/empty): the guard stays
+#: optional and `guard_status` reports the fallback explicitly.
+GUARD_REQUIRED_ENV_VAR = "FI_GW_REQUIRE_GUARD"
+
+
+def guard_required() -> bool:
+    """Whether the operator explicitly required the shared guard."""
+    return os.environ.get(GUARD_REQUIRED_ENV_VAR, "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def guard_status() -> dict:
+    """Explicit availability record for the shared guard. Never silent.
+
+    Returns a dict with ``enabled`` (the `GUARD_ENABLED` sentinel),
+    ``required`` (the operator opt-in), ``source`` (where the guard was
+    discovered, or ``"none"``), ``degraded`` (True when the gateway runs
+    WITHOUT the guard) and a human-readable ``detail``. When the guard is
+    unavailable the record says so outright — including whether the
+    deployment requires it — so an enabled-but-unavailable guard policy is
+    always visible in diagnostics instead of silently missing.
+    """
+    if GUARD_ENABLED:
+        return {
+            "enabled": True,
+            "required": guard_required(),
+            "source": _RG_SOURCE,
+            "degraded": False,
+            "detail": f"shared runaway guard active ({_RG_SOURCE})",
+        }
+    required = guard_required()
+    return {
+        "enabled": False,
+        "required": required,
+        "source": _RG_SOURCE,
+        "degraded": True,
+        "detail": (
+            "shared runaway guard is REQUIRED by "
+            f"{GUARD_REQUIRED_ENV_VAR} but could not be loaded; the "
+            "gateway must refuse to start (see ensure_guard_available)"
+            if required
+            else "shared runaway guard unavailable; gateway uses its "
+            "legacy inline classification path"
+        ),
+    }
+
+
+def ensure_guard_available(required: bool | None = None) -> dict:
+    """Fail loudly when a required guard cannot be loaded.
+
+    When `required` is None the operator opt-in (`guard_required()`) is
+    used; pass True/False explicitly to override it (tests, embedding).
+    Raises `GuardUnavailableError` if the guard is required but
+    `GUARD_ENABLED` is False. Otherwise returns the explicit
+    `guard_status()` record — including the degraded record when the guard
+    is merely optional — so callers always handle an explicit value.
+    """
+    need = guard_required() if required is None else required
+    status = guard_status()
+    if need and not GUARD_ENABLED:
+        raise GuardUnavailableError(
+            "shared runaway guard is required "
+            f"({GUARD_REQUIRED_ENV_VAR} is set) but could not be loaded "
+            f"(source={_RG_SOURCE}); refusing to run without the required "
+            "guard"
+        )
+    return status

@@ -12,6 +12,7 @@ import errno
 import http.client
 import select
 import socket
+import threading
 import time
 
 from typing import Optional
@@ -554,3 +555,336 @@ def _install_accounted_upstream_reader(response):
     except Exception:
         return response
     return response
+
+
+# ---------------------------------------------------------------------------
+# R10 transport-side hardening: bounded control-body reader, response-commit
+# tracker, and process-wide buffered-byte budget.
+#
+# Leaf-only: stdlib ``threading``/``time``/``select`` plus ``typing``. No
+# imports from gateway.* or fi_gateway.
+# ---------------------------------------------------------------------------
+
+#: Bounded read quantum for control bodies (16 KiB keeps one read small no
+#: matter how large the declared body is).
+_CONTROL_BODY_CHUNK = 16 * 1024
+
+
+class ControlBodyError(Exception):
+    """Control-body read failure carrying an HTTP-style ``status``.
+
+    ``status`` is 400 for a malformed ``Content-Length`` or a truncated /
+    stalled body, 408 when the monotonic deadline expires first, and 413
+    when the declared length exceeds the caller-supplied ceiling.
+    """
+
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+class CommitViolationError(Exception):
+    """Raised when an HTTP error is attempted after the response committed."""
+
+
+def _control_declared_length(headers) -> int:
+    """Parse Content-Length case-insensitively; raise ControlBodyError(400).
+
+    Never touches the body stream: pure header validation so callers can
+    reject garbage without consuming a byte.
+    """
+    raw = None
+    if headers is not None:
+        get = getattr(headers, "get", None)
+        if callable(get):
+            for key in ("Content-Length", "content-length", "CONTENT-LENGTH"):
+                try:
+                    value = get(key)
+                except Exception:
+                    value = None
+                if value is not None:
+                    raw = value
+                    break
+            else:
+                # Mapping with other casing: fall back to a linear scan.
+                try:
+                    items = headers.items()
+                except Exception:
+                    items = None
+                if items is not None:
+                    for k, v in items:
+                        try:
+                            match = isinstance(k, str) and k.lower() == "content-length"
+                        except Exception:
+                            match = False
+                        if match:
+                            raw = v
+                            break
+        else:
+            try:
+                raw = headers["Content-Length"]
+            except Exception:
+                raw = None
+    if raw is None:
+        raise ControlBodyError("missing Content-Length", status=400)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        length = raw
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text or not text.isdigit():
+            raise ControlBodyError(
+                "invalid Content-Length: %r" % (raw,), status=400
+            )
+        try:
+            length = int(text, 10)
+        except ValueError:
+            raise ControlBodyError(
+                "invalid Content-Length: %r" % (raw,), status=400
+            )
+    else:
+        raise ControlBodyError(
+            "invalid Content-Length: %r" % (raw,), status=400
+        )
+    if length < 0:
+        raise ControlBodyError("negative Content-Length", status=400)
+    return length
+
+
+def read_control_body(rfile, headers, *, max_bytes: int, deadline: float) -> bytes:
+    """Read exactly the declared control-body bytes under a bound + deadline.
+
+    Contract:
+      * malformed/missing/negative Content-Length -> ControlBodyError(400)
+        WITHOUT reading the body;
+      * declared length > max_bytes -> ControlBodyError(413) WITHOUT
+        reading the body into memory;
+      * body read incrementally in bounded chunks; an incomplete stream
+        (premature EOF) raises ControlBodyError(400) and an expired
+        monotonic deadline raises ControlBodyError(408) -- never hangs;
+      * success returns exactly the declared bytes.
+    """
+    declared = _control_declared_length(headers)
+    if declared > max_bytes:
+        raise ControlBodyError(
+            "control body %d bytes exceeds %d byte ceiling"
+            % (declared, max_bytes),
+            status=413,
+        )
+    if declared == 0:
+        return b""
+    out = bytearray()
+    remaining = declared
+    fileno = None
+    get_fileno = getattr(rfile, "fileno", None)
+    if callable(get_fileno):
+        try:
+            fileno = get_fileno()
+        except Exception:
+            fileno = None
+    # ``rfile`` is normally a buffered reader: bytes already pulled into
+    # its userspace buffer are invisible to ``select`` on the raw fd, so
+    # polling first would sleep through the deadline despite the body
+    # being available in-process. ``peek`` never blocks; consult it and
+    # only poll when the buffer is actually empty.
+    peek = getattr(rfile, "peek", None)
+    if not callable(peek):
+        peek = None
+    while remaining > 0:
+        now = time.monotonic()
+        timeout = deadline - now
+        if timeout <= 0:
+            raise ControlBodyError("control body deadline exceeded", status=408)
+        buffered = b""
+        if peek is not None:
+            try:
+                buffered = peek(1)
+            except Exception:
+                buffered = b""
+        if fileno is not None and not buffered:
+            try:
+                readable, _, _ = select.select([fileno], [], [], timeout)
+            except (OSError, ValueError):
+                readable = [fileno]
+            if not readable:
+                raise ControlBodyError(
+                    "control body deadline exceeded", status=408
+                )
+            # Re-check the deadline after the poll so a wake at expiry does
+            # not issue a final blocking read.
+            if time.monotonic() >= deadline:
+                raise ControlBodyError(
+                    "control body deadline exceeded", status=408
+                )
+        try:
+            chunk = rfile.read(min(_CONTROL_BODY_CHUNK, remaining))
+        except TimeoutError as exc:
+            raise ControlBodyError(
+                "control body read timed out: %s" % (exc,), status=408
+            ) from exc
+        except OSError as exc:
+            raise ControlBodyError(
+                "control body read failed: %s" % (exc,), status=400
+            ) from exc
+        if not chunk:
+            raise ControlBodyError(
+                "control body truncated: got %d of %d bytes"
+                % (declared - remaining, declared),
+                status=400,
+            )
+        out += chunk
+        remaining -= len(chunk)
+        if remaining < 0:  # defensive: a short-circuiting rfile over-served
+            del out[declared:]
+            remaining = 0
+    return bytes(out)
+
+
+class ResponseCommit:
+    """Tracks whether an HTTP response has committed to the connection.
+
+    Once headers or any body byte has been handed to the transport, writing
+    a second HTTP error status line onto the same connection would corrupt
+    the stream. The HTTP layer marks each send through this tracker and
+    calls :meth:`check_can_send_error` before emitting an error page.
+    """
+
+    def __init__(self):
+        self._headers_committed = False
+        self._bytes_committed = 0
+
+    def commit_headers(self) -> None:
+        self._headers_committed = True
+
+    def commit_bytes(self, n: int) -> None:
+        try:
+            count = int(n)
+        except Exception:
+            count = 0
+        if count > 0:
+            self._bytes_committed += count
+
+    @property
+    def committed(self) -> bool:
+        return self._headers_committed or self._bytes_committed > 0
+
+    @property
+    def bytes_committed(self) -> int:
+        return self._bytes_committed
+
+    def check_can_send_error(self) -> None:
+        if self.committed:
+            raise CommitViolationError(
+                "response already committed; cannot send an HTTP error"
+            )
+
+
+class BufferedByteBudget:
+    """Process-wide cap on buffered bytes held by concurrent streams.
+
+    ``acquire(nbytes, timeout)`` blocks (with a monotonic timeout) while
+    ``used + nbytes`` would exceed the ceiling, then returns a releaser
+    token. The token is idempotent and usable as a context manager so
+    ``with budget.acquire(n):`` always releases on normal exit, exception,
+    or cancellation paths.
+    """
+
+    def __init__(self, total_bytes: int):
+        if isinstance(total_bytes, bool) or not isinstance(total_bytes, int):
+            raise TypeError("total_bytes must be an int")
+        if total_bytes < 0:
+            raise ValueError("total_bytes must be >= 0")
+        self._total = total_bytes
+        self._used = 0
+        self._cond = threading.Condition()
+
+    @property
+    def total(self) -> int:
+        return self._total
+
+    @property
+    def total_bytes(self) -> int:
+        return self._total
+
+    @property
+    def used(self) -> int:
+        with self._cond:
+            return self._used
+
+    @property
+    def usage(self) -> int:
+        with self._cond:
+            return self._used
+
+    @property
+    def available(self) -> int:
+        with self._cond:
+            return self._total - self._used
+
+    def acquire(self, nbytes: int, timeout=None):
+        if isinstance(nbytes, bool) or not isinstance(nbytes, int):
+            raise TypeError("nbytes must be an int")
+        if nbytes < 0:
+            raise ValueError("nbytes must be >= 0")
+        if nbytes > self._total:
+            raise ValueError(
+                "request %d bytes exceeds budget total %d" % (nbytes, self._total)
+            )
+        if timeout is not None:
+            timeout = float(timeout)
+            if timeout < 0:
+                raise TimeoutError("buffered-byte budget acquire timed out")
+        budget = self
+        if nbytes == 0:
+            return budget._Lease(budget, 0, acquired=True)
+        with self._cond:
+            if timeout is None:
+                while self._used + nbytes > self._total:
+                    self._cond.wait()
+            else:
+                stop = time.monotonic() + timeout
+                while self._used + nbytes > self._total:
+                    remaining = stop - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            "buffered-byte budget exhausted: "
+                            "need %d bytes, %d available of %d"
+                            % (nbytes, self._total - self._used, self._total)
+                        )
+                    self._cond.wait(timeout=remaining)
+            self._used += nbytes
+        return budget._Lease(budget, nbytes, acquired=True)
+
+    def _release(self, nbytes: int) -> None:
+        with self._cond:
+            self._used -= nbytes
+            if self._used < 0:
+                self._used = 0
+            self._cond.notify_all()
+
+    class _Lease:
+        """Idempotent releaser token; also a context manager."""
+
+        def __init__(self, budget, nbytes: int, acquired: bool):
+            self._budget = budget
+            self._nbytes = nbytes
+            self._released = not acquired
+            self._lock = threading.Lock()
+
+        @property
+        def nbytes(self) -> int:
+            return self._nbytes
+
+        def release(self) -> None:
+            with self._lock:
+                if self._released:
+                    return
+                self._released = True
+            if self._nbytes:
+                self._budget._release(self._nbytes)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self.release()
+            return False

@@ -68,6 +68,25 @@ def test_unknown_adapter_fails_startup():
         os.environ.pop("FI_GW_PROVIDER_ADAPTER", None)
 
 
+def test_generation_carries_adapter_terminal_detection():
+    # The generation must install the same adapter-terminal verdict the
+    # legacy launcher binder applies: unset opt-in -> no adapter and
+    # detection off; a bound adapter with its own terminal vocabulary ->
+    # detection on. Losing this flag would silently change SSE completion.
+    config = _minimal_config()
+    os.environ.pop("FI_GW_PROVIDER_ADAPTER", None)
+    gen = build_generation(config, generation_number=1, source="test")
+    assert gen.provider_adapter is None
+    assert gen.adapter_terminal_detection is False
+    os.environ["FI_GW_PROVIDER_ADAPTER"] = "freeinference"
+    try:
+        bound = build_generation(config, generation_number=2, source="test")
+    finally:
+        os.environ.pop("FI_GW_PROVIDER_ADAPTER", None)
+    assert bound.provider_adapter is not None
+    assert bound.adapter_terminal_detection is True
+
+
 def test_legacy_handler_names_resolve_to_runtime_owners():
     import gateway.observability.logging as logging_owner
     import gateway.runtime.server as server_owner

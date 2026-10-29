@@ -1770,9 +1770,30 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 lifecycle_attempt = (
                     logical.begin_attempt() if logical is not None else None
                 )
+                # Stable physical-attempt identity shared by telemetry,
+                # accounting and lifecycle for this try.
+                physical_attempt_id = "%s#a%d" % (request_id, attempt + 1)
                 resp_status, resp_headers, body_iter, error = self._forward(
                     method, body, upstream_api_key
                 )
+                # OPT-IN operational views: the upstream response HEADERS
+                # were accepted. A 2xx here is ACCEPTED, not completed --
+                # the body may still truncate -- so this reports phase
+                # "headers"; the per-attempt completion/failure sites below
+                # report phase "completed" for the same attempt id, and the
+                # views deduplicate them into exactly one request record.
+                if resp_status:
+                    headers_views = getattr(
+                        self, "operational_views", None)
+                    if headers_views is not None:
+                        headers_views.record_provider_result(
+                            self.route.environment,
+                            ok=(200 <= resp_status < 300),
+                            error=(None if 200 <= resp_status < 300
+                                   else (error or "upstream_error")),
+                            attempt_id=physical_attempt_id,
+                            phase="headers",
+                        )
                 # Independent upstream-byte counter: wrap the raw iterator
                 # BEFORE the redaction choke point so the count reflects what
                 # the upstream actually sent (redaction rewrites secret bytes
@@ -1814,12 +1835,20 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 # one gateway are attributed to their own identity (the
                 # health service and admission controllers are
                 # environment-keyed too).
+                # Per-attempt record site (pre-relay): headers were already
+                # reported above, so this refines the same attempt id with
+                # the status-based outcome. A 2xx here is NOT a success
+                # verdict -- the body may still truncate; only the fully
+                # consumed path below reports success, and every relay
+                # failure exit reports its own completed failure.
                 views = getattr(self, "operational_views", None)
                 if views is not None:
                     views.record_provider_result(
                         self.route.environment,
                         ok=(resp_status >= 200 and resp_status < 300),
                         error=None if resp_status else (error or "transport"),
+                        attempt_id=physical_attempt_id,
+                        phase="completed",
                     )
                 # OPT-IN health service: the same outcome drives readiness
                 # (429 excluded: a throttle is not an outage).
@@ -2574,6 +2603,23 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                     )
                     attempt_log["error"] = error_detail
 
+                    # OPT-IN operational views: the response body failed
+                    # after the headers were accepted. The headers report
+                    # above counted this attempt as ACCEPTED, not completed;
+                    # without this completed failure the truncation would
+                    # stand as a success. A retry starts a NEW physical
+                    # attempt id, so reporting now is exact whether or not
+                    # the loop continues.
+                    relay_views = getattr(self, "operational_views", None)
+                    if relay_views is not None:
+                        relay_views.record_provider_result(
+                            self.route.environment,
+                            False,
+                            error=(error_detail or "upstream_body_failed"),
+                            attempt_id=physical_attempt_id,
+                            phase="completed",
+                        )
+
                     # Headers have not been committed when bytes_sent == 0,
                     # so a clean retry is safe. Once a stream has emitted
                     # bytes, replaying it could duplicate generated tokens;
@@ -2744,7 +2790,9 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                     views = getattr(self, "operational_views", None)
                     if views is not None:
                         views.record_provider_result(
-                            self.route.environment, True
+                            self.route.environment, True,
+                            attempt_id=physical_attempt_id,
+                            phase="completed",
                         )
                     self._report_provider_health(self.route.environment, resp_status)
                 break
