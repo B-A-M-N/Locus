@@ -40,13 +40,25 @@ from gateway.providers.base import (
     AdapterCapabilitiesError as CapabilitiesError,
     AuthScheme,
     CanonicalRequest,
+    ProviderAdapter,
+    ProviderCapabilities,
     ProviderCredential,
+    ProviderError,
+    ProviderErrorKind,
     ProviderRequest,
     ProviderResponse,
     ProviderTarget,
+    ProviderUsage,
+    StreamEvent,
+    StreamEventKind,
+    TokenCount,
+    TranslationMode,
+    TransportPolicy,
     UsageProvenance,
     build_isolated_opener,
 )
+from gateway.providers.execution import execute_attempt
+from gateway.transport import OutcomeEvidence
 
 TARGET = ProviderTarget(base_url="https://upstream.example")
 CREDENTIAL = ProviderCredential(secret="credential-secret-001")
@@ -333,6 +345,324 @@ class ExecutionChainTests(unittest.TestCase):
         events = list(self.adapter.interpret_stream(iter(chunks)))
         terminal = events[-1]
         self.assertTrue(terminal.incomplete)
+
+
+class _FakeTestAdapter(ProviderAdapter):
+    """Minimal adapter with an http-permitting policy (test-only)."""
+
+    name = "fake-test"
+
+    def __init__(self, features=frozenset({"streaming"})):
+        self._features = frozenset(features)
+
+    def capabilities(self):
+        return ProviderCapabilities(
+            provider=self.name,
+            protocol_family="fake",
+            translation_mode=TranslationMode.NATIVE_PASSTHROUGH,
+            auth_scheme=AuthScheme.BEARER,
+            features=self._features,
+        )
+
+    def build_request(self, request, target, credential):
+        if request.tools:
+            raise CapabilitiesError(
+                "fake-test: tools are not preserved",
+                feature="tools",
+            )
+        if not credential.secret:
+            raise CapabilitiesError(
+                "fake-test: credential required but absent")
+        body = json.dumps(request.payload).encode("utf-8")
+        return ProviderRequest(
+            method="POST",
+            url=target.base_url,
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer " + credential.secret},
+            body=body,
+        )
+
+    def classify_error(self, response):
+        if response.status == 200:
+            try:
+                payload = json.loads(response.body.decode("utf-8"))
+            except Exception:
+                return ProviderError(
+                    kind=ProviderErrorKind.PROTOCOL_VIOLATION,
+                    message="fake-test: 200 with unparseable body",
+                    status=200,
+                )
+            if payload.get("ok") is True:
+                return None
+            return ProviderError(
+                kind=ProviderErrorKind.PROTOCOL_VIOLATION,
+                message="fake-test: 200 with unexpected body",
+                status=200,
+            )
+        if response.status == 429:
+            return ProviderError(
+                kind=ProviderErrorKind.RATE_LIMITED,
+                message="fake-test: throttled",
+                status=429,
+            )
+        return ProviderError(
+            kind=ProviderErrorKind.UPSTREAM_OUTAGE,
+            message="fake-test: status %d" % response.status,
+            status=response.status,
+        )
+
+    def parse_usage(self, response, *, request=None, request_body=b""):
+        try:
+            payload = json.loads(response.body.decode("utf-8"))
+        except Exception:
+            return ProviderUsage()
+        usage = payload.get("usage") or {}
+
+        def counted(value):
+            if isinstance(value, bool) or not isinstance(value, int):
+                return None
+            return TokenCount(
+                value=value, provenance=UsageProvenance.REPORTED)
+
+        return ProviderUsage(
+            input_tokens=counted(usage.get("input")),
+            output_tokens=counted(usage.get("output")),
+        )
+
+    def interpret_stream(self, chunks):
+        buffer = b"".join(chunks)
+        for raw in buffer.split(b"\n\n"):
+            line = raw.strip()
+            if not line.startswith(b"data:"):
+                continue
+            data = line[len(b"data:"):].strip()
+            if data == b"[DONE]":
+                yield StreamEvent(
+                    kind=StreamEventKind.TERMINAL, terminal_kind="done")
+                return
+            yield StreamEvent(
+                kind=StreamEventKind.TEXT_DELTA,
+                text=data.decode("utf-8", "replace"),
+            )
+        yield StreamEvent(
+            kind=StreamEventKind.TERMINAL, terminal_kind="",
+            incomplete=True)
+
+    def transport_policy(self):
+        return TransportPolicy(allow_http=True)
+
+
+class ExecuteAttemptTests(unittest.TestCase):
+    """One execution boundary: adapter-owned requests, normalized results."""
+
+    @classmethod
+    def setUpClass(cls):
+        class Upstream(BaseHTTPRequestHandler):
+            hits = 0
+            last_headers: dict = {}
+            last_path = ""
+            last_body = b""
+
+            def _record(self):
+                type(self).hits += 1
+                type(self).last_headers = dict(self.headers)
+                length = int(self.headers.get("Content-Length") or 0)
+                type(self).last_body = self.rfile.read(length) if length else b""
+
+            def do_POST(self):  # noqa: N802 - handler protocol
+                self._record()
+                mode = self.path.rsplit("/", 1)[-1]
+                if mode == "error":
+                    body = b'{"error": "boom"}'
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif mode == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/v1/chat/elsewhere")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif mode == "sse-ok":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(
+                        b'data: {"text": "hel"}\n\ndata: {"text": "lo"}\n\n')
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                elif mode == "sse-cut":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(b'data: {"text": "hel"}\n\n')
+                    self.wfile.flush()
+                    try:
+                        self.connection.shutdown(2)
+                    except OSError:
+                        pass
+                else:
+                    body = (b'{"ok": true, "usage": '
+                            b'{"input": 10, "output": 20}}')
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        cls.Upstream = Upstream
+        cls.server = HTTPServer(("127.0.0.1", 0), Upstream)
+        thread = threading.Thread(target=cls.server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def setUp(self):
+        self.Upstream.hits = 0
+        self.Upstream.last_headers = {}
+        self.Upstream.last_body = b""
+        self.adapter = _FakeTestAdapter()
+
+    def _target(self, mode):
+        port = self.server.server_address[1]
+        return ProviderTarget(
+            base_url="http://127.0.0.1:%d/v1/chat/%s" % (port, mode))
+
+    def _attempt(self, mode, **overrides):
+        request = CanonicalRequest(
+            endpoint="chat", model="m",
+            payload={"model": "m", "messages": []},
+            stream=(mode in ("sse-ok", "sse-cut")),
+        )
+        kwargs = dict(
+            adapter=self.adapter,
+            target=self._target(mode),
+            request=request,
+            credential=ProviderCredential(secret="upstream-secret-001"),
+            timeout=10.0,
+        )
+        kwargs.update(overrides)
+        return execute_attempt(**kwargs)
+
+    def test_success_carries_auth_usage_and_evidence(self):
+        result = self._attempt("ok")
+        self.assertEqual(result.status, 200)
+        self.assertIsNone(result.error)
+        self.assertFalse(result.terminal_incomplete)
+        self.assertEqual(result.evidence, OutcomeEvidence.EXECUTED)
+        self.assertEqual(result.adapter_name, "fake-test")
+        # Exact outbound identity: provider-shaped URL + Bearer credential.
+        self.assertTrue(result.request.url.endswith("/v1/chat/ok"))
+        self.assertEqual(
+            result.request.headers["Authorization"],
+            "Bearer upstream-secret-001",
+        )
+        self.assertEqual(
+            self.Upstream.last_headers.get("Authorization"),
+            "Bearer upstream-secret-001",
+        )
+        self.assertEqual(self.Upstream.hits, 1)
+        # REPORTED usage with per-number provenance, never estimated.
+        self.assertIsNotNone(result.usage)
+        assert result.usage is not None
+        assert result.usage.input_tokens is not None
+        assert result.usage.output_tokens is not None
+        self.assertEqual(result.usage.input_tokens.value, 10)
+        self.assertEqual(result.usage.output_tokens.value, 20)
+        self.assertEqual(
+            result.usage.input_tokens.provenance,
+            UsageProvenance.REPORTED,
+        )
+
+    def test_capability_refusal_makes_zero_upstream_calls(self):
+        with self.assertRaises(CapabilitiesError):
+            self._attempt("ok", required_features=("tools",))
+        self.assertEqual(self.Upstream.hits, 0)
+
+    def test_build_refusal_makes_zero_upstream_calls(self):
+        request = CanonicalRequest(
+            endpoint="chat", model="m",
+            payload={"model": "m", "messages": []},
+            tools=({"type": "function"},),
+        )
+        with self.assertRaises(CapabilitiesError):
+            execute_attempt(
+                adapter=self.adapter,
+                target=self._target("ok"),
+                request=request,
+                credential=ProviderCredential(secret="s"),
+                timeout=10.0,
+            )
+        self.assertEqual(self.Upstream.hits, 0)
+
+    def test_http_error_is_normalized_and_executed(self):
+        result = self._attempt("error")
+        self.assertEqual(result.status, 500)
+        self.assertIsNotNone(result.error)
+        assert result.error is not None
+        self.assertEqual(result.error.kind, ProviderErrorKind.UPSTREAM_OUTAGE)
+        self.assertEqual(result.evidence, OutcomeEvidence.EXECUTED)
+        self.assertEqual(self.Upstream.hits, 1)
+
+    def test_redirect_is_never_followed(self):
+        result = self._attempt("redirect")
+        self.assertIsNotNone(result.error)
+        # The redirect target is never contacted: no credential forwarding.
+        self.assertEqual(self.Upstream.hits, 1)
+        self.assertIn("/redirect", result.request.url)
+
+    def test_refused_connection_is_not_sent(self):
+        target = ProviderTarget(base_url="http://127.0.0.1:1/v1/chat/x")
+        result = execute_attempt(
+            adapter=self.adapter,
+            target=target,
+            request=CanonicalRequest(
+                endpoint="chat", model="m", payload={"model": "m"}),
+            credential=ProviderCredential(secret="s"),
+            timeout=5.0,
+        )
+        self.assertEqual(result.status, 0)
+        self.assertIsNotNone(result.error)
+        self.assertEqual(result.evidence, OutcomeEvidence.NOT_SENT)
+
+    def test_complete_stream_terminal_is_clean(self):
+        result = self._attempt("sse-ok")
+        self.assertEqual(result.status, 200)
+        self.assertFalse(result.terminal_incomplete)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.evidence, OutcomeEvidence.EXECUTED)
+        texts = [e.text for e in result.events
+                 if e.kind == StreamEventKind.TEXT_DELTA]
+        self.assertEqual(texts, ['{"text": "hel"}', '{"text": "lo"}'])
+        terminal = result.events[-1]
+        self.assertEqual(terminal.kind, StreamEventKind.TERMINAL)
+        self.assertEqual(self.Upstream.hits, 1)
+
+    def test_truncated_stream_is_incomplete_never_success(self):
+        result = self._attempt("sse-cut")
+        self.assertEqual(result.status, 200)
+        self.assertTrue(result.terminal_incomplete)
+        self.assertIsNotNone(result.error)
+        # Headers arrived but the body never completed: the attempt may
+        # have executed, so evidence stays UNKNOWN (never NOT_SENT).
+        self.assertEqual(result.evidence, OutcomeEvidence.UNKNOWN)
+        self.assertEqual(self.Upstream.hits, 1)
+
+    def test_oversize_body_is_rejected_after_receipt(self):
+        result = self._attempt("ok", max_body_bytes=16)
+        self.assertIsNotNone(result.error)
+        assert result.error is not None
+        self.assertEqual(
+            result.error.kind, ProviderErrorKind.PROTOCOL_VIOLATION)
+        # The provider did execute; the gateway refused the oversize body.
+        self.assertEqual(result.evidence, OutcomeEvidence.EXECUTED)
 
 
 if __name__ == "__main__":

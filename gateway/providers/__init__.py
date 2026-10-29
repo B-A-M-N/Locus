@@ -57,6 +57,7 @@ from gateway.providers.base import (
     UsageProvenance,
     require_feature,
 )
+from gateway.providers.execution import AttemptResult, execute_attempt
 from gateway.providers.freeinference import FreeInferenceAdapter
 from gateway.providers.llama_cpp import LlamaCppAdapter
 from gateway.providers.meta import MetaAdapter
@@ -99,6 +100,8 @@ __all__ = [
     "StreamEvent",
     "StreamEventKind",
     "Execution",
+    "AttemptResult",
+    "execute_attempt",
     "require_feature",
     # features
     "FEATURE_TOOLS",
