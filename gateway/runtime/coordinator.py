@@ -152,6 +152,7 @@ class RequestCoordinator:
         "operational_views",
         "health_service",
         "lifecycle_v2",
+        "coordinator_execute",
         "accounting_service",
         "uncertain_attempts",
     )

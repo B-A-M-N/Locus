@@ -20,6 +20,7 @@ traffic until this boundary reproduces its behavior under qualification.
 
 from __future__ import annotations
 
+import json
 import urllib.error
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional, Tuple
@@ -37,7 +38,11 @@ from gateway.providers.base import (
     ProviderUsage,
     StreamEvent,
 )
-from gateway.transport import OutcomeEvidence, classify_url_error_reason
+from gateway.transport import (
+    OutcomeEvidence,
+    _iter_bytes,
+    classify_url_error_reason,
+)
 
 #: Finite default ceiling for one upstream response body (buffered or
 #: accumulated stream bytes). Matches the gateway's own default inbound
@@ -332,3 +337,122 @@ def _read_bounded(raw: Any, bound: Optional[int]) -> bytes:
         if limit is not None and len(out) > limit:
             break
     return bytes(out)
+
+
+#: Maps a routed path onto the adapter's endpoint intent. Anything else
+#: (custom paths, non-POST/GET-models) is not bridged: the adapter only
+#: knows its own canonical endpoint set.
+_ADAPTER_INTENT_BY_SUFFIX = (
+    ("/v1/chat/completions", "POST", "chat"),
+    ("/v1/completions", "POST", "completion"),
+    ("/v1/responses", "POST", "responses"),
+    ("/v1/messages", "POST", "messages"),
+    ("/v1/models", "GET", "models"),
+)
+
+
+def forward_via_adapter(*, adapter: Any, base_url: str, raw_path: str,
+                        method: str, body: bytes, model: str = "",
+                        stream_requested: bool = False,
+                        client_headers: Any = (),
+                        credential_secret: str = "",
+                        timeout: float = 60.0,
+                        normalize_kwargs: Any = ()) -> Any:
+    """Execute one attempt through a provider adapter (legacy 4-tuple).
+
+    The cutover bridge: adapter-owned serialization (``build_request``,
+    including sanitized client headers), adapter-owned transport
+    (``send`` under the adapter's isolated-opener policy), and the shared
+    ``gateway.streaming.normalize_upstream_open`` response handling -- so
+    both paths classify, bound, and wrap the upstream identically.
+
+    Returns ``(status, headers, body_iter, error, outcome_phase,
+    diagnostics)`` or None when the bridge does not apply (no mappable
+    endpoint intent, non-JSON/empty body, plain-http upstream the adapter
+    policy refuses). The caller falls back to the legacy construction on
+    None and owns retry, relay, and settlement either way.
+    """
+    from gateway.streaming import normalize_upstream_open
+
+    if adapter is None:
+        return None
+    intent = None
+    for suffix, want_method, name in _ADAPTER_INTENT_BY_SUFFIX:
+        if method == want_method and raw_path.endswith(suffix):
+            intent = name
+            break
+    if intent is None:
+        return None
+    try:
+        payload = json.loads(body.decode("utf-8")) if body else None
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict) or not payload:
+        # The adapter refuses empty payloads locally; the legacy path
+        # forwards them. Preserve legacy behavior until that refusal is
+        # qualified as its own change.
+        return None
+    if base_url.startswith("http://"):
+        try:
+            allow_http = adapter.transport_policy().allow_http
+        except Exception:
+            allow_http = False
+        if not allow_http:
+            return None
+    try:
+        provider_request = adapter.build_request(
+            CanonicalRequest(
+                endpoint=intent,
+                model=model,
+                stream=stream_requested,
+                payload=payload,
+                client_headers=dict(client_headers or {}),
+            ),
+            ProviderTarget(base_url=base_url),
+            ProviderCredential(secret=credential_secret),
+        )
+    except (AdapterCapabilitiesError, PreDispatchValidationError):
+        # Proven pre-dispatch refusal: no socket was opened.
+        return (0, {"content-type": "application/json"},
+                _iter_bytes(b""), "adapter_refused", "not_sent", None)
+    except Exception as exc:
+        return 0, {}, _iter_bytes(b""), str(exc), "not_sent", None
+    outcome_phase = ""
+    try:
+        execution = adapter.send(provider_request, timeout=timeout)
+    except urllib.error.URLError as exc:
+        # Same evidence rule as the legacy path: only pre-dispatch
+        # failures (DNS, refused/unreachable network) prove NOT_SENT.
+        reason = getattr(exc, "reason", exc)
+        if classify_url_error_reason(reason) is OutcomeEvidence.NOT_SENT:
+            outcome_phase = "not_sent"
+        else:
+            outcome_phase = "unknown"
+        return 0, {}, _iter_bytes(b""), str(reason), outcome_phase, None
+    except (AdapterCapabilitiesError, PreDispatchValidationError):
+        return (0, {"content-type": "application/json"},
+                _iter_bytes(b""), "adapter_refused", "not_sent", None)
+    except Exception as exc:
+        return 0, {}, _iter_bytes(b""), str(exc), "unknown", None
+    response = execution.response
+    if response is None:  # pragma: no cover - send always responds
+        return 0, {}, _iter_bytes(b""), "adapter_no_response", \
+            "unknown", None
+    if response.stream is not None:
+        status, normalized, body_iter, error, diagnostics = (
+            normalize_upstream_open(
+                response.status, dict(response.headers or {}),
+                response.stream,
+                **dict(normalize_kwargs or {}),
+            )
+        )
+    else:
+        status, normalized, body_iter, error, _ = (
+            normalize_upstream_open(
+                response.status, dict(response.headers or {}),
+                prebuffered_body=bytes(response.body or b""),
+                **dict(normalize_kwargs or {}),
+            )
+        )
+        diagnostics = None
+    return status, normalized, body_iter, error, outcome_phase, diagnostics

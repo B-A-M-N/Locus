@@ -234,6 +234,12 @@ def build_generation(
     lifecycle_v2 = os.environ.get(
         "FI_GW_LIFECYCLE_V2", "").strip().lower() in (
         "1", "true", "yes", "on")
+    # OPT-IN coordinator-executed transport (one adapter-owned attempt per
+    # try; loop/relay/settlement stay legacy). Generation-pinned like
+    # lifecycle_v2 so a mid-flight flag flip cannot mix transports.
+    coordinator_execute = os.environ.get(
+        "FI_GW_COORDINATOR_EXECUTE", "").strip().lower() in (
+        "1", "true", "yes", "on")
     # Previous generation supplies ONLY intentionally stateful objects
     # (credential handles, views, health). Declarative decisions --
     # adapter bindings, controller set, budget attachment, AND the model
@@ -322,6 +328,7 @@ def build_generation(
         uncertain_attempts=tuple(uncertain_attempts),
         adapter_terminal_detection=bool(terminal_detection),
         lifecycle_v2=lifecycle_v2,
+        coordinator_execute=coordinator_execute,
         source=source,
         base_generation=base_generation,
     )
@@ -384,6 +391,8 @@ def publish_runtime_to_handler(runtime: Runtime, handler: Any) -> Any:
     handler.operational_views = generation.operational_views
     handler.health_service = generation.health_service
     handler.lifecycle_v2 = bool(generation.lifecycle_v2)
+    handler.coordinator_execute = bool(
+        getattr(generation, "coordinator_execute", False))
     handler.accounting_service = generation.accounting_service
     handler.uncertain_attempts = generation.uncertain_attempts
     return handler
@@ -440,6 +449,8 @@ def adopt_handler_runtime(handler: Any, manager: Any = None,
         uncertain_attempts=tuple(
             getattr(handler, "uncertain_attempts", None) or ()),
         lifecycle_v2=bool(getattr(handler, "lifecycle_v2", False)),
+        coordinator_execute=bool(
+            getattr(handler, "coordinator_execute", False)),
         source="adopted",
     )
     return Runtime(generation=generation, manager=manager,

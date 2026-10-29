@@ -532,6 +532,105 @@ def _upstream_body(resp, encoding: str, expected_length: Optional[int] = None,
             pass
 
 
+def normalize_upstream_open(status: int, headers: Any, raw_stream: Any = None,
+                            prebuffered_body: Any = None, *,
+                            max_body_size: int,
+                            stream_overall_timeout: float,
+                            upstream_timeout: float,
+                            first_byte_timeout: Any = None,
+                            read_idle_timeout: Any = None,
+                            client_timeout: Any = None,
+                            sse_read_size: int = 16 * 1024,
+                            max_sse_event_size: int = 1024 * 1024,
+                            disconnect_check: Any = None) -> Any:
+    """Normalize one opened upstream exchange to the handler 4-tuple shape.
+
+    Shared by the legacy ``_forward`` and the adapter-executed bridge so
+    both paths classify, bound, and wrap the upstream response identically:
+    returns ``(status, headers, body_iter, error, diagnostics)`` where
+    ``error`` is ``""`` on a success-shaped exchange, the legacy
+    ``upstream_redirect_rejected`` / ``unsupported_content_encoding``
+    tokens, or ``classify_failure(...)`` for an error-status body.
+    A redirect closes the handle and yields no body; an error status with
+    a prebuffered body is returned bounded (never re-read); anything else
+    is wrapped in the accounted reader + ``_upstream_body`` with the same
+    buffer/timeout/SSE policy the live path has always used.
+    """
+    from gateway.routing import classify_failure
+    from gateway.transport import (
+        _install_accounted_upstream_reader,
+        _iter_bytes,
+    )
+
+    if 300 <= status < 400:
+        # Do not read an upstream redirect body or retain its Location.
+        # Its only effect is the bounded diagnostic status; no second
+        # request is made.
+        if raw_stream is not None:
+            try:
+                raw_stream.close()
+            except Exception:
+                pass
+        return status, {}, _iter_bytes(b""), \
+            "upstream_redirect_rejected", None
+    normalized = {str(k).lower(): v for k, v in dict(headers or {}).items()}
+    if prebuffered_body is not None:
+        # Error-status branch: the legacy path returns these headers
+        # untouched (no framing-header surgery, no encoding check) with
+        # a bounded body and a classified error. Preserved exactly.
+        raw = bytes(prebuffered_body)
+        detail = raw[:8192].decode("utf-8", errors="replace")
+        return status, normalized, _iter_bytes(raw), \
+            classify_failure(status, detail, normalized), None
+    encoding = (normalized.get("content-encoding") or "").lower()
+    content_type = (normalized.get("content-type") or "").lower()
+    try:
+        expected_length = int(normalized.get("content-length", ""))
+    except (TypeError, ValueError):
+        expected_length = None
+    for key in ("content-length", "transfer-encoding", "connection"):
+        normalized.pop(key, None)
+    if encoding not in ("", "identity"):
+        # We request identity, but never claim to decode unsupported
+        # encodings.
+        normalized["content-encoding"] = encoding
+        return status, normalized, raw_stream, \
+            "unsupported_content_encoding", None
+    normalized.pop("content-encoding", None)
+    is_sse = "text/event-stream" in content_type
+    overall = min(stream_overall_timeout, upstream_timeout)
+    diagnostics = StreamDiagnostics(time.monotonic()) if is_sse else None
+    # Swap in a reader whose over-read bytes stay visible to the
+    # transport readiness poll; without this the select()-gated relay
+    # can sit on an empty kernel buffer while decoded body bytes are
+    # already buffered, delaying the first downstream write until more
+    # upstream bytes arrive (whole-body buffering of the response).
+    wrapped = _install_accounted_upstream_reader(raw_stream)
+    return status, normalized, _upstream_body(
+        wrapped,
+        encoding,
+        expected_length,
+        buffer_until_complete=(
+            expected_length is not None
+            and expected_length <= max_body_size
+            and not is_sse
+        ),
+        stream_deadline=time.monotonic() + (
+            overall if is_sse else upstream_timeout),
+        first_byte_timeout=first_byte_timeout if is_sse else None,
+        read_idle_timeout=(read_idle_timeout or client_timeout)
+        if is_sse else None,
+        sse_aware=is_sse,
+        disconnect_check=disconnect_check,
+        sse_read_size=sse_read_size,
+        max_sse_event_size=max_sse_event_size,
+        raw_chunk_observer=(
+            diagnostics.observe_raw_chunk if diagnostics else None),
+        sse_frame_observer=(
+            diagnostics.observe_sse_frame if diagnostics else None),
+    ), "", diagnostics
+
+
 class StreamResponseWriter:
     """Writes one upstream response to the downstream client.
 

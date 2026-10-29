@@ -17,8 +17,9 @@ compatibility launcher that wires it together and re-exports the legacy
 public surface.
 
 **Extraction progress:** `fi_gateway.py` has gone **4616 → 3241 lines**
-(-1375). The full suite is **1084 passed, 132 subtests, 0 failed**
-(Waves A–D committed: `8aec91e`, `ddf069`, `9239d11`, `533282c`).
+(-1375). The full suite is **1190 passed, 132 subtests, 0 failed**
+(Waves A–D committed: `8aec91e`, `ddf069`, `9239d11`, `533282c`;
+recomposition Wave C through `6d1da0c`).
 
 ### 1.5 Recomposition waves A–D (all committed, all gates green)
 
@@ -36,8 +37,17 @@ Per-wave gates: `pytest -q`, `verify/run_all.py` 11/11, `git diff --check` +
 |---|---|---|
 | 1+4+6 module-side | `377631f` | `with_policy` policy-view sharing via shared counter cell (fixes int-rebind divergence); frozen installed config copies (`freeze_config`) at build/prepare/legacy-pin/adopt; stale-base install rejection; `RequestResources` close-guard + release-error diagnostics; typed `PreDispatchValidationError` (bare `ValueError` → UNKNOWN); finite stream/buffered byte bounds; observe/enforce budget split with validated price files + composite ambiguity fail-closed; `IdempotencyConflictError`; versioned usage-detail persistence; derived-guard cross-visibility covered by test |
 | Full suite at commit | — | **1104 passed + 132 subtests, 0 failed**; `verify/run_all.py` 11/11; build + clean-env wheel ok |
+| C slices 1–4 (coordinator stages wired) | `55fd1d0`, `f3c08fd`, `263de51`, `8e942f6` | `_proxy` delegates accept/pin/authorize, executable-target binding, target-bound credential lease into scope, and admission (`acquire_admission` + frozen `AdmissionRejection` exact legacy mapping) through `RequestCoordinator`; response serialization unchanged underneath |
+| C core (attempt loop) | `ed673e8` | `RequestCoordinator.execute_logical_request`: lifecycle-owned attempts via adapter `execute_attempt`, `decide_after_failure` every retry verdict, UNKNOWN→UNCERTAIN never replayed, truncated 200 fails, `retry_wait` spacing, budget settles on every exit; 13 injected-execute tests |
+| C proof (socket-level) | `6d1da0c` | Real local upstream + real adapter through the coordinator loop: 200 on one hit, 429→retry→200, 500 exhausts budget, 401 unretried, truncated SSE UNCERTAIN without replay, full SSE completes |
+| Full suite at `6d1da0c` | — | **1190 passed + 132 subtests, 0 failed**; `verify/run_all.py` 11/11 |
 
-Still monolith-blocked (unchanged, needs operator authorization): live `main()` composition root, `execute_logical_request` cutover, live `_proxy`/`_forward` retirement, admin-body reader unification, TOML catalog compilation, transport budget/commit wiring, quota end-to-end proofs, shutdown/retirement.
+Still monolith-blocked (needs operator authorization): `execute_logical_request`
+wiring behind the experiment switch in `_proxy` (implemented + socket-proven,
+not yet called), live `_proxy`/`_forward` retirement after parity, TOML
+catalog compilation, transport budget/commit wiring, quota end-to-end proofs,
+shutdown/retirement. DONE since last review: `execute_logical_request`
+implementation, `main()` composition root (Wave B), admin-body delegation.
 
 ### 1.1 What has been extracted (each step kept the suite green)
 
@@ -108,7 +118,7 @@ that owns the behaviour:
 
 | Responsibility | Intended owner | Lines |
 |---|---|---|
-| `_proxy` — the whole logical-request orchestration | `gateway/runtime/` (does not exist yet) | 1431 |
+| `_proxy` — logical-request orchestration (accept/pin/authorize, target binding, credential, admission now delegated to the coordinator; retry loop + relay + settle still live) | `gateway/runtime/coordinator.py` | ~1431 |
 | `_forward` — upstream transport execution | `gateway/transport.py` | 127 |
 | `_read_body` | `gateway/transport.py` | 61 |
 | `_outbound_auth_scheme`, `_route_adapter` | `gateway/providers/` | 56 |
@@ -139,17 +149,19 @@ gateway/runtime/
 credential lease, budget reservation, admission ticket and transport handles
 for exactly one logical request and releases each exactly once.
 
-**Deliberately not yet moved** (operator constraint: do not destabilise the
-working monolith mid-migration): `RequestCoordinator.execute_logical_request()`
-is still `NotImplementedError`, and the live `_proxy()`/`_forward()` paths in
-`fi_gateway.py` still execute requests. The coordinator already exposes every
-stage the live path needs; cutover happens behind a compatibility switch after
-socket-level parity is proven, and only then is old execution authority
-removed. The following residuals all require monolith edits and are therefore
-deferred to that cutover: premature `phase="completed"` at header receipt in
-`_proxy()`, `BufferedByteBudget` wired into the live buffering path,
-`ResponseCommit` consolidation, config-file `main()`, TOML catalog compilation,
-and request-driven credential rotation.
+**Deliberately not yet cut over** (operator constraint: do not destabilise
+the working monolith mid-migration): `RequestCoordinator`
+accept/pin/authorize, executable-target binding, credential acquisition and
+admission are wired into the live `_proxy()` (slices 1–4, behavior unchanged
+underneath); `execute_logical_request()` is implemented and socket-proven
+(`ed673e8`, `6d1da0c`) but not yet called by `_proxy()`. Cutover happens
+behind a compatibility switch on operator approval, and only then is old
+execution authority removed. The following residuals all require monolith
+edits and are therefore deferred to that cutover: premature
+`phase="completed"` at header receipt in `_proxy()`, `BufferedByteBudget`
+wired into the live buffering path, `ResponseCommit` consolidation,
+config-file `main()`, TOML catalog compilation, and request-driven
+credential rotation.
 
 ### 2.3 Subsystems implemented but never executed by the live path
 
@@ -178,7 +190,7 @@ and request-driven credential rotation.
 
 ## 4. Verification rules for every further step
 
-1. The existing suite is the regression baseline: **1084 passed, 132 subtests**.
+1. The existing suite is the regression baseline: **1190 passed, 132 subtests** (at `6d1da0c`).
 2. Each extraction must keep the suite green *and* add an integration test
    that exercises the **new** modular path, not the old monolithic one.
 3. `python3 verify/run_all.py` must stay 11/11.
@@ -200,7 +212,7 @@ needs the escalation:
 
 ```bash
 cd /home/bamn/FI-gateway-release
-python3 -m pytest -q                                    # 1084 passed, 132 subtests
+python3 -m pytest -q                                    # 1190 passed, 132 subtests
 python3 verify/run_all.py                               # 11/11 acceptance checks
 git diff --check && git diff --cached --check            # clean
 python3 -m build                                        # wheel + sdist
@@ -297,18 +309,42 @@ live `fi_gateway.py --port` subprocess serves `/__fi_gateway_liveness`
 + 132 subtests**, `verify/run_all.py` 11/11, wheel clean-env import ok.
 
 ---
+
+## 6d. Wave C coordinator integration (slices 1–4 + attempt loop + live proofs)
+
+Slices 1–3 (`55fd1d0`, `f3c08fd`, `263de51`): `_proxy` delegates
+accept/pin/authorize, executable-target binding, and target-bound credential
+lease-into-scope through `RequestCoordinator`; response behavior unchanged.
+Slice 4 (`8e942f6`): admission delegated via `acquire_admission` with the
+exact legacy status/code/message mapping as frozen `AdmissionRejection`
+(+ `map_admission_rejection` pure function; 26 context tests).
+Core (`ed673e8`): `execute_logical_request` — lifecycle-owned attempt loop
+over adapter `execute_attempt`, `decide_after_failure` per retry,
+UNKNOWN→UNCERTAIN never replayed, truncated 200 fails, `retry_wait`
+spacing (FLOW Retry Discipline), budget settles on every exit, failed-only
+waste marking (a test-caught semantic fix); 13 injected-execute tests in
+`test_gateway_runtime_execute.py`. Live proof (`6d1da0c`): real local
+upstream + real adapter through the coordinator loop in
+`test_gateway_runtime_execute_live.py` (6 passed: 200/one-hit,
+429→retry→200, 500 budget exhaustion, 401 unretried, truncated SSE
+UNCERTAIN without replay, full SSE completes). NOT wired into `_proxy`:
+cutover behind the experiment switch needs operator approval. Full gate at
+`6d1da0c`: **1190 passed + 132 subtests**, `verify/run_all.py` 11/11.
+
+---
 ## 7. Recommended next steps, in order
 
 1. **S9** — **DONE (Wave A).** `gateway/runtime/` exists with `context.py`,
    `composition.py`, `composition_helpers.py`, `coordinator.py`, `http.py`,
    `server.py`. `fi_gateway.py` re-exports the runtime owners; `main()`
    startup sequencing stays in the launcher until the cutover.
-2. **S10** — **Coordinator stages DONE (Waves B–D); cutover PENDING.**
-   The coordinator exposes every orchestration stage, but
-   `execute_logical_request()` is still `NotImplementedError` and live
-   `_proxy()` still executes. Next: implement it behind a compatibility
-   switch, prove socket-level parity (incl. FreeInference error/retry
-   semantics), then remove old execution authority.
+2. **S10** — **Stages wired (slices 1–4); loop implemented + socket-proven;
+   _proxy wiring PENDING approval.** `execute_logical_request()` is
+   implemented (`ed673e8`) and proven over real sockets (`6d1da0c`), but
+   nothing in `_proxy` calls it yet. Next on operator approval: wire it
+   behind the compatibility switch, prove parity against the legacy path
+   (incl. FreeInference error/retry semantics), then remove old execution
+   authority.
 3. **S11** — **DONE (Wave B).** `acquire_credential()` leases the executable
    target's credential and registers it with `RequestResources` immediately.
 4. **S12** — **DONE (Wave B).** `resolve_execution()` accepts the router's

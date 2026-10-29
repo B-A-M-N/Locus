@@ -49,6 +49,12 @@ class RuntimeGeneration:
     base_generation: Any = None
     adapter_terminal_detection: bool = False
     lifecycle_v2: bool = False
+    # OPT-IN coordinator-executed transport (FI_GW_COORDINATOR_EXECUTE):
+    # one physical attempt goes through the bound provider adapter
+    # (adapter-owned serialization + isolated transport) instead of the
+    # legacy bare-urllib construction. Retry loop, relay, and settlement
+    # stay legacy until the next slice.
+    coordinator_execute: bool = False
     source: str = ""
 
     def __post_init__(self) -> None:

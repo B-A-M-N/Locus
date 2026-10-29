@@ -177,7 +177,9 @@ class FreeInferenceAdapter(FramedStreamAdapter):
         if request.endpoint == "models":
             url = join_upstream_url(target.base_url, MODELS_PATH)
             return ProviderRequest(
-                "GET", url, self._headers(target, credential), b""
+                "GET", url,
+                self._headers(target, credential,
+                              client_headers=request.client_headers), b""
             )
         if request.endpoint in OPENAI_FAMILY_ENDPOINTS:
             path = OPENAI_FAMILY_ENDPOINTS[request.endpoint]
@@ -195,7 +197,8 @@ class FreeInferenceAdapter(FramedStreamAdapter):
             body = serialize_json(payload)
             return ProviderRequest(
                 "POST", join_upstream_url(target.base_url, path),
-                self._headers(target, credential, len(body)), body,
+                self._headers(target, credential, len(body),
+                              client_headers=request.client_headers), body,
             )
         if request.endpoint in ANTHROPIC_FAMILY_ENDPOINTS:
             path = ANTHROPIC_FAMILY_ENDPOINTS[request.endpoint]
@@ -213,7 +216,8 @@ class FreeInferenceAdapter(FramedStreamAdapter):
             body = serialize_json(payload)
             return ProviderRequest(
                 "POST", join_upstream_url(target.base_url, path),
-                self._headers(target, credential, len(body)), body,
+                self._headers(target, credential, len(body),
+                              client_headers=request.client_headers), body,
             )
         raise AdapterCapabilitiesError(
             f"freeinference: unsupported endpoint intent {request.endpoint!r}"
@@ -224,8 +228,13 @@ class FreeInferenceAdapter(FramedStreamAdapter):
         target: ProviderTarget,
         credential: ProviderCredential,
         body_length: int = 0,
+        client_headers: Mapping[str, str] = {},
     ) -> Dict[str, str]:
-        headers = sanitize_client_headers(target.extra_headers)
+        # Allowlisted inbound headers ride along (sanitized here, so a raw
+        # caller can never smuggle control/credential headers through);
+        # target extras win over client headers, managed auth wins over all.
+        headers = sanitize_client_headers(client_headers)
+        headers.update(sanitize_client_headers(target.extra_headers))
         # FI accepts Bearer on both protocol families.
         headers["Authorization"] = f"Bearer {credential.secret}"
         headers["Content-Type"] = "application/json"
