@@ -33,6 +33,7 @@ from gateway.security import PrincipalResolver
 from gateway.security.secrets import (
     MIN_REDACTABLE_SECRET_LENGTH,
     REDACTED,
+    StreamingRedactor,
     redact_bytes,
     redact_header_values,
     redact_headers,
@@ -630,6 +631,49 @@ class RedactionHelperUnitTests(unittest.TestCase):
         self.assertEqual(
             streamed, f"a {REDACTED} b {REDACTED}".encode()
         )
+
+    def test_incremental_redactor_matches_generator(self):
+        # The live relay drives the redactor chunk-at-a-time; every
+        # adversarial chunking must reproduce the generator output and
+        # the whole-input redaction exactly.
+        secrets = ["supersecretkey-001", "another-secret-9999"]
+        body = (
+            b"head supersecretkey-001 mid another-secret-9999 tail "
+            b"supersecretkey-001 end")
+        chunkings = [
+            [body],
+            [body[:1], body[1:]],
+            [body[i:i + 1] for i in range(len(body))],
+            [body[:7], body[7:20], body[20:]],
+            [b"", body, b""],
+        ]
+        for chunks in chunkings:
+            redactor = StreamingRedactor(secrets)
+            fed = b"".join(
+                redactor.feed(chunk) for chunk in chunks)
+            fed += redactor.flush()
+            generated = b"".join(redact_stream(iter(chunks), secrets))
+            self.assertEqual(fed, generated)
+            self.assertEqual(fed, redact_bytes(body, secrets))
+            for secret in secrets:
+                self.assertNotIn(secret.encode(), fed)
+
+    def test_incremental_redactor_catches_split_across_feeds(self):
+        secret = "supersecretkey-001"
+        encoded = secret.encode("utf-8")
+        for split in range(1, len(encoded)):
+            redactor = StreamingRedactor([secret])
+            out = redactor.feed(b"head:" + encoded[:split])
+            out += redactor.feed(encoded[split:] + b":tail")
+            out += redactor.flush()
+            self.assertNotIn(encoded, out)
+            self.assertEqual(
+                out, b"head:" + REDACTED.encode() + b":tail")
+
+    def test_incremental_redactor_is_noop_without_secrets(self):
+        redactor = StreamingRedactor([])
+        self.assertEqual(redactor.feed(b"abc"), b"abc")
+        self.assertEqual(redactor.flush(), b"")
 
     def test_existing_helpers_keep_their_behaviour(self):
         self.assertEqual(redact_secret("anything"), REDACTED)

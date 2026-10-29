@@ -238,6 +238,57 @@ def redact_header_values(
     return redacted
 
 
+class StreamingRedactor:
+    """Incremental form of :func:`redact_stream` for live relay.
+
+    The generator form cannot be driven chunk-at-a-time by an upstream
+    pump (it pulls input on its own schedule), so the per-attempt
+    relay owns one of these instead: ``feed`` redacts each arriving
+    chunk with the same sliding-window carry, ``flush`` emits the
+    trailing carry at end of stream. Concatenating every ``feed``
+    result plus ``flush`` reproduces :func:`redact_bytes` of the
+    concatenated input, exactly like reassembling :func:`redact_stream`
+    output. A no-op passthrough when the secret collection is empty.
+    """
+
+    def __init__(self, secrets: Iterable[str]) -> None:
+        usable = _usable_secrets(secrets)
+        self._encoded = [encoded for _secret, encoded in usable]
+        self._window = (
+            max(len(encoded) for encoded in self._encoded) - 1
+            if self._encoded else 0
+        )
+        self._carried = b""
+
+    def feed(self, chunk: bytes) -> bytes:
+        """Redact one chunk; may withhold a straddle-in-progress tail."""
+        if not self._encoded:
+            return bytes(chunk)
+        if not chunk:
+            return b""
+        buf = self._carried + chunk if self._carried else bytes(chunk)
+        out = _redact_bytes_with(buf, self._encoded)
+        # Hold back only an actual straddle-in-progress: the longest
+        # suffix that could be completed by the next chunk.
+        keep = 0
+        for length in range(min(self._window, len(out)), 0, -1):
+            suffix = out[-length:]
+            if any(encoded.startswith(suffix)
+                   for encoded in self._encoded):
+                keep = length
+                break
+        if keep:
+            emit, self._carried = out[:-keep], out[-keep:]
+        else:
+            emit, self._carried = out, b""
+        return emit
+
+    def flush(self) -> bytes:
+        """Emit the trailing carry at end of stream."""
+        carried, self._carried = self._carried, b""
+        return carried
+
+
 def redact_stream(
     chunks: Iterable[bytes], secrets: Iterable[str]
 ) -> Iterator[bytes]:
@@ -264,35 +315,17 @@ def redact_stream(
     (including inside a REDACTED marker) and are safe to re-frame downstream.
     Non-mutating; a no-op passthrough for an empty secret collection.
     """
-    usable = _usable_secrets(secrets)
-    if not usable:
+    redactor = StreamingRedactor(secrets)
+    if not redactor._encoded:
         yield from chunks
         return
-    encoded_secrets = [encoded for _secret, encoded in usable]
-    # A straddling occurrence has at most max(len)-1 bytes inside one chunk.
-    window = max(len(encoded) for encoded in encoded_secrets) - 1
-    carried = b""
     for chunk in chunks:
-        if not chunk:
-            continue
-        buf = carried + chunk if carried else chunk
-        out = _redact_bytes_with(buf, encoded_secrets)
-        # Hold back only an actual straddle-in-progress: the longest suffix
-        # that could be completed by the next chunk.
-        keep = 0
-        for length in range(min(window, len(out)), 0, -1):
-            suffix = out[-length:]
-            if any(encoded.startswith(suffix) for encoded in encoded_secrets):
-                keep = length
-                break
-        if keep:
-            emit, carried = out[:-keep], out[-keep:]
-        else:
-            emit, carried = out, b""
+        emit = redactor.feed(chunk)
         if emit:
             yield emit
-    if carried:
-        yield carried
+    tail = redactor.flush()
+    if tail:
+        yield tail
 
 
 def _redact_bytes_with(value: bytes, encoded_secrets: Iterable[bytes]) -> bytes:
