@@ -488,3 +488,103 @@ class TestAcquireCredentialParity:
             pass
         else:
             raise AssertionError("managed miss must fail closed by default")
+
+
+class TestMapAdmissionRejection:
+    def _map(self, reason, **extra):
+        from gateway.runtime.coordinator import map_admission_rejection
+
+        diagnostic = {"rejection_reason": reason}
+        diagnostic.update(extra)
+        return map_admission_rejection(
+            diagnostic, {"health_state": "ok"})
+
+    def test_cooldown_denies_429(self):
+        rej = self._map("rate_limit_backoff", retry_after_seconds=2.2)
+        assert rej.downstream_status == 429
+        assert rej.error_code == "UPSTREAM_RATE_LIMITED_COOLDOWN"
+        assert rej.retry_after == 3
+        assert rej.upstream_rate_limited is True
+
+    def test_model_pause_variants(self):
+        rej = self._map("model_paused", model_pause_reason="429")
+        assert (rej.downstream_status, rej.error_code) == (
+            429, "UPSTREAM_MODEL_RATE_LIMITED_COOLDOWN")
+        rej = self._map("model_paused", model_pause_reason="capacity")
+        assert (rej.downstream_status, rej.error_code) == (
+            503, "MODEL_CAPACITY_PAUSED")
+
+    def test_circuit_timeout_capacity(self):
+        assert self._map("provider_circuit_open").error_code == (
+            "ALL_PROVIDER_CIRCUITS_OPEN")
+        assert self._map("admission_timeout").error_code == (
+            "GATEWAY_QUEUE_TIMEOUT")
+        assert self._map("at_capacity").error_code == "GATEWAY_AT_CAPACITY"
+        assert self._map("").downstream_status == 503
+
+    def test_rejection_is_immutable_value(self):
+        import dataclasses
+
+        rej = self._map("rate_limit_backoff")
+        with __import__("pytest").raises(dataclasses.FrozenInstanceError):
+            rej.error_code = "X"
+        assert rej.diagnostic["rejection_reason"] == "rate_limit_backoff"
+
+
+class TestAcquireAdmission:
+    def _coord(self, event=None, diagnostic=None, status=None):
+        handler = _stub_handler()
+
+        class _Ctl:
+            def admission_diagnostic(self, client, priority, model):
+                return dict(diagnostic or {})
+
+            def get_status(self):
+                return dict(status or {"health_state": "ok"})
+
+        ctl = _Ctl()
+        handler._ctl = lambda: ctl
+        handler._admit_request = lambda *a, **k: event
+        return RequestCoordinator(handler)
+
+    def _plan(self):
+        from gateway.runtime.context import RequestPlan
+
+        handler = _stub_handler()
+        generation = RequestCoordinator(handler).prepare_request()
+        return RequestPlan(
+            logical_request_id="adm-1",
+            generation=generation,
+            route=_StubRoute(),
+            principal=_StubPrincipal(),
+            route_provider="freeinference",
+        )
+
+    def test_admitted_returns_event(self):
+        coord = self._coord(event=object())
+        kind, event = coord.acquire_admission(
+            self._plan(), client="c", priority=1, route_model="m",
+            timeout_s=1.0, result_diagnostic={})
+        assert kind == "admitted"
+        assert event is not None
+
+    def test_disconnect_maps_cleanly(self):
+        coord = self._coord(
+            event=None, diagnostic={"rejection_reason": "client_disconnected"})
+        kind, payload = coord.acquire_admission(
+            self._plan(), client="c", priority=1, route_model="m",
+            timeout_s=1.0,
+            result_diagnostic={"rejection_reason": "client_disconnected"})
+        assert (kind, payload) == ("disconnected", None)
+
+    def test_rejection_carries_mapping(self):
+        coord = self._coord(
+            event=None,
+            diagnostic={"rejection_reason": "rate_limit_backoff",
+                        "retry_after_seconds": 1.2})
+        kind, rej = coord.acquire_admission(
+            self._plan(), client="c", priority=1, route_model="m",
+            timeout_s=1.0, result_diagnostic={})
+        assert kind == "rejected"
+        assert rej.downstream_status == 429
+        assert rej.error_code == "UPSTREAM_RATE_LIMITED_COOLDOWN"

@@ -1427,19 +1427,25 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         log_entry.circuit_id = route.circuit_id
         log_entry.circuit_state = route.state
 
+        # Admission runs through the coordinator: the controller ticket
+        # is acquired here (after routing, before any credential is held)
+        # and a denial arrives as a typed rejection with the exact legacy
+        # status/code/message mapping. Response serialization below reads
+        # the rejection fields; only the call site moved.
         admission_result: Dict[str, Any] = {}
         admission_budget = self._effective_queue_wait_seconds()
-        admission_event = self._admit_request(
-            log_entry,
-            client,
-            priority,
-            route_model,
-            timeout=admission_budget,
+        _admission = _coordinator.acquire_admission(
+            _plan,
+            client=client,
+            priority=priority,
+            route_model=route_model,
+            timeout_s=admission_budget,
+            log_entry=log_entry,
             result_diagnostic=admission_result,
         )
-        if admission_event is None:
-            reason = admission_result.get("rejection_reason", "")
-            if reason == "client_disconnected":
+        if _admission[0] != "admitted":
+            _rejection = _admission[1]
+            if _admission[0] == "disconnected":
                 log_entry.cancellation_cause = "client_disconnected"
                 log_entry.downstream_outcome = "disconnected"
                 log_entry.downstream_status = 499
@@ -1451,38 +1457,18 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 self._complete_request_log(log_entry)
                 return
 
-            # Rejected — use request-local diagnostics, not shared mutable status.
-            status = self._ctl().get_status()
-            diagnostic = self._ctl().admission_diagnostic(
-                client, priority, route_model
-            )
-            diagnostic.update(admission_result)
-            reason = diagnostic.get("rejection_reason", "")
-            rate_limited = reason == "rate_limit_backoff"
-            circuit_open = reason == "provider_circuit_open"
-            model_paused = reason == "model_paused"
-            retry_after = max(1, int(float(diagnostic.get("retry_after_seconds", 0)) + 0.999))
-            model_rate_limited = model_paused and diagnostic.get("model_pause_reason") == "429"
-            upstream_rate_limited = rate_limited or model_rate_limited
-            if circuit_open:
-                error_message = "the requested provider route is temporarily unavailable"
-                error_code = "ALL_PROVIDER_CIRCUITS_OPEN"
-            elif rate_limited:
-                error_message = "upstream rate limit cooldown is active"
-                error_code = "UPSTREAM_RATE_LIMITED_COOLDOWN"
-            elif model_rate_limited:
-                error_message = "upstream model rate limit cooldown is active"
-                error_code = "UPSTREAM_MODEL_RATE_LIMITED_COOLDOWN"
-            elif model_paused:
-                error_message = "model capacity is paused"
-                error_code = "MODEL_CAPACITY_PAUSED"
-            elif reason == "admission_timeout":
-                error_message = "gateway queue wait exceeded its request budget"
-                error_code = "GATEWAY_QUEUE_TIMEOUT"
-            else:
-                error_message = "gateway at capacity"
-                error_code = "GATEWAY_AT_CAPACITY"
-            downstream_status = 429 if upstream_rate_limited else 503
+            # Rejected — the mapping arrived with the rejection; rebind
+            # the locals the response tail below reads. Controller status
+            # and request-local diagnostics come from the frozen
+            # rejection, never from shared mutable status.
+            reason = _rejection.reason
+            status = _rejection.controller_status
+            diagnostic = dict(_rejection.diagnostic)
+            retry_after = _rejection.retry_after
+            upstream_rate_limited = _rejection.upstream_rate_limited
+            error_message = _rejection.error_message
+            error_code = _rejection.error_code
+            downstream_status = _rejection.downstream_status
             log_entry.http_status = downstream_status
             log_entry.downstream_status = downstream_status
             log_entry.gateway_error_code = error_code
@@ -1545,6 +1531,8 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 self.close_connection = True
                 self._complete_request_log(log_entry)
             return
+
+        admission_event = _admission[1]
 
         # Resolve and acquire the upstream credential once for this logical
         # request, AFTER validation and admission, and preserve it across

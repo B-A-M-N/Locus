@@ -96,6 +96,26 @@ class RequestPlan:
     target: Any = None
 
 
+@dataclass(frozen=True)
+class AdmissionRejection:
+    """Typed admission denial, computed once at the rejection point.
+
+    Carries the exact legacy status/code/message mapping plus the
+    request-local diagnostics the response body and the controller's
+    attempt diagnostics both read from. Immutable: the mapping is a
+    pure function of the controller diagnostic snapshot.
+    """
+
+    reason: str = ""
+    downstream_status: int = 503
+    error_code: str = "GATEWAY_AT_CAPACITY"
+    error_message: str = "gateway at capacity"
+    retry_after: int = 1
+    upstream_rate_limited: bool = False
+    diagnostic: Any = None
+    controller_status: Any = None
+
+
 class RequestResources:
     """Scoped ownership of acquired resources for one logical request.
 

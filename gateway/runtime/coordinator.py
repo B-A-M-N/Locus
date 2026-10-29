@@ -19,6 +19,61 @@ from gateway.runtime.context import (
 )
 
 
+def map_admission_rejection(diagnostic: Any,
+                            controller_status: Any) -> Any:
+    """Map a controller admission diagnostic to a typed rejection.
+
+    Pure function of the diagnostic snapshot: replicates the legacy
+    request path's exact status/code/message/retry-after mapping
+    (cooldown -> 429, circuit/model-pause/timeout/capacity -> 503
+    variants). Imported here so the mapping is unit-testable without
+    a handler; the coordinator calls it from ``acquire_admission``.
+    """
+    from gateway.runtime.context import AdmissionRejection
+
+    diagnostic = dict(diagnostic or {})
+    controller_status = dict(controller_status or {})
+    reason = diagnostic.get("rejection_reason", "")
+    rate_limited = reason == "rate_limit_backoff"
+    circuit_open = reason == "provider_circuit_open"
+    model_paused = reason == "model_paused"
+    retry_after = max(
+        1, int(float(diagnostic.get("retry_after_seconds", 0)) + 0.999))
+    model_rate_limited = (
+        model_paused and diagnostic.get("model_pause_reason") == "429")
+    upstream_rate_limited = rate_limited or model_rate_limited
+    if circuit_open:
+        error_message = (
+            "the requested provider route is temporarily unavailable")
+        error_code = "ALL_PROVIDER_CIRCUITS_OPEN"
+    elif rate_limited:
+        error_message = "upstream rate limit cooldown is active"
+        error_code = "UPSTREAM_RATE_LIMITED_COOLDOWN"
+    elif model_rate_limited:
+        error_message = "upstream model rate limit cooldown is active"
+        error_code = "UPSTREAM_MODEL_RATE_LIMITED_COOLDOWN"
+    elif model_paused:
+        error_message = "model capacity is paused"
+        error_code = "MODEL_CAPACITY_PAUSED"
+    elif reason == "admission_timeout":
+        error_message = "gateway queue wait exceeded its request budget"
+        error_code = "GATEWAY_QUEUE_TIMEOUT"
+    else:
+        error_message = "gateway at capacity"
+        error_code = "GATEWAY_AT_CAPACITY"
+    return AdmissionRejection(
+        reason=reason,
+        downstream_status=429 if upstream_rate_limited else 503,
+        error_code=error_code,
+        error_message=error_message,
+        retry_after=retry_after,
+        upstream_rate_limited=upstream_rate_limited,
+        diagnostic=diagnostic,
+        controller_status=controller_status,
+    )
+
+
+    # -- stage 3b: admission (controller ticket + typed rejection) -----
 class RequestCoordinator:
     """Bounded orchestration stages for one logical request."""
 
@@ -482,6 +537,44 @@ class RequestCoordinator:
             body, _ = apply_target_model(body, target_model_id)
             route_model = target_model_id
         return ("ok", bound, body, route_model, decision.served_model)
+
+    def acquire_admission(self, plan: RequestPlan, *, client: str,
+                          priority: int, route_model: str,
+                          timeout_s: float, log_entry: Any = None,
+                          result_diagnostic: Any = None) -> Any:
+        """Admit the request through the generation's controller.
+
+        Returns ``("admitted", event)`` on success, ``("disconnected",
+        None)`` when the caller went away while queued, or
+        ``("rejected", AdmissionRejection)`` carrying the exact legacy
+        status/code/message mapping. The controller mechanics stay in
+        the admission owner; only the call sequencing and the rejection
+        contract move here. Admission happens AFTER routing/identity
+        (a denied request must not consume a queue slot) and BEFORE
+        credential acquisition (no lease is held while queued).
+        """
+        handler = self.handler
+        if result_diagnostic is None:
+            result_diagnostic = {}
+        event = handler._admit_request(
+            log_entry,
+            client,
+            priority,
+            route_model,
+            timeout=timeout_s,
+            result_diagnostic=result_diagnostic,
+        )
+        if event is not None:
+            return ("admitted", event)
+        reason = result_diagnostic.get("rejection_reason", "")
+        if reason == "client_disconnected":
+            return ("disconnected", None)
+        controller = handler._ctl()
+        diagnostic = controller.admission_diagnostic(
+            client, priority, route_model)
+        diagnostic.update(result_diagnostic)
+        return ("rejected", map_admission_rejection(
+            diagnostic, controller.get_status()))
 
     def decide_after_failure(self, logical: Any, attempt: Any, *,
                              idempotent: bool = True,
