@@ -130,6 +130,73 @@ class RequestCoordinator:
             return ("routing_error", status, code, str(exc))
         return ("ok", decision)
 
+    # -- stage 3b: budget reservation (spend enforcement) -------------------
+    def _accounting_service(self, plan: RequestPlan) -> Any:
+        """The generation's accounting service, or None when unenforced."""
+        generation = getattr(plan, "generation", None)
+        return getattr(generation, "accounting_service", None)
+
+    def check_budget(self, plan: RequestPlan, estimate: Any, *,
+                     client_identity: Any = None,
+                     provider: Any = None,
+                     account: Any = None,
+                     route_id: str = "",
+                     model: str = "",
+                     attempt_id: str = "") -> Any:
+        """Reserve estimated spend for the plan before dispatch.
+
+        Returns ``("reserved", BudgetReservation)`` or ``("skipped", None)``
+        when the generation configures no accounting service. A typed
+        ``BudgetExceededError`` propagates on denial -- the coordinator
+        never invents its own quota policy.
+        """
+        service = self._accounting_service(plan)
+        if service is None:
+            return ("skipped", None)
+        reservation = service.preflight(
+            client_identity=(client_identity if client_identity is not None
+                             else getattr(plan, "client_identity", None)
+                             or getattr(getattr(plan, "principal", None),
+                                        "name", None)),
+            provider=(provider if provider is not None
+                      else getattr(plan, "route_provider", None)
+                      or getattr(plan, "target_provider", None)),
+            account=account,
+            route_id=route_id
+            or getattr(getattr(plan, "route", None), "environment", ""),
+            model=model,
+            estimate=estimate,
+            attempt_id=attempt_id,
+        )
+        return ("reserved", reservation)
+
+    def record_attempt_usage(self, plan: RequestPlan,
+                             observation: Any, *,
+                             attempt_id: str = "") -> Any:
+        """Persist one physical attempt (actuals, including wasted retries).
+
+        Returns the ledger entry, or None when no accounting service is
+        configured. Estimates keep their provenance on the observation;
+        nothing is mislabeled as provider-reported here.
+        """
+        service = self._accounting_service(plan)
+        if service is None:
+            return None
+        return service.record_attempt(observation, attempt_id=attempt_id)
+
+    def settle_budget(self, plan: RequestPlan, reservation: Any,
+                      outcome: str = "completed") -> None:
+        """Release a preflight reservation exactly once (idempotent)."""
+        if reservation is None:
+            return
+        service = self._accounting_service(plan)
+        if service is None:
+            release = getattr(reservation, "release", None)
+            if callable(release):
+                release()
+            return
+        service.settle(reservation, outcome)
+
     def acquire_credential(self, plan: RequestPlan,
                            resources: RequestResources) -> Any:
         """Atomically lease the plan's executable credential into scope.

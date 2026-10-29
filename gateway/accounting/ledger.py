@@ -14,13 +14,15 @@ under one re-entrant lock.
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import List, Mapping, Optional
+from pathlib import Path
+from typing import List, Mapping, Optional, Union
 
-__all__ = ["SpendEntry", "SpendQuery", "SpendLedger"]
+__all__ = ["SpendEntry", "SpendQuery", "SpendLedger", "SqliteSpendLedger"]
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,7 @@ class SpendEntry:
     attempt: int
     wasted: bool
     recorded_at: datetime
+    attempt_id: str = ""  # physical attempt name; "" means unattributed
 
     def to_json(self) -> str:
         """Serialized form. Must contain identity references only."""
@@ -59,6 +62,7 @@ class SpendEntry:
                 "priced": self.priced,
                 "price_version": self.price_version,
                 "recorded_at": self.recorded_at.isoformat(),
+                "attempt_id": self.attempt_id,
             },
             sort_keys=True,
         )
@@ -116,6 +120,24 @@ class SpendLedger:
             recorded_at=observation.timestamp,
         )
         return self.record(entry)
+
+    def record_idempotent(self, entry: SpendEntry) -> SpendEntry:
+        """Append ``entry`` unless its ``attempt_id`` was already recorded.
+
+        When ``entry.attempt_id`` is non-empty and an entry with that
+        attempt_id is already recorded, the existing entry is returned and
+        nothing is appended. Entries with an empty attempt_id are always
+        appended. Returns the recorded (or previously recorded) entry.
+        """
+        with self._lock:
+            if entry.attempt_id:
+                for existing in self._entries:
+                    if existing.attempt_id == entry.attempt_id:
+                        return existing
+                self._entries.append(entry)
+            else:
+                self._entries.append(entry)
+        return entry
 
     # -- reads --------------------------------------------------------------
 
@@ -178,3 +200,373 @@ class SpendLedger:
     def __len__(self) -> int:
         with self._lock:
             return len(self._entries)
+
+
+def _parse_stored_ts(text: str) -> datetime:
+    """Parse an ISO-8601 stored timestamp. Naive values read as UTC."""
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _store_ts(value: datetime) -> str:
+    """Render a datetime as ISO-8601 UTC text for storage."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    else:
+        value = value.astimezone(timezone.utc)
+    return value.isoformat()
+
+
+def _identity_observation(
+    provider: str,
+    account: str,
+    model: str,
+    route_id: str,
+    client_identity: str,
+    credential_id: str,
+    credential_version: str,
+    attempt: int,
+    wasted: bool,
+    timestamp: datetime,
+):
+    """Rebuild an identity-only observation (no token counts, no raw_usage).
+
+    Only identity references are restored, mirroring ``to_json``: neither
+    ``raw_usage`` nor any credential value is ever read back from storage
+    because neither is ever written there.
+    """
+    from gateway.accounting.usage import UsageObservation
+
+    return UsageObservation(
+        provider=provider,
+        account=account,
+        model=model,
+        route_id=route_id,
+        client_identity=client_identity,
+        credential_id=credential_id,
+        credential_version=credential_version,
+        attempt=attempt,
+        wasted=wasted,
+        timestamp=timestamp,
+        raw_usage={},
+    )
+
+
+def _row_to_entry(row) -> SpendEntry:
+    """Convert a storage row tuple back into a :class:`SpendEntry`."""
+    (
+        attempt_id,
+        provider,
+        account,
+        model,
+        route_id,
+        client_identity,
+        credential_id,
+        credential_version,
+        attempt,
+        wasted,
+        cost_text,
+        priced,
+        price_version,
+        recorded_at_text,
+    ) = row
+    recorded_at = _parse_stored_ts(recorded_at_text)
+    cost = None if cost_text is None else Decimal(cost_text)
+    return SpendEntry(
+        observation=_identity_observation(
+            provider,
+            account,
+            model,
+            route_id,
+            client_identity,
+            credential_id,
+            credential_version,
+            int(attempt),
+            bool(wasted),
+            recorded_at,
+        ),
+        cost=cost,
+        priced=bool(priced),
+        price_version=price_version,
+        provider=provider,
+        account=account,
+        model=model,
+        route_id=route_id,
+        client_identity=client_identity,
+        credential_id=credential_id,
+        credential_version=credential_version,
+        attempt=int(attempt),
+        wasted=bool(wasted),
+        recorded_at=recorded_at,
+        attempt_id=attempt_id if attempt_id else "",
+    )
+
+
+class SqliteSpendLedger:
+    """Durable SQLite-backed spend ledger.
+
+    Same interface as :class:`SpendLedger` (``record``,
+    ``record_observation``, ``record_idempotent``, ``entries``,
+    ``sum_spend``, ``sum_spend_including_wasted``, ``__len__``) plus an
+    idempotent ``close()``.
+
+    Storage rules: money is stored as exact Decimal text (never float);
+    datetimes as ISO-8601 UTC text; ``cost=None`` as SQL NULL (skipped by
+    sums, rows retained); observations are never serialized with secrets —
+    only identity fields are stored, mirroring ``to_json`` (no
+    ``raw_usage``, no credential value). ``attempt_id`` is stored as NULL
+    when empty so the UNIQUE constraint dedupes only attributed attempts.
+
+    Thread-safety: one lock guards a single shared connection opened with
+    ``check_same_thread=False``. The database runs in WAL mode.
+    """
+
+    _SCHEMA = (
+        "CREATE TABLE IF NOT EXISTS spend_entries ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "attempt_id TEXT UNIQUE, "
+        "provider TEXT NOT NULL, "
+        "account TEXT NOT NULL, "
+        "model TEXT NOT NULL, "
+        "route_id TEXT NOT NULL, "
+        "client_identity TEXT NOT NULL, "
+        "credential_id TEXT NOT NULL, "
+        "credential_version TEXT NOT NULL, "
+        "attempt INTEGER NOT NULL, "
+        "wasted INTEGER NOT NULL, "
+        "cost TEXT, "
+        "priced INTEGER NOT NULL, "
+        "price_version TEXT NOT NULL, "
+        "recorded_at TEXT NOT NULL"
+        ")"
+    )
+
+    _COLUMNS = (
+        "attempt_id, provider, account, model, route_id, client_identity, "
+        "credential_id, credential_version, attempt, wasted, cost, priced, "
+        "price_version, recorded_at"
+    )
+
+    _INSERT = (
+        "INSERT INTO spend_entries (attempt_id, provider, account, model, "
+        "route_id, client_identity, credential_id, credential_version, "
+        "attempt, wasted, cost, priced, price_version, recorded_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+
+    _INSERT_OR_IGNORE = "INSERT OR IGNORE INTO spend_entries " + (
+        "(attempt_id, provider, account, model, route_id, client_identity, "
+        "credential_id, credential_version, attempt, wasted, cost, priced, "
+        "price_version, recorded_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    )
+
+    def __init__(
+        self,
+        path: Union[str, Path, None] = None,
+        *,
+        in_memory: bool = False,
+    ) -> None:
+        """Open (creating if needed) the ledger database at ``path``.
+
+        Pass ``in_memory=True`` (or ``path=":memory:"``) for a transient
+        in-memory database with the same semantics.
+        """
+        self._lock = threading.RLock()
+        if in_memory or path is None or str(path) == ":memory:":
+            name = ":memory:"
+        else:
+            target = Path(path)
+            parent = target.parent
+            if str(parent) not in ("", "."):
+                parent.mkdir(parents=True, exist_ok=True)
+            name = str(target)
+        self._conn: Optional[sqlite3.Connection] = sqlite3.connect(
+            name, check_same_thread=False
+        )
+        with self._lock:
+            assert self._conn is not None
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute(self._SCHEMA)
+            self._conn.commit()
+        self._closed = False
+
+    # -- internal -----------------------------------------------------------
+
+    def _ensure_open(self) -> None:
+        if self._closed or self._conn is None:
+            raise RuntimeError("SqliteSpendLedger is closed")
+
+    @staticmethod
+    def _params(entry: SpendEntry) -> tuple:
+        return (
+            entry.attempt_id if entry.attempt_id else None,
+            entry.provider,
+            entry.account,
+            entry.model,
+            entry.route_id,
+            entry.client_identity,
+            entry.credential_id,
+            entry.credential_version,
+            int(entry.attempt),
+            int(bool(entry.wasted)),
+            None if entry.cost is None else str(entry.cost),
+            int(bool(entry.priced)),
+            entry.price_version,
+            _store_ts(entry.recorded_at),
+        )
+
+    def _fetch_by_attempt_id(self, attempt_id: str):
+        assert self._conn is not None
+        return self._conn.execute(
+            "SELECT %s FROM spend_entries WHERE attempt_id = ?" % self._COLUMNS,
+            (attempt_id,),
+        ).fetchone()
+
+    # -- writes -------------------------------------------------------------
+
+    def record(self, entry: SpendEntry) -> SpendEntry:
+        """Append one priced entry. Returns the entry for chaining."""
+        with self._lock:
+            self._ensure_open()
+            assert self._conn is not None
+            self._conn.execute(self._INSERT, self._params(entry))
+            self._conn.commit()
+        return entry
+
+    def record_observation(
+        self,
+        observation,  # UsageObservation
+        cost: Optional[Decimal],
+        price_version: str,
+    ) -> SpendEntry:
+        """Append an observation together with its cost and price version."""
+        entry = SpendEntry(
+            observation=observation,
+            cost=cost,
+            priced=cost is not None,
+            price_version=price_version,
+            provider=observation.provider,
+            account=observation.account,
+            model=observation.model,
+            route_id=observation.route_id,
+            client_identity=observation.client_identity,
+            credential_id=observation.credential_id,
+            credential_version=observation.credential_version,
+            attempt=observation.attempt,
+            wasted=observation.wasted,
+            recorded_at=observation.timestamp,
+        )
+        return self.record(entry)
+
+    def record_idempotent(self, entry: SpendEntry) -> SpendEntry:
+        """Append ``entry`` unless its ``attempt_id`` was already recorded.
+
+        Attributed attempts dedupe via INSERT OR IGNORE on the UNIQUE
+        ``attempt_id`` column (empty attempt_ids store as NULL and never
+        collide). Returns the recorded (or previously recorded) entry.
+        """
+        if not entry.attempt_id:
+            return self.record(entry)
+        with self._lock:
+            self._ensure_open()
+            assert self._conn is not None
+            self._conn.execute(self._INSERT_OR_IGNORE, self._params(entry))
+            self._conn.commit()
+            row = self._fetch_by_attempt_id(entry.attempt_id)
+            assert row is not None
+            return _row_to_entry(row)
+
+    # -- reads --------------------------------------------------------------
+
+    def entries(self, query: Optional[SpendQuery] = None) -> List[SpendEntry]:
+        """Snapshot of matching entries (new list, caller-owned)."""
+        query = query or SpendQuery()
+        with self._lock:
+            self._ensure_open()
+            assert self._conn is not None
+            rows = self._conn.execute(
+                "SELECT %s FROM spend_entries ORDER BY id" % self._COLUMNS
+            ).fetchall()
+        out = []
+        for row in rows:
+            e = _row_to_entry(row)
+            if query.client_identity is not None and e.client_identity != query.client_identity:
+                continue
+            if query.provider is not None and e.provider != query.provider:
+                continue
+            if query.account is not None and e.account != query.account:
+                continue
+            if query.route_id is not None and e.route_id != query.route_id:
+                continue
+            if query.model is not None and e.model != query.model:
+                continue
+            if query.credential_id is not None and e.credential_id != query.credential_id:
+                continue
+            if query.exclude_wasted and e.wasted:
+                continue
+            out.append(e)
+        return out
+
+    def sum_spend(
+        self,
+        query: Optional[SpendQuery] = None,
+        *,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+    ) -> Decimal:
+        """Exact Decimal sum of priced, non-None costs over the filters/period.
+
+        Unpriced entries (cost is None) contribute nothing and are skipped.
+        """
+        total = Decimal("0")
+        for e in self.entries(query):
+            if e.cost is None:
+                continue
+            ts = e.recorded_at
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if start is not None and ts < start:
+                continue
+            if end is not None and ts >= end:
+                continue
+            total += e.cost
+        return total
+
+    def sum_spend_including_wasted(
+        self, query: Optional[SpendQuery] = None, **period
+    ) -> Decimal:
+        """Same as sum_spend (wasted attempts are included by default — a
+        wasted retry still consumed provider allowance)."""
+        return self.sum_spend(query, **period)
+
+    def __len__(self) -> int:
+        with self._lock:
+            self._ensure_open()
+            assert self._conn is not None
+            (count,) = self._conn.execute(
+                "SELECT COUNT(*) FROM spend_entries"
+            ).fetchone()
+            return int(count)
+
+    def close(self) -> None:
+        """Close the database connection. Idempotent."""
+        with self._lock:
+            if self._closed or self._conn is None:
+                self._conn = None
+                self._closed = True
+                return
+            try:
+                self._conn.commit()
+            finally:
+                self._conn.close()
+                self._conn = None
+                self._closed = True
+
+    def __enter__(self) -> "SqliteSpendLedger":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()

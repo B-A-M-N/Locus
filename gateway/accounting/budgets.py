@@ -14,15 +14,24 @@ Period rules (documented, UTC everywhere):
 Decisions are typed (:class:`BudgetDecision`), never exceptions raised out of
 arithmetic: ``decision.allowed`` is False with ``limit``, ``spend_so_far``,
 ``projected_spend``, ``period`` and ``scope`` filled in.
+
+Scope rules: there is no ``ROUTE`` member of :class:`BudgetScope`. The
+``route_id`` parameter on :meth:`BudgetGuard.check` (and the ``route_id``
+carried by observations) is accepted for API compatibility only and is never
+used as a ledger filter: every scope aggregates via :meth:`BudgetGuard._query_for`.
 """
+
 from __future__ import annotations
 
 import calendar
-from dataclasses import dataclass
+import threading
+import uuid
+
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 from gateway.accounting.ledger import SpendLedger, SpendQuery
 
@@ -30,7 +39,9 @@ __all__ = [
     "BudgetPeriod",
     "BudgetScope",
     "BudgetDecision",
+    "BudgetExceededError",
     "BudgetGuard",
+    "BudgetHold",
 ]
 
 
@@ -70,6 +81,71 @@ class BudgetDecision:
                 f"{self.scope.value} {self.period.value} limit "
                 f"{self.limit} exceeded (spend {self.spend_so_far})",
             )
+
+
+class BudgetExceededError(Exception):
+    """Raised by :meth:`BudgetGuard.reserve` when a reservation would breach a limit.
+
+    Carries the would-be denial as :attr:`decision` (a :class:`BudgetDecision`
+    with ``allowed`` False). ``check()`` itself never raises this; it returns
+    the decision instead.
+    """
+
+    def __init__(self, decision: BudgetDecision) -> None:
+        super().__init__(f"budget exceeded: {decision.reason}")
+        self.decision = decision
+
+
+@dataclass(frozen=True)
+class BudgetHold:
+    """A recorded budget reservation.
+
+    Frozen value (equality is by reservation content, not hold state).
+    The hold remains outstanding — and counted by :meth:`BudgetGuard.check`
+    for any queried window overlapping the hold's period window — until
+    :meth:`release` is called. Supports idempotent release and use as a
+    context manager (exiting the block releases the hold).
+    """
+
+    reservation_id: str
+    amount: Decimal
+    client_identity: Optional[str] = None
+    provider: Optional[str] = None
+    account: Optional[str] = None
+    at: Optional[datetime] = None
+    _guard: Optional["BudgetGuard"] = field(
+        default=None, compare=False, repr=False
+    )
+    _released: bool = field(default=False, compare=False, repr=False)
+
+    @property
+    def released(self) -> bool:
+        """True once :meth:`release` has run."""
+        return self._released
+
+    def window_for(self, period: BudgetPeriod) -> Tuple[datetime, datetime]:
+        """The hold's period window for ``period`` (derived from ``at``)."""
+        if self.at is None:
+            now = datetime.now(timezone.utc)
+        else:
+            now = self.at
+        return period_bounds(period, now)
+
+    def release(self) -> None:
+        """Release the hold. Idempotent: later calls are no-ops."""
+        if self._released:
+            return
+        guard = self._guard
+        if guard is not None:
+            guard._release_hold(self)
+        object.__setattr__(self, "_released", True)
+
+    def __enter__(self) -> "BudgetHold":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.release()
+        return False
 
 
 def _as_utc(ts: datetime) -> datetime:
@@ -120,7 +196,8 @@ class BudgetGuard:
     daily/monthly spend limits, reading spend from a :class:`SpendLedger`.
 
     ``check`` and ``check_preflight`` return a :class:`BudgetDecision`; they
-    never raise for an over-budget condition.
+    never raise for an over-budget condition. ``reserve`` atomically records
+    a :class:`BudgetHold` or raises :class:`BudgetExceededError`.
     """
 
     def __init__(
@@ -138,12 +215,22 @@ class BudgetGuard:
         self._ledger = ledger
         self._limits = tuple(limits)
         self._now = now or (lambda: datetime.now(timezone.utc))
+        self._lock = threading.RLock()
+        self._holds: List[BudgetHold] = []
 
     def add_limit(self, limit: _Limit) -> "BudgetGuard":
-        """Return a new guard with one extra limit (immutable update)."""
-        return BudgetGuard(
+        """Return a new guard with one extra limit (immutable update).
+
+        The new guard shares the ledger, clock, lock, and outstanding-hold
+        list with this guard, so reservations remain visible across derived
+        guards.
+        """
+        new = BudgetGuard(
             self._ledger, self._limits + (limit,), now=self._now
         )
+        new._lock = self._lock
+        new._holds = self._holds
+        return new
 
     # -- construction helpers ------------------------------------------------
 
@@ -159,7 +246,31 @@ class BudgetGuard:
             _Limit(BudgetScope.CLIENT, BudgetPeriod.MONTHLY, limit, client_identity=client_identity),
         ), **kw)
 
-    # -- checking ------------------------------------------------------------
+    # -- scope-correct queries -------------------------------------------------
+
+    def _query_for(self, limit: _Limit) -> SpendQuery:
+        """Build the ledger query for ``limit`` using the limit's own fields.
+
+        GLOBAL -> no filters; PROVIDER -> provider filter; ACCOUNT ->
+        account filter plus a provider filter only when the limit sets one;
+        CLIENT -> client-identity filter. There is no ROUTE scope in
+        :class:`BudgetScope`, so ``route_id`` is never used as a filter
+        (the ``route_id`` parameter on :meth:`check` exists only for API
+        compatibility).
+        """
+        if limit.scope is BudgetScope.GLOBAL:
+            return SpendQuery()
+        if limit.scope is BudgetScope.PROVIDER:
+            return SpendQuery(provider=limit.provider)
+        if limit.scope is BudgetScope.ACCOUNT:
+            if limit.provider is not None:
+                return SpendQuery(
+                    provider=limit.provider, account=limit.account
+                )
+            return SpendQuery(account=limit.account)
+        if limit.scope is BudgetScope.CLIENT:
+            return SpendQuery(client_identity=limit.client_identity)
+        raise ValueError(f"unknown budget scope: {limit.scope!r}")
 
     def _limits_for(
         self,
@@ -184,6 +295,56 @@ class BudgetGuard:
                 applicable.append(lim)
         return tuple(applicable)
 
+    def _outstanding_for(
+        self,
+        limit: _Limit,
+        start: datetime,
+        end: datetime,
+    ) -> Decimal:
+        """Sum of outstanding holds applying to ``limit`` whose period window
+        overlaps ``[start, end)``. Caller must hold ``self._lock``.
+
+        A hold applies exactly when it would be counted by the limit's own
+        ledger query (every filter the query sets must match the hold's
+        identities), mirroring :meth:`_query_for` so hold accounting stays
+        consistent with ledger accounting.
+        """
+        query = self._query_for(limit)
+        total = Decimal("0")
+        for hold in self._holds:
+            if hold.released:
+                continue
+            if (
+                query.client_identity is not None
+                and hold.client_identity != query.client_identity
+            ):
+                continue
+            if (
+                query.provider is not None
+                and hold.provider != query.provider
+            ):
+                continue
+            if (
+                query.account is not None
+                and hold.account != query.account
+            ):
+                continue
+            hold_start, hold_end = period_bounds(limit.period, hold.at)
+            if hold_start < end and start < hold_end:
+                total += hold.amount
+        return total
+
+    def _release_hold(self, hold: BudgetHold) -> None:
+        """Remove ``hold`` from the outstanding list (idempotent)."""
+        with self._lock:
+            self._holds = [
+                h
+                for h in self._holds
+                if h.reservation_id != hold.reservation_id
+            ]
+
+    # -- checking ------------------------------------------------------------
+
     def check(
         self,
         *,
@@ -194,41 +355,67 @@ class BudgetGuard:
         projected_cost: Decimal = Decimal("0"),
         at: Optional[datetime] = None,
     ) -> BudgetDecision:
-        """Evaluate every applicable limit; DENY on the first breach."""
+        """Evaluate every applicable limit; DENY on the first breach.
+
+        ``route_id`` is accepted for API compatibility but is never used as
+        a ledger filter: there is no ROUTE scope in :class:`BudgetScope`,
+        so every scope aggregates via :meth:`_query_for`. Never raises for
+        an over-budget condition. ``spend_so_far`` includes both ledger
+        spend and outstanding holds whose period window overlaps the
+        queried window.
+        """
+        _ = route_id  # API compatibility only; never a query filter.
         at_dt = _as_utc(at) if at is not None else _as_utc(self._now())
+        projected_amount = Decimal(projected_cost)
         best_allow: Optional[BudgetDecision] = None
-        for lim in self._limits_for(client_identity, provider, account):
-            query = SpendQuery(
-                client_identity=(
-                    lim.client_identity if lim.scope is BudgetScope.CLIENT else None
-                ),
-                provider=(
-                    lim.provider if lim.scope in (BudgetScope.PROVIDER, BudgetScope.ACCOUNT) else None
-                ),
-                account=lim.account if lim.scope is BudgetScope.ACCOUNT else None,
-                route_id=route_id,
-            )
-            start, end = period_bounds(lim.period, at_dt)
-            spend = self._ledger.sum_spend(query, start=start, end=end)
-            projected = spend + Decimal(projected_cost)
-            allowed = projected <= lim.limit
-            decision = BudgetDecision(
-                allowed=allowed,
-                scope=lim.scope,
-                period=lim.period,
-                limit=lim.limit,
-                spend_so_far=spend,
-                projected_spend=projected,
-                client_identity=client_identity,
-                provider=provider,
-            )
-            if not allowed:
-                return decision
-            if (
-                best_allow is None
-                or projected > best_allow.projected_spend
-            ):
-                best_allow = decision
+        with self._lock:
+            holds_snapshot = list(self._holds)
+            for lim in self._limits_for(client_identity, provider, account):
+                query = self._query_for(lim)
+                start, end = period_bounds(lim.period, at_dt)
+                spend = self._ledger.sum_spend(query, start=start, end=end)
+                for hold in holds_snapshot:
+                    if hold.released:
+                        continue
+                    if (
+                        query.client_identity is not None
+                        and hold.client_identity != query.client_identity
+                    ):
+                        continue
+                    if (
+                        query.provider is not None
+                        and hold.provider != query.provider
+                    ):
+                        continue
+                    if (
+                        query.account is not None
+                        and hold.account != query.account
+                    ):
+                        continue
+                    hold_start, hold_end = period_bounds(
+                        lim.period, hold.at
+                    )
+                    if hold_start < end and start < hold_end:
+                        spend += hold.amount
+                projected = spend + projected_amount
+                allowed = projected <= lim.limit
+                decision = BudgetDecision(
+                    allowed=allowed,
+                    scope=lim.scope,
+                    period=lim.period,
+                    limit=lim.limit,
+                    spend_so_far=spend,
+                    projected_spend=projected,
+                    client_identity=client_identity,
+                    provider=provider,
+                )
+                if not allowed:
+                    return decision
+                if (
+                    best_allow is None
+                    or projected > best_allow.projected_spend
+                ):
+                    best_allow = decision
         if best_allow is not None:
             return best_allow
         # No limit was applicable at all: trivially allow, no spend context.
@@ -238,11 +425,75 @@ class BudgetGuard:
             period=BudgetPeriod.DAILY,
             limit=Decimal("0"),
             spend_so_far=Decimal("0"),
-            projected_spend=Decimal(projected_cost),
+            projected_spend=projected_amount,
             client_identity=client_identity,
             provider=provider,
             reason="all applicable limits satisfied",
         )
+
+    # -- reservations ----------------------------------------------------------
+
+    def reserve(
+        self,
+        *,
+        client_identity: Optional[str] = None,
+        provider: Optional[str] = None,
+        account: Optional[str] = None,
+        amount: Decimal,
+        at: Optional[datetime] = None,
+    ) -> BudgetHold:
+        """Atomically reserve ``amount`` against every applicable limit.
+
+        Under one lock, for every applicable limit, computes ledger spend
+        in the limit window plus outstanding holds for that limit; if
+        ``spend + amount`` exceeds any limit, raises
+        :class:`BudgetExceededError` (carrying the would-be
+        :class:`BudgetDecision` as ``.decision``) without recording any
+        hold. Otherwise records holds for all applicable limits and returns
+        the :class:`BudgetHold`.
+        """
+        if isinstance(amount, float):
+            amount = Decimal(str(amount))
+        else:
+            amount = Decimal(amount)
+        if amount < Decimal("0"):
+            raise ValueError("reservation amount must be non-negative")
+        at_dt = _as_utc(at) if at is not None else _as_utc(self._now())
+        with self._lock:
+            applicable = self._limits_for(
+                client_identity, provider, account
+            )
+            for lim in applicable:
+                query = self._query_for(lim)
+                start, end = period_bounds(lim.period, at_dt)
+                spend = self._ledger.sum_spend(
+                    query, start=start, end=end
+                )
+                spend += self._outstanding_for(lim, start, end)
+                projected = spend + amount
+                if projected > lim.limit:
+                    decision = BudgetDecision(
+                        allowed=False,
+                        scope=lim.scope,
+                        period=lim.period,
+                        limit=lim.limit,
+                        spend_so_far=spend,
+                        projected_spend=projected,
+                        client_identity=client_identity,
+                        provider=provider,
+                    )
+                    raise BudgetExceededError(decision)
+            hold = BudgetHold(
+                reservation_id=uuid.uuid4().hex,
+                amount=amount,
+                client_identity=client_identity,
+                provider=provider,
+                account=account,
+                at=at_dt,
+                _guard=self,
+            )
+            self._holds.append(hold)
+            return hold
 
     def check_observation(self, observation, table) -> BudgetDecision:
         """Pre-flight estimate then check, using the observation's identities."""

@@ -38,6 +38,7 @@ class RuntimeGeneration:
     operational_views: Any = None
     health_service: Any = None
     shared_budget: Any = None
+    accounting_service: Any = None
     source: str = ""
 
 
