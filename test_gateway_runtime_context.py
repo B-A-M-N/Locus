@@ -372,3 +372,119 @@ class TestBindExecutablePlan:
         assert result[0] == "error"
         assert result[1] == 404
         assert result[2] == "model_not_routed"
+
+
+class _StubSecret:
+    def __init__(self, value):
+        self._value = value
+
+    def reveal(self):
+        return self._value
+
+
+class _StubLease:
+    def __init__(self, record, secret):
+        self.record = record
+        self._secret = secret
+        self.released = []
+
+    def secret(self):
+        return _StubSecret(self._secret)
+
+    def release(self):
+        self.released.append(1)
+
+
+class _StubCredentialManager:
+    def __init__(self, lease):
+        self._lease = lease
+        self.calls = []
+
+    def lease_for_target(self, provider, account):
+        self.calls.append((provider, account))
+        return self._lease
+
+
+def _cred_plan(generation, target=None):
+    from gateway.runtime.context import RequestPlan
+
+    return RequestPlan(
+        logical_request_id="cred-1",
+        generation=generation,
+        route=_StubRoute(),
+        principal=_StubPrincipal(),
+        route_provider="freeinference",
+        target=target,
+    )
+
+
+class TestAcquireCredentialParity:
+    def _generation(self, manager):
+        from gateway.runtime.context import RuntimeGeneration
+
+        return RuntimeGeneration(
+            generation=1,
+            config=_minimal_config(),
+            credential_manager=manager,
+        )
+
+    def test_no_manager_matches_env_resolution(self, monkeypatch):
+        from gateway.runtime.context import RequestResources
+
+        monkeypatch.setenv("FI_GW_PRIMARY_API_KEY", "env-key")
+        coord = RequestCoordinator(_stub_handler())
+        plan = _cred_plan(self._generation(None))
+        binding = coord.acquire_credential(plan, RequestResources())
+        assert binding.mode == "passthrough"
+        assert binding.lease is None
+        assert binding.secret == "env-key"
+
+    def test_managed_lease_is_registered_immediately(self):
+        from gateway.runtime.context import RequestResources
+
+        lease = _StubLease(object(), "managed-secret")
+        manager = _StubCredentialManager(lease)
+        handler = _stub_handler()
+        coord = RequestCoordinator(handler)
+        plan = _cred_plan(self._generation(manager))
+        resources = RequestResources()
+        binding = coord.acquire_credential(plan, resources)
+        assert binding.mode == "managed"
+        assert binding.lease is lease
+        assert binding.secret == "managed-secret"
+        assert manager.calls == [("freeinference", "primary")]
+        resources.close()
+        assert lease.released == [1]
+
+    def test_bound_target_selects_exact_identity(self):
+        import types
+
+        from gateway.runtime.context import RequestResources
+
+        lease = _StubLease(object(), "s")
+        manager = _StubCredentialManager(lease)
+        coord = RequestCoordinator(_stub_handler())
+        target = types.SimpleNamespace(provider="other", account="other-acct")
+        plan = _cred_plan(self._generation(manager), target=target)
+        coord.acquire_credential(plan, RequestResources())
+        assert manager.calls == [("other", "other-acct")]
+
+    def test_missing_managed_falls_back_only_when_asked(self):
+        from gateway.credentials.resolution import (
+            ManagedCredentialUnavailable,
+        )
+        from gateway.runtime.context import RequestResources
+
+        manager = _StubCredentialManager(None)
+        coord = RequestCoordinator(_stub_handler())
+        plan = _cred_plan(self._generation(manager))
+        fallback = coord.acquire_credential(
+            plan, RequestResources(), allow_passthrough=True)
+        assert fallback.mode == "passthrough"
+        assert fallback.secret == ""
+        try:
+            coord.acquire_credential(plan, RequestResources())
+        except ManagedCredentialUnavailable:
+            pass
+        else:
+            raise AssertionError("managed miss must fail closed by default")

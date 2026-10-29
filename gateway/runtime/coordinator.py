@@ -371,7 +371,8 @@ class RequestCoordinator:
         service.settle(reservation, outcome)
 
     def acquire_credential(self, plan: RequestPlan,
-                           resources: RequestResources) -> Any:
+                           resources: RequestResources,
+                           allow_passthrough: Any = None) -> Any:
         """Atomically lease the plan's executable credential into scope.
 
         Uses the EXECUTABLE target (``plan.target``) when routing has
@@ -383,11 +384,13 @@ class RequestCoordinator:
         lifetime ends in resource-scope cleanup -- never in a retry or
         error branch. Returns the ``CredentialBinding``.
 
-        Passthrough policy: with no credential manager configured the
-        environment keeps the historical client-passthrough fallback;
-        with a manager configured the environment is managed and an
-        absent credential fails closed (typed local failure, zero
-        upstream calls) instead of silently downgrading.
+        Passthrough policy: ``None`` (default) keeps the historical
+        fallback only when no credential manager is configured; a
+        configured manager with no assignable credential fails closed
+        (typed local failure, zero upstream calls) instead of silently
+        downgrading. Pass ``True`` explicitly only to reproduce the
+        legacy inline fallback during migration; the managed-only policy
+        decision itself belongs to validated configuration (P1-02).
         """
         from gateway.credentials.resolution import (
             resolve_credential_binding,
@@ -407,6 +410,8 @@ class RequestCoordinator:
                         or getattr(plan, "target_provider", ""))
             account = route_account_identity(environment)
         manager = getattr(generation, "credential_manager", None)
+        if allow_passthrough is None:
+            allow_passthrough = manager is None
         binding = resolve_credential_binding(
             manager,
             provider,
@@ -414,7 +419,7 @@ class RequestCoordinator:
             environment,
             getattr(getattr(generation, "config", None),
                     "provider_id", ""),
-            allow_passthrough=(manager is None),
+            allow_passthrough=allow_passthrough,
         )
         if binding.lease is not None:
             resources.register_lease(binding.lease)

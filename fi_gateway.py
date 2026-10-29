@@ -1548,68 +1548,23 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
 
         # Resolve and acquire the upstream credential once for this logical
         # request, AFTER validation and admission, and preserve it across
-        # every retry and streaming attempt. Never re-read per attempt: that
-        # would let a request whose environment is fixed at selection use a
-        # different key later.
-        #
-        # With a credential manager configured, the record for the route's
-        # EXACT (provider, account) is leased atomically (select + pin +
-        # secret under one lock) and its real secret forwarded; the lease is
-        # registered with the request resource scope immediately below, so
-        # its lifetime ends in scope cleanup — the logical-request finally —
-        # never in a retry, admission or HTTP error branch. Acquiring here
-        # (after every early return) closes the previous leak where an
-        # invalid body, denied model, routing failure or admission rejection
-        # returned before the settling cleanup ran.
-        #
-        # The account family names the upstream account (e.g. "production");
-        # selection uses the route's exact provider and account identities
-        # with no cross-identity fallback. ARGUMENT 2 is the route's own
-        # provider (with a binding table it can differ from the global
-        # provider id, and selecting on the global id would pick another
-        # provider's key or silently fall back to pass-through). The LAST
-        # argument stays config.provider_id: it names the PRIMARY
-        # environment — the only identity allowed the FI_GW_API_KEY alias —
-        # never a route provider, so a secondary environment can never
-        # inherit the primary secret through the alias.
-        request_resources = RequestResources()
-        credential_manager = self.credential_manager
-        credential_lease: Optional[CredentialLease] = None
-        credential_record = None
-        upstream_api_key = ""
-        # The executable routing target (when a router decided) selects the
-        # credential identity: its actual provider/account, not the
-        # preliminary environment route's. Without a router the environment
-        # route selects, exactly as before.
-        executable_target = getattr(self, "_executable_target", None)
-        if executable_target is not None:
-            lease_provider = executable_target.provider
-            lease_account = executable_target.account
-        else:
-            lease_provider = route_provider
-            lease_account = _route_account_identity(
-                self.active_route.environment)
-        if credential_manager is None:
-            _, upstream_api_key = resolve_managed_credential(
-                None,
-                lease_provider,
-                lease_account,
-                self.active_route.environment,
-                self.config.provider_id,
-            )
-        else:
-            credential_lease = credential_manager.lease_for_target(
-                lease_provider,
-                lease_account,
-            )
-            if credential_lease is not None:
-                credential_record = credential_lease.record
-                upstream_api_key = credential_lease.secret().reveal()
-            # No assignable version: fall back to passthrough exactly as
-            # before (a managed-only environment fails closed through
-            # resolve_credential_binding in the runtime path).
-            if credential_lease is not None:
-                request_resources.register_lease(credential_lease)
+        # every retry and streaming attempt (see below).
+        # Credential selection follows the bound executable target through
+        # the coordinator: the target's actual provider/account when a
+        # router decided, the route-derived identity otherwise. Leases
+        # register with the request scope immediately, so every path --
+        # including all early returns above -- settles them in cleanup.
+        # allow_passthrough=True reproduces the legacy inline fallback
+        # (empty secret -> client passthrough downstream) until the
+        # managed-only policy decision lands in validated config (P1-02).
+        request_resources = _coordinator.reserve_resources(_plan)
+        _credential_binding = _coordinator.acquire_credential(
+            _plan, request_resources, allow_passthrough=True)
+        credential_lease = _credential_binding.lease
+        credential_record = (
+            credential_lease.record
+            if credential_lease is not None else None)
+        upstream_api_key = _credential_binding.secret
         # Collect, once per logical request, every secret VALUE that could be
         # echoed back by the upstream and cross the gateway->client boundary
         # in a response header or body:
