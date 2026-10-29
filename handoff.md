@@ -212,13 +212,19 @@ python3 -m build                                        # wheel + sdist
 
 ## 6. Working-tree state
 
-* Branch `feat/security-principal`, currently at `c17a6d9`.
+* Branch `feat/security-principal`, currently at `6686845`.
 * Waves A–D are **committed** (`8aec91e`, `ddf0696`, `9239d11`, `533282c`),
   plus Re-review Wave 1+4+6 module-side (`377631f`), handoff refresh
   (`e9fb647`), and settlement-outcome/audit batch (`c17a6d9`).
   No push, merge or deployment has been performed.
 * Full gate at `c17a6d9`: **1112 passed + 132 subtests**, `verify/run_all.py`
   11/11, diff checks clean, wheel builds, clean-env wheel import ok.
+* Durable-liability batch (`6686845`): dispatch markers persist estimate
+  + scope identities; `outstanding_liabilities()` on both ledgers;
+  `BudgetGuard._outstanding_for` counts post-recovery UNCERTAIN rows;
+  `RestartRecoveryTests` (crash retains / settled leaves none / scope
+  matching / no-overwrite / completion replay). Full gate: **1117 passed
+  + 132 subtests**, `verify/run_all.py` 11/11, wheel import ok.
 * Settlement/audit batch summary: explicit `SettlementOutcome` from
   `AccountingService.settle()` (uncertainty retains liability, never silently
   zero); unified capacity function incl. liabilities; settlement
