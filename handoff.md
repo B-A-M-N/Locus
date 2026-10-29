@@ -212,7 +212,7 @@ python3 -m build                                        # wheel + sdist
 
 ## 6. Working-tree state
 
-* Branch `feat/security-principal`, currently at `6686845`.
+* Branch `feat/security-principal`, currently at `26df6ba`.
 * Waves A–D are **committed** (`8aec91e`, `ddf0696`, `9239d11`, `533282c`),
   plus Re-review Wave 1+4+6 module-side (`377631f`), handoff refresh
   (`e9fb647`), and settlement-outcome/audit batch (`c17a6d9`).
@@ -223,7 +223,10 @@ python3 -m build                                        # wheel + sdist
   + scope identities; `outstanding_liabilities()` on both ledgers;
   `BudgetGuard._outstanding_for` counts post-recovery UNCERTAIN rows;
   `RestartRecoveryTests` (crash retains / settled leaves none / scope
-  matching / no-overwrite / completion replay). Full gate: **1117 passed
+  matching / no-overwrite / completion replay). Declarative-router batch (`26df6ba`): TOML [[providers]]/[[accounts]]/
+  [[models]] preserved as typed tuples; `declared_model_specs` fail-closed
+  translation; per-generation ModelRegistry+Router (None when undeclared,
+  never inherited). Full gate: **1122 passed
   + 132 subtests**, `verify/run_all.py` 11/11, wheel import ok.
 * Settlement/audit batch summary: explicit `SettlementOutcome` from
   `AccountingService.settle()` (uncertainty retains liability, never silently
