@@ -242,6 +242,101 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
     )
 
 
+@dataclass(frozen=True)
+class StreamPumpResult:
+    """Terminal state of one incremental stream relay.
+
+    ``outcome`` is ``completed`` | ``cancelled`` | ``over_budget`` |
+    ``read_error``. The pump never raises for transport conditions;
+    the caller maps the outcome to its own error vocabulary. The
+    upstream handle is always closed and every budget byte released
+    before this is returned.
+    """
+
+    outcome: str
+    bytes_read: int = 0
+    chunks: int = 0
+    error: Optional[str] = None
+
+
+def pump_stream(raw: Any, *, on_chunk: Any, cancel_check: Any = None,
+                byte_budget: Any = None, budget_timeout: Any = None,
+                max_bytes: int, chunk_size: int = 16384,
+                max_chunks: Any = None) -> StreamPumpResult:
+    """Relay an upstream byte stream incrementally.
+
+    Reads ``raw`` chunk by chunk, acquiring each chunk from
+    ``byte_budget`` (process-wide backpressure) when given, and calls
+    ``on_chunk(chunk)`` as bytes arrive -- the consumer observes the
+    first byte without waiting for the last, and returning ``False``
+    (or ``cancel_check()`` going true) stops the relay. Ordering and
+    boundaries are preserved: chunks pass through untouched, in read
+    order. ``max_bytes``/``max_chunks`` bound per-request accumulation;
+    exceeding them, a read failure, or cancellation all close the
+    handle, release the budget, and report a terminal outcome.
+    """
+    leases: list = []
+    bytes_read = 0
+    chunks = 0
+    outcome = "completed"
+    error: Optional[str] = None
+    try:
+        while True:
+            if cancel_check is not None and cancel_check():
+                outcome, error = "cancelled", "cancelled by downstream"
+                break
+            try:
+                chunk = raw.read(chunk_size)
+            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                outcome, error = "read_error", \
+                    "stream read failed: %s" % (exc,)
+                break
+            except Exception as exc:  # noqa: BLE001 - boundary normalizes
+                outcome, error = "read_error", \
+                    "stream read failed: %s" % (exc,)
+                break
+            if not chunk:
+                break
+            if len(chunk) + bytes_read > max_bytes:
+                outcome, error = "over_budget", \
+                    "stream exceeded %d buffered bytes" % (max_bytes,)
+                break
+            if max_chunks is not None and chunks >= max_chunks:
+                outcome, error = "over_budget", \
+                    "stream exceeded %d buffered chunks" % (max_chunks,)
+                break
+            if byte_budget is not None:
+                try:
+                    leases.append(byte_budget.acquire(
+                        len(chunk), timeout=budget_timeout))
+                except (TimeoutError, ValueError) as exc:
+                    outcome, error = "over_budget", "%s" % (exc,)
+                    break
+            bytes_read += len(chunk)
+            chunks += 1
+            try:
+                keep_going = on_chunk(chunk)
+            except Exception as exc:  # noqa: BLE001 - consumer fault
+                outcome, error = "cancelled", \
+                    "downstream consumer failed: %s" % (exc,)
+                break
+            if keep_going is False:
+                outcome, error = "cancelled", "cancelled by downstream"
+                break
+    finally:
+        try:
+            raw.close()
+        except Exception:
+            pass
+        for lease in leases:
+            try:
+                lease.release()
+            except Exception:
+                pass
+    return StreamPumpResult(outcome=outcome, bytes_read=bytes_read,
+                            chunks=chunks, error=error)
+
+
 def _finish_stream(adapter: Any, target: ProviderTarget,
                    provider_request: ProviderRequest,
                    response: ProviderResponse, execution: Any,
@@ -251,34 +346,20 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
     # execution, which owns the downstream writer). The accumulation is
     # now bounded in BYTES, not just chunk/event counts, so a hostile
     # upstream cannot grow memory without limit.
+    # Progressive delivery lives here now: chunks flow through the pump
+    # one at a time (a future relay passes a downstream writer as
+    # on_chunk); this buffered path just collects them, so the
+    # byte/chunk bounds and close discipline are identical.
     raw = response.stream
     chunks: list[bytes] = []
-    buffered_bytes = 0
+    pumped = pump_stream(
+        raw, on_chunk=chunks.append, max_bytes=max_bytes,
+        # Legacy allowed max_events * 4 + 1 chunks before breaking;
+        # keep the bound exact.
+        max_chunks=max_events * 4 + 1)
     read_error: Optional[str] = None
-    try:
-        while True:
-            chunk = raw.read(16384)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            buffered_bytes += len(chunk)
-            if buffered_bytes > max_bytes:
-                read_error = "stream exceeded %d buffered bytes" % (
-                    max_bytes,)
-                break
-            if len(chunks) > max_events * 4:
-                read_error = "stream exceeded %d buffered chunks" % (
-                    max_events * 4,)
-                break
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        read_error = "stream read failed: %s" % (exc,)
-    except Exception as exc:  # noqa: BLE001 - boundary must normalize
-        read_error = "stream read failed: %s" % (exc,)
-    finally:
-        try:
-            raw.close()
-        except Exception:
-            pass
+    if pumped.outcome != "completed":
+        read_error = pumped.error or "stream %s" % (pumped.outcome,)
     events = list(adapter.interpret_stream(iter(chunks)))
     if len(events) > max_events:
         events = events[:max_events]
