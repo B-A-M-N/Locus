@@ -748,6 +748,48 @@ class DerivedGuardTests(unittest.TestCase):
         second.release()
 
 
+class WithPolicyTests(unittest.TestCase):
+    """with_policy replaces limits over shared live state (P0-2).
+
+    Candidate preparation must never repoint, move, or clear the
+    active guard's holds: the rebuilt guard aliases the same lock,
+    hold list, and liability list, so discarding the candidate
+    changes nothing observable.
+    """
+
+    def test_reload_candidate_shares_without_mutating_active(self):
+        ledger = SpendLedger()
+        active = BudgetGuard(
+            ledger,
+            (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                     Decimal("1.00")),),
+            now=lambda: AT,
+        )
+        hold = active.reserve(
+            client_identity="client-1", provider="openai",
+            account="acct-1", amount=Decimal("0.60"))
+        try:
+            candidate = active.with_policy((
+                _Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                       Decimal("0.10")),))
+            # New policy, same live state -- no transfer happened.
+            self.assertEqual(
+                [l.limit for l in candidate._limits], [Decimal("0.10")])
+            self.assertIs(candidate._holds, active._holds)
+            self.assertIs(candidate._liabilities, active._liabilities)
+            self.assertIs(candidate._lock, active._lock)
+            self.assertEqual(list(active._holds), [hold])
+            self.assertIs(hold._guard, active)
+            # Discarding the candidate leaves the active guard intact.
+            del candidate
+            self.assertEqual(
+                [l.limit for l in active._limits], [Decimal("1.00")])
+            self.assertEqual(list(active._holds), [hold])
+        finally:
+            hold.release()
+        self.assertEqual(active._holds, [])
+
+
 class SettlementOutcomeTests(unittest.TestCase):
     """Ambiguous outcomes retain liability; proven terminals release."""
 

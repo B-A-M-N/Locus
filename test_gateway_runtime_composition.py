@@ -408,6 +408,64 @@ def test_enforce_client_only_quotas_without_global_cap():
     service.settle(fitting, "completed")
 
 
+def test_rejected_candidate_leaves_active_reservations_untouched():
+    # P0-2: preparing a reload candidate must not repoint, move, or
+    # clear the active generation's reservations. A rejected candidate
+    # (never installed) leaves old limits, outstanding holds, release
+    # behavior, and ledger ownership exactly as they were.
+    import tempfile
+    from decimal import Decimal
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _enforce_env(
+            tmp, _one_dollar_prices(),
+            FI_GW_GLOBAL_DAILY_SPEND_USD="1.00")
+        try:
+            gen1 = build_generation(
+                _minimal_config(
+                    client_quotas={"ci": {"max_daily_spend_usd": 5.0}}),
+                generation_number=1, source="test")
+            svc1 = gen1.accounting_service
+            assert svc1 is not None
+            hold = svc1.preflight(
+                client_identity="ci", provider="openai", account="a",
+                route_id="r", model="gpt-test", estimate=Decimal("0.60"),
+                attempt_id="p0-2-a")
+            try:
+                old_limits = svc1._guard._limits
+                old_ledger = svc1._ledger
+                gen2 = build_generation(
+                    _minimal_config(
+                        client_quotas={"ci": {"max_daily_spend_usd": 0.10}}),
+                    generation_number=2, source="reload",
+                    previous=gen1, base_generation=1)
+                svc2 = gen2.accounting_service
+                # Candidate compiled new limits over SHARED live state:
+                # no hold was repointed at the new guard.
+                from decimal import Decimal as _D
+                assert sorted(
+                    (l.scope.name, l.limit) for l in svc2._guard._limits
+                ) == [("CLIENT", _D("0.10")), ("GLOBAL", _D("1.00"))]
+                assert svc2._ledger is old_ledger
+                assert svc2._guard._holds is svc1._guard._holds
+                assert [h.reservation_id for h in svc1._guard._holds] == [
+                    hold.reservation_id]
+                assert hold._hold is not None
+                assert hold._hold._guard is svc1._guard
+                # The candidate is rejected: never installed, discarded.
+                del gen2, svc2
+                assert svc1._guard._limits == old_limits
+                assert svc1._ledger is old_ledger
+                assert [h.reservation_id for h in svc1._guard._holds] == [
+                    hold.reservation_id]
+                assert hold._hold._guard is svc1._guard
+            finally:
+                hold.release()
+            assert svc1._guard._holds == []
+        finally:
+            _restore_env(saved)
+
+
 def test_enforce_rejects_malformed_client_quotas():
     # Skipping a malformed grant would silently unenforce a spending
     # cap; enforced mode must fail closed instead.

@@ -263,6 +263,39 @@ class BudgetGuard:
         new._liabilities = self._liabilities
         return new
 
+    def with_policy(
+        self,
+        limits: Tuple[_Limit, ...],
+        *,
+        deny_unquantified: Optional[bool] = None,
+    ) -> "BudgetGuard":
+        """Return a new guard with replaced limits sharing live state.
+
+        Policy-reload path: the rebuilt guard adopts new monetary
+        limits on the SAME ledger while aliasing this guard's lock,
+        outstanding-hold list, and uncertain-liability list. No hold
+        is repointed, moved, or cleared: in-flight reservations stay
+        exactly where they are, releases via either guard free the
+        same shared capacity, and discarding the derived guard (a
+        rejected reload candidate) changes nothing observable. This
+        replaces the old transfer-at-preparation discipline, which
+        mutated the active guard before the candidate was published.
+        """
+        new = BudgetGuard(
+            self._ledger,
+            tuple(limits),
+            now=self._now,
+            deny_unquantified=(
+                self._deny_unquantified
+                if deny_unquantified is None
+                else deny_unquantified
+            ),
+        )
+        new._lock = self._lock
+        new._holds = self._holds
+        new._liabilities = self._liabilities
+        return new
+
     def transfer_reservations_to(self, new: "BudgetGuard") -> None:
         """Move outstanding reservations into a rebuilt guard.
 

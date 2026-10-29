@@ -246,7 +246,11 @@ def build_generation(
     # router -- are rebuilt from the candidate every time so a removed
     # binding disappears. Inheriting the previous router would let a
     # configuration change leave stale executable routing state.
-    credential_manager = getattr(previous, "credential_manager", None)
+    from gateway.credentials.runtime_store import credential_manager_from_env
+
+    credential_manager = credential_manager_from_env(
+        getattr(previous, "credential_manager", None)
+    )
     model_router = _build_model_router(config)
     # Declared-catalog references are validated here, not at first use:
     # a dangling provider/account/environment must reject the candidate
@@ -704,10 +708,15 @@ def _build_accounting_service(config: Any, previous: Any = None) -> Any:
     A previous generation's service is reused wholesale only when the
     full policy signature matches (modes, ledger location, price
     content, compiled limits). On any policy change the ledger object
-    is preserved when storage is unchanged, outstanding holds and
-    retained liabilities migrate to the rebuilt guard, and the new
-    pricing/limits govern new work -- in-flight reservations are never
-    dropped by a reload. When a durable ledger is freshly opened,
+    is preserved when storage is unchanged and the rebuilt guard SHARES
+    the previous guard's live reservation state (lock, holds,
+    liabilities) from birth -- nothing is repointed, moved, or cleared
+    during preparation, so rejecting the candidate changes nothing
+    observable. The new pricing/limits govern new work while in-flight
+    reservations settle through the shared state. A freshly opened
+    ledger is closed again if the candidate fails before publication,
+    so a rejected reload never leaks a connection or ownership claim.
+    When a durable ledger is freshly opened,
     dispatched-but-unsettled attempts left by a killed process are
     reconciled to UNCERTAIN (returned alongside the service) -- never
     silently released as if no spending occurred.
@@ -838,27 +847,47 @@ def _build_accounting_service(config: Any, previous: Any = None) -> Any:
             f"unknown FI_GW_ACCOUNTING_MODE={mode!r}; expected 'disabled', "
             "'memory', 'durable', or 'sqlite'"
         )
-    if budget == "enforce":
-        guard = BudgetGuard(
-            ledger, tuple(limits), deny_unquantified=True)
-        service = AccountingService(
-            ledger, guard, prices, strict_unpriced=True,
-        )
-    else:
-        guard = BudgetGuard.unbounded_global(ledger)
-        table = (prices if prices is not None else PriceTable(
-            provider="*", version="empty", rates={}))
-        service = AccountingService(
-            ledger, guard, table, strict_unpriced=False,
-        )
-    if prev_guard is not None and reuse_ledger:
-        prev_guard.transfer_reservations_to(guard)
+    shared_state_guard = (
+        prev_guard if prev_guard is not None and prev_guard._ledger is ledger
+        else None
+    )
+    try:
+        if budget == "enforce":
+            if shared_state_guard is not None:
+                guard = shared_state_guard.with_policy(
+                    tuple(limits), deny_unquantified=True)
+            else:
+                guard = BudgetGuard(
+                    ledger, tuple(limits), deny_unquantified=True)
+            service = AccountingService(
+                ledger, guard, prices, strict_unpriced=True,
+            )
+        else:
+            if shared_state_guard is not None:
+                guard = shared_state_guard.with_policy(
+                    BudgetGuard.unbounded_global(ledger)._limits,
+                    deny_unquantified=False,
+                )
+            else:
+                guard = BudgetGuard.unbounded_global(ledger)
+            table = (prices if prices is not None else PriceTable(
+                provider="*", version="empty", rates={}))
+            service = AccountingService(
+                ledger, guard, table, strict_unpriced=False,
+            )
+        uncertain: list = []
+        if fresh_open:
+            uncertain = service.reconcile_unsettled()
+    except Exception:
+        if fresh_open:
+            try:
+                ledger.close()
+            except Exception:
+                pass
+        raise
     service.accounting_mode = mode  # type: ignore[attr-defined]
     service.budget_mode = budget  # type: ignore[attr-defined]
     service.accounting_policy = signature  # type: ignore[attr-defined]
-    uncertain: list = []
-    if fresh_open:
-        uncertain = service.reconcile_unsettled()
     return service, uncertain
 
 
