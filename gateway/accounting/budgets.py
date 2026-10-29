@@ -191,6 +191,27 @@ class _Limit:
     account: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class UncertainLiability:
+    """Conservatively retained spend for an uncertain attempt.
+
+    Frozen value. When an attempt may have executed with unknown cost,
+    its estimate stays counted against capacity (like an outstanding
+    hold that never auto-releases) until an operator reconciles it via
+    :meth:`BudgetGuard.resolve_liability`. Scope attribution mirrors
+    :class:`BudgetHold` so the same limit-matching applies.
+    """
+
+    reservation_id: str
+    attempt_id: str
+    client_identity: Optional[str] = None
+    provider: Optional[str] = None
+    account: Optional[str] = None
+    amount: Decimal = Decimal("0")
+    at: Optional[datetime] = None
+    note: str = ""
+
+
 class BudgetGuard:
     """Decides ALLOW/DENY against per-client and global/provider/account
     daily/monthly spend limits, reading spend from a :class:`SpendLedger`.
@@ -217,20 +238,76 @@ class BudgetGuard:
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._lock = threading.RLock()
         self._holds: List[BudgetHold] = []
+        self._liabilities: List[UncertainLiability] = []
 
     def add_limit(self, limit: _Limit) -> "BudgetGuard":
         """Return a new guard with one extra limit (immutable update).
 
-        The new guard shares the ledger, clock, lock, and outstanding-hold
-        list with this guard, so reservations remain visible across derived
-        guards.
+        The new guard shares the ledger, clock, lock, outstanding-hold
+        list, and uncertain-liability list with this guard, so
+        reservations and retained liabilities remain visible across
+        derived guards.
         """
         new = BudgetGuard(
             self._ledger, self._limits + (limit,), now=self._now
         )
         new._lock = self._lock
         new._holds = self._holds
+        new._liabilities = self._liabilities
         return new
+
+    def retain_liability(
+        self,
+        *,
+        reservation_id: str,
+        attempt_id: str,
+        client_identity: Optional[str],
+        provider: Optional[str],
+        account: Optional[str],
+        amount: Decimal,
+        note: str = "",
+        at: Optional[datetime] = None,
+    ) -> UncertainLiability:
+        """Retain a conservative spend liability for an uncertain attempt.
+
+        Called when an attempt may have executed but its actual cost is
+        unknown (dispatch succeeded, response lost). The estimate stays
+        counted against capacity until an operator reconciles it via
+        :meth:`resolve_liability`. Deduplicated by ``reservation_id``:
+        repeated settlement of the same reservation retains once.
+        """
+        liability = UncertainLiability(
+            reservation_id=reservation_id,
+            attempt_id=attempt_id,
+            client_identity=client_identity,
+            provider=provider,
+            account=account,
+            amount=Decimal(amount),
+            at=_as_utc(at) if at is not None else _as_utc(self._now()),
+            note=note,
+        )
+        with self._lock:
+            for existing in self._liabilities:
+                if (existing.reservation_id == reservation_id
+                        and existing.attempt_id == attempt_id):
+                    return existing
+            self._liabilities.append(liability)
+        return liability
+
+    def resolve_liability(self, attempt_id: str) -> int:
+        """Drop retained liabilities for an attempt (operator reconcile).
+
+        Returns the number removed. Reconciling to a known actual cost
+        is the caller's job (record it via the ledger); this only frees
+        the conservative hold so capacity reflects the reconciled books.
+        """
+        with self._lock:
+            before = len(self._liabilities)
+            self._liabilities[:] = [
+                item for item in self._liabilities
+                if item.attempt_id != attempt_id
+            ]
+            return before - len(self._liabilities)
 
     # -- construction helpers ------------------------------------------------
 
@@ -313,13 +390,17 @@ class BudgetGuard:
         start: datetime,
         end: datetime,
     ) -> Decimal:
-        """Sum of outstanding holds applying to ``limit`` whose period window
-        overlaps ``[start, end)``. Caller must hold ``self._lock``.
+        """Sum of outstanding holds AND retained uncertain liabilities
+        applying to ``limit`` whose period window overlaps ``[start, end)``.
+        Caller must hold ``self._lock``. This is the single capacity
+        function used by both :meth:`check` and :meth:`reserve`; money
+        that may already be spent (liabilities) constrains new
+        reservations exactly like unreleased holds.
 
-        A hold applies exactly when it would be counted by the limit's own
-        ledger query (every filter the query sets must match the hold's
-        identities), mirroring :meth:`_query_for` so hold accounting stays
-        consistent with ledger accounting.
+        An entry applies exactly when it would be counted by the limit's
+        own ledger query (every filter the query sets must match the
+        entry's identities), mirroring :meth:`_query_for` so capacity
+        accounting stays consistent with ledger accounting.
         """
         query = self._query_for(limit)
         total = Decimal("0")
@@ -344,6 +425,25 @@ class BudgetGuard:
             hold_start, hold_end = period_bounds(limit.period, hold.at)
             if hold_start < end and start < hold_end:
                 total += hold.amount
+        for liability in self._liabilities:
+            if (
+                query.client_identity is not None
+                and liability.client_identity != query.client_identity
+            ):
+                continue
+            if (
+                query.provider is not None
+                and liability.provider != query.provider
+            ):
+                continue
+            if (
+                query.account is not None
+                and liability.account != query.account
+            ):
+                continue
+            liab_start, liab_end = period_bounds(limit.period, liability.at)
+            if liab_start < end and start < liab_end:
+                total += liability.amount
         return total
 
     def _release_hold(self, hold: BudgetHold) -> None:
@@ -387,34 +487,11 @@ class BudgetGuard:
         projected_amount = Decimal(projected_cost)
         best_allow: Optional[BudgetDecision] = None
         with self._lock:
-            holds_snapshot = list(self._holds)
             for lim in self._limits_for(client_identity, provider, account):
                 query = self._query_for(lim)
                 start, end = period_bounds(lim.period, at_dt)
                 spend = self._ledger.sum_spend(query, start=start, end=end)
-                for hold in holds_snapshot:
-                    if hold.released:
-                        continue
-                    if (
-                        query.client_identity is not None
-                        and hold.client_identity != query.client_identity
-                    ):
-                        continue
-                    if (
-                        query.provider is not None
-                        and hold.provider != query.provider
-                    ):
-                        continue
-                    if (
-                        query.account is not None
-                        and hold.account != query.account
-                    ):
-                        continue
-                    hold_start, hold_end = period_bounds(
-                        lim.period, hold.at
-                    )
-                    if hold_start < end and start < hold_end:
-                        spend += hold.amount
+                spend += self._outstanding_for(lim, start, end)
                 projected = spend + projected_amount
                 allowed = projected <= lim.limit
                 decision = BudgetDecision(

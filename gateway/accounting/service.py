@@ -88,6 +88,60 @@ class BudgetReservation:
         return False
 
 
+class SettlementOutcome:
+    """Explicit terminal outcomes for :meth:`AccountingService.settle`.
+
+    The old contract accepted an opaque string and released the hold
+    unconditionally -- an upstream that executed but whose response was
+    lost ("failed", disconnect, truncation) silently freed its entire
+    estimate as if no spending occurred. Outcomes now separate proof
+    from ambiguity:
+
+    - ``COMPLETED`` / ``EXECUTED_WITH_KNOWN_USAGE``: actual usage was
+      recorded via :meth:`record_attempt`; release the hold.
+    - ``CONFIRMED_NOT_EXECUTED``: proof of non-dispatch (pre-dispatch
+      validation refused, connection never opened); release the hold.
+    - ``EXECUTED_WITH_ESTIMATED_USAGE`` / ``UNCERTAIN_EXECUTION`` /
+      ``UNCERTAIN_USAGE``: the attempt may have executed with unknown
+      cost; retain the estimate as a conservative liability counted
+      against capacity until an operator reconciles it via
+      :meth:`BudgetGuard.resolve_liability`.
+
+    Legacy ``"failed"`` normalizes to ``UNCERTAIN_EXECUTION``: an
+    unexplained failure may have executed, so it must not silently
+    release. Callers with proof of non-dispatch must pass
+    ``CONFIRMED_NOT_EXECUTED`` explicitly. Unknown outcome strings
+    raise :class:`ValueError` -- an unrecognized settlement has no
+    safe default.
+    """
+
+    COMPLETED = "completed"
+    CONFIRMED_NOT_EXECUTED = "confirmed_not_executed"
+    EXECUTED_WITH_KNOWN_USAGE = "executed_with_known_usage"
+    EXECUTED_WITH_ESTIMATED_USAGE = "executed_with_estimated_usage"
+    UNCERTAIN_EXECUTION = "uncertain_execution"
+    UNCERTAIN_USAGE = "uncertain_usage"
+
+    _RELEASE = frozenset({
+        COMPLETED, CONFIRMED_NOT_EXECUTED, EXECUTED_WITH_KNOWN_USAGE,
+    })
+    _RETAIN = frozenset({
+        EXECUTED_WITH_ESTIMATED_USAGE, UNCERTAIN_EXECUTION, UNCERTAIN_USAGE,
+    })
+
+    @classmethod
+    def normalize(cls, outcome: str) -> str:
+        """Map a caller outcome to its canonical settlement behavior."""
+        if outcome == "failed":
+            return cls.UNCERTAIN_EXECUTION
+        if outcome in cls._RELEASE or outcome in cls._RETAIN:
+            return outcome
+        raise ValueError(
+            "unknown settlement outcome %r; expected one of: %s "
+            "(or legacy 'completed'/'failed')" % (
+                outcome, sorted(cls._RELEASE | cls._RETAIN)))
+
+
 class AccountingService:
     """Enforced-budget orchestration over a ledger, guard, and price table.
 
@@ -239,13 +293,26 @@ class AccountingService:
     ) -> None:
         """Release a preflight reservation. Idempotent.
 
-        Spend itself was recorded per attempt by :meth:`record_attempt`
-        (actuals, including wasted retries); the hold is capacity only, so
-        every terminal outcome — success, failure, uncertain — simply frees
-        it. ``outcome`` is accepted for the orchestration contract and does
-        not change settlement.
+        Spend itself is recorded per attempt by :meth:`record_attempt`
+        (actuals, including wasted retries). The hold is released on
+        every path (idempotent), but ambiguous outcomes additionally
+        retain the estimate as a conservative liability on the guard,
+        counted against capacity until reconciled -- an uncertain
+        attempt is never silently released as zero spending. See
+        :class:`SettlementOutcome` for the contract.
         """
-        _ = outcome  # capacity release is outcome-independent by design
+        normalized = SettlementOutcome.normalize(outcome)
+        if normalized in SettlementOutcome._RETAIN:
+            self._guard.retain_liability(
+                reservation_id=reservation.reservation_id,
+                attempt_id=(reservation.attempt_id
+                            or reservation.reservation_id),
+                client_identity=reservation.client_identity,
+                provider=reservation.provider,
+                account=reservation.account,
+                amount=reservation.amount,
+                note=normalized,
+            )
         reservation.release()
 
     # -- estimates with explicit provenance ---------------------------------

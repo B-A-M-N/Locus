@@ -6,6 +6,7 @@ from gateway.accounting.budgets import (
     BudgetHold,
     BudgetPeriod,
     BudgetScope,
+    UncertainLiability,
 )
 from gateway.accounting.ledger import (
     IdempotencyConflictError,
@@ -17,6 +18,7 @@ from gateway.accounting.ledger import (
 from gateway.accounting.service import (
     AccountingService,
     BudgetReservation,
+    SettlementOutcome,
     UnpricedEstimateDenied,
 )
 from gateway.accounting.pricing import (
@@ -39,6 +41,8 @@ __all__ = [
     "BudgetPeriod",
     "BudgetReservation",
     "BudgetScope",
+    "SettlementOutcome",
+    "UncertainLiability",
     "IdempotencyConflictError",
     "SpendEntry",
     "SpendLedger",

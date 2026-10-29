@@ -710,6 +710,144 @@ class DerivedGuardTests(unittest.TestCase):
         second.release()
 
 
+class SettlementOutcomeTests(unittest.TestCase):
+    """Ambiguous outcomes retain liability; proven terminals release."""
+
+    def setUp(self):
+        self.ledger = SpendLedger()
+        self.guard = BudgetGuard(
+            self.ledger,
+            (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                     Decimal("1.00")),),
+            now=lambda: AT,
+        )
+        self.service = AccountingService(
+            self.ledger, self.guard, make_table(), strict_unpriced=False)
+
+    def _reserve(self, amount="0.60", attempt_id="s-1"):
+        return self.service.preflight(
+            client_identity="client-1", provider="openai",
+            account="acct-1", route_id="route-a", model="gpt-test",
+            estimate=Decimal(amount), attempt_id=attempt_id,
+        )
+
+    def test_uncertain_settlement_retains_until_reconciled(self):
+        from gateway.accounting import BudgetExceededError, SettlementOutcome
+
+        reservation = self._reserve()
+        self.service.settle(
+            reservation, SettlementOutcome.UNCERTAIN_EXECUTION)
+        # Hold released, but the estimate still constrains capacity:
+        # another $0.60 no longer fits the $1.00 cap.
+        self.assertEqual(self.guard._holds, [])
+        self.assertEqual(len(self.guard._liabilities), 1)
+        with self.assertRaises(BudgetExceededError):
+            self._reserve(attempt_id="s-2")
+        # Operator reconciliation frees capacity; the recorded books
+        # (here: nothing was ever recorded) stay the operator's job.
+        self.assertEqual(
+            self.guard.resolve_liability("s-1"), 1)
+        fresh = self._reserve(attempt_id="s-3")
+        fresh.release()
+
+    def test_legacy_failed_settlement_retains(self):
+        reservation = self._reserve()
+        self.service.settle(reservation, "failed")
+        self.assertEqual(len(self.guard._liabilities), 1)
+
+    def test_proven_terminals_release_fully(self):
+        from gateway.accounting import SettlementOutcome
+
+        for outcome in (
+            "completed",
+            SettlementOutcome.CONFIRMED_NOT_EXECUTED,
+            SettlementOutcome.EXECUTED_WITH_KNOWN_USAGE,
+        ):
+            reservation = self._reserve(attempt_id="r-%s" % outcome)
+            self.service.settle(reservation, outcome)
+        self.assertEqual(self.guard._holds, [])
+        self.assertEqual(self.guard._liabilities, [])
+
+    def test_double_uncertain_settle_retains_once(self):
+        from gateway.accounting import SettlementOutcome
+
+        reservation = self._reserve()
+        self.service.settle(
+            reservation, SettlementOutcome.UNCERTAIN_USAGE)
+        self.service.settle(
+            reservation, SettlementOutcome.UNCERTAIN_USAGE)
+        self.assertEqual(len(self.guard._liabilities), 1)
+
+    def test_unknown_outcome_raises(self):
+        reservation = self._reserve()
+        try:
+            with self.assertRaises(ValueError):
+                self.service.settle(reservation, "maybe")
+        finally:
+            reservation.release()
+
+    def test_liabilities_visible_across_derived_guards(self):
+        from gateway.accounting import BudgetExceededError, SettlementOutcome
+
+        derived = self.guard.add_limit(
+            _Limit(BudgetScope.CLIENT, BudgetPeriod.DAILY,
+                   Decimal("5.00"), client_identity="client-1"))
+        reservation = self._reserve()
+        self.service.settle(
+            reservation, SettlementOutcome.UNCERTAIN_EXECUTION)
+        # The parent's liability constrains the derived guard's view.
+        with self.assertRaises(BudgetExceededError):
+            derived.reserve(
+                client_identity="client-1", provider="openai",
+                account="acct-1", amount=Decimal("0.60"))
+
+
+class ConflictAuditTests(unittest.TestCase):
+    """Idempotency conflicts reach the audit sink and never break."""
+
+    def test_conflict_audited_on_both_backends(self):
+        from gateway.accounting import IdempotencyConflictError
+
+        class _Sink:
+            def __init__(self):
+                self.events = []
+
+            def record(self, action, **kw):
+                self.events.append((action, kw))
+                return None
+
+        for ledger in (SpendLedger(audit_log=_Sink()),
+                       SqliteSpendLedger(in_memory=True,
+                                         audit_log=_Sink())):
+            clash = make_entry("a-audit")
+            ledger.record_idempotent(make_entry("a-audit"))
+            object.__setattr__(clash, "provider", "other-provider")
+            with self.assertRaises(IdempotencyConflictError):
+                ledger.record_idempotent(clash)
+            sink_events = ledger._audit_log.events
+            self.assertEqual(len(sink_events), 1)
+            action, kw = sink_events[0]
+            self.assertEqual(action, "accounting.idempotency_conflict")
+            self.assertEqual(kw.get("target"), "a-audit")
+            if hasattr(ledger, "close"):
+                ledger.close()
+
+    def test_broken_audit_sink_never_breaks_accounting(self):
+        from gateway.accounting import IdempotencyConflictError
+
+        class _Broken:
+            def record(self, *a, **k):
+                raise RuntimeError("audit store down")
+
+        ledger = SpendLedger(audit_log=_Broken())
+        clash = make_entry("a-broken-audit")
+        ledger.record_idempotent(make_entry("a-broken-audit"))
+        object.__setattr__(clash, "model", "other-model")
+        with self.assertRaises(IdempotencyConflictError):
+            ledger.record_idempotent(clash)
+        self.assertEqual(len(ledger), 1)
+
+
 class IdempotencyConflictTests(unittest.TestCase):
     """A reused attempt ID with different content raises, never overwrites."""
 

@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Union
 
 __all__ = ["SpendEntry", "SpendQuery", "SpendLedger", "SqliteSpendLedger"]
 
@@ -92,10 +92,14 @@ class SpendLedger:
     _COMPLETED = "completed"
     _UNCERTAIN = "uncertain"
 
-    def __init__(self) -> None:
+    def __init__(self, audit_log: Any = None) -> None:
         self._lock = threading.RLock()
         self._entries: List[SpendEntry] = []
         self._lifecycle: Dict[str, str] = {}
+        # Optional audit sink for accounting anomalies (idempotency
+        # conflicts). Must expose ``record(action, ...)``; failures
+        # are swallowed so auditing can never break accounting.
+        self._audit_log = audit_log
 
     # -- writes -------------------------------------------------------------
 
@@ -190,6 +194,9 @@ class SpendLedger:
                         if (_canonical_key(existing)
                                 == _canonical_key(entry)):
                             return existing
+                        _audit_conflict(
+                            self._audit_log, entry.attempt_id,
+                            existing, entry)
                         raise IdempotencyConflictError(
                             entry.attempt_id, existing, entry)
                 self._entries.append(entry)
@@ -299,6 +306,44 @@ class IdempotencyConflictError(Exception):
         self.attempt_id = attempt_id
         self.existing = existing
         self.incoming = incoming
+
+
+def _audit_conflict(audit_log: Any, attempt_id: str,
+                    existing, incoming) -> None:
+    """Record an idempotency conflict on the audit sink, if any.
+
+    Never raises: auditing is best-effort diagnostics, and a broken
+    sink must not mask or transform the conflict itself. Only canonical
+    accounting identities are logged -- no usage detail, no secrets.
+    """
+    if audit_log is None:
+        return
+    try:
+        audit_log.record(
+            "accounting.idempotency_conflict",
+            actor="spend-ledger",
+            target=attempt_id,
+            detail={
+                "existing": {
+                    "provider": existing.provider,
+                    "account": existing.account,
+                    "model": existing.model,
+                    "cost": (None if existing.cost is None
+                             else str(existing.cost)),
+                    "priced": bool(existing.priced),
+                },
+                "incoming": {
+                    "provider": incoming.provider,
+                    "account": incoming.account,
+                    "model": incoming.model,
+                    "cost": (None if incoming.cost is None
+                             else str(incoming.cost)),
+                    "priced": bool(incoming.priced),
+                },
+            },
+        )
+    except Exception:
+        pass
 
 
 def _canonical_key(entry: SpendEntry) -> tuple:
@@ -486,12 +531,16 @@ class SqliteSpendLedger:
         path: Union[str, Path, None] = None,
         *,
         in_memory: bool = False,
+        audit_log: Any = None,
     ) -> None:
         """Open (creating if needed) the ledger database at ``path``.
 
         Pass ``in_memory=True`` (or ``path=":memory:"``) for a transient
-        in-memory database with the same semantics.
+        in-memory database with the same semantics. ``audit_log`` is an
+        optional audit sink for idempotency conflicts (see
+        :func:`_audit_conflict`); it never affects accounting behavior.
         """
+        self._audit_log = audit_log
         self._lock = threading.RLock()
         if in_memory or path is None or str(path) == ":memory:":
             name = ":memory:"
@@ -688,6 +737,8 @@ class SqliteSpendLedger:
                 existing = _row_to_entry(existing_row)
                 if _canonical_key(existing) == _canonical_key(entry):
                     return existing
+                _audit_conflict(
+                    self._audit_log, entry.attempt_id, existing, entry)
                 raise IdempotencyConflictError(
                     entry.attempt_id, existing, entry)
             self._conn.execute(self._INSERT, self._params(entry))
