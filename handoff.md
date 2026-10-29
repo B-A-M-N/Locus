@@ -212,9 +212,20 @@ python3 -m build                                        # wheel + sdist
 
 ## 6. Working-tree state
 
-* Branch `feat/security-principal`, base `e16cef7`.
-* Waves A–D are **committed** (`8aec91e`, `ddf069`, `9239d11`, `533282c`).
+* Branch `feat/security-principal`, currently at `c17a6d9`.
+* Waves A–D are **committed** (`8aec91e`, `ddf0696`, `9239d11`, `533282c`),
+  plus Re-review Wave 1+4+6 module-side (`377631f`), handoff refresh
+  (`e9fb647`), and settlement-outcome/audit batch (`c17a6d9`).
   No push, merge or deployment has been performed.
+* Full gate at `c17a6d9`: **1112 passed + 132 subtests**, `verify/run_all.py`
+  11/11, diff checks clean, wheel builds, clean-env wheel import ok.
+* Settlement/audit batch summary: explicit `SettlementOutcome` from
+  `AccountingService.settle()` (uncertainty retains liability, never silently
+  zero); unified capacity function incl. liabilities; settlement
+  derived-guard stale snapshot + additive-add_limit fixed; conflicting
+  duplicate attempt IDs raise `IdempotencyConflictError` + audit sink;
+  versioned `usage_detail` provenance round-trips restart; typed auth
+  failures on both fail-closed paths (no UNAUTHORIZED sentinel).
 * The 768 MB `fi-gateway-log.jsonl`, `build/`, `__pycache__` and `.env` are
   gitignored and were **not** staged.
 * `build/architecture/RECOVERY-INVENTORY.md` holds the full ownership
