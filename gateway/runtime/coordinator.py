@@ -8,8 +8,64 @@ _handler still executes through these stages so behavior is unchanged.
 
 from __future__ import annotations
 
-from dataclasses import replace
+import time
+from dataclasses import dataclass, replace
 from typing import Any, Optional
+
+
+@dataclass(frozen=True)
+class LogicalOutcome:
+    """Normalized terminal outcome of one logical request execution.
+
+    ``status`` is one of ``completed`` / ``failed`` / ``uncertain`` /
+    ``cancelled``. ``result`` is the last :class:`AttemptResult`;
+    ``attempt_ids`` are the stable ``<request>#a<n>`` identities shared
+    by telemetry, accounting and the lifecycle. Immutable: the outcome
+    is a value, not a handle.
+    """
+
+    status: str
+    result: Any = None
+    attempts: int = 0
+    attempt_ids: Any = ()
+    reason: str = ""
+
+
+#: Adapter error-kind to legacy retry-classification category. Module-level
+#: so the hot attempt path does not rebuild it per call.
+_ERROR_CATEGORY_BY_KIND = {
+    "rate_limited": "rate_limited",
+    "auth_failure": "authentication",
+    "quota_exhausted": "quota_exhausted",
+    "invalid_request": "client_error",
+    "capability_error": "capability_error",
+    "overload": "upstream_5xx",
+    "upstream_outage": "transport",
+    "protocol_violation": "transport",
+    "edge_rejection": "edge_rejection",
+}
+
+
+def _attempt_category(result: Any) -> str:
+    """Map an AttemptResult to the legacy retry-classification category.
+
+    The adapter's normalized error kind drives the mapping; without an
+    error, truncation and status codes do. Non-transient by default --
+    only the known-transient categories below (plus a bare 429) ever
+    authorize a replay through ``evaluate_retry``.
+    """
+    error = getattr(result, "error", None)
+    kind = getattr(getattr(error, "kind", None), "value", None) or ""
+    if kind:
+        return _ERROR_CATEGORY_BY_KIND.get(kind, "transport")
+    if getattr(result, "terminal_incomplete", False):
+        return "truncated"
+    status = int(getattr(result, "status", 0) or 0)
+    if status == 429:
+        return "rate_limited"
+    if status >= 500:
+        return "upstream_5xx"
+    return "transport"
 
 from gateway.runtime.context import (
     RequestPlan,
@@ -610,12 +666,229 @@ class RequestCoordinator:
             return ("refuse", decision)
         return ("retry", decision)
 
-    # -- stage 4/5: execute + settle (delegated in Wave 1) ----------------
-    def execute_logical_request(self, plan: RequestPlan,
-                                resources: RequestResources) -> Any:
-        """Execute the already-authorized plan (Wave 1: handler-owned)."""
-        raise NotImplementedError(
-            "Wave 1: _proxy() still drives execution; full move lands in R2b")
+    # -- stage 4/5: execute + settle (coordinator-owned attempt loop) ----
+    def execute_logical_request(
+        self,
+        plan: RequestPlan,
+        resources: RequestResources,
+        *,
+        adapter: Any,
+        target: Any,
+        request: Any,
+        credential: Any,
+        required_features: Any = (),
+        timeout: float = 60.0,
+        max_body_bytes: Any = None,
+        max_stream_bytes: Any = None,
+        max_attempts: int = 3,
+        idempotent: bool = True,
+        policy: str = "default",
+        provider_supports_retry: bool = True,
+        reservation: Any = None,
+        credential_id: str = "",
+        credential_version: str = "",
+        cancel_check: Any = None,
+        execute: Any = None,
+        retry_wait: Any = None,
+    ) -> Any:
+        """Execute the authorized plan through lifecycle-authorized attempts.
+
+        The coordinator owns the attempt loop; the ADAPTER owns each
+        physical attempt (via ``gateway.providers.execution``); the
+        LIFECYCLE owns every retry/terminal decision. Relay of the
+        response bytes to the downstream client stays with the streaming
+        owner (a later slice): success here records RESPONSE_STARTED then
+        COMPLETED for the attempt, but never calls ``commit_output`` --
+        downstream commitment is observed at the wire, not assumed.
+
+        Safety rules: an UNKNOWN execution outcome terminates UNCERTAIN
+        (exactly once, via the lifecycle) and is never replayed; a
+        truncated 2xx is a failure, never a completed success; the
+        budget reservation settles on every exit path. ``retry_wait``
+        spaces redispatches (callable or seconds); None keeps legacy
+        timing until the call site wires ``lifecycle.retry_delay``.
+        """
+        from gateway.lifecycle import (
+            ExecutionOutcome,
+            LogicalRequest,
+            RequestState,
+        )
+        from gateway.providers.base import (
+            AdapterCapabilitiesError,
+            PreDispatchValidationError,
+            ProviderError,
+            ProviderErrorKind,
+        )
+        from gateway.providers.execution import AttemptResult, execute_attempt
+
+        run_attempt = execute or execute_attempt
+        logical = LogicalRequest(request_id=plan.logical_request_id)
+        route_name = (
+            getattr(getattr(plan, "route", None), "environment", "") or "")
+        # Admission was acquired by stage 3b before this runs; these
+        # transitions only record the already-authorized path.
+        logical.transition(
+            RequestState.AUTHORIZED, "coordinator: identity authorized")
+        logical.transition(
+            RequestState.ROUTED, "coordinator: executable target bound")
+        logical.pin_selection(
+            route_name, credential_id or "", credential_version or "")
+        logical.transition(
+            RequestState.QUEUED, "coordinator: admission acquired")
+        logical.transition(
+            RequestState.ADMITTED, "coordinator: execution starting")
+
+        adapter_name = getattr(adapter, "name", "unknown") or "unknown"
+        # Hoisted out of the hot attempt path: feature validation input
+        # is fixed for the whole logical request.
+        features = tuple(required_features or ())
+        outcome = "failed"
+        reason = "no attempts executed"
+        last_result: Any = None
+        attempt_ids: list = []
+        try:
+            while True:
+                if cancel_check is not None and cancel_check():
+                    logical.cancel("cancel requested before next attempt")
+                    outcome, reason = "cancelled", "cancel requested"
+                    break
+                if logical.cancellation_requested:
+                    logical.cancel("cancellation requested")
+                    outcome, reason = "cancelled", "cancellation requested"
+                    break
+                physical = logical.begin_attempt()
+                attempt_id = "%s#a%d" % (
+                    plan.logical_request_id, physical.number)
+                attempt_ids.append(attempt_id)
+                self.note_attempt_dispatch(
+                    plan, attempt_id=attempt_id, reservation=reservation)
+                try:
+                    result = run_attempt(
+                        adapter=adapter,
+                        target=target,
+                        request=request,
+                        credential=credential,
+                        required_features=features,
+                        timeout=timeout,
+                        max_body_bytes=max_body_bytes,
+                        max_stream_bytes=max_stream_bytes,
+                    )
+                except (AdapterCapabilitiesError,
+                        PreDispatchValidationError) as exc:
+                    # Proven pre-dispatch refusal: no socket was opened,
+                    # so non-dispatch is certain. Local failure, no replay.
+                    kind = (ProviderErrorKind.CAPABILITY_ERROR
+                            if isinstance(exc, AdapterCapabilitiesError)
+                            else ProviderErrorKind.INVALID_REQUEST)
+                    result = AttemptResult(
+                        adapter_name=adapter_name,
+                        target=target,
+                        request=request,
+                        error=ProviderError(
+                            kind=kind,
+                            message="refused before dispatch: %s" % (exc,),
+                        ),
+                        evidence=ExecutionOutcome.NOT_SENT,
+                    )
+                except Exception as exc:
+                    # The boundary raised AFTER (or around) an unknown
+                    # dispatch point: conservative UNKNOWN, never NOT_SENT.
+                    result = AttemptResult(
+                        adapter_name=adapter_name,
+                        target=target,
+                        request=request,
+                        error=ProviderError(
+                            kind=ProviderErrorKind.UNKNOWN,
+                            message="attempt raised: %s: %s" % (
+                                type(exc).__name__, exc),
+                        ),
+                        evidence=ExecutionOutcome.UNKNOWN,
+                    )
+                last_result = result
+                category = _attempt_category(result)
+                succeeded = (
+                    result.error is None
+                    and 200 <= int(result.status or 0) < 300
+                    and not result.terminal_incomplete
+                )
+                logical.complete_attempt(
+                    physical,
+                    status=result.status or None,
+                    outcome_category=category,
+                    execution_outcome=result.evidence,
+                )
+                self.record_attempt_result(
+                    plan,
+                    result,
+                    attempt_id=attempt_id,
+                    credential_id=credential_id,
+                    credential_version=credential_version,
+                    attempt=physical.number,
+                    # Waste is about outcome, not order: failed attempts
+                    # (including the first) are waste; the attempt that
+                    # produces the useful response is not.
+                    wasted=(not succeeded),
+                )
+                if succeeded:
+                    logical.transition(
+                        RequestState.RESPONSE_STARTED,
+                        "upstream response accepted",
+                    )
+                    logical.transition(
+                        RequestState.COMPLETED,
+                        "attempt %d completed" % physical.number,
+                    )
+                    outcome, reason = "completed", ""
+                    break
+                if result.terminal_incomplete:
+                    reason = ("truncated upstream response "
+                              "(status=%s)" % (result.status,))
+                else:
+                    reason = (
+                        result.error.message if result.error is not None
+                        else "upstream failure (status=%s)" % (result.status,)
+                    )
+                verdict, _decision = self.decide_after_failure(
+                    logical,
+                    physical,
+                    idempotent=idempotent,
+                    provider_supports_retry=provider_supports_retry,
+                    policy=policy,
+                    max_attempts=max_attempts,
+                )
+                if verdict == "retry":
+                    # Retry Discipline: never hammer a failing upstream
+                    # with a zero-delay redispatch. The wait itself is a
+                    # policy input (lifecycle.retry_delay at the call
+                    # site): a callable receives (attempt_number,
+                    # decision) and returns seconds; a bare number sleeps
+                    # that long. Default None preserves legacy timing
+                    # until the call site wires the policy.
+                    if retry_wait is not None:
+                        wait_s = (retry_wait(physical.number, _decision)
+                                  if callable(retry_wait) else retry_wait)
+                        if wait_s and wait_s > 0:
+                            time.sleep(wait_s)
+                    continue
+                if verdict == "uncertain":
+                    outcome = "uncertain"
+                    break
+                logical.transition(
+                    RequestState.FAILED,
+                    "attempt %d failed: %s"
+                    % (physical.number, reason[:200]),
+                )
+                outcome = "failed"
+                break
+        finally:
+            self.settle_budget(plan, reservation, outcome)
+        return LogicalOutcome(
+            status=outcome,
+            result=last_result,
+            attempts=len(attempt_ids),
+            attempt_ids=tuple(attempt_ids),
+            reason=reason,
+        )
 
     def settle_request(self, outcome: Any, resources: RequestResources) -> None:
         """Release every acquired resource exactly once."""
