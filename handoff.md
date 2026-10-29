@@ -276,6 +276,27 @@ subtests**, `verify/run_all.py` 11/11, diff checks clean, wheel builds and
 imports in a clean env (includes `gateway.runtime`).
 
 ---
+## 6c. Wave B entrypoint (P0-01/P0-03, uncommitted → committed here)
+
+`main()` delegates to `build_runtime()` and mirrors the active generation
+onto the handler via `publish_runtime_to_handler` (single boundary;
+`gateway/runtime/composition.py`). Both reload paths (`_handle_reload`,
+`_reload_config_from_env`) prepare/install through `Runtime` with the
+observed generation as precondition; on success the installed manager
+snapshot config becomes the generation config (one authoritative object,
+stamped generation). Legacy-wired handlers adopt once via
+`adopt_handler_runtime`; a swapped manager re-adopts instead of using a
+stale runtime. `RuntimeGeneration` gains `lifecycle_v2`; handler gains
+`runtime`/`accounting_service`/`uncertain_attempts` defaults (None today:
+accounting mirror only, live path untouched). Behavior proof: default
+deployments build identical bindings (parity test vs legacy builders);
+live `fi_gateway.py --port` subprocess serves `/__fi_gateway_liveness`
+200; concurrent reloads yield exactly one winner (others
+`GenerationConflict`), failed candidates change nothing.
+`test_gateway_runtime_entrypoint.py`: 7 passed. Full gate: **1147 passed
++ 132 subtests**, `verify/run_all.py` 11/11, wheel clean-env import ok.
+
+---
 ## 7. Recommended next steps, in order
 
 1. **S9** — **DONE (Wave A).** `gateway/runtime/` exists with `context.py`,

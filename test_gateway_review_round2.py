@@ -153,6 +153,7 @@ class GatewayFixture:
         "credential_manager", "model_router", "provider_adapter",
         "adapter_terminal_detection", "lifecycle_v2", "config_manager",
         "operational_audit_log", "operational_views", "health_service",
+        "runtime", "accounting_service", "uncertain_attempts",
     )
 
     def __init__(self, config, *, controllers, manager=None, adapter=None,

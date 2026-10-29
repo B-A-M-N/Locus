@@ -572,6 +572,18 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
     #: resolve through it or FAIL LOUDLY — the live path never silently
     #: substitutes a different model (conservative fallback stays opt-in).
     model_router: Optional[object] = None
+    #: Authoritative runtime (gateway.runtime.composition.Runtime) attached
+    #: by main() / reload publication. When None (tests, pre-runtime
+    #: wiring), reload paths adopt the current handler bindings once and
+    #: then use the single publication API.
+    runtime: Optional[object] = None
+    #: Enforced-budget accounting service of the active generation (or None
+    #: when accounting is not enabled). Mirrored by the publish boundary;
+    #: the live forwarding path does not consult it yet (Wave E).
+    accounting_service: Optional[object] = None
+    #: Dispatched-but-unsettled attempt IDs carried by the active
+    #: generation for crash-recovery reconciliation.
+    uncertain_attempts: tuple = ()
     #: OPT-IN provider adapter (gateway.providers.ProviderAdapter). When None
     #: (the default), the outbound auth scheme is the historical Bearer and
     #: behaviour is byte-for-byte unchanged. When set, the ADAPTER owns the
@@ -1161,12 +1173,27 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 return
             # Prepare the complete executable generation BEFORE publication:
             # an invalid adapter, provider or policy binding rejects the
-            # reload here, with the previous generation fully active.
-            prepared_bindings = rebuild_runtime_bindings(
-                candidate, previous=type(self))
-            new_generation = config_manager.install(
-                candidate, source="admin-reload",
-                expected_generation=expected_generation)
+            # reload here, with the previous generation fully active. The
+            # runtime is the single publication authority: preparation and
+            # installation share one lock, so the manager and the runtime
+            # can never publish independently (no mixed generations).
+            handler_cls = type(self)
+            runtime = getattr(handler_cls, "runtime", None)
+            if runtime is None or getattr(runtime, "manager", None) is not config_manager:
+                # Handler wired without the composition root (legacy
+                # fixtures, pre-runtime startup): adopt the current
+                # bindings once, then use the same publication API.
+                from gateway.runtime.composition import (
+                    adopt_handler_runtime)
+                runtime = adopt_handler_runtime(
+                    handler_cls, config_manager,
+                    getattr(handler_cls, "operational_audit_log", None))
+                handler_cls.runtime = runtime
+            prepared = runtime.prepare_generation(
+                candidate, source="admin-reload")
+            installed = runtime.install_generation(
+                prepared, expected=expected_generation)
+            new_generation = installed.generation
         except GenerationConflict as exc:
             self._send_client_error(409, exc.code, str(exc))
             return
@@ -1179,21 +1206,12 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 f"remains active ({exc})",
             )
             return
-        # Publish the prepared bindings with the installed config. In-flight
-        # requests pinned the previous generation (config snapshot plus
-        # instance-level binding references) and drain on the old objects.
-        handler_cls = type(self)
-        handler_cls.environments = prepared_bindings["environments"]
-        handler_cls.admission_controllers = prepared_bindings["controllers"]
-        handler_cls.admission_controller = prepared_bindings[
-            "admission_controller"]
-        handler_cls.principal_resolver = prepared_bindings[
-            "principal_resolver"]
-        handler_cls.environment_adapters = prepared_bindings[
-            "environment_adapters"]
-        handler_cls.provider_adapter = prepared_bindings["provider_adapter"]
-        handler_cls.adapter_terminal_detection = prepared_bindings[
-            "adapter_terminal_detection"]
+        # Publish the installed generation through the single boundary.
+        # In-flight requests pinned the previous generation (config snapshot
+        # plus instance-level binding references) and drain on the old
+        # objects.
+        from gateway.runtime.composition import publish_runtime_to_handler
+        publish_runtime_to_handler(runtime, handler_cls)
         audit_log = getattr(self, "operational_audit_log", None)
         if audit_log is not None:
             try:
@@ -1203,17 +1221,17 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                     detail={
                         "previous_generation": previous_generation,
                         "new_generation": new_generation,
-                        "source": config_manager.snapshot.source,
+                        "source": installed.source,
                     },
                 )
             except Exception:
                 pass
-        # The class attribute follows the newly active generation, so the
-        # control plane can never observe a stale startup config. In-flight
-        # requests are unaffected: they pinned their generation per request
-        # in _proxy() as an INSTANCE attribute, which shadows this class
+        # The publish boundary above already moved every handler attribute
+        # (including config) to the newly active generation, so the control
+        # plane can never observe a stale startup config. In-flight requests
+        # are unaffected: they pinned their generation per request in
+        # _proxy() as an INSTANCE attribute, which shadows this class
         # attribute for the duration of that request.
-        type(self).config = config_manager.snapshot.config
         body = json.dumps({
             "ok": True,
             "generation": new_generation,
@@ -3227,9 +3245,20 @@ def _reload_config_from_env():
     # Same source as reload_from_env(), with the control credential carried
     # over when the environment does not mention FI_GW_STATUS_API_KEY.
     candidate = env_rebuild_candidate(previous_key)
+    # Same single publication API as the admin endpoint: prepare the full
+    # executable generation, then install it with the previously observed
+    # generation as precondition, so a concurrent admin reload that won the
+    # race surfaces as GenerationConflict instead of being overwritten.
+    from gateway.runtime.composition import (
+        adopt_handler_runtime, publish_runtime_to_handler)
+    runtime = getattr(GatewayHandler, "runtime", None)
+    if runtime is None or getattr(runtime, "manager", None) is not manager:
+        runtime = adopt_handler_runtime(
+            GatewayHandler, manager,
+            getattr(GatewayHandler, "operational_audit_log", None))
+        GatewayHandler.runtime = runtime
     try:
-        prepared_bindings = rebuild_runtime_bindings(
-            candidate, previous=GatewayHandler)
+        prepared = runtime.prepare_generation(candidate, source="env")
     except ConfigValidationError:
         raise
     except Exception as exc:
@@ -3238,24 +3267,14 @@ def _reload_config_from_env():
         # failure: nothing is installed and the previous generation stays
         # active, exactly as with a rejected config value.
         raise ConfigValidationError([str(exc)]) from exc
-    new_generation = manager.install(candidate, source="env")
-    # Class-attribute rebind: fresh control-plane handler instances resolve
-    # self.config through the class, so it must track the active generation.
-    # In-flight requests pinned their generation in _proxy() as an INSTANCE
-    # attribute (config snapshot plus binding references) and are untouched
-    # by this rebinding.
-    GatewayHandler.config = manager.snapshot.config
-    GatewayHandler.environments = prepared_bindings["environments"]
-    GatewayHandler.admission_controllers = prepared_bindings["controllers"]
-    GatewayHandler.admission_controller = prepared_bindings[
-        "admission_controller"]
-    GatewayHandler.principal_resolver = prepared_bindings[
-        "principal_resolver"]
-    GatewayHandler.environment_adapters = prepared_bindings[
-        "environment_adapters"]
-    GatewayHandler.provider_adapter = prepared_bindings["provider_adapter"]
-    GatewayHandler.adapter_terminal_detection = prepared_bindings[
-        "adapter_terminal_detection"]
+    installed = runtime.install_generation(prepared, expected=previous)
+    new_generation = installed.generation
+    # Publish through the single boundary: fresh control-plane handler
+    # instances resolve self.config through the class, so it must track the
+    # active generation. In-flight requests pinned their generation in
+    # _proxy() as an INSTANCE attribute (config snapshot plus binding
+    # references) and are untouched by this publication.
+    publish_runtime_to_handler(runtime, GatewayHandler)
     audit_log = GatewayHandler.operational_audit_log
     if audit_log is not None:
         try:
@@ -3318,71 +3337,28 @@ def main():
         f"[fi-gateway] provider={config.provider_id} endpoint={endpoint_id}",
         file=sys.stderr,
     )
-    controllers = build_controllers(config)
-    # Opt-in gateway-wide shared admission budget. The default environment
-    # variable keeps the previous per-controller behaviour; setting it makes
-    # every controller reserve from ONE process-wide budget, so N environments
-    # can no longer collectively admit more than the gateway-wide ceiling.
-    shared_budget = None
-    if os.environ.get("FI_GW_SHARED_ADMISSION", "").strip().lower() in (
-        "1", "true", "yes", "on"
-    ):
-        shared_budget = SharedAdmissionBudget.from_config(config)
-        for name, controller in controllers.items():
-            controller.shared_budget = shared_budget
-            controller.account = controller.account or name
-    GatewayHandler.environments = resolve_environments(config)
-    GatewayHandler.admission_controllers = controllers
-    GatewayHandler.admission_controller = controllers.get(config.provider_id)
-    GatewayHandler.config = config
-    GatewayHandler.credential_manager = None  # opt-in; env-var path unchanged
-    GatewayHandler.model_router = None  # opt-in; model resolution unchanged
-    GatewayHandler.provider_adapter = None  # opt-in; outbound Bearer unchanged
-    GatewayHandler.environment_adapters = None  # opt-in; per-route adapters
-    GatewayHandler.adapter_terminal_detection = False  # opt-in; legacy classifier
-    # OPT-IN provider adapter (FI_GW_PROVIDER_ADAPTER): bind the adapter from
-    # the provider registry. Unset leaves the two defaults above untouched
-    # (byte-for-byte unchanged); an unknown name fails loudly at startup.
+    # Single composition root: every executable binding (controllers,
+    # environments, principal resolver, model router, provider adapters,
+    # accounting service, shared admission budget, operational views) is
+    # built by build_runtime() and mirrored onto the handler through the
+    # one publish boundary. The request path reads the same values from
+    # the same objects the inline construction produced; only the
+    # construction site moved. An unknown configured adapter still fails
+    # loudly at startup.
+    from gateway.runtime.composition import (
+        build_runtime, publish_runtime_to_handler)
     try:
-        _bind_provider_adapter_from_env()
+        _runtime = build_runtime(config, source="startup")
     except UnknownProviderError as exc:
         parser.error(str(exc))
-    # OPT-IN lifecycle v2 (FI_GW_LIFECYCLE_V2): UNCERTAIN-instead-of-replay.
-    # Unset/off keeps the existing retry branches as the executed code path.
-    GatewayHandler.lifecycle_v2 = os.environ.get(
-        "FI_GW_LIFECYCLE_V2", "").strip().lower() in ("1", "true", "yes", "on")
-    # OPT-IN operational views + distinct liveness/readiness
-    # (FI_GW_OPERATIONAL_VIEWS). Unset -> None: nothing is recorded and the
-    # new endpoints report structural defaults.
-    if os.environ.get("FI_GW_OPERATIONAL_VIEWS", "").strip().lower() in (
-        "1", "true", "yes", "on"
-    ):
-        GatewayHandler.operational_views = OperationalViews()
-        GatewayHandler.health_service = HealthService()
-        # Readiness must be meaningful BEFORE any traffic: seed every
-        # configured environment (primary = CORE, others = OPTIONAL) as
-        # usable so a healthy gateway reports ready immediately.
-        seed_provider_health(
-            GatewayHandler.health_service,
-            resolve_environments(config),
-            config.provider_id,
-        )
-    else:
-        GatewayHandler.operational_views = None
-        GatewayHandler.health_service = None
+    publish_runtime_to_handler(_runtime, GatewayHandler)
     # OPT-IN configuration generation management (FI_GW_CONFIG_RELOAD):
-    # a ConfigManager owns the active generation, SIGHUP triggers an
-    # env-based reload, and POST /__fi_gateway_reload performs the
-    # authenticated administrative reload. Unset -> None: the startup
-    # config is the only generation and none of the reload machinery runs.
-    GatewayHandler.config_manager = None
-    GatewayHandler.operational_audit_log = None
-    if os.environ.get("FI_GW_CONFIG_RELOAD", "").strip().lower() in (
-        "1", "true", "yes", "on"
-    ):
-        GatewayHandler.config_manager = ConfigManager(config, source="startup")
-        GatewayHandler.operational_audit_log = OperationalAuditLog()
-
+    # the runtime owns the ConfigManager and audit log (or None when the
+    # flag is off, mirrored above). SIGHUP triggers an env-based reload,
+    # and POST /__fi_gateway_reload performs the authenticated
+    # administrative reload. Unset -> None: the startup config is the only
+    # generation and none of the reload machinery runs.
+    if GatewayHandler.config_manager is not None:
         def _on_sighup(signum, frame):
             # Signal handlers may only do async-safe work: hand the reload to
             # a short-lived worker thread so the accept loop never blocks and
@@ -3409,13 +3385,6 @@ def main():
 
         if hasattr(signal, "SIGHUP"):
             signal.signal(signal.SIGHUP, _on_sighup)
-    # Principal resolver: per-client permission and quota grants from the
-    # effective configuration. Unconfigured clients fall back to the
-    # resolver defaults (traffic access, no quotas).
-    GatewayHandler.principal_resolver = PrincipalResolver(
-        permissions_by_client=config.client_permissions,
-        quotas_by_client=config.client_quotas,
-    )
     # The shared guard supplies classification, fingerprinting and the
     # wasted-work fuse. Bridges are created per logical request in _proxy().
     if config.log_enabled and config.log_file:

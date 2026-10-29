@@ -78,8 +78,18 @@ class Runtime:
                     source=prepared.source or "reload",
                     expected_generation=expected,
                 )
+                # The manager seals its own stamped copy on install. Adopt
+                # that object (not the unstamped prepared copy) so the
+                # generation, the manager snapshot, and every handler
+                # attribute mirrored from the generation share ONE
+                # authoritative config object. It is field-equal to the
+                # prepared copy the components were built from (freeze is
+                # deterministic; only the installed generation stamp is
+                # added), so no binding observes a different policy.
+                installed_config = self.manager.snapshot.config
                 published = _replace(
-                    prepared, generation=installed_number)
+                    prepared, generation=installed_number,
+                    config=installed_config)
             else:
                 published = _replace(
                     prepared,
@@ -218,6 +228,12 @@ def build_generation(
     controllers = build_controllers_for_config(config)
 
     principal_resolver = _build_principal_resolver(config)
+    # Lifecycle v2 (UNCERTAIN-instead-of-replay) is an execution
+    # constraint of the generation: requests pinned to this generation
+    # evaluate retries under the same rule even if the flag flips later.
+    lifecycle_v2 = os.environ.get(
+        "FI_GW_LIFECYCLE_V2", "").strip().lower() in (
+        "1", "true", "yes", "on")
     # Previous generation supplies ONLY intentionally stateful objects
     # (credential handles, views, health). Declarative decisions --
     # adapter bindings, controller set, budget attachment, AND the model
@@ -305,6 +321,7 @@ def build_generation(
         accounting_service=accounting_service,
         uncertain_attempts=tuple(uncertain_attempts),
         adapter_terminal_detection=bool(terminal_detection),
+        lifecycle_v2=lifecycle_v2,
         source=source,
         base_generation=base_generation,
     )
@@ -334,6 +351,42 @@ def build_runtime(config: Any, source: str = "startup") -> Runtime:
         except Exception:
             audit_log = None
     return Runtime(generation=generation, manager=manager, audit_log=audit_log)
+
+
+def publish_runtime_to_handler(runtime: Runtime, handler: Any) -> Any:
+    """Mirror the active generation onto a serving handler class.
+
+    The single dependency boundary between the composition root and the
+    serving layer: every handler attribute the request path reads comes
+    from ``runtime.generation`` (plus the manager/audit handles owned by
+    the runtime itself). Startup and both reload paths call this after
+    construction/installation, so no path can publish a mix of two
+    generations. In-flight requests are unaffected: they pinned their
+    own references per request before any swap.
+    """
+    generation = runtime.generation
+    config = generation.config
+    handler.runtime = runtime
+    handler.config = config
+    handler.config_manager = runtime.manager
+    handler.operational_audit_log = runtime.audit_log
+    handler.environments = generation.environments
+    handler.admission_controllers = generation.controllers
+    handler.admission_controller = generation.controllers.get(
+        getattr(config, "provider_id", None))
+    handler.principal_resolver = generation.principal_resolver
+    handler.credential_manager = generation.credential_manager
+    handler.model_router = generation.model_router
+    handler.provider_adapter = generation.provider_adapter
+    handler.environment_adapters = generation.environment_adapters
+    handler.adapter_terminal_detection = bool(
+        generation.adapter_terminal_detection)
+    handler.operational_views = generation.operational_views
+    handler.health_service = generation.health_service
+    handler.lifecycle_v2 = bool(generation.lifecycle_v2)
+    handler.accounting_service = generation.accounting_service
+    handler.uncertain_attempts = generation.uncertain_attempts
+    return handler
 
 
 def adopt_handler_runtime(handler: Any, manager: Any = None,
@@ -386,6 +439,7 @@ def adopt_handler_runtime(handler: Any, manager: Any = None,
         accounting_service=getattr(handler, "accounting_service", None),
         uncertain_attempts=tuple(
             getattr(handler, "uncertain_attempts", None) or ()),
+        lifecycle_v2=bool(getattr(handler, "lifecycle_v2", False)),
         source="adopted",
     )
     return Runtime(generation=generation, manager=manager,

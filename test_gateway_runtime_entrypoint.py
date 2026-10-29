@@ -1,0 +1,233 @@
+"""Wave B proofs: the real entrypoint serves through the runtime root.
+
+P0-01: ``main()`` delegates to ``build_runtime()`` and mirrors the active
+generation onto the handler through ``publish_runtime_to_handler`` -- the
+single dependency boundary. P0-03: both reload paths prepare/install
+through ``Runtime`` so concurrent reloads cannot publish mixed
+generations and failed candidates change nothing observable.
+"""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+import pytest
+
+REPO = os.path.dirname(os.path.abspath(__file__))
+
+
+def _pin_env(monkeypatch, **overrides):
+    base = {
+        "FI_GW_CONFIG_RELOAD": "1",
+        "FI_GW_SHARED_ADMISSION": "",
+        "FI_GW_OPERATIONAL_VIEWS": "",
+        "FI_GW_PROVIDER_ADAPTER": "",
+        "FI_GW_ENVIRONMENT_PROVIDERS": "",
+        "FI_GW_LIFECYCLE_V2": "",
+        "FI_GW_ACCOUNTING_MODE": "memory",
+        "FI_GW_REQUIRE_PRICING": "",
+        "FI_GW_STATUS_API_KEY": "entrypoint-key",
+    }
+    base.update(overrides)
+    for key, value in base.items():
+        monkeypatch.setenv(key, value)
+
+
+def _test_config():
+    from fi_gateway import GatewayConfig
+
+    return GatewayConfig(
+        upstream="http://127.0.0.1:9",
+        log_enabled=False,
+        status_api_key="entrypoint-key",
+    )
+
+
+class TestPublishMirror:
+    def test_mirror_attaches_identical_generation_objects(self, monkeypatch):
+        _pin_env(monkeypatch)
+        from gateway.runtime.composition import (
+            build_runtime, publish_runtime_to_handler)
+
+        runtime = build_runtime(_test_config(), source="test")
+        generation = runtime.generation
+
+        class _Handler:
+            pass
+
+        publish_runtime_to_handler(runtime, _Handler)
+        assert _Handler.runtime is runtime
+        assert _Handler.config is generation.config
+        assert _Handler.config_manager is runtime.manager
+        assert _Handler.operational_audit_log is runtime.audit_log
+        assert _Handler.environments is generation.environments
+        assert _Handler.admission_controllers is generation.controllers
+        assert _Handler.admission_controller is generation.controllers.get(
+            generation.config.provider_id)
+        assert _Handler.principal_resolver is generation.principal_resolver
+        assert _Handler.credential_manager is generation.credential_manager
+        assert _Handler.model_router is generation.model_router
+        assert _Handler.provider_adapter is generation.provider_adapter
+        assert _Handler.environment_adapters is generation.environment_adapters
+        assert _Handler.operational_views is generation.operational_views
+        assert _Handler.health_service is generation.health_service
+        assert _Handler.lifecycle_v2 == generation.lifecycle_v2
+        assert _Handler.accounting_service is generation.accounting_service
+        assert _Handler.uncertain_attempts is generation.uncertain_attempts
+
+    def test_installed_config_is_frozen_and_stamped(self, monkeypatch):
+        _pin_env(monkeypatch)
+        from gateway.config import FrozenGatewayConfig
+        from gateway.runtime.composition import build_runtime
+
+        runtime = build_runtime(_test_config(), source="test")
+        assert isinstance(runtime.generation.config, FrozenGatewayConfig)
+        with pytest.raises(Exception):
+            runtime.generation.config.port = 9999
+
+
+class TestStartupParity:
+    """Default (unconfigured) deployments build identical bindings."""
+
+    def test_default_bindings_match_legacy_construction(self, monkeypatch):
+        _pin_env(monkeypatch, FI_GW_CONFIG_RELOAD="")
+        from fi_gateway import (
+            GatewayConfig, build_controllers, resolve_environments)
+        from gateway.runtime.composition import build_runtime
+
+        config = GatewayConfig(
+            upstream="http://127.0.0.1:9", log_enabled=False)
+        runtime = build_runtime(config, source="test")
+        generation = runtime.generation
+
+        assert dict(generation.environments) == dict(
+            resolve_environments(config))
+        legacy = build_controllers(config)
+        try:
+            assert set(generation.controllers) == set(legacy)
+            for name, controller in generation.controllers.items():
+                assert (controller.route.upstream_root
+                        == legacy[name].route.upstream_root)
+        finally:
+            for controller in legacy.values():
+                controller.close()
+        assert generation.model_router is None
+        assert generation.credential_manager is None
+        assert generation.provider_adapter is None
+        assert generation.environment_adapters == {}
+        assert generation.operational_views is None
+        assert generation.health_service is None
+        assert generation.lifecycle_v2 is False
+        assert runtime.manager is None
+
+
+class TestReloadPublication:
+    def test_expected_mismatch_rejects_and_keeps_generation(
+            self, monkeypatch):
+        _pin_env(monkeypatch)
+        from gateway.config import GenerationConflict
+        from gateway.runtime.composition import build_runtime
+
+        runtime = build_runtime(_test_config(), source="test")
+        before = runtime.generation
+        candidate = _test_config()
+        prepared = runtime.prepare_generation(candidate, source="test")
+        with pytest.raises(GenerationConflict):
+            runtime.install_generation(prepared, expected=before.generation + 1)
+        assert runtime.generation is before
+        assert runtime.manager.generation == before.generation
+
+    def test_stale_base_rejects_after_concurrent_win(self, monkeypatch):
+        _pin_env(monkeypatch)
+        from gateway.config import GenerationConflict
+        from gateway.runtime.composition import build_runtime
+
+        runtime = build_runtime(_test_config(), source="test")
+        first = runtime.prepare_generation(_test_config(), source="a")
+        second = runtime.prepare_generation(_test_config(), source="b")
+        runtime.install_generation(second, expected=1)
+        assert runtime.generation.generation == 2
+        with pytest.raises(GenerationConflict):
+            runtime.install_generation(first, expected=1)
+        assert runtime.generation.generation == 2
+        # Winner's bindings are coherent: config and generation agree.
+        assert (runtime.generation.config.generation
+                == runtime.manager.snapshot.generation == 2)
+
+    def test_concurrent_reload_exactly_one_winner(self, monkeypatch):
+        _pin_env(monkeypatch)
+        from gateway.config import GenerationConflict
+        from gateway.runtime.composition import build_runtime
+
+        runtime = build_runtime(_test_config(), source="test")
+        base = runtime.generation.generation
+        prepared = [runtime.prepare_generation(_test_config(), source="t")
+                    for _ in range(6)]
+        outcomes = []
+        barrier = threading.Barrier(len(prepared))
+
+        def _install(item):
+            barrier.wait()
+            try:
+                runtime.install_generation(item, expected=base)
+                outcomes.append(True)
+            except GenerationConflict:
+                outcomes.append(False)
+
+        threads = [threading.Thread(target=_install, args=(item,))
+                   for item in prepared]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert outcomes.count(True) == 1
+        assert outcomes.count(False) == len(prepared) - 1
+        assert runtime.generation.generation == base + 1
+
+
+class TestLiveEntrypoint:
+    """P0-01 proof: the real ``fi_gateway.py`` entrypoint serves."""
+
+    def test_real_entrypoint_serves_liveness(self):
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+
+        env = dict(os.environ)
+        for key in list(env):
+            if key.startswith("FI_GW_"):
+                del env[key]
+        env.update({
+            "FI_GW_LOG_ENABLED": "0",
+            "FI_GW_CONFIG_RELOAD": "1",
+            "FI_GW_STATUS_API_KEY": "entrypoint-key",
+        })
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(REPO, "fi_gateway.py"),
+             "--port", str(port), "--bind", "127.0.0.1"],
+            cwd=REPO, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            body = None
+            for _ in range(100):
+                try:
+                    with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}/"
+                            "__fi_gateway_liveness",
+                            timeout=2) as response:
+                        if response.status == 200:
+                            body = response.read()
+                            break
+                except Exception:
+                    time.sleep(0.2)
+            assert body == b"healthy", body
+        finally:
+            proc.terminate()
+            proc.wait(timeout=15)

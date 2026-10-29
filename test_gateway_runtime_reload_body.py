@@ -81,6 +81,7 @@ class ReloadBodyTests(unittest.TestCase):
                 "provider_adapter", "environment_adapters",
                 "principal_resolver", "operational_views", "health_service",
                 "config_manager", "log_file_handle", "runtime",
+                "accounting_service", "uncertain_attempts",
             )
         }
         config = GatewayConfig(

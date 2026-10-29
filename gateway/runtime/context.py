@@ -48,6 +48,7 @@ class RuntimeGeneration:
     # the loser gets GenerationConflict instead of overwriting the winner.
     base_generation: Any = None
     adapter_terminal_detection: bool = False
+    lifecycle_v2: bool = False
     source: str = ""
 
     def __post_init__(self) -> None:
