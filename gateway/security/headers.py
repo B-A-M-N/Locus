@@ -1,0 +1,171 @@
+"""Typed allowlisted outbound-header builder for the gateway -> upstream hop.
+
+Why this module exists (P0): the gateway previously copied client headers to
+upstreams nearly verbatim, which leaked gateway-control headers — notably
+`X-FI-Gateway-Status-Key`, the status credential — and let a client assert
+gateway control-plane or served-backend identity to an upstream.  The fix is
+a DENY-by-default allowlist: an incoming header crosses the boundary only if
+it is explicitly allowed, and a small set of managed headers is always
+recomputed by the gateway itself.
+
+`extra_headers` is applied LAST and wins over everything (including the
+managed headers), so an internal caller can deliberately override any
+outbound header.  It is an internal-API knob, not client input.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, Mapping, Optional
+
+#: Any incoming header whose lowercased name starts with this prefix is
+#: dropped: a client must never be able to assert gateway control-plane or
+#: served-backend identity to an upstream.
+GATEWAY_HEADER_PREFIX = "x-fi-"
+
+HOP_BY_HOP_HEADERS = frozenset({
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
+})
+
+#: Headers the gateway computes itself or that must never be copied.
+MANAGED_HEADERS = frozenset({
+    "content-length", "host", "accept-encoding", "expect",
+})
+
+#: Client headers that may cross the gateway->upstream boundary.
+ALLOWED_CLIENT_HEADERS = frozenset({
+    "accept", "accept-language", "accept-charset", "user-agent", "content-type",
+    "content-encoding", "anthropic-version", "anthropic-beta",
+    "x-request-id", "x-client-request-id", "idempotency-key",
+    "x-stainless-lang", "x-stainless-package-version", "x-stainless-os",
+    "x-stainless-arch", "x-stainless-runtime", "x-stainless-runtime-version",
+    "x-stainless-retry-count", "x-goog-api-client",
+})
+
+_COOKIE_HEADERS = frozenset({"cookie", "cookie2", "set-cookie"})
+_CLIENT_CREDENTIAL_HEADERS = frozenset({"authorization", "x-api-key"})
+
+#: How a MANAGED upstream credential is injected into the outbound headers.
+#: The values mirror gateway.providers.base.AuthScheme but are declared
+#: here as plain strings so that gateway.security stays a leaf package:
+#: gateway.providers.base imports this module, so a reverse dependency
+#: would be an import cycle.
+AUTH_SCHEME_BEARER = "bearer"
+AUTH_SCHEME_X_API_KEY = "x-api-key"
+AUTH_SCHEME_NONE = "none"
+KNOWN_AUTH_SCHEMES = (
+    AUTH_SCHEME_BEARER,
+    AUTH_SCHEME_X_API_KEY,
+    AUTH_SCHEME_NONE,
+)
+
+#: The outbound header name each scheme writes the managed credential into.
+AUTH_SCHEME_HEADER_NAMES = {
+    AUTH_SCHEME_BEARER: "Authorization",
+    AUTH_SCHEME_X_API_KEY: "X-Api-Key",
+}
+
+
+def build_outbound_headers(
+    incoming: Mapping[str, str],
+    *,
+    upstream_api_key: str = "",
+    auth_scheme: str = AUTH_SCHEME_BEARER,
+    body_length: int = 0,
+    extra_headers: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
+    """Build the headers to send upstream from the incoming request headers.
+
+    Rules (in order):
+      1. Start from an empty dict; never mutate `incoming`.
+      2. Match incoming names case-insensitively but preserve the ORIGINAL
+         casing of kept headers.  Drop:
+         - anything under ``x-fi-`` (gateway-control headers, including the
+           status credential `x-fi-gateway-status-key`);
+         - hop-by-hop headers;
+         - managed headers (recomputed below);
+         - cookie headers;
+         - ``authorization`` / ``x-api-key`` when a managed
+           `upstream_api_key` is supplied (the gateway injects its own
+           credential; a client credential must not ride along with it).
+      3. Keep everything else ONLY if it is in ALLOWED_CLIENT_HEADERS.
+         Client `authorization`/`x-api-key` survive only in pass-through
+         mode (no managed key), where they ARE the upstream credential.
+      4. If a managed key is set, inject it into the header that
+         ``auth_scheme`` selects and strip any surviving client credential
+         headers.  The scheme is owned by the provider adapter:
+         ``bearer`` writes ``Authorization: Bearer <key>``, ``x-api-key``
+         writes ``X-Api-Key: <key>``, and ``none`` writes no credential at
+         all (a local engine takes no auth header) while still stripping any
+         client credential header.
+      5. Always set Content-Length, Accept-Encoding: identity and
+         Connection: close.
+      6. Apply `extra_headers` LAST so an internal caller can override
+         anything, including the managed headers.
+
+    ``auth_scheme`` accepts a plain string or any object carrying a
+    ``value`` attribute (the provider ``AuthScheme`` enum is a ``str``
+    subclass whose ``str()`` is not its value).  An unknown scheme raises
+    ``ValueError`` rather than silently falling back to bearer: a provider
+    that expects a different credential header must fail loudly, not
+    authenticate wrongly.
+
+    The returned dict contains no value from a sensitive header unless it is
+    the gateway-owned injected credential (or the deliberate pass-through
+    client credential).
+    """
+    scheme = getattr(auth_scheme, "value", auth_scheme)
+    scheme = str(scheme).strip().lower()
+    if scheme not in KNOWN_AUTH_SCHEMES:
+        raise ValueError(
+            "unknown outbound auth scheme %r (expected one of %s)"
+            % (auth_scheme, ", ".join(KNOWN_AUTH_SCHEMES))
+        )
+
+    # A client credential header is stripped whenever the gateway itself
+    # supplies the upstream credential, and always for the none scheme
+    # (a local engine takes no credential, so a client supplied one must
+    # not ride along).  With no managed key and the default bearer scheme
+    # the client credential survives: that is the pass-through mode in
+    # which the client credential IS the upstream credential.
+    strip_client_credentials = bool(upstream_api_key) or scheme == AUTH_SCHEME_NONE
+
+    outbound: Dict[str, str] = {}
+    for name, value in incoming.items():
+        lowered = name.lower()
+        if lowered.startswith(GATEWAY_HEADER_PREFIX):
+            continue
+        if lowered in HOP_BY_HOP_HEADERS:
+            continue
+        if lowered in MANAGED_HEADERS:
+            continue
+        if lowered in _COOKIE_HEADERS:
+            continue
+        if lowered in _CLIENT_CREDENTIAL_HEADERS and strip_client_credentials:
+            continue
+        # Client credentials survive only in pass-through mode, where they
+        # ARE the upstream credential; otherwise the allowlist applies.
+        if lowered not in _CLIENT_CREDENTIAL_HEADERS and lowered not in ALLOWED_CLIENT_HEADERS:
+            continue
+        outbound[name] = value
+
+    if strip_client_credentials:
+        for name in list(outbound):
+            if name.lower() in _CLIENT_CREDENTIAL_HEADERS:
+                del outbound[name]
+    if upstream_api_key and scheme != AUTH_SCHEME_NONE:
+        header_name = AUTH_SCHEME_HEADER_NAMES[scheme]
+        if scheme == AUTH_SCHEME_BEARER:
+            outbound[header_name] = f"Bearer {upstream_api_key}"
+        else:
+            outbound[header_name] = upstream_api_key
+
+    outbound["Content-Length"] = str(body_length)
+    outbound["Accept-Encoding"] = "identity"
+    outbound["Connection"] = "close"
+
+    if extra_headers:
+        for name, value in extra_headers.items():
+            outbound[name] = value
+
+    return outbound

@@ -1,0 +1,80 @@
+# Reproducible dependency lock for FI Gateway Release.
+#
+# Every requirement line below is an EXACT pin.  There are no version ranges,
+# no compatible-release operators and no markers that could resolve to a
+# different build: a rebuild from this file installs the same
+# distributions.
+#
+# The gateway CORE needs NONE of these.  fi_gateway and every gateway.*
+# module import only the standard library, so a deployment that uses neither
+# encrypted credential storage, nor TOML configuration files, nor the test
+# suite, nor the runaway guard requires no third-party distribution at all.
+# The pins below exist for the OPTIONAL features and for the test suite.
+#
+# Verified environment
+#   CPython 3.13.13, Linux x86_64
+#   Lock recorded 2026-10-27
+#
+# Install
+#   python3 -m pip install -r requirements-lock.txt
+#
+# Scope note: the pins are the exact set VERIFIED on CPython 3.13.13.  On
+# CPython below 3.12, jaraco.context additionally requires
+# backports.tarfile, which is not installed in the verified environment and
+# is therefore not pinned here; a deployment on those interpreters must add
+# the matching pin before using this file as a closed set.
+#
+# ---------------------------------------------------------------------------
+# Runtime, optional: encrypted-at-rest credential store
+# ---------------------------------------------------------------------------
+cryptography==49.0.0
+cffi==2.0.0
+pycparser==3.0
+typing_extensions==4.15.0
+#
+# ---------------------------------------------------------------------------
+# Runtime, optional: OS keyring backend
+# ---------------------------------------------------------------------------
+keyring==25.7.0
+SecretStorage==3.5.0
+jeepney==0.7.1
+importlib_metadata==8.5.0
+zipp==3.23.0
+jaraco.classes==3.4.0
+jaraco.functools==4.4.0
+jaraco.context==6.1.0
+more_itertools==11.0.2
+#
+# ---------------------------------------------------------------------------
+# Runtime, optional: TOML configuration files (Python without stdlib tomllib)
+# ---------------------------------------------------------------------------
+tomli==2.4.0
+#
+# ---------------------------------------------------------------------------
+# Test suite
+# ---------------------------------------------------------------------------
+pytest==9.0.3
+iniconfig==2.3.0
+packaging==26.0
+pluggy==1.6.0
+pygments==2.20.0
+exceptiongroup==1.3.1
+#
+# ---------------------------------------------------------------------------
+# SOURCE dependency: not published to a package index
+# ---------------------------------------------------------------------------
+# runaway_guard 0.1.0 is a shared local project.  It has no published
+# distribution and no build manifest of its own, so it cannot appear as a
+# normal requirement line.  It is pinned here by version AND by commit:
+#
+#   version: 0.1.0
+#   commit:  ee3969adc03e1ad3fae7c13876873615e42a7844
+#
+# Build a reproducible wheel from a checkout at that commit, then install it:
+#
+#   python3 ops/build_runaway_guard_wheel.py --source /path/to/runaway_guard --commit ee3969adc03e1ad3fae7c13876873615e42a7844 --outdir dist
+#   python3 -m pip install dist/runaway_guard-0.1.0-py3-none-any.whl
+#
+# gateway/guard.py then discovers the installed distribution.  The sibling
+# checkout heuristic stays ahead of it so local development resolution order
+# is unchanged.

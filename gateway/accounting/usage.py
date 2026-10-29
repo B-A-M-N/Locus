@@ -1,0 +1,270 @@
+"""Normalized usage observations with per-field provenance.
+
+Work package H: the generic FI estimator (``gateway.usage``) stays, but it is
+no longer implicitly authoritative for every provider. Each token number in an
+observation carries its OWN provenance, because a provider may report output
+tokens while leaving cache-read unobservable.
+
+Provenance rules (per field):
+- REPORTED: the provider published this exact number in its usage block.
+- ESTIMATED: the provider did NOT publish it and the gateway computed a
+  fallback (currently via ``gateway.usage.estimate_tokens`` /
+  ``estimate_serialized_input_tokens`` — the existing FI estimator, reused,
+  never re-invented).
+- ABSENT (``None``): the provider did not report it and no estimator was
+  available. Absence is honest; a silent zero is not.
+
+``UsageProvenance`` and ``TokenCount`` are REUSED from
+``gateway.providers.base`` (import, not mirrored) so the accounting layer and
+the adapter layer share one vocabulary. This module only READS that contract.
+
+Stdlib + gateway-internal imports only; no scheduling/transport authority.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, Mapping, Optional
+
+from gateway.providers.base import TokenCount, UsageProvenance
+from gateway.usage import (
+    estimate_serialized_input_tokens,
+    estimate_tokens,
+)
+
+__all__ = [
+    "UsageObservation",
+    "normalize_usage",
+    "extract_usage_block",
+    "OPENAI_USAGE_FIELDS",
+    "ANTHROPIC_USAGE_FIELDS",
+]
+
+
+#: Documented mapping of which canonical fields each provider shape reports.
+OPENAI_USAGE_FIELDS = frozenset(
+    {"input_tokens", "output_tokens", "cached_input_tokens"}
+)
+ANTHROPIC_USAGE_FIELDS = frozenset(
+    {"input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"}
+)
+
+
+@dataclass(frozen=True)
+class UsageObservation:
+    """One normalized measurement of one provider attempt.
+
+    Every token field is ``Optional[TokenCount]``: REPORTED when the provider
+    published it, ESTIMATED when the gateway had to guess, ``None`` when the
+    number is simply unobservable.
+
+    ``credential_id``/``credential_version`` are identity references ONLY —
+    a credential VALUE must never be stored here (or anywhere in accounting).
+    """
+
+    provider: str
+    account: str
+    model: str
+    route_id: str
+    client_identity: str
+    credential_id: str
+    credential_version: str
+    attempt: int
+    wasted: bool                      # retry that produced no client-visible output
+    timestamp: datetime
+    input_tokens: Optional[TokenCount] = None
+    output_tokens: Optional[TokenCount] = None
+    cached_input_tokens: Optional[TokenCount] = None
+    cache_read_tokens: Optional[TokenCount] = None
+    cache_write_tokens: Optional[TokenCount] = None
+    raw_usage: Mapping[str, Any] = field(default_factory=dict)
+
+    def reported_fields(self) -> tuple:
+        """Names of the canonical fields the provider actually REPORTED."""
+        names = (
+            "input_tokens",
+            "output_tokens",
+            "cached_input_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+        )
+        reported = []
+        for name in names:
+            tc = getattr(self, name)
+            if tc is not None and tc.provenance is UsageProvenance.REPORTED:
+                reported.append(name)
+        return tuple(reported)
+
+
+def extract_usage_block(payload: Any) -> Optional[Mapping[str, Any]]:
+    """Pull the provider usage block out of a response payload, if present."""
+    if not isinstance(payload, Mapping):
+        return None
+    for key in ("usage",):
+        block = payload.get(key)
+        if isinstance(block, Mapping):
+            return block
+    return None
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and not value.is_integer():
+        return None
+    return int(value)
+
+
+def _nested(block: Mapping[str, Any], dotted: str) -> Any:
+    current: Any = block
+    for part in dotted.split("."):
+        if not isinstance(current, Mapping):
+            return None
+        current = current.get(part)
+    return current
+
+
+def normalize_usage(
+    *,
+    provider: str,
+    account: str,
+    model: str,
+    route_id: str,
+    client_identity: str,
+    credential_id: str,
+    credential_version: str,
+    attempt: int,
+    wasted: bool = False,
+    usage_block: Optional[Mapping[str, Any]] = None,
+    request_body: Optional[bytes] = None,
+    now: Optional[Callable[[], datetime]] = None,
+    raw_payload: Optional[Mapping[str, Any]] = None,
+) -> UsageObservation:
+    """Normalize a provider usage block into a :class:`UsageObservation`.
+
+    Per-field provenance:
+    - A number present in ``usage_block`` is REPORTED verbatim.
+    - Anything the provider did NOT report is either ESTIMATED (input tokens
+      only, when ``request_body`` is supplied, via the existing FI estimator
+      ``gateway.usage.estimate_serialized_input_tokens``) or ABSENT. It is
+      never silently treated as reported.
+
+    Provider shapes understood:
+    - OpenAI:   ``prompt_tokens`` / ``completion_tokens`` /
+                ``prompt_tokens_details.cached_tokens``.
+    - Anthropic: ``input_tokens`` / ``output_tokens`` /
+                ``cache_read_input_tokens`` / ``cache_creation_input_tokens``.
+
+    Note: Anthropic's ``input_tokens`` excludes cache tokens by contract; the
+    cache categories are kept as separate canonical fields, matching the
+    provider semantics rather than summing them into a generic input number.
+    """
+    block: Dict[str, Any] = dict(usage_block) if usage_block else {}
+    ts = (now or (lambda: datetime.now(timezone.utc)))()
+
+    def reported(value: Any) -> Optional[TokenCount]:
+        n = _int_or_none(value)
+        if n is None:
+            return None
+        return TokenCount(value=n, provenance=UsageProvenance.REPORTED)
+
+    # --- provider-shape extraction (both shapes probed independently) -------
+    openai_input = _int_or_none(block.get("prompt_tokens"))
+    openai_output = _int_or_none(block.get("completion_tokens"))
+    openai_cached = _int_or_none(
+        _nested(block, "prompt_tokens_details.cached_tokens")
+    )
+    anthropic_input = _int_or_none(block.get("input_tokens"))
+    anthropic_output = _int_or_none(block.get("output_tokens"))
+    anthropic_cache_read = _int_or_none(block.get("cache_read_input_tokens"))
+    anthropic_cache_write = _int_or_none(
+        block.get("cache_creation_input_tokens")
+    )
+
+    input_tc: Optional[TokenCount]
+    if openai_input is not None:
+        input_tc = TokenCount(
+            value=openai_input, provenance=UsageProvenance.REPORTED
+        )
+    elif anthropic_input is not None:
+        input_tc = TokenCount(
+            value=anthropic_input, provenance=UsageProvenance.REPORTED
+        )
+    elif request_body is not None:
+        # No provider-reported input: ESTIMATED via the existing FI estimator.
+        input_tc = TokenCount(
+            value=estimate_serialized_input_tokens(request_body),
+            provenance=UsageProvenance.ESTIMATED,
+        )
+    else:
+        input_tc = None  # absent, honestly
+
+    output_tc: Optional[TokenCount]
+    if openai_output is not None:
+        output_tc = TokenCount(
+            value=openai_output, provenance=UsageProvenance.REPORTED
+        )
+    elif anthropic_output is not None:
+        output_tc = TokenCount(
+            value=anthropic_output, provenance=UsageProvenance.REPORTED
+        )
+    else:
+        output_tc = None
+
+    # Cache READ: OpenAI's cached_tokens IS a cache-read count.
+    cache_read_tc: Optional[TokenCount]
+    if openai_cached is not None:
+        cache_read_tc = TokenCount(
+            value=openai_cached, provenance=UsageProvenance.REPORTED
+        )
+    elif anthropic_cache_read is not None:
+        cache_read_tc = TokenCount(
+            value=anthropic_cache_read, provenance=UsageProvenance.REPORTED
+        )
+    else:
+        cache_read_tc = None
+
+    # Cached-input (OpenAI flat notion) and cache WRITE are only ever what the
+    # provider explicitly reported. OpenAI has no write category; Anthropic has
+    # no separate "cached input" distinct from its cache-read count.
+    cached_input_tc = (
+        TokenCount(value=openai_cached, provenance=UsageProvenance.REPORTED)
+        if openai_cached is not None
+        else None
+    )
+    cache_write_tc = (
+        TokenCount(
+            value=anthropic_cache_write, provenance=UsageProvenance.REPORTED
+        )
+        if anthropic_cache_write is not None
+        else None
+    )
+
+    return UsageObservation(
+        provider=provider,
+        account=account,
+        model=model,
+        route_id=route_id,
+        client_identity=client_identity,
+        credential_id=credential_id,
+        credential_version=credential_version,
+        attempt=attempt,
+        wasted=wasted,
+        timestamp=ts,
+        input_tokens=input_tc,
+        output_tokens=output_tc,
+        cached_input_tokens=cached_input_tc,
+        cache_read_tokens=cache_read_tc,
+        cache_write_tokens=cache_write_tc,
+        raw_usage=block if raw_payload is None else dict(raw_payload),
+    )
+
+
+def estimate_request_tokens(body: bytes, chars_per_token: float = 3.5) -> int:
+    """Re-exported FI estimator entry point (admission-style, 2x margin)."""
+    return estimate_tokens(body, chars_per_token)
+
+
+def _unused_json_guard() -> None:  # pragma: no cover - keeps json import tied
+    json.dumps({})

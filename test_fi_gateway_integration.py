@@ -17,9 +17,11 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest.mock import patch
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -28,6 +30,10 @@ from fi_gateway import (
     AdmissionController,
     GatewayConfig,
     GatewayHandler,
+    RouteContext,
+    BoundedThreadingHTTPServer,
+    WatchedLogFile,
+    StreamDiagnostics,
     RouteCircuit,
     build_circuit_id,
     canonical_model_id,
@@ -48,7 +54,10 @@ from fi_gateway import (
     classify_request_kind,
     sanitize_unsupported_schema_patterns,
     validate_route_identities,
+    validate_gateway_config,
 )
+from gateway.streaming import JSONUsageCollector, SSEFrameTooLarge
+from gateway.transport import DownstreamClientDisconnected
 
 
 # ---------------------------------------------------------------------------
@@ -134,10 +143,16 @@ class SSEMockUpstreamHandler(BaseHTTPRequestHandler):
         self.send_header("content-type" if type(self).lower_content_type else "Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
-        events = [b"data: first\n\n", b"data: second\n\n", b'event: response.completed\ndata: {"type":"response.completed"}\n\n']
+        events = [b"data: first\n\n", b"data: second\n\n"]
         if type(self).interrupt:
             events.append(b"data: partial")
-        for event in events:
+        else:
+            events.append(b'event: response.completed\ndata: {"type":"response.completed"}\n\n')
+        for index, event in enumerate(events):
+            if index == 1:
+                marker = getattr(type(self), "second_event_sent", None)
+                if marker is not None:
+                    marker.set()
             self.wfile.write(f"{len(event):X}\r\n".encode() + event + b"\r\n")
             self.wfile.flush()
             if event != events[-1] or type(self).interrupt:
@@ -181,6 +196,171 @@ class TestSchemaCompatibility(unittest.TestCase):
 
 
 class TestStreamingIntegrity(unittest.TestCase):
+    def test_fragmented_json_usage_matches_buffered_response(self):
+        payload = json.dumps({
+            "response": {"usage": {
+                "input_tokens": 37, "output_tokens": 8,
+                "input_tokens_details": {"cached_tokens": 0},
+            }}
+        }).encode()
+        whole = JSONUsageCollector(max_bytes=1024)
+        whole.observe(payload)
+        expected = whole.finish()
+        fragmented = JSONUsageCollector(max_bytes=1024)
+        for offset in range(0, len(payload), 3):
+            fragmented.observe(payload[offset:offset + 3])
+        self.assertEqual(fragmented.finish(), expected)
+        self.assertEqual(expected[1], "complete")
+        self.assertEqual(expected[0]["actual_input_tokens"], 37)
+        self.assertEqual(expected[0]["cached_input_tokens"], 0)
+
+    def test_fragmented_json_usage_collector_bounds_retention(self):
+        collector = JSONUsageCollector(max_bytes=8)
+        collector.observe(b"12345678")
+        collector.observe(b"9")
+        usage, state = collector.finish()
+        self.assertEqual(usage, {})
+        self.assertEqual(state, "unobservable_size_limit")
+
+    def test_terminal_event_uses_one_authoritative_guard_classification(self):
+        class FakeSocket:
+            def settimeout(self, _timeout):
+                pass
+
+        class FakeHandler:
+            config = GatewayConfig()
+            connection = FakeSocket()
+            wfile = BytesIO()
+            close_connection = False
+
+            def __init__(self):
+                self.statuses = []
+                self.classifications = 0
+                self.guard_bridge = self
+
+            def classify(self, *_args, **_kwargs):
+                self.classifications += 1
+                return SimpleNamespace(
+                    disposition="valid", detector="test", fingerprint="",
+                    tripped=False, retry=False, wasted_tokens=0, reason="",
+                    is_no_progress=False,
+                )
+
+            def send_response(self, status):
+                self.statuses.append(status)
+
+            def send_header(self, _key, _value):
+                pass
+
+            def end_headers(self):
+                pass
+
+        handler = FakeHandler()
+        event = (
+            b'event: response.completed\ndata: '
+            b'{"type":"response.completed","response":{"output":[{"content":'
+            b'[{"type":"output_text","text":"done"}]}]}}\n\n'
+        )
+        metrics, stream_error, _ = GatewayHandler._send_stream_response(
+            handler, 200, {"Content-Type": "text/event-stream"}, iter([event]),
+            "/v1/responses", expect_sse_terminal=True,
+        )
+        self.assertEqual(handler.classifications, 1)
+        self.assertIsNone(stream_error)
+        self.assertTrue(metrics["body_finished"])
+
+    def test_committed_sse_failure_keeps_one_http_status_and_emits_error_event(self):
+        class FakeSocket:
+            def settimeout(self, _timeout):
+                pass
+
+        class FakeHandler:
+            config = GatewayConfig()
+            guard_bridge = None
+            connection = FakeSocket()
+            wfile = BytesIO()
+            close_connection = False
+
+            def __init__(self):
+                self.statuses = []
+
+            def send_response(self, status):
+                self.statuses.append(status)
+
+            def send_header(self, _key, _value):
+                pass
+
+            def end_headers(self):
+                pass
+
+        handler = FakeHandler()
+        events = [
+            b'data: {"type":"response.created"}\n\n',
+            b'event: response.completed\ndata: '
+            b'{"type":"response.completed","response":{"output":[{"content":'
+            b'[{"type":"output_text","text":"The model is starting up"}]}]}}\n\n',
+        ]
+        metrics, stream_error, disconnected = GatewayHandler._send_stream_response(
+            handler, 200, {"content-type": "text/event-stream"}, iter(events),
+            "/v1/responses", expect_sse_terminal=True,
+        )
+        wire = handler.wfile.getvalue()
+        self.assertEqual(handler.statuses, [200])
+        self.assertTrue(metrics["headers_committed"])
+        self.assertFalse(metrics["body_finished"])
+        self.assertIsNotNone(stream_error)
+        self.assertFalse(disconnected)
+        self.assertNotIn(b"response.completed", wire)
+        self.assertIn(b"event: error", wire)
+
+    def test_stream_diagnostics_separate_heartbeats_output_and_terminal_state(self):
+        diagnostics = StreamDiagnostics(time.monotonic())
+        diagnostics.observe_raw_chunk(b": keepalive\n\n")
+        diagnostics.observe_sse_frame(b": keepalive\n\n", "/v1/responses")
+        diagnostics.observe_raw_chunk(
+            b'data: {"choices":[{"delta":{"content":"private output"}}]}\n\n'
+        )
+        diagnostics.observe_sse_frame(
+            b'data: {"choices":[{"delta":{"content":"private output"}}]}\n\n',
+            "/v1/chat/completions",
+        )
+        diagnostics.observe_raw_chunk(
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+        )
+        diagnostics.observe_sse_frame(
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+            "/v1/chat/completions",
+        )
+        diagnostics.observe_raw_chunk(b"data: [DONE]\n\n")
+        diagnostics.observe_sse_frame(b"data: [DONE]\n\n", "/v1/chat/completions")
+        diagnostics.record_termination(terminal_event_present=True)
+
+        result = diagnostics.as_dict()
+        serialized = json.dumps(result)
+        self.assertEqual(result["heartbeat_count"], 1)
+        self.assertEqual(result["content_delta_count"], 1)
+        self.assertEqual(result["finish_reason"], "stop")
+        self.assertEqual(result["terminal_marker"], "done")
+        self.assertEqual(result["termination_reason"], "terminal_event")
+        self.assertEqual(result["raw_chunks"], 4)
+        self.assertGreater(result["raw_bytes"], 0)
+        self.assertNotIn("private output", serialized)
+
+    def test_stream_diagnostic_callback_failure_does_not_break_read(self):
+        class ReadResponse:
+            def __init__(self):
+                self.chunks = [b"first", b""]
+
+            def read1(self, _size):
+                return self.chunks.pop(0)
+
+        chunks = list(_iter_read(
+            ReadResponse(), raw_chunk_observer=lambda _chunk: (_ for _ in ()).throw(
+                RuntimeError("diagnostic failure")
+            ),
+        ))
+        self.assertEqual(chunks, [b"first"])
+
     def test_real_socket_response_header_timeout_interrupts_delayed_headers(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -381,6 +561,7 @@ class TestStreamingIntegrity(unittest.TestCase):
         finally:
             controller.close()
 
+
     def test_conservative_estimate_includes_tool_heavy_serialized_body(self):
         body = json.dumps({
             "model": "deepseek-v4-flash",
@@ -401,6 +582,10 @@ class TestStreamingIntegrity(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             list(_iter_sse_events(interrupted()))
+
+    def test_sse_reader_rejects_oversized_unterminated_frame(self):
+        with self.assertRaises(SSEFrameTooLarge):
+            list(_iter_sse_events(iter([b"data: " + b"x" * 32]), max_event_size=16))
 
     def test_structural_terminal_events_distinguish_success_and_failure(self):
         completed, failed = _sse_terminal_result(
@@ -445,8 +630,10 @@ class TestStreamingIntegrity(unittest.TestCase):
             with urllib.request.urlopen(request, timeout=2) as response:
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.readline(), b"data: first\n")
-                with self.assertRaises(http.client.IncompleteRead):
-                    response.read()
+                remainder = response.read()
+                self.assertIn(b"event: error", remainder)
+                self.assertNotIn(b"response.completed", remainder)
+                self.assertNotIn(b"HTTP/1.1", remainder)
         finally:
             server.shutdown()
             upstream.shutdown()
@@ -499,42 +686,319 @@ class TestStreamingIntegrity(unittest.TestCase):
         self.assertGreaterEqual(entry["duration_ms"], 0)
 
     def test_healthy_sse_events_reach_client_before_stream_ends(self):
-        SSEMockUpstreamHandler.lower_content_type = True
-        SSEMockUpstreamHandler.event_delay = 1.1
-        upstream = HTTPServer(("127.0.0.1", 0), SSEMockUpstreamHandler)
-        threading.Thread(target=upstream.serve_forever, daemon=True).start()
-        config = GatewayConfig(
-            upstream=f"http://127.0.0.1:{upstream.server_port}",
-            log_enabled=False,
-            first_byte_timeout=0.2,
-            read_idle_timeout=2.0,
-        )
-        controller = AdmissionController(config)
-        GatewayHandler.admission_controller = controller
-        GatewayHandler.config = config
-        server = HTTPServer(("127.0.0.1", 0), GatewayHandler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            body = json.dumps({"model": "deepseek-v4-flash", "input": "x"}).encode()
-            request = urllib.request.Request(
-                f"http://127.0.0.1:{server.server_port}/v1/responses",
-                data=body, method="POST", headers={"Content-Type": "application/json"},
+        first_flushed = threading.Event()
+        allow_second = threading.Event()
+
+        class ObservableWriter(BytesIO):
+            def flush(self):
+                if b"data: first\n\n" in self.getvalue():
+                    first_flushed.set()
+
+        class FakeSocket:
+            def settimeout(self, _timeout):
+                pass
+
+        class FakeHandler:
+            config = GatewayConfig()
+            guard_bridge = None
+            connection = FakeSocket()
+            wfile = ObservableWriter()
+            close_connection = False
+
+            def send_response(self, _status):
+                pass
+
+            def send_header(self, _key, _value):
+                pass
+
+            def end_headers(self):
+                pass
+
+        def events():
+            yield b"data: first\n\n"
+            if not allow_second.wait(3):
+                raise TimeoutError("test did not release the second SSE event")
+            yield b"data: second\n\n"
+            yield (
+                b'event: response.completed\ndata: '
+                b'{"type":"response.completed","response":{"output":'
+                b'[{"content":[{"type":"output_text","text":"done"}]}]}}\n\n'
             )
-            started = time.monotonic()
-            with urllib.request.urlopen(request, timeout=2) as response:
-                first = response.readline()
-                self.assertEqual(first, b"data: first\n")
-                self.assertEqual(response.readline(), b"\n")
-                self.assertLess(time.monotonic() - started, 0.5)
-                remaining = response.read()
-                self.assertIn(b"data: second\n\n", remaining)
-                self.assertIn(b"response.completed", remaining)
+
+        handler = FakeHandler()
+        result = {}
+
+        def serve():
+            result["value"] = GatewayHandler._send_stream_response(
+                handler, 200, {"Content-Type": "text/event-stream"}, events(),
+                "/v1/responses", expect_sse_terminal=True,
+            )
+
+        worker = threading.Thread(target=serve)
+        worker.start()
+        try:
+            self.assertTrue(first_flushed.wait(1.0))
+            self.assertNotIn(b"data: second\n\n", handler.wfile.getvalue())
         finally:
+            allow_second.set()
+            worker.join(timeout=2.0)
+        self.assertFalse(worker.is_alive())
+        metrics, stream_error, _ = result["value"]
+        self.assertIsNone(stream_error)
+        self.assertTrue(metrics["body_finished"])
+        self.assertIn(b"data: second\n\n", handler.wfile.getvalue())
+
+    def test_downstream_close_is_detected_while_sse_upstream_is_idle(self):
+        upstream_reader, upstream_writer = socket.socketpair()
+        downstream_gateway, downstream_client = socket.socketpair()
+
+        class FakeRaw:
+            _sock = upstream_reader
+
+        class FakeFile:
+            raw = FakeRaw()
+
+        class FakeResponse:
+            fp = FakeFile()
+
+            def read1(self, size):
+                return upstream_reader.recv(size)
+
+        handler = GatewayHandler.__new__(GatewayHandler)
+        handler.connection = downstream_gateway
+        stream = _iter_read(
+            FakeResponse(), chunk_size=16, deadline=time.monotonic() + 3,
+            first_byte_timeout=1, read_idle_timeout=2,
+            disconnect_check=handler._client_is_disconnected,
+        )
+        try:
+            upstream_writer.sendall(b"first event")
+            self.assertEqual(next(stream), b"first event")
+            downstream_client.close()
+            with self.assertRaises(DownstreamClientDisconnected):
+                next(stream)
+        finally:
+            stream.close()
+            upstream_reader.close()
+            upstream_writer.close()
+            downstream_gateway.close()
+
+
+class TestGatewayQueueDeadline(unittest.TestCase):
+    def test_admission_wait_is_capped_below_active_client_deadline(self):
+        handler = GatewayHandler.__new__(GatewayHandler)
+        handler.config = GatewayConfig(max_queue_wait_seconds=90.0)
+        handler.admission_controller = type("Controller", (), {
+            "config": handler.config
+        })()
+        self.assertEqual(handler._effective_queue_wait_seconds(), 25.0)
+        self.assertEqual(handler._effective_queue_wait_seconds(3.0), 3.0)
+
+    def test_queue_wait_uses_selected_environment_controller(self):
+        handler = GatewayHandler.__new__(GatewayHandler)
+        handler.config = GatewayConfig(max_queue_wait_seconds=25.0)
+        handler.active_route = RouteContext(
+            environment="staging", upstream_root="https://staging.example",
+            forwarded_path="/v1/chat/completions",
+        )
+        handler.admission_controllers = {
+            "production": type("Controller", (), {
+                "config": GatewayConfig(max_queue_wait_seconds=25.0)
+            })(),
+            "staging": type("Controller", (), {
+                "config": GatewayConfig(max_queue_wait_seconds=2.0)
+            })(),
+        }
+        handler.controller = handler.admission_controllers["production"]
+        self.assertEqual(handler._effective_queue_wait_seconds(), 2.0)
+        self.assertEqual(handler._effective_queue_wait_seconds(1.0), 1.0)
+
+    def test_authenticated_priority_claim_requires_allowlisted_identity(self):
+        authenticated = GatewayConfig(
+            client_identity_mode="authenticated",
+            client_credentials=(
+                type("Credential", (), {"name": "trusted", "secret": "secret"})(),
+            ),
+            priority_clients=("trusted",),
+        )
+        controller = type("Controller", (), {"config": authenticated})()
+        handler = GatewayHandler.__new__(GatewayHandler)
+        handler.config = authenticated
+        handler.active_route = None
+        handler.admission_controllers = {}
+        handler.admission_controller = controller
+        handler.headers = {"X-FI-Request-Intent": "primary"}
+        self.assertEqual(handler._request_priority(b"{}", "intruder"), 1)
+        self.assertEqual(handler._request_priority(b"{}", "trusted"), 0)
+
+
+class TestGatewayOperationalBoundaries(unittest.TestCase):
+    def test_config_rejects_invalid_resource_boundaries_and_query_urls(self):
+        for config in (
+            GatewayConfig(max_concurrent_per_client=0),
+            GatewayConfig(max_body_size=0),
+            GatewayConfig(max_retries_small=-1),
+            GatewayConfig(latency_baseline_min_samples=33),
+            GatewayConfig(upstream="https://fi.example/v1?token=ambiguous"),
+        ):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                validate_gateway_config(config)
+
+    def test_remote_cleartext_upstream_auth_requires_explicit_opt_in(self):
+        config = GatewayConfig(upstream="http://192.0.2.10")
+        with patch.dict(os.environ, {"FI_GW_API_KEY": "synthetic-test-key"}):
+            with self.assertRaisesRegex(ValueError, "cleartext HTTP"):
+                validate_gateway_config(config)
+        config.allow_insecure_upstream_auth = True
+        with patch.dict(os.environ, {"FI_GW_API_KEY": "synthetic-test-key"}):
+            validate_gateway_config(config)
+
+    def test_log_writer_reopens_after_external_rename_rotation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "gateway.jsonl"
+            rotated = Path(directory) / "gateway.jsonl.1"
+            writer = WatchedLogFile(str(path))
+            try:
+                writer.write('{"event":"before"}\n')
+                path.rename(rotated)
+                path.write_text("", encoding="utf-8")
+                writer.write('{"event":"after"}\n')
+            finally:
+                writer.close()
+            self.assertIn("before", rotated.read_text(encoding="utf-8"))
+            self.assertIn("after", path.read_text(encoding="utf-8"))
+
+    def test_authenticated_status_uses_a_separate_status_credential(self):
+        config = GatewayConfig(
+            client_identity_mode="authenticated", status_api_key="status-secret"
+        )
+        controller = type("Controller", (), {
+            "config": config,
+            "get_status": lambda self: {"health_state": "healthy"},
+        })()
+
+        class FakeHandler:
+            def __init__(self):
+                self.responses = []
+                self.config = config
+                self.admission_controller = controller
+                self.admission_controllers = {"production": controller}
+                self.headers = {}
+                self.wfile = BytesIO()
+                self.log_degraded = False
+
+            def _send_client_error(self, status, code, _message):
+                self.responses.append((status, code))
+
+            def send_response(self, status):
+                self.responses.append((status, "response"))
+
+            def send_header(self, _key, _value):
+                pass
+
+            def end_headers(self):
+                pass
+
+        handler = FakeHandler()
+        GatewayHandler._handle_status(handler)
+        self.assertEqual(handler.responses[0][0], 401)
+        handler.headers = {"X-FI-Gateway-Status-Key": "status-secret"}
+        GatewayHandler._handle_status(handler)
+        self.assertIn((200, "response"), handler.responses)
+        self.assertIn(b"healthy", handler.wfile.getvalue())
+
+    def test_request_line_aggregate_deadline_returns_timeout(self):
+        saved_config = GatewayHandler.config
+        config = GatewayConfig(request_header_timeout=0.15)
+        GatewayHandler.config = config
+        server = BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0), GatewayHandler,
+            max_workers=1, header_timeout=config.request_header_timeout,
+        )
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        client = socket.create_connection(server.server_address, timeout=1)
+        try:
+            client.sendall(b"GET /v1/models HTTP/1.1")
+            time.sleep(0.25)
+            response = client.recv(4096)
+            self.assertIn(b" 408 ", response)
+        finally:
+            client.close()
             server.shutdown()
-            upstream.shutdown()
-            controller.close()
-            SSEMockUpstreamHandler.lower_content_type = False
-            SSEMockUpstreamHandler.event_delay = 0.02
+            server.server_close()
+            GatewayHandler.config = saved_config
+
+    def test_request_line_partial_read_always_answers_408(self):
+        """Regression: socket-timeout expiry of the header deadline must
+        answer a real HTTP 408, never a silently closed connection or a
+        server-side AttributeError. Exercises the real socket path."""
+        saved_config = GatewayHandler.config
+        config = GatewayConfig(request_header_timeout=0.15)
+        GatewayHandler.config = config
+        server = BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0), GatewayHandler,
+            max_workers=1, header_timeout=config.request_header_timeout,
+        )
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        client = socket.create_connection(server.server_address, timeout=1)
+        try:
+            client.sendall(b"GET /v1/models HTTP/1.1")
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                response = client.recv(4096)
+                if response:
+                    break
+            else:
+                self.fail("connection closed without any 408 response")
+            self.assertIn(b" 408 ", response.split(b"\r\n", 1)[0])
+        finally:
+            client.close()
+            server.shutdown()
+            server.server_close()
+            GatewayHandler.config = saved_config
+
+    def test_transport_exhaustion_logs_downstream_502_and_upstream_zero(self):
+        saved = {
+            name: getattr(GatewayHandler, name)
+            for name in ("config", "admission_controller", "admission_controllers",
+                         "log_file_handle")
+        }
+        with tempfile.NamedTemporaryFile() as log_file:
+            config = GatewayConfig(
+                upstream="http://127.0.0.1:1", log_file=log_file.name,
+                max_retries_small=0, log_enabled=True,
+            )
+            controller = AdmissionController(config)
+            GatewayHandler.config = config
+            GatewayHandler.admission_controller = controller
+            GatewayHandler.admission_controllers = {"freeinference": controller}
+            GatewayHandler.log_file_handle = open(log_file.name, "a", buffering=1)
+            server = HTTPServer(("127.0.0.1", 0), GatewayHandler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}/v1/responses",
+                    data=json.dumps({"model": "test-model", "input": "x"}).encode(),
+                    method="POST", headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as response:
+                    urllib.request.urlopen(request, timeout=2)
+                self.assertEqual(response.exception.code, 502)
+                payload = response.exception.read()
+                self.assertIn(b"upstream_status", payload)
+            finally:
+                server.shutdown()
+                server.server_close()
+                controller.close()
+                GatewayHandler.log_file_handle.close()
+                for name, value in saved.items():
+                    setattr(GatewayHandler, name, value)
+            log_file.flush()
+            log_file.seek(0)
+            rows = [json.loads(line) for line in log_file if line.strip()]
+            self.assertEqual(rows[-1]["upstream_status"], 0)
+            self.assertEqual(rows[-1]["downstream_status"], 502)
+            self.assertEqual(rows[-1]["logical_status"], 502)
 
 
 class TestRouteIdentity(unittest.TestCase):
@@ -598,6 +1062,14 @@ class TestFailureClassification(unittest.TestCase):
             retry_after_from_headers({"X-RateLimit-Reset": "30"}),
             "30.0",
         )
+
+    def test_rate_limit_reset_distinguishes_expired_and_future_epochs(self):
+        with patch("gateway.routing.time.time", return_value=2_000_000_000.0):
+            self.assertEqual(retry_after_from_headers({"X-RateLimit-Reset": "1999999990"}), "0.0")
+            self.assertEqual(retry_after_from_headers({"X-RateLimit-Reset": "2000000015"}), "15.0")
+            self.assertEqual(retry_after_from_headers({"X-RateLimit-Reset": "1999999990000"}), "0.0")
+            self.assertEqual(retry_after_from_headers({"X-RateLimit-Reset": "2000000015000"}), "15.0")
+            self.assertIsNone(retry_after_from_headers({"X-RateLimit-Reset": "NaN"}))
 
 
 class TestRouteCircuit(unittest.TestCase):
@@ -1549,7 +2021,13 @@ class TestGatewayRateLimitRetryIntegration(unittest.TestCase):
             log_file.flush()
             with open(log_file.name) as handle:
                 log_text = handle.read()
-            log_entry = json.loads(log_text.splitlines()[0])
+            records = [json.loads(line) for line in log_text.splitlines() if line.strip()]
+            # Queue lifecycle events precede the final request summary. Keep
+            # this helper focused on the completed request record.
+            log_entry = next(
+                record for record in records
+                if "physical_attempt_count" in record
+            )
             return status, headers, payload, elapsed, log_entry, log_text
 
     def test_long_cooldown_returns_prompt_causal_429_without_second_attempt(self):

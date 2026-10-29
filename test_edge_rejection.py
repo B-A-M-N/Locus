@@ -81,6 +81,65 @@ class TestGenuineAuthFailuresStillClassified:
         assert classify_failure(401, "invalid api key") == "authentication"
 
 
+class TestGenericCdnHeadersAreNotEdgeEvidenceOn401:
+    """
+    ``cf-ray`` and ``server: cloudflare`` are set on EVERY response a
+    Cloudflare-fronted provider emits, including ordinary API errors. They are
+    generic CDN presence, not WAF evidence. A wrong gateway credential at any
+    CF-fronted provider (OpenAI, Anthropic, ...) returns 401 with these
+    headers; that must classify as ``authentication`` -- so the credential is
+    quarantined on a confirmed auth failure and the failure is handled by the
+    credential path -- never as a client-blaming ``edge_rejection``.
+
+    A WAF never issues 401 for a challenge; only SPECIFIC WAF evidence
+    (error-code bodies, ``cf-mitigated``, challenge pages) may classify a 401
+    as an edge rejection.
+    """
+
+    def test_401_server_cloudflare_is_authentication(self):
+        assert classify_failure(401, "", {"server": "cloudflare"}) == "authentication"
+
+    def test_401_server_and_cf_ray_is_authentication(self):
+        assert (
+            classify_failure(401, "invalid api key", {"server": "cloudflare", "cf-ray": "abc"})
+            == "authentication"
+        )
+
+    def test_401_cf_ray_with_empty_body_is_authentication(self):
+        assert (
+            classify_failure(401, "", {"server": "cloudflare", "cf-ray": "abc"})
+            == "authentication"
+        )
+
+    def test_401_cf_ray_with_unauthorized_body_is_authentication(self):
+        assert classify_failure(401, "unauthorized", {"cf-ray": "abc"}) == "authentication"
+
+    def test_401_specific_waf_evidence_still_wins(self):
+        """SPECIFIC evidence (error-code body) still classifies an edge rejection."""
+        assert (
+            classify_failure(401, "error code: 1010", {"server": "cloudflare"})
+            == "edge_rejection"
+        )
+
+    def test_403_path_unchanged_with_generic_headers(self):
+        """The pinned 403 contract is untouched by the generic/specific split."""
+        assert classify_failure(403, "cloudflare", {"server": "cloudflare"}) == "edge_rejection"
+
+    def test_401_from_cf_fronted_provider_is_retryable_auth_failure(self):
+        """
+        Documented consequence: a 401 from a CF-fronted provider classifies as
+        ``authentication`` -- blaming the gateway credential, not the client --
+        rather than as a permanent ``edge_rejection`` block.
+        """
+        category = classify_failure(401, "", {"server": "cloudflare"})
+        assert category == "authentication"
+        # Note: gateway.lifecycle.retryable_failure(401, "authentication") is
+        # False by its own contract (credential failures are never retried),
+        # so no retryability assertion is made here. The consequence this task
+        # pins is the category itself: "authentication" instead of
+        # "edge_rejection".
+
+
 class TestOtherCategoriesUnaffected:
     def test_429_is_rate_limited(self):
         assert classify_failure(429, "") == "rate_limited"

@@ -2,7 +2,37 @@
 *.jsonl
 *.bak.*
 *.bak
+*.bak-*
+*.pre-*
 __pycache__/
 *.pyc
 .pytest_cache/
 *.log
+
+# Local secrets. The runtime .env holds provider keys; it must never be
+# committed, while .env.example is the safe template that should be.
+.env
+.env.*
+!.env.example
+
+# Packaging build artifacts. The distribution is built with
+#   python3 -m pip wheel . --no-deps --no-build-isolation -w dist
+# which leaves a build/ tree and an egg-info directory behind.
+build/
+dist/
+*.egg-info/
+
+# Local tooling and editor scratch. None of these belong in the distribution.
+.coverage
+htmlcov/
+.venv/
+venv/
+.mypy_cache/
+.ruff_cache/
+*.so
+*.whl
+*.orig
+*.rej
+*.tmp
+*.swp
+.DS_Store

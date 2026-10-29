@@ -325,6 +325,9 @@ def test_repeated_stub_exhausts_bound_and_never_succeeds():
     assert upstream_calls <= 4, f"too many upstream attempts: {upstream_calls}"
     entries = read_log(log)
     assert any(e.get("stub_reason") for e in entries)
+    serialized = json.dumps(entries)
+    assert REAL_WARMUP_TEXT not in serialized, "assistant text was retained in gateway telemetry"
+    assert all("stub_text" not in entry for entry in entries)
 
 
 def test_stub_then_real_completion_succeeds():

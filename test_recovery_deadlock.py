@@ -30,6 +30,8 @@ import os
 import sys
 import time
 
+import pytest
+
 from fi_gateway import AdmissionController, GatewayConfig
 
 
@@ -96,6 +98,38 @@ class TestOpenCircuitFailsFast:
         controller.close()
 
 
+class TestQueuedAdmissionCancellation:
+    def test_disconnected_waiter_is_removed_before_slot_release(self):
+        config = GatewayConfig(
+            max_concurrent_global=1,
+            max_concurrent_per_model=1,
+            max_queue_wait_seconds=1.0,
+            log_enabled=False,
+        )
+        controller = AdmissionController(config)
+        active = controller.acquire(
+            client="codex", priority=1, timeout=0.2, model="glm"
+        )
+        queued = controller.request_admission(
+            client="codex", priority=1, timeout=1.0, model="glm"
+        )
+
+        assert active is not None and active.is_set()
+        assert queued is not None and queued._was_queued
+        assert controller.get_status()["queued"] == 1
+
+        admitted = controller.wait_for_admission(
+            queued, timeout=1.0, cancel_check=lambda: True
+        )
+
+        assert admitted is False
+        assert queued._admission_state == "client_disconnected"
+        assert controller.get_status()["queued"] == 0
+        controller.release("codex", priority=1, model="glm")
+        assert controller.get_status()["active_upstream"] == 0
+        controller.close()
+
+
 class TestProbeIsNotBlocked:
     """The breaker must never reject the request that would close it."""
 
@@ -107,10 +141,19 @@ class TestProbeIsNotBlocked:
             circuit_breaker_recovery_seconds=0.05,
             circuit_breaker_max_recovery_seconds=0.05,
             max_queue_wait_seconds=0.3,
+            environment_degradation_min_models=2,
             log_enabled=False,
         )
         controller = AdmissionController(config)
+        # One attributed model 5xx is contained by that model's own circuit and
+        # limit; the environment stays healthy until failure breadth is shown.
         controller.report_5xx(status=503, model="glm")
+        assert controller._health_state == "healthy", (
+            "a single failing model must not degrade the whole environment"
+        )
+        # A second distinct failing model crosses environment_degradation_min_models
+        # and degrades the environment as the model-aware policy intends.
+        controller.report_5xx(status=503, model="claude")
         assert controller._health_state == "degraded"
 
         time.sleep(0.06)  # let the recovery window elapse
@@ -128,6 +171,82 @@ class TestProbeIsNotBlocked:
         controller.release("codex", 1, "glm")
         controller.report_success(model="glm", latency_seconds=0.01)
         assert controller._route("glm").state == "CLOSED"
+        controller.close()
+
+    def test_single_model_failure_is_contained(self):
+        """A single model's 5xx streak must not contract healthy models."""
+        config = GatewayConfig(
+            max_concurrent_global=4,
+            max_concurrent_per_model=4,
+            degraded_max_concurrent=1,
+            circuit_breaker_threshold=1,
+            circuit_breaker_recovery_seconds=0.05,
+            environment_degradation_min_models=2,
+            log_enabled=False,
+        )
+        controller = AdmissionController(config)
+        controller.report_5xx(status=503, model="glm")
+        # The unhealthy model is contained to its own limit of 1...
+        assert controller._model_limit("glm") == 1
+        # ...but a healthy model keeps its full allowance and the environment
+        # is not degraded by one bad route.
+        assert controller._health_state == "healthy"
+        assert controller._model_limit("claude") == 4
+        admitted = controller.acquire(client="codex", priority=1, timeout=0.2, model="claude")
+        assert admitted is not None and admitted.is_set()
+        controller.release("codex", 1, "claude")
+        controller.close()
+
+    def test_single_model_transport_error_does_not_degrade(self):
+        """A single model's transport fault opens only its own circuit.
+
+        Regression for the merged degradation decision: the old
+        report_transport_error degraded the whole environment whenever any one
+        model's circuit opened, even though an isolated model 5xx cannot. One
+        model failing transport must stay contained and leave the environment
+        healthy so healthy models keep their full allowance.
+        """
+        config = GatewayConfig(
+            max_concurrent_global=4,
+            max_concurrent_per_model=4,
+            degraded_max_concurrent=1,
+            circuit_breaker_threshold=1,
+            circuit_breaker_recovery_seconds=0.05,
+            environment_degradation_min_models=2,
+            log_enabled=False,
+        )
+        controller = AdmissionController(config)
+        controller.report_transport_error("connection reset by peer", model="glm")
+        # The model's own circuit opened (threshold=1)...
+        assert controller._route("glm").state == "OPEN"
+        # ...but the environment is not degraded and a healthy model is untouched.
+        assert controller._health_state == "healthy"
+        assert controller._model_limit("claude") == 4
+        admitted = controller.acquire(client="codex", priority=1, timeout=0.2, model="claude")
+        assert admitted is not None and admitted.is_set()
+        controller.release("codex", 1, "claude")
+        controller.close()
+
+    def test_transport_error_breadth_degrades_environment(self):
+        """Failures across the configured number of distinct models do degrade.
+
+        The merged decision still bounds a genuine environment-wide transport
+        outage: once failures span environment_degradation_min_models distinct
+        models, the environment degrades as designed.
+        """
+        config = GatewayConfig(
+            max_concurrent_global=4,
+            degraded_max_concurrent=1,
+            circuit_breaker_threshold=1,
+            circuit_breaker_recovery_seconds=0.05,
+            environment_degradation_min_models=2,
+            log_enabled=False,
+        )
+        controller = AdmissionController(config)
+        controller.report_transport_error("connection reset", model="glm")
+        assert controller._health_state == "healthy"
+        controller.report_transport_error("tls handshake failed", model="claude")
+        assert controller._health_state == "degraded"
         controller.close()
 
     def test_probe_success_restores_serving(self):
@@ -230,11 +349,20 @@ class TestFlappingIsBounded:
         controller.close()
 
     def test_config_validates_the_new_knob(self):
-        config = GatewayConfig()
-        assert config.circuit_breaker_max_open_cycles > 0
-        assert "circuit_breaker_max_open_cycles" in validate(config) or True
-        config.circuit_breaker_max_open_cycles = 0
+        config = GatewayConfig(circuit_breaker_max_open_cycles=3)
         assert validate(config)
+        config.circuit_breaker_max_open_cycles = 0
+        with pytest.raises(
+            ValueError,
+            match="circuit breaker max open cycles must be positive",
+        ):
+            validate(config)
+        config.circuit_breaker_max_open_cycles = -1
+        with pytest.raises(
+            ValueError,
+            match="circuit breaker max open cycles must be positive",
+        ):
+            validate(config)
 
 
 def validate(config: GatewayConfig) -> str:
@@ -307,11 +435,17 @@ class TestHealthyStreamIsNeverWithheld:
         assert _Cfg().stub_large_prompt_tokens == 32_000
         # The structural guard in the gateway: legacy_may_speak is False
         # whenever a guard bridge exists.
-        source = open(
-            os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "fi_gateway.py"), encoding="utf-8"
-        ).read()
+        #
+        # The streaming writer OWNS this rule. It was extracted from
+        # fi_gateway.py into gateway/streaming.py (the module that owns the
+        # stream-terminal vocabulary), so the invariant is asserted against
+        # the module that now enforces it. The assertion is deliberately
+        # checked in the OWNER, so the rule cannot silently regress into a
+        # file that no longer implements it.
+        repo_root = os.path.dirname(os.path.abspath(__file__))
+        owner = os.path.join(repo_root, "gateway", "streaming.py")
+        source = open(owner, encoding="utf-8").read()
         assert "legacy_may_speak" in source, (
             "the legacy probe must be gated on guard availability"
         )
-        assert "bridge_probe is None" in source
+        assert 'getattr(self, "guard_bridge", None) is None' in source

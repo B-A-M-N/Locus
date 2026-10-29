@@ -36,9 +36,13 @@ import hashlib
 import hmac
 import http.client
 import json
+import logging
 import os
 import random
 import re
+import select
+import signal
+import socket
 import sys
 import threading
 import time
@@ -47,12 +51,149 @@ import urllib.error
 import urllib.request
 import zlib
 from collections import OrderedDict, defaultdict, deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import urlsplit
+
+from gateway.guard import (
+    GUARD_ENABLED,
+    _GuardBridge,
+    _RG,
+    _load_runaway_guard,
+)
+from gateway import guard as _guard_mod
+_GuardConfig = getattr(_guard_mod, "_GuardConfig", None)
+_NoProgressBudget = getattr(_guard_mod, "_NoProgressBudget", None)
+_RetryPolicy = getattr(_guard_mod, "_RetryPolicy", None)
+_Effect = getattr(_guard_mod, "_Effect", None)
+
+from gateway.transport import (
+    DownstreamClientDisconnected,
+    _AccountedRawShim,
+    _AccountedUpstreamReader,
+    _BufferedSocketReadiness,
+    _install_accounted_upstream_reader,
+    _iter_bytes,
+    _iter_read,
+    _set_transport_timeout,
+    _transport_socket,
+)
+from gateway.streaming import (
+    StreamDiagnostics,
+    StreamResponseWriter,
+    _classify_terminal,
+    _resolve_route_adapter,
+    JSONUsageCollector,
+    _extract_output_text,
+    _iter_sse_events,
+    _legacy_classify_terminal,
+    _legacy_non_progressing,
+    _parse_sse_event,
+    _provider_usage,
+    _sse_has_assistant_output,
+    _sse_terminal_result,
+    _upstream_body,
+)
+
+from gateway.retries import (
+    classify_request_kind,
+    classify_request_size,
+    kind_to_priority,
+    max_retries_for_size,
+)
+
+from gateway.lifecycle import (
+    LifecycleCoordinator,
+    ExecutionOutcome,
+    LogicalRequest,
+    RequestState,
+    RetryDecision,
+    retry_delay,
+    retryable_failure,
+)
+
+from gateway.config import (
+    RouteProviderConfigError,
+    active_generation_config,
+    env_rebuild_candidate,
+    route_provider,
+    ClientCredential,
+    ConfigManager,
+    GATEWAY_CREDENTIAL_HEADER,
+    GATEWAY_STATUS_HEADER,
+    GatewayConfig,
+    MAX_GATEWAY_QUEUE_WAIT_SECONDS,
+    RouteContext,
+    RouteResolutionError,
+    _validate_environment_config,
+    environment_overrides,
+    provider_for_environment,
+    resolve_environments,
+    resolve_route,
+    validate_gateway_config,
+)
+
+# Backward-compatible alias: this was a module-level private helper in
+# fi_gateway.py before the per-route provider identity moved to
+# gateway.config.
+_route_provider = route_provider
+from gateway.admission import (
+    AdmissionCoordinator,
+    AdmissionController,
+    RouteCircuit,
+    SharedAdmissionBudget,
+)
+from gateway.credentials.manager import CredentialManager
+from gateway.credentials.resolution import (
+    resolve_managed_credential,
+    resolve_upstream_credential,
+    route_account_identity,
+)
+# Backward-compatible alias: this was a module-level private helper in
+# fi_gateway.py before credential resolution moved to gateway.credentials.
+_route_account_identity = route_account_identity
+from gateway.router import (
+    NotPermittedError,
+    RoutingError,
+    UnknownRequestModelError,
+)
+from gateway.providers.binding import bind_provider_adapters
+from gateway.providers import (
+    ProviderAdapter,
+    UnknownProviderError,
+    capabilities_for,
+    get,
+)
+from gateway.observability.logentry import (
+    MAX_LOG_FIELD_LENGTH,
+    RequestLogEntry,
+    bounded_log_field,
+    counting_body_iter,
+)
+# Backward-compatible aliases: these names were module-level in
+# fi_gateway.py before the log record moved to gateway.observability.logentry.
+_bounded_log_field = bounded_log_field
+_counting_body_iter = counting_body_iter
+from gateway.observability.health import (
+    ProviderHealthReporter,
+    seed_provider_health,
+    HEALTHY,
+    ROLE_CORE,
+    ROLE_OPTIONAL,
+    UNREADY,
+    HealthService,
+)
+
+# Backward-compatible alias: this was a module-level helper in fi_gateway.py
+# before readiness seeding moved to gateway.observability.health.
+_seed_health_providers = seed_provider_health
+from gateway.observability.views import OperationalViews
+from gateway.observability.audit import OperationalAuditLog
+
+logger = logging.getLogger("fi_gateway")
 
 
 # --- shared runaway/no-progress guard -------------------------------------
@@ -63,291 +204,6 @@ from urllib.parse import urlsplit
 #
 # Resolved by path so the gateway keeps working when the package is present in
 # a sibling checkout but not installed.
-def _load_runaway_guard():
-    import importlib
-    import importlib.util
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        os.environ.get("RUNAWAY_GUARD_HOME", ""),
-        os.path.join(os.path.dirname(here), "runaway_guard"),
-        here,
-    ]
-    for candidate in candidates:
-        if not candidate:
-            continue
-        init = os.path.join(candidate, "runaway_guard", "__init__.py")
-        if not os.path.isfile(init):
-            init = os.path.join(candidate, "__init__.py")
-            if not os.path.isfile(init):
-                continue
-            spec = importlib.util.spec_from_file_location(
-                "runaway_guard", init,
-                submodule_search_locations=[candidate])
-        else:
-            spec = importlib.util.spec_from_file_location(
-                "runaway_guard", init,
-                submodule_search_locations=[os.path.dirname(init)])
-        if spec is None or spec.loader is None:
-            continue
-        module = importlib.util.module_from_spec(spec)
-        sys.modules["runaway_guard"] = module
-        try:
-            spec.loader.exec_module(module)
-        except Exception:
-            sys.modules.pop("runaway_guard", None)
-            continue
-        return module
-    return None
-
-
-_RG = _load_runaway_guard()
-_GuardBridge = None
-if _RG is not None:
-    # Subpackages are not attributes of the package until imported explicitly.
-    import importlib as _importlib
-    try:
-        _rg_core = _importlib.import_module("runaway_guard.core")
-        _rg_compat = _importlib.import_module("runaway_guard.compat")
-        _GuardBridge = _rg_compat.GuardBridge
-        _GuardConfig = _rg_core.GuardConfig
-        _NoProgressBudget = _rg_core.NoProgressBudget
-        _RetryPolicy = _rg_core.RetryPolicy
-        _Effect = _rg_core.Effect
-    except Exception:
-        # The shared guard is optional. Without it the gateway keeps its
-        # pre-existing behaviour rather than refusing to start.
-        _RG = None
-        _GuardBridge = None
-
-#: True when the reusable guard is active. When False the gateway falls back to
-#: its legacy inline classification path.
-GUARD_ENABLED = _GuardBridge is not None
-
-
-# ===========================================================================
-# Configuration
-# ===========================================================================
-
-
-def parse_upstream_spec(spec: str) -> Dict[str, str]:
-    """Parse ``name=url,name=url`` into an ordered route table.
-
-    Malformed entries are dropped rather than failing startup: a bad route name
-    simply never becomes selectable, and the primary upstream keeps serving.
-    Blank names and URLs are rejected, and duplicate names keep the first
-    value so the table stays deterministic.
-    """
-    routes: Dict[str, str] = {}
-    for chunk in (spec or "").split(","):
-        chunk = chunk.strip()
-        if not chunk or "=" not in chunk:
-            continue
-        name, _, url = chunk.partition("=")
-        name = name.strip()
-        url = url.strip().rstrip("/")
-        if not name or not url:
-            continue
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
-            continue
-        if name not in routes:
-            routes[name] = url
-    return routes
-
-
-@dataclass
-class GatewayConfig:
-    """All limits configurable via environment variables (FI_GW_* prefix)."""
-
-    # --- Network ---
-    port: int = 18769
-    bind: str = "127.0.0.1"
-    upstream: str = "https://freeinference.org"
-    provider_id: str = "freeinference"
-    #: Secondary environments served by this listener, mapping an environment
-    #: name to its upstream base URL. Configured via ``FI_GW_UPSTREAMS`` as
-    #: ``name=url,name=url``; an environment called ``staging`` is then reachable
-    #: under ``/staging/v1/...`` while the primary stays on ``/v1/...``.
-    #: The environment is selected ONLY by path prefix, never by request header
-    #: or body, so a client cannot relabel a request into another environment.
-    #: Each environment owns its own AdmissionController, so a 429, a degraded
-    #: 5xx streak, or an open circuit in one environment cannot throttle or open
-    #: circuits against another.
-    upstreams: Dict[str, str] = field(default_factory=dict)
-
-    # --- Concurrency ---
-    max_concurrent_global: int = 8
-    max_concurrent_per_client: int = 4
-    # FI is treated as one-request-at-a-time per model initially. The
-    # controller may grow this toward model_max_concurrent (or the global
-    # ceiling when that is zero) after stable upstream signals.
-    max_concurrent_per_model: int = 1
-    model_max_concurrent: int = 0
-    degraded_max_concurrent: int = 2
-    cooldown_max_concurrent: int = 1
-
-    # --- Queue ---
-    max_queue_size: int = 64
-    max_queue_wait_seconds: float = 300.0
-
-    # --- 429 cooldown ---
-    cooldown_base_seconds: float = 5.0
-    cooldown_max_seconds: float = 120.0
-    cooldown_multiplier: float = 2.0
-    cooldown_jitter: float = 0.1
-    rate_limit_streak_reset_seconds: float = 300.0
-
-    # --- 5xx circuit-breaking ---
-    circuit_breaker_threshold: int = 3
-    circuit_breaker_window_seconds: float = 10.0
-    long_failure_window_seconds: float = 180.0
-    long_failure_threshold: int = 2
-    circuit_breaker_recovery_seconds: float = 30.0
-    circuit_breaker_max_recovery_seconds: float = 300.0
-    circuit_breaker_probe_max: int = 1
-    #: After this many OPEN->HALF_OPEN->OPEN cycles with no intervening success,
-    #: the breaker is force-closed and given one clean probe. Without it a
-    #: breaker whose probes keep failing oscillates indefinitely and the
-    #: gateway never returns to serving a model that has in fact recovered.
-    circuit_breaker_max_open_cycles: int = 3
-
-    # --- Adaptive backpressure ---
-    adaptive_probe_concurrency: int = 1
-    adaptive_recovery_step: int = 1
-    adaptive_recovery_interval_seconds: float = 5.0
-
-    # --- Request limits ---
-    max_body_size: int = 64 * 1024 * 1024  # 64 MiB
-    # ``upstream_timeout`` is the hard lifecycle deadline. The narrower
-    # deadlines preserve healthy long streams while bounding stalls.
-    upstream_timeout: float = 600.0
-    # Healthy long generations can be silent for >30s while the provider works.
-    # Keep this above FI's observed ~125s shared disconnect boundary so the
-    # gateway does not preempt a healthy slow stream.
-    client_timeout: float = 150.0  # compatibility alias: read-idle timeout
-    connect_timeout: float = 30.0
-    response_header_timeout: float = 30.0
-    first_byte_timeout: float = 30.0
-    read_idle_timeout: float = 150.0
-    stream_overall_timeout: float = 600.0
-    sse_read_size: int = 16 * 1024
-
-    # --- Retry budgets by size ---
-    chars_per_token: float = 3.5
-    small_threshold: int = 16_000
-    medium_threshold: int = 64_000
-    large_threshold: int = 128_000
-    max_retries_small: int = 4
-    max_retries_medium: int = 3
-    max_retries_large: int = 2
-    max_retries_very_large: int = 1
-    retry_base_seconds: float = 1.0
-    retry_max_seconds: float = 30.0
-    retry_jitter: float = 0.1
-    retry_total_seconds: float = 60.0
-
-    # --- Stub / warmup detection (provider semantic failures) ---
-    # A provider may return a well-formed terminal event whose assistant output
-    # carries no real work (e.g. "the model is starting up"). Such a response is
-    # structurally valid, so transport-level SSE validation cannot catch it.
-    # These knobs classify it as a transient provider failure instead.
-    stub_detection_enabled: bool = True
-    # Provider-specific warmup phrase matching. Separately toggleable from the
-    # generic structural detector below so phrase lists can be retired without
-    # losing the unknown-phrasing backstop.
-    stub_phrase_detection_enabled: bool = True
-    # Generic no-progress detector: a large prompt answered with no usable
-    # assistant text. This is the provider-agnostic tier -- it catches future
-    # stub phrasings nobody has enumerated, and is what the runaway fuse
-    # ultimately bills against.
-    stub_empty_detection_enabled: bool = True
-    stub_min_text_chars: int = 1
-    stub_large_prompt_tokens: int = 32_000
-    stub_retry_budget: int = 2
-
-    # --- Runaway-token fuse ---
-    # Counts input tokens only on attempts classified as transient/no-progress,
-    # reset whenever real progress is observed. Deliberately NOT keyed on
-    # cumulative session usage: a long productive session may legitimately
-    # accumulate a very large total.
-    fuse_enabled: bool = True
-    fuse_wasted_token_budget: int = 4_000_000
-    fuse_reset_seconds: float = 900.0
-    # Backstop tier. A recognised stub is already bounded by stub_retry_budget
-    # at 2-3 attempts, so this much smaller budget only has to catch cases the
-    # classifier missed. Keeping it near the size of a few large prompts means
-    # an unrecognised pathology is stopped quickly rather than after megabytes.
-    fuse_backstop_token_budget: int = 2_000_000
-    # The fuse's own no-progress signal is always on by design; this only
-    # controls the token threshold it uses.
-    fuse_large_prompt_tokens: int = 32_000
-    #: Maximum consecutive non-progressing provider attempts before the shared
-    #: guard's last-resort fuse trips. Kept well above stub_retry_budget so the
-    #: classifier/retry path is the primary control and the fuse is a backstop.
-    fuse_max_attempts: int = 12
-
-    # --- Logging ---
-    log_file: str = ""
-    log_enabled: bool = True
-
-    @classmethod
-    def from_env(cls) -> "GatewayConfig":
-        return cls(
-            port=int(os.environ.get("FI_GW_PORT", "18769")),
-            bind=os.environ.get("FI_GW_BIND", "127.0.0.1"),
-            upstream=os.environ.get("FI_GW_UPSTREAM", "https://freeinference.org"),
-            provider_id=os.environ.get("FI_GW_PROVIDER_ID", "freeinference"),
-            upstreams=parse_upstream_spec(os.environ.get("FI_GW_UPSTREAMS", "")),
-            max_concurrent_global=int(os.environ.get("FI_GW_MAX_CONCURRENT", "8")),
-            max_concurrent_per_client=int(os.environ.get("FI_GW_MAX_PER_CLIENT", "4")),
-            max_concurrent_per_model=int(os.environ.get("FI_GW_MAX_PER_MODEL", "1")),
-            model_max_concurrent=int(os.environ.get("FI_GW_MODEL_CEILING", "0")),
-            degraded_max_concurrent=int(os.environ.get("FI_GW_DEGRADED_MAX", "2")),
-            cooldown_max_concurrent=int(os.environ.get("FI_GW_COOLDOWN_MAX", "1")),
-            max_queue_size=int(os.environ.get("FI_GW_MAX_QUEUE", "64")),
-            max_queue_wait_seconds=float(os.environ.get("FI_GW_MAX_QUEUE_WAIT", "300")),
-            cooldown_base_seconds=float(os.environ.get("FI_GW_COOLDOWN_BASE", "5")),
-            cooldown_max_seconds=float(os.environ.get("FI_GW_COOLDOWN_MAX", "120")),
-            cooldown_multiplier=float(os.environ.get("FI_GW_COOLDOWN_MULT", "2")),
-            cooldown_jitter=float(os.environ.get("FI_GW_COOLDOWN_JITTER", "0.1")),
-            rate_limit_streak_reset_seconds=float(
-                os.environ.get("FI_GW_429_STREAK_RESET", "300")),
-            circuit_breaker_threshold=int(os.environ.get("FI_GW_CB_THRESHOLD", "3")),
-            circuit_breaker_window_seconds=float(os.environ.get("FI_GW_CB_WINDOW", "10")),
-            long_failure_window_seconds=float(os.environ.get("FI_GW_LONG_FAILURE_WINDOW", "180")),
-            long_failure_threshold=int(os.environ.get("FI_GW_LONG_FAILURE_THRESHOLD", "2")),
-            circuit_breaker_recovery_seconds=float(os.environ.get("FI_GW_CB_RECOVERY", "30")),
-            circuit_breaker_max_recovery_seconds=float(os.environ.get("FI_GW_CB_MAX_RECOVERY", "300")),
-            circuit_breaker_probe_max=int(os.environ.get("FI_GW_CB_PROBE_MAX", "1")),
-            circuit_breaker_max_open_cycles=int(
-                os.environ.get("FI_GW_CB_MAX_OPEN_CYCLES", "3")),
-            retry_base_seconds=float(os.environ.get("FI_GW_RETRY_BASE", "1")),
-            retry_max_seconds=float(os.environ.get("FI_GW_RETRY_MAX", "30")),
-            retry_jitter=float(os.environ.get("FI_GW_RETRY_JITTER", "0.1")),
-            retry_total_seconds=float(os.environ.get("FI_GW_RETRY_TOTAL", "60")),
-            max_body_size=int(os.environ.get("FI_GW_MAX_BODY", str(64 * 1024 * 1024))),
-            upstream_timeout=float(os.environ.get("FI_GW_TIMEOUT", "600")),
-            client_timeout=float(os.environ.get("FI_GW_CLIENT_TIMEOUT", "150")),
-            connect_timeout=float(os.environ.get("FI_GW_CONNECT_TIMEOUT", "30")),
-            response_header_timeout=float(os.environ.get("FI_GW_RESPONSE_HEADER_TIMEOUT", "30")),
-            first_byte_timeout=float(os.environ.get("FI_GW_FIRST_BYTE_TIMEOUT", "30")),
-            read_idle_timeout=float(os.environ.get("FI_GW_READ_IDLE_TIMEOUT", "150")),
-            stream_overall_timeout=float(os.environ.get("FI_GW_STREAM_TIMEOUT", "600")),
-            sse_read_size=int(os.environ.get("FI_GW_SSE_READ_SIZE", str(16 * 1024))),
-            stub_detection_enabled=os.environ.get("FI_GW_STUB_DETECT", "1") == "1",
-            stub_phrase_detection_enabled=os.environ.get("FI_GW_STUB_PHRASES", "1") == "1",
-            stub_empty_detection_enabled=os.environ.get("FI_GW_STUB_EMPTY", "1") == "1",
-            stub_min_text_chars=int(os.environ.get("FI_GW_STUB_MIN_CHARS", "1")),
-            stub_large_prompt_tokens=int(os.environ.get("FI_GW_STUB_LARGE_PROMPT", "32000")),
-            stub_retry_budget=int(os.environ.get("FI_GW_STUB_RETRY_BUDGET", "2")),
-            fuse_enabled=os.environ.get("FI_GW_FUSE", "1") == "1",
-            fuse_wasted_token_budget=int(os.environ.get("FI_GW_FUSE_WASTED_TOKENS", "4000000")),
-            fuse_reset_seconds=float(os.environ.get("FI_GW_FUSE_RESET", "900")),
-            fuse_backstop_token_budget=int(os.environ.get("FI_GW_FUSE_BACKSTOP_TOKENS", "2000000")),
-            fuse_large_prompt_tokens=int(os.environ.get("FI_GW_FUSE_LARGE_PROMPT", "32000")),
-            fuse_max_attempts=int(os.environ.get("FI_GW_FUSE_MAX_ATTEMPTS", "12")),
-            log_file=os.environ.get("FI_GW_LOG_FILE", ""),
-            log_enabled=os.environ.get("FI_GW_LOG_ENABLED", "1") == "1",
-        )
 
 
 def _guard_budget(config: GatewayConfig):
@@ -361,200 +217,51 @@ def _guard_budget(config: GatewayConfig):
     )
 
 
-def validate_gateway_config(config: GatewayConfig) -> str:
-    """Validate the single configured route before opening the listener."""
-    if not (1 <= config.port <= 65535):
-        raise ValueError("gateway port must be between 1 and 65535")
-    if config.bind not in {"127.0.0.1", "::1", "localhost"}:
-        raise ValueError("non-loopback gateway binding requires an explicitly authenticated deployment")
-    if not config.provider_id.strip():
-        raise ValueError("FI_GW_PROVIDER_ID must be nonempty")
-    if config.circuit_breaker_threshold <= 0:
-        raise ValueError("circuit breaker threshold must be positive")
-    if config.circuit_breaker_window_seconds <= 0:
-        raise ValueError("circuit breaker window must be positive")
-    if config.long_failure_window_seconds <= 0 or config.long_failure_threshold <= 0:
-        raise ValueError("long failure window and threshold must be positive")
-    if config.circuit_breaker_recovery_seconds < 0:
-        raise ValueError("circuit breaker recovery must not be negative")
-    if config.circuit_breaker_max_recovery_seconds < config.circuit_breaker_recovery_seconds:
-        raise ValueError("circuit breaker max recovery must cover the base recovery")
-    if config.circuit_breaker_max_open_cycles <= 0:
-        return "circuit_breaker_max_open_cycles must be positive"
-    if config.circuit_breaker_probe_max <= 0:
-        raise ValueError("circuit breaker probe limit must be positive")
-    if config.max_concurrent_per_model < 0:
-        raise ValueError("per-model concurrency must not be negative")
-    if config.model_max_concurrent < 0:
-        raise ValueError("model concurrency ceiling must not be negative")
-    if config.model_max_concurrent and config.model_max_concurrent < config.max_concurrent_per_model:
-        raise ValueError("model concurrency ceiling must cover the initial per-model limit")
-    if config.retry_base_seconds < 0 or config.retry_max_seconds < config.retry_base_seconds:
-        raise ValueError("retry backoff bounds are invalid")
-    if config.retry_jitter < 0:
-        raise ValueError("retry jitter must not be negative")
-    if config.retry_total_seconds <= 0:
-        raise ValueError("retry total budget must be positive")
-    for name in (
-        "upstream_timeout", "client_timeout", "connect_timeout",
-        "response_header_timeout", "first_byte_timeout", "read_idle_timeout", "stream_overall_timeout",
-    ):
-        if getattr(config, name) <= 0:
-            raise ValueError(f"{name} must be positive")
-    if config.sse_read_size <= 0:
-        raise ValueError("SSE read size must be positive")
-    endpoint = endpoint_id_from_url(config.upstream)
-    # Every configured environment must be a distinct credential-free identity,
-    # so two environments can never share circuit state.
-    envs = resolve_environments(config)
-    validate_route_identities([
-        {"model": "__catalog__", "provider": name, "endpoint": endpoint_id_from_url(url)}
-        for name, url in envs.items()
-    ])
-    return endpoint
+def build_controllers(
+    config: GatewayConfig,
+    *,
+    shared_budget: SharedAdmissionBudget | None = None,
+    account: str = "",
+) -> Dict[str, AdmissionController]:
+    """One controller per environment, each carrying that environment's own config.
 
+    Environments share a single GatewayConfig by default, which gives them
+    separate circuits, cooldowns and rate-limit state but ONE concurrency policy.
+    ``FI_GW_<NAME>_<SETTING>`` overrides give an environment its own limits;
+    only the variables actually set are overridden, so an environment with no
+    settings behaves exactly as before.
 
-@dataclass(frozen=True)
-class RouteContext:
-    """Immutable result of resolving a request's environment.
+    ``shared_budget`` opts every controller into ONE gateway-wide concurrency
+    budget (SharedAdmissionBudget.from_config). When omitted — the default —
+    each controller enforces its own ``max_concurrent_global`` exactly as
+    before, so an unconfigured deployment is behaviourally unchanged.
 
-    Resolved exactly once at request entry, before any forwarding or retry
-    work, so no retry, failover, or streaming handler can reinterpret the
-    destination or substitute another environment.
-
-    ``forwarded_path`` is the upstream path with the local environment prefix
-    removed, so the same model ID is valid in either environment and the
-    environment is chosen only by the local path prefix.
+    ``account`` names the upstream account identity every controller serves
+    (the account family; here the environment names it). Empty means the
+    controllers carry no account identity, matching the previous behaviour.
     """
-
-    environment: str
-    upstream_root: str
-    forwarded_path: str
-
-    def __post_init__(self) -> None:
-        # Derive the credential-free endpoint identity here so logs and
-        # circuits never see a credential-bearing URL.
-        object.__setattr__(self, "endpoint", endpoint_id_from_url(self.upstream_root))
-
-    endpoint: str = ""
-
-
-#: Local path prefix that selects the primary environment. Requests under this
-#: prefix keep exactly their previous target and authentication behaviour.
-PRIMARY_PREFIX = "/v1"
-#: Local path prefix for the Anthropic-compatible surface of the primary
-#: environment, preserved so existing clients are unaffected.
-PRIMARY_ANTHROPIC_PREFIX = "/anthropic/v1"
-
-
-def parse_upstream_spec(spec: str) -> Dict[str, str]:
-    """Parse ``name=url,name=url`` into an ordered environment table.
-
-    Malformed entries are dropped rather than failing startup: a bad name
-    simply never becomes selectable, and the primary environment keeps serving.
-    Blank names and URLs are rejected, and duplicate names keep the first value
-    so the table stays deterministic.
-    """
-    routes: Dict[str, str] = {}
-    for chunk in (spec or "").split(","):
-        chunk = chunk.strip()
-        if not chunk or "=" not in chunk:
-            continue
-        name, _, url = chunk.partition("=")
-        name = name.strip()
-        url = url.strip().rstrip("/")
-        if not name or not url:
-            continue
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
-            continue
-        if name not in routes:
-            routes[name] = url
-    return routes
-
-
-def resolve_environments(config: GatewayConfig) -> Dict[str, str]:
-    """Environment table: the primary environment plus every configured extra.
-
-    The primary environment is always present under ``provider_id``, so a
-    single-upstream deployment is unchanged. A secondary name colliding with
-    ``provider_id`` is skipped so one env edit cannot silently redirect the
-    primary environment.
-    """
-    envs: Dict[str, str] = {config.provider_id: config.upstream}
-    for name, upstream in (config.upstreams or {}).items():
-        if name == config.provider_id:
-            continue
-        envs[name] = upstream
-    return envs
-
-
-class RouteResolutionError(ValueError):
-    """Raised when the requested environment is unknown or not configured."""
-
-    def __init__(self, environment: str, reason: str = "unknown environment"):
-        self.environment = environment
-        self.reason = reason
-        super().__init__(f"{reason}: {environment!r}")
-
-
-def resolve_route(path: str, config: GatewayConfig) -> RouteContext:
-    """Resolve the environment for one local request path.
-
-    Selection is by explicit local path prefix only. A path naming an
-    environment that is not configured raises RouteResolutionError so the
-    request fails locally; it is never forwarded to another environment. A
-    path with no environment prefix belongs to the primary environment and is
-    forwarded unchanged, preserving existing production clients exactly.
-    """
-    # Match on the pathname, but carry the original query text through as an
-    # opaque suffix. Parsing and rebuilding a query changes valid request
-    # targets (duplicate keys, blank values, escapes, ordering, and bare '?').
-    request_target = path or ""
-    pathname, separator, raw_query = request_target.partition("?")
-    query_suffix = f"?{raw_query}" if separator else ""
-    environments = resolve_environments(config)
-
-    # Environment prefixes are only recognised when followed by /v1, so a
-    # configured environment can never shadow the primary /v1 or /anthropic
-    # surfaces by matching a longer unrelated path.
-    for name in config.upstreams or {}:
-        if name == config.provider_id:
-            continue
-        for prefix in (f"/{name}/v1", f"/{name}/anthropic/v1"):
-            if pathname == prefix or pathname.startswith(prefix + "/"):
-                forwarded = pathname[len(f"/{name}"):] or "/"
-                return RouteContext(
-                    environment=name,
-                    upstream_root=environments[name],
-                    forwarded_path=(forwarded or "/") + query_suffix,
-                )
-
-    if pathname in (PRIMARY_PREFIX, PRIMARY_ANTHROPIC_PREFIX) or pathname.startswith(
-        PRIMARY_PREFIX + "/"
-    ) or pathname.startswith(PRIMARY_ANTHROPIC_PREFIX + "/") or pathname.startswith("/anthropic/"):
-        return RouteContext(
-            environment=config.provider_id,
-            upstream_root=config.upstream,
-            forwarded_path=request_target,
+    controllers: Dict[str, AdmissionController] = {}
+    for name, upstream in resolve_environments(config).items():
+        route = RouteContext(
+            environment=name, upstream_root=upstream, forwarded_path="/"
         )
-
-    # An explicit but unrecognised environment prefix fails locally rather than
-    # falling back to the primary environment: silently serving a staging
-    # request from production (or vice versa) is a cross-environment leak.
-    candidate = pathname.strip("/").split("/", 1)[0]
-    if candidate and candidate not in environments and not pathname.startswith("/__fi_gateway"):
-        if len(candidate) <= 64 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", candidate):
-            known = sorted(environments)
-            raise RouteResolutionError(
-                candidate,
-                f"unknown environment {candidate!r} (configured: {', '.join(known)})",
-            )
-
-    return RouteContext(
-        environment=config.provider_id,
-        upstream_root=config.upstream,
-        forwarded_path=request_target,
-    )
+        overrides = environment_overrides(name, config)
+        environment_config = replace(config, **overrides) if overrides else config
+        # The base config was validated before this point; an override can still
+        # have moved a limit out of range, so validate the effective config too.
+        _validate_environment_config(environment_config, name)
+        controllers[name] = AdmissionController(
+            environment_config,
+            route=route,
+            shared_budget=shared_budget,
+            account=account,
+        )
+        print(
+            f"[fi-gateway] environment={name} endpoint={route.endpoint}"
+            + (f" overrides={overrides}" if overrides else ""),
+            file=sys.stderr,
+        )
+    return controllers
 
 
 # ===========================================================================
@@ -577,6 +284,11 @@ def sanitize_unsupported_schema_patterns(body: bytes) -> "Tuple[bytes, int]":
         return body, 0
 
     if not isinstance(request, dict):
+        return body, 0
+    # Claude Code's server-side auto-mode review is an open protocol field.
+    # Keep the entire request byte-for-byte intact when it is present; even a
+    # well-intended schema cleanup must not mutate opaque classifier payloads.
+    if "safeguards" in request:
         return body, 0
 
     changed = 0
@@ -605,1809 +317,87 @@ def sanitize_unsupported_schema_patterns(body: bytes) -> "Tuple[bytes, int]":
         return body, 0
 
 
-# ---------------------------------------------------------------------------
-# Stable route identity and failure classification
-# ---------------------------------------------------------------------------
-
-
-def canonical_model_id(model: Any) -> str:
-    """Resolve only the known client context decoration at the gateway edge.
-
-    The canonical model ID is otherwise opaque. In particular, do not split,
-    replace, or derive it from a provider/URL suffix: ``glm-5.3-flash`` and
-    ``glm-5.3-flashstream`` are distinct IDs and must remain so.
-    """
-    if not isinstance(model, str):
-        return ""
-    model = model.strip()
-    if not model:
-        return ""
-    decorated = re.match(r"^(.*)\[([^\[\]\r\n]{1,32})\]$", model)
-    return decorated.group(1) or model if decorated else model
-
-
-def endpoint_id_from_url(url: str) -> str:
-    """Return a non-secret endpoint identity suitable for logs and breakers."""
-    parsed = urlsplit(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("upstream must be an HTTP(S) URL with a hostname")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("credential-bearing upstream URLs are not allowed")
-    host = parsed.hostname.lower()
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    port = parsed.port
-    default_port = 443 if parsed.scheme == "https" else 80
-    port_part = f":{port}" if port and port != default_port else ""
-    path = parsed.path.rstrip("/") or "/"
-    return f"{parsed.scheme}://{host}{port_part}{path}"
-
-
-def build_circuit_id(model_id: str, provider_id: str, endpoint_id: str) -> str:
-    """Build a collision-resistant, credential-free structured circuit ID."""
-    values = (model_id, provider_id, endpoint_id)
-    if any(not isinstance(value, str) or not value.strip() for value in values):
-        raise ValueError("model, provider, and endpoint IDs must be nonempty")
-    return json.dumps(
-        {"endpoint": endpoint_id, "model": model_id, "provider": provider_id},
-        ensure_ascii=True,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-
-
-def validate_route_identities(routes) -> List[str]:
-    """Reject duplicate structured route identities before serving traffic."""
-    identities = []
-    seen = set()
-    for route in routes:
-        circuit_id = build_circuit_id(
-            route["model"], route["provider"], route["endpoint"]
-        )
-        if circuit_id in seen:
-            raise ValueError(f"duplicate circuit identity for route {circuit_id}")
-        seen.add(circuit_id)
-        identities.append(circuit_id)
-    return identities
-
-
-#: Body markers identifying an edge/WAF rejection rather than a provider
-#: authentication failure. Cloudflare emits 403 with "error code: 1010" (its
-#: browser-integrity/bot block) for requests it refuses at the edge, *before*
-#: the origin ever evaluates the credential. Reading that as an authentication
-#: failure is doubly wrong: it reports a valid key as invalid, and an auth
-#: failure is charged against provider health, so a few blocked client requests
-#: can open circuits against a perfectly healthy upstream.
-EDGE_REJECTION_MARKERS: Tuple[str, ...] = (
-    "error code: 1010",
-    "error code: 1020",
-    "error code: 1006",
-    "cf-error",
-    "cloudflare",
-    "attention required",
-    "just a moment",
-    "access denied",
-    "request blocked",
-    "bot management",
-    "captcha",
-    "are you a robot",
+# Route identity, failure classification, and rate-limit parsing moved to
+# gateway.routing; re-exported so call sites and `from fi_gateway import ...`
+# keep working during the decomposition.
+from gateway.routing import (
+    EDGE_REJECTION_MARKERS,
+    build_circuit_id,
+    canonical_model_id,
+    classify_failure,
+    endpoint_id_from_url,
+    join_upstream_url,
+    rate_limit_scope,
+    rate_limit_scope_source,
+    retry_after_from_headers,
+    retry_after_seconds,
+    safe_rate_limit_metadata,
+    _safe_provider_identifier,
+    validate_route_identities,
 )
 
 
-def classify_failure(
-    status: int,
-    detail: str = "",
-    headers: Optional[Dict[str, str]] = None,
-) -> str:
-    """
-    Classify an upstream result without treating every error as outage.
-
-    Separates three conditions that all arrive as HTTP 403 but need different
-    handling: ``edge_rejection`` (a WAF refused us; our credential is fine and
-    the *client* is at fault), ``authentication`` (the provider evaluated our
-    credential and refused it), and ``rate_limited`` (throttling).
-    """
-    lowered = (detail or "").lower()
-    normalized = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
-
-    if status in (401, 403):
-        for marker in EDGE_REJECTION_MARKERS:
-            if marker in lowered:
-                return "edge_rejection"
-        if "cf-ray" in normalized or "cf-mitigated" in normalized:
-            return "edge_rejection"
-        if normalized.get("server", "").lower().startswith("cloudflare"):
-            return "edge_rejection"
-
-    if status == 429 or "rate limit" in lowered or "too many requests" in lowered:
-        return "rate_limited"
-    if status in (401, 403) or "authentication" in lowered or "unauthorized" in lowered:
-        return "authentication"
-    if (
-        "allcircuitsopenerror" in lowered
-        or "all provider circuits" in lowered
-        or "keypoolexhausted" in lowered
-    ):
-        return "provider_route_exhausted"
-    if status == 404 and ("model" in lowered or "not found" in lowered):
-        return "model_unavailable"
-    if status in (500, 502, 503, 504):
-        return "upstream_5xx"
-    if status == 408 or "timeout" in lowered or "timed out" in lowered:
-        return "timeout"
-    if "ssl" in lowered or "tls" in lowered:
-        return "tls"
-    if "connection reset" in lowered or "broken pipe" in lowered:
-        return "connection"
-    if status == 0:
-        return "transport"
-    if 400 <= status < 500:
-        return "client_request"
-    return ""
 
 
-def retry_after_seconds(value: Optional[str], now: Optional[float] = None) -> Optional[float]:
-    """Parse both Retry-After delta-seconds and HTTP-date forms."""
-    if not value:
-        return None
-    try:
-        return max(0.0, float(value))
-    except (TypeError, ValueError):
-        pass
-    try:
-        date = parsedate_to_datetime(value)
-        if date.tzinfo is None:
-            date = date.astimezone()
-        return max(0.0, date.timestamp() - (time.time() if now is None else now))
-    except (TypeError, ValueError, OverflowError):
-        return None
+
+# Token accounting and cache normalization moved to gateway.usage; re-exported
+# so existing call sites (AdmissionController, GatewayHandler) and the test
+# surface `from fi_gateway import ...` keep working during the decomposition.
+from gateway.usage import (
+    CACHE_TOKEN_FIELDS,
+    CacheEvidence,
+    _cache_evidence,
+    _cache_ratio,
+    _cache_usage_anomaly,
+    estimate_serialized_input_tokens,
+    estimate_tokens,
+)
+
+# Client identity, authorization and outbound hygiene. The Principal is the
+# single fact object for "who is calling": stable identity, credential id,
+# permissions, quotas and audit metadata. The outbound header builder is
+# deny-by-default, so a client can never assert gateway control-plane
+# identity (notably the status credential) to an upstream.
+from gateway.security import (
+    AuthenticationFailed,
+    RequestIdentity,
+    RouteProviderUnconfigured,
+    AuthorizationDenied,
+    Principal,
+    PrincipalError,
+    PrincipalResolver,
+    QuotaExceeded,
+    build_outbound_headers,
+    credential_fingerprint,
+)
+from gateway.security.secrets import redact_header_values, redact_stream
 
 
-def rate_limit_scope(headers: Dict[str, str]) -> str:
-    """Return provider-declared scope, preserving unknown when not supplied."""
-    normalized = {str(k).lower(): v for k, v in headers.items()}
-    declared = (normalized.get("x-ratelimit-scope") or normalized.get("ratelimit-scope") or "").lower()
-    if declared in {"model", "route", "per-model", "model-scoped"}:
-        return "model"
-    if declared in {"account", "global", "account-wide", "provider"}:
-        return "account"
-    return "unknown"
 
 
-def rate_limit_scope_source(headers: Dict[str, str], body_scope: str = "") -> str:
-    """Describe whether the provider explicitly identified throttle scope."""
-    if rate_limit_scope(headers) != "unknown":
-        return "header"
-    if body_scope in {"account", "model"}:
-        return "body"
-    return "unknown"
 
-
-def _safe_provider_identifier(value: Any, limit: int = 96) -> str:
-    """Keep only short, structured provider codes suitable for diagnostics."""
-    if not isinstance(value, str):
-        return ""
-    value = value.strip()
-    if not value or len(value) > limit or not re.fullmatch(r"[A-Za-z0-9_.:-]+", value):
-        return ""
-    return value
-
-
-def safe_rate_limit_metadata(headers: Dict[str, str], error_body: bytes) -> Dict[str, Any]:
-    """Extract allowlisted error fields without retaining provider prose/body."""
-    payload: Dict[str, Any] = {}
-    try:
-        decoded = json.loads(error_body[:65_536].decode("utf-8", errors="strict"))
-        if isinstance(decoded, dict):
-            payload = decoded
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        pass
-    error = payload.get("error")
-    if not isinstance(error, dict):
-        error = {}
-    body_scope = (error.get("scope") or payload.get("scope") or "")
-    body_scope = body_scope.lower() if isinstance(body_scope, str) else ""
-    if body_scope in {"global", "account-wide", "provider"}:
-        body_scope = "account"
-    if body_scope in {"route", "per-model", "model-scoped"}:
-        body_scope = "model"
-    if body_scope not in {"account", "model"}:
-        body_scope = ""
-    request_id = ""
-    normalized = {str(key).lower(): value for key, value in headers.items()}
-    for key in ("x-request-id", "x-upstream-request-id", "request-id"):
-        request_id = _safe_provider_identifier(normalized.get(key, ""), 160)
-        if request_id:
-            break
-    scope = rate_limit_scope(headers)
-    if scope == "unknown" and body_scope:
-        scope = body_scope
-    return {
-        "provider_error_code": _safe_provider_identifier(
-            error.get("code") or payload.get("code")),
-        "provider_error_type": _safe_provider_identifier(
-            error.get("type") or payload.get("type")),
-        "upstream_request_id": request_id,
-        "rate_limit_scope": scope,
-        "rate_limit_scope_source": rate_limit_scope_source(headers, body_scope),
-    }
-
-
-def retry_after_from_headers(headers: Dict[str, str]) -> Optional[str]:
-    """Case-insensitively derive delay from Retry-After or reset metadata."""
-    normalized = {str(key).lower(): value for key, value in headers.items()}
-    retry_after = normalized.get("retry-after")
-    if retry_after:
-        return retry_after
-    reset = normalized.get("x-ratelimit-reset")
-    if not reset:
-        return None
-    try:
-        value = float(reset)
-    except (TypeError, ValueError):
-        return None
-    # Providers commonly send either an epoch timestamp or a relative delay.
-    delay = value - time.time() if value > time.time() else value
-    return str(max(0.0, delay))
-def join_upstream_url(base: str, path: str) -> str:
-    """Join a configured base and request path without duplicating /anthropic."""
-    base = base.rstrip("/")
-    if base.endswith("/anthropic") and path.startswith("/anthropic/"):
-        path = path[len("/anthropic"):]
-    return base + path
-
-
-class RouteCircuit:
-    """State for one model/provider/endpoint route.
-
-    The admission controller owns the lock around this object. 429 and
-    authentication failures are deliberately not passed here; they have
-    separate suppression/error semantics.
-    """
-
-    def __init__(self, config: "GatewayConfig", circuit_id: str, model: str,
-                 provider: str, endpoint: str, clock=None):
-        self.config = config
-        self.circuit_id = circuit_id
-        self.model = model
-        self.provider = provider
-        self.endpoint = endpoint
-        self._clock = clock or time.monotonic
-        self.state = "CLOSED"
-        self.failures: deque = deque()
-        self.long_failures: deque = deque()
-        self.opened_at = 0.0
-        self.next_probe_at = 0.0
-        self.half_open_at = 0.0
-        self.half_open_probes = 0
-        self.open_count = 0
-        self.last_failure_category = ""
-        self.last_failure_status = 0
-        self.last_failure_at = 0.0
-        self.last_success_at = 0.0
-        self.previous_state = ""
-        self.last_transition_at = 0.0
-        self.last_transition_reason = ""
-
-    def _transition(self, state: str, now: float, reason: str):
-        if self.state != state:
-            self.previous_state = self.state
-            self.state = state
-            self.last_transition_at = now
-            self.last_transition_reason = reason
-
-    def _prune(self, now: float):
-        cutoff = now - self.config.circuit_breaker_window_seconds
-        while self.failures and self.failures[0] <= cutoff:
-            self.failures.popleft()
-        long_cutoff = now - self.config.long_failure_window_seconds
-        while self.long_failures and self.long_failures[0] <= long_cutoff:
-            self.long_failures.popleft()
-
-    def can_attempt(self, now: float) -> bool:
-        self._prune(now)
-        if self.state == "OPEN":
-            if now < self.next_probe_at:
-                return False
-            # Flapping guard. A breaker that has opened and re-opened this many
-            # times with no success in between is not converging -- it is
-            # oscillating, and each cycle keeps the route unavailable. Force it
-            # closed and hand out one clean probe so a genuinely recovered
-            # provider can serve traffic again. Real failures will re-open it
-            # immediately, which is correct and self-limiting.
-            if self.open_count >= self.config.circuit_breaker_max_open_cycles:
-                self._transition(
-                    "CLOSED", now,
-                    f"force_closed_after_{self.open_count}_open_cycles",
-                )
-                self.half_open_probes = 0
-                self.failures.clear()
-                self.long_failures.clear()
-                self.open_count = 0
-                return True
-            self._transition("HALF_OPEN", now, "cooldown_elapsed")
-            self.half_open_at = now
-            self.half_open_probes = 0
-        if self.state == "HALF_OPEN":
-            return self.half_open_probes < self.config.circuit_breaker_probe_max
-        return True
-
-    def begin_attempt(self, now: float):
-        if self.state == "HALF_OPEN":
-            self.half_open_probes += 1
-            return True
-        return False
-
-    def cancel_attempt(self, now: float):
-        """Release a half-open probe slot when its owner is cancelled."""
-        if self.state == "HALF_OPEN" and self.half_open_probes > 0:
-            self.half_open_probes -= 1
-            self.last_transition_reason = "probe_cancelled"
-            self.last_transition_at = now
-
-    def record_success(self, now: float):
-        self.last_success_at = now
-        self.failures.clear()
-        self.long_failures.clear()
-        if self.state == "HALF_OPEN":
-            self._transition("CLOSED", now, "probe_success")
-            self.half_open_probes = 0
-            self.open_count = 0
-
-    def record_failure(self, category: str, status: int, now: float):
-        if category not in {"upstream_5xx", "connection", "timeout", "tls", "transport"}:
-            return
-        self.last_failure_category = category
-        self.last_failure_status = status
-        self.last_failure_at = now
-        # Requests admitted before the threshold can finish concurrently;
-        # they must not reset the cooldown or amplify the reopen backoff.
-        if self.state == "OPEN":
-            return
-        if self.state == "HALF_OPEN":
-            self._open(now)
-            return
-        self._prune(now)
-        self.failures.append(now)
-        self.long_failures.append(now)
-        if (
-            len(self.failures) >= self.config.circuit_breaker_threshold
-            or len(self.long_failures) >= self.config.long_failure_threshold
-        ):
-            self._open(now)
-
-    def _open(self, now: float):
-        self._transition("OPEN", now, "failure_threshold_or_probe_failure")
-        self.opened_at = now
-        self.open_count += 1
-        base = self.config.circuit_breaker_recovery_seconds
-        duration = min(
-            self.config.circuit_breaker_max_recovery_seconds,
-            base * (2 ** min(self.open_count - 1, 3)),
-        )
-        self.next_probe_at = now + max(0.0, duration)
-        self.half_open_probes = 0
-
-    def snapshot(self) -> Dict[str, Any]:
-        now = self._clock()
-        self._prune(now)
-        return {
-            "circuit_id": self.circuit_id,
-            "model": self.model,
-            "provider": self.provider,
-            "endpoint_id": self.endpoint,
-            "state": self.state,
-            "previous_state": self.previous_state,
-            "last_transition_at": self.last_transition_at,
-            "last_transition_reason": self.last_transition_reason,
-            "failure_count": len(self.failures),
-            "last_failure_category": self.last_failure_category,
-            "last_failure_status": self.last_failure_status,
-            "last_failure_at": self.last_failure_at,
-            "opened_at": self.opened_at,
-            "half_open_at": self.half_open_at,
-            "next_probe_at": self.next_probe_at,
-            "last_success_at": self.last_success_at,
-            "open_count": self.open_count,
-            "breaker_threshold": self.config.circuit_breaker_threshold,
-            "recovery_seconds": self.config.circuit_breaker_recovery_seconds,
-        }
-
-
-def estimate_tokens(body: bytes, chars_per_token: float = 3.5) -> int:
-    """Conservatively estimate request tokens from the full serialized body.
-
-    Tool schemas and Responses API items add substantial syntax that a
-    hand-picked ``system``/``messages`` traversal omits. Retry admission must
-    be based on the actual wire payload, so retain the content estimate only
-    as a floor and apply a 2x safety margin to serialized JSON size.
-    """
-    chars_per_token = max(0.5, float(chars_per_token))
-    serialized_estimate = int(len(body) / (chars_per_token / 2.0))
-    try:
-        req = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return max(1, serialized_estimate)
-    if not isinstance(req, dict):
-        return max(1, serialized_estimate)
-
-    total_chars = 0
-    system = req.get("system")
-    if isinstance(system, str):
-        total_chars += len(system)
-    elif isinstance(system, list):
-        for block in system:
-            if isinstance(block, dict) and "text" in block:
-                total_chars += len(block["text"])
-
-    messages = req.get("messages", [])
-    if isinstance(messages, list):
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            content = msg.get("content")
-            if isinstance(content, str):
-                total_chars += len(content)
-            elif isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict) and "text" in block:
-                        total_chars += len(block["text"])
-    input_items = req.get("input", [])
-    if isinstance(input_items, list):
-        for item in input_items:
-            if isinstance(item, str):
-                total_chars += len(item)
-            elif isinstance(item, dict):
-                content = item.get("content")
-                if isinstance(content, str):
-                    total_chars += len(content)
-                elif isinstance(content, list):
-                    for block in content:
-                        if isinstance(block, dict) and "text" in block:
-                            total_chars += len(block["text"])
-
-    content_estimate = int(total_chars / chars_per_token)
-    return max(1, content_estimate, serialized_estimate)
-
-
-def estimate_serialized_input_tokens(body: bytes, chars_per_token: float = 3.5) -> int:
-    """Uncalibrated actual-input estimate; distinct from the 2x admission cost."""
-    if not body:
-        return 0
-    chars_per_token = max(0.5, float(chars_per_token))
-    return max(1, int(len(body) / chars_per_token))
-
-
-def _provider_usage(chunk: bytes, is_sse: bool) -> Dict[str, int]:
-    """Read only numeric usage counters from one JSON body or SSE event."""
-    try:
-        payload = (
-            _parse_sse_event(chunk)["json"] if is_sse
-            else json.loads(chunk.decode("utf-8", errors="strict"))
-        )
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
-        return {}
-    if not isinstance(payload, dict):
-        return {}
-    candidates = [payload]
-    for key in ("response", "data"):
-        nested = payload.get(key)
-        if isinstance(nested, dict):
-            candidates.append(nested)
-    usage = next((node.get("usage") for node in candidates
-                  if isinstance(node.get("usage"), dict)), None)
-    if not isinstance(usage, dict):
-        return {}
-    input_tokens = usage.get("input_tokens", usage.get("prompt_tokens"))
-    output_tokens = usage.get("output_tokens", usage.get("completion_tokens"))
-    result = {}
-    if isinstance(input_tokens, int) and not isinstance(input_tokens, bool) and input_tokens >= 0:
-        result["actual_input_tokens"] = input_tokens
-    if isinstance(output_tokens, int) and not isinstance(output_tokens, bool) and output_tokens >= 0:
-        result["actual_output_tokens"] = output_tokens
-    return result
-
-
-def classify_request_size(estimated_tokens: int, config: GatewayConfig) -> str:
-    if estimated_tokens < config.small_threshold:
-        return "small"
-    elif estimated_tokens < config.medium_threshold:
-        return "medium"
-    elif estimated_tokens < config.large_threshold:
-        return "large"
-    return "very-large"
-
-
-def max_retries_for_size(size_bucket: str, config: GatewayConfig) -> int:
-    mapping = {
-        "small": config.max_retries_small,
-        "medium": config.max_retries_medium,
-        "large": config.max_retries_large,
-        "very-large": config.max_retries_very_large,
-    }
-    return mapping.get(size_bucket, config.max_retries_medium)
-
-
-def classify_request_kind(body: bytes, explicit_intent: str = "") -> str:
-    """Classify trusted client intent before falling back to request shape.
-
-    Model identity is not a reliable proxy for foreground/background work. The
-    caller may provide an explicit trusted intent; otherwise requests are
-    conservative unknown/P1 rather than promoted by a hardcoded model list.
-    """
-    intent = (explicit_intent or "").strip().lower()
-    if intent in {"primary", "foreground", "interactive", "p0"}:
-        return "primary"
-    if intent in {"classifier", "background", "p2"}:
-        return "classifier"
-    if intent in {"compaction", "p1"}:
-        return "unknown"
-    try:
-        req = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return "unknown"
-    return "unknown" if isinstance(req, dict) else "unknown"
-
-
-def kind_to_priority(kind: str) -> int:
-    """Lower number = higher priority."""
-    mapping = {
-        "primary": 0,
-        "unknown": 1,
-        "classifier": 2,
-    }
-    return mapping.get(kind, 1)
 
 
 # ===========================================================================
 # Structured log entry
 # ===========================================================================
 
+#: The log-entry fields ``endpoint``, ``model`` and ``resolved_model`` carry
+#: CLIENT-SUPPLIED strings (the request path and the body's model id). A
+#: single 1 MiB model id is written twice into the JSONL line, so unbounded
+#: values turn one request into megabytes of disk. Values at or below this
+#: length are kept verbatim; longer ones are folded to the SAME bounded
+#: shape the admission controller already uses for its model-state key
+#: (``gateway/admission.py``): <first 64>#<sha256 hex[:32]>. The hash (not a
+#: plain truncation) keeps two different long ids from collapsing onto one
+#: log key. Routing, admission keying and the upstream body still see the
+#: ORIGINAL value -- this bound applies to the log record only.
 
-@dataclass
-class RequestLogEntry:
-    """One physical HTTP attempt to FreeInference."""
-    request_id: str = ""
-    logical_request_id: str = ""
-    incoming_request_id: str = ""
-    monotonic_started: float = 0.0
-    monotonic_completed: float = 0.0
-    timestamp_started: float = 0.0
-    timestamp_completed: float = 0.0
-    duration_ms: float = 0.0
-    client: str = ""
-    session_id: str = ""
-    endpoint: str = ""
-    model: str = ""
-    resolved_model: str = ""
-    # Served-backend identity, propagated from HI's sanitized response headers
-    # (X-FI-Served-*). ``model``/``resolved_model`` are what the CLIENT asked
-    # for; these name the endpoint/provider that actually served the request.
-    # Empty when the upstream did not emit them (e.g. a non-HI upstream) — never
-    # inferred from owned_by or the route label.
-    served_model: str = ""
-    served_endpoint_id: str = ""
-    served_provider: str = ""
-    http_status: int = 0
-    upstream_status: int = 0
-    downstream_status: int = 0
-    last_upstream_status: int = 0
-    gateway_error_code: str = ""
-    upstream_failure_category: str = ""
-    rate_limit_scope: str = ""
-    rate_limit_scope_source: str = ""
-    retry_not_before: str = ""
-    retry_admission_reason: str = ""
-    remaining_retry_budget_ms: int = 0
-    physical_attempt_count: int = 0
-    estimated_tokens_basis: str = "serialized_json_bytes_conservative_estimate"
-    provider_error_code: str = ""
-    provider_error_type: str = ""
-    request_fingerprint: str = ""
-    repeated_submission_count: int = 0
-    seconds_since_previous_identical_request: float = -1.0
-    attempt: int = 1
-    request_body_size: int = 0
-    wire_payload_bytes: int = 0
-    estimated_input_tokens: int = 0
-    estimated_actual_input_tokens: int = 0
-    raw_estimated_input_tokens: int = 0
-    conservative_admission_cost: int = 0
-    actual_input_tokens: int = -1
-    actual_output_tokens: int = -1
-    token_estimator_calibration_samples: int = 0
-    actual_token_estimate_basis: str = "serialized_bytes_fallback"
-    request_kind: str = ""
-    request_priority: int = 1
-    request_size_bucket: str = ""
-    active_upstream_count: int = 0
-    queue_depth: int = 0
-    rate_limit_headers: Dict[str, str] = field(default_factory=dict)
-    retry_after: str = ""
-    error: str = ""
-    failure_category: str = ""
-    circuit_id: str = ""
-    circuit_state: str = ""
-    provider_id: str = ""
-    endpoint_id: str = ""
-    is_retry: bool = False
-    header_latency_ms: float = 0.0
-    first_event_latency_ms: float = 0.0
-    last_event_at: float = 0.0
-    upstream_bytes: int = 0
-    downstream_bytes: int = 0
-    terminal_event_present: Optional[bool] = None
-    headers_committed: bool = False
-    body_finished: bool = False
-    cancellation_cause: str = ""
-    upstream_outcome: str = ""
-    downstream_outcome: str = ""
-    retry_budget_exhausted: bool = False
-    upstream_request_id: str = ""
-    timeout_phase: str = ""
-    retry_decision: str = ""
-    final_gateway_outcome: str = ""
-    physical_attempts: List[Dict[str, Any]] = field(default_factory=list)
-    # Provider semantic-outcome telemetry. Recorded separately from model
-    # context so cache collapse / warmup storms are diagnosable without ever
-    # injecting diagnostic text into the transcript.
-    stub_reason: str = ""
-    stub_text: str = ""
-    # Shared-guard decision fields. Populated when runaway_guard is active.
-    guard_disposition: str = ""
-    guard_detector: str = ""
-    guard_fingerprint: str = ""
-    guard_reason: str = ""
-    cached_input_tokens: int = -1
-    output_tokens: int = -1
-    cache_ratio: float = -1.0
-    fuse_wasted_tokens: int = 0
-    fuse_tripped: bool = False
 
 
-# ===========================================================================
-# Admission controller (shared state)
-# ===========================================================================
 
 
-@dataclass
-class RateLimitState:
-    """Bounded per-scope state for one account or model throttle."""
-    failure_streak: int = 0
-    last_failure_at: float = 0.0
-    not_before: float = 0.0
-    scope_source: str = "unknown"
-    reason: str = ""
 
-
-class AdmissionController:
-    """
-    Global admission controller shared across all clients.
-    
-    Thread-safe. All state protected by a single lock + condition variable.
-    """
-
-    def __init__(self, config: GatewayConfig, clock=None, route: Optional[RouteContext] = None):
-        self.config = config
-        self._clock = clock or time.monotonic
-        #: The environment this controller governs. A listener serving several
-        #: environments builds one controller each, so a 429, a degraded 5xx
-        #: streak, or an open circuit in one environment cannot throttle or
-        #: open circuits against another.
-        self.route = route or RouteContext(
-            environment=config.provider_id,
-            upstream_root=config.upstream,
-            forwarded_path="/",
-        )
-
-        self._lock = threading.Lock()
-        self._condition = threading.Condition(self._lock)
-        self._shutdown = False
-
-        # Concurrency tracking
-        self._active_count = 0
-        self._active_by_client: Dict[str, int] = defaultdict(int)
-        self._active_by_priority: Dict[int, int] = defaultdict(int)
-        self._active_by_model: Dict[str, int] = defaultdict(int)
-        self._model_limits: Dict[str, int] = {}
-        self._model_paused_until: Dict[str, float] = {}
-        self._model_pause_reason: Dict[str, str] = {}
-        self._model_successes: Dict[str, int] = defaultdict(int)
-        self._model_ewma_latency: Dict[str, float] = {}
-        self._model_latency_baseline: Dict[str, float] = {}
-        self._model_last_recovery: Dict[str, float] = defaultdict(float)
-
-        # Health state is account/admission pressure. Per-route availability
-        # lives in ``_circuits`` and deliberately does not conflate 429/auth
-        # with infrastructure failure.
-        self._health_state = "healthy"
-        self._degraded_since = 0.0
-
-        self._endpoint_id = self.route.endpoint
-        self._provider_id = self.route.environment
-        self._circuits: Dict[str, RouteCircuit] = {}
-        self._last_rejection_reason = ""
-
-        # 5xx circuit-breaking
-        self._5xx_timestamps: List[float] = []
-
-        # 429 cooldown is tracked independently by declared scope. Unknown
-        # provider scope is enforced account-wide but stays labelled unknown.
-        self._account_rate_limit = RateLimitState()
-        self._model_rate_limits: OrderedDict[str, RateLimitState] = OrderedDict()
-        self._max_model_rate_limit_states = 64
-        self._last_attempt_diagnostics: Dict[str, Any] = {}
-        self._token_calibration: Dict[str, Dict[str, float]] = {}
-        self._request_fingerprint_key = os.urandom(32)
-        self._recent_large_requests: OrderedDict[str, Dict[str, Any]] = OrderedDict()
-        self._last_large_request_diagnostic: Dict[str, Any] = {}
-
-        # Queue
-        self._queue: deque = deque()  # (event, client, priority, model)
-
-        # Stats
-        self._total_requests = 0
-        self._total_429s = 0
-        self._total_5xxs = 0
-        self._total_transport_errors = 0
-        self._last_429_time = 0.0
-        self._last_retry_after = ""
-
-        # Sliding windows
-        self._recent_5xx_window: List[float] = []
-        self._recent_429_window: List[float] = []
-        self._recent_transport_error_window: List[float] = []
-        self._recent_request_times: List[float] = []
-
-        # Per-client tracking
-        self._client_inflight: Dict[str, int] = defaultdict(int)
-        self._client_total: Dict[str, int] = defaultdict(int)
-
-        # Adaptive recovery
-        self._last_recovery_attempt = 0.0
-        self._fair_cursor: Dict[int, str] = {}
-
-    # ---- internal helpers ----
-
-    def _is_in_cooldown(self) -> bool:
-        return self._clock() < self._account_rate_limit.not_before
-
-    def _cooldown_remaining(self) -> float:
-        return max(0.0, self._account_rate_limit.not_before - self._clock())
-
-    def _prune_windows(self):
-        now = self._clock()
-        cutoff = now - self.config.circuit_breaker_window_seconds
-        self._recent_5xx_window = [t for t in self._recent_5xx_window if t > cutoff]
-        self._recent_429_window = [t for t in self._recent_429_window if t > cutoff]
-        self._recent_transport_error_window = [t for t in self._recent_transport_error_window if t > cutoff]
-        self._recent_request_times = [t for t in self._recent_request_times if t > now - 60.0]
-
-    def _route(self, model: str) -> RouteCircuit:
-        canonical = canonical_model_id(model) or "__unknown__"
-        circuit_id = build_circuit_id(
-            canonical, self._provider_id, self._endpoint_id
-        )
-        route = self._circuits.get(circuit_id)
-        if route is None:
-            route = RouteCircuit(
-                self.config, circuit_id, canonical,
-                self._provider_id, self._endpoint_id, clock=self._clock,
-            )
-            self._circuits[circuit_id] = route
-        return route
-
-    def _model_key(self, model: str) -> str:
-        return canonical_model_id(model) or "__unknown__"
-
-    def _model_limit(self, model: str) -> int:
-        key = self._model_key(model)
-        if key not in self._model_limits:
-            configured = self.config.max_concurrent_per_model
-            self._model_limits[key] = max(
-                1, configured or self.config.max_concurrent_global
-            )
-        return self._model_limits[key]
-
-    def _any_circuit(self, state: str) -> bool:
-        return any(route.state == state for route in self._circuits.values())
-
-    def _effective_max_concurrent(self) -> int:
-        if self._is_in_cooldown():
-            return self.config.cooldown_max_concurrent
-        elif self._health_state == "degraded":
-            return self.config.degraded_max_concurrent
-        return self.config.max_concurrent_global
-
-    def _is_recovery_probe(self, model: str) -> bool:
-        """
-        Whether this request may serve as the circuit's own recovery probe.
-
-        A HALF_OPEN circuit exists precisely to let one request through so it can
-        earn a success and close. If ordinary capacity and degraded-state rules
-        also reject that request, the breaker becomes unable to recover: it can
-        never observe the success required to close it. That is self-defeating,
-        and it is how this gateway ended up permanently degraded against a
-        provider that was answering in well under a second.
-
-        Recognizes both an already-HALF_OPEN circuit and an OPEN one whose
-        recovery window has elapsed. The second case is the common one: the
-        window elapsing does not by itself flip the state, so the very first
-        caller after it arrives would otherwise be judged as ordinary traffic
-        and rejected for capacity -- exactly when recovery is possible.
-        """
-        if not model:
-            return False
-        route = self._route(model)
-        if route.state == "HALF_OPEN":
-            return True
-        if route.state != "OPEN":
-            return False
-        # Probe-ready if the window has elapsed and a probe slot is free. Both
-        # checks are side-effect free apart from can_attempt()'s transition,
-        # which is idempotent for an already-transitioned circuit.
-        now = self._clock()
-        return route.next_probe_at <= now and route.half_open_probes < (
-            self.config.circuit_breaker_probe_max
-        )
-
-    def _admission_failure_reason(self, client: str, priority: int, model: str = "") -> str:
-        now = self._clock()
-        route = self._route(model)
-        if not route.can_attempt(now):
-            return "provider_circuit_open"
-        # A probing circuit is exempt from the generic capacity and degraded
-        # rejections below, but NOT from correctness limits: an explicit model
-        # pause or an account-level cooldown still applies to it.
-        if self._is_recovery_probe(model):
-            if self._model_paused_until.get(self._model_key(model), 0.0) > now:
-                return "model_paused"
-            if self._is_in_cooldown():
-                return "rate_limit_backoff"
-            return ""
-        model_key = self._model_key(model)
-        if self._model_paused_until.get(model_key, 0.0) > now:
-            return "model_paused"
-        if self._is_in_cooldown():
-            return "rate_limit_backoff"
-        if self._health_state == "rate_limited":
-            return "rate_limit_backoff" if priority > 0 else "admission_capacity"
-        if self._health_state == "degraded" and priority >= 2:
-            return "admission_capacity"
-        max_conc = self._effective_max_concurrent()
-        if model and self._active_by_model[model_key] >= min(max_conc, self._model_limit(model)):
-            return "model_capacity"
-        if self._active_count >= max_conc or self._client_inflight[client] >= self.config.max_concurrent_per_client:
-            return "admission_capacity"
-        return ""
-
-    def _wall_time_for_deadline(self, deadline: float) -> str:
-        if deadline <= 0:
-            return ""
-        remaining = max(0.0, deadline - self._clock())
-        return datetime.fromtimestamp(time.time() + remaining).astimezone().isoformat()
-
-    def retry_readiness(self, client: str, priority: int, model: str = "",
-                        retry_deadline: Optional[float] = None) -> Dict[str, Any]:
-        """Return the earliest known retry time and the current admission cause."""
-        with self._condition:
-            self._prune_windows()
-            self._update_health_state()
-            now = self._clock()
-            reason = self._admission_failure_reason(client, priority, model)
-            route = self._route(model)
-            model_key = self._model_key(model)
-            model_pause_until = self._model_paused_until.get(model_key, 0.0)
-            model_pause_reason = self._model_pause_reason.get(model_key, "")
-            known_cooldown = False
-            not_before = now
-            cooldown_not_before = now
-            circuit_not_before = now
-            scope = ""
-            scope_source = ""
-            if self._account_rate_limit.not_before > now:
-                cooldown_not_before = max(cooldown_not_before, self._account_rate_limit.not_before)
-                not_before = max(not_before, self._account_rate_limit.not_before)
-                scope = "unknown" if self._account_rate_limit.scope_source == "unknown" else "account"
-                scope_source = self._account_rate_limit.scope_source
-                known_cooldown = True
-            if model_pause_until > now:
-                if model_pause_reason == "429":
-                    cooldown_not_before = max(cooldown_not_before, model_pause_until)
-                not_before = max(not_before, model_pause_until)
-                if model_pause_reason == "429":
-                    state = self._model_rate_limits.get(model_key)
-                    scope = "model"
-                    scope_source = state.scope_source if state else "header"
-                    known_cooldown = True
-            if reason == "provider_circuit_open":
-                circuit_not_before = max(circuit_not_before, route.next_probe_at)
-                not_before = max(not_before, route.next_probe_at)
-            retry_after = max(0.0, not_before - now)
-            return {
-                "rejection_reason": reason,
-                "retry_admission_reason": reason or "ready",
-                "retry_after_seconds": retry_after if known_cooldown or reason == "provider_circuit_open" else 0.0,
-                "retry_not_before_monotonic": not_before,
-                "cooldown_not_before_monotonic": cooldown_not_before,
-                "circuit_not_before_monotonic": circuit_not_before,
-                "retry_not_before": self._wall_time_for_deadline(not_before) if not_before > now else "",
-                "rate_limit_scope": scope,
-                "rate_limit_scope_source": scope_source,
-                "rate_limit_reason": (
-                    model_pause_reason if model_pause_reason == "429"
-                    else self._account_rate_limit.reason if known_cooldown else ""
-                ),
-                "known_cooldown": known_cooldown,
-                "remaining_retry_budget_ms": (
-                    max(0, int((retry_deadline - now) * 1000))
-                    if retry_deadline is not None else None
-                ),
-                "cooldown_exceeds_retry_budget": bool(
-                    known_cooldown and retry_deadline is not None
-                    and cooldown_not_before >= retry_deadline
-                ),
-                "model_pause_remaining_seconds": max(0.0, model_pause_until - now),
-                "model_pause_reason": model_pause_reason,
-            }
-
-    def admission_diagnostic(self, client: str, priority: int, model: str = "") -> Dict[str, Any]:
-        """Backward-compatible request-local admission diagnostic."""
-        return self.retry_readiness(client, priority, model)
-
-    def record_attempt_diagnostics(self, diagnostics: Dict[str, Any]):
-        """Save allowlisted, payload-free last-upstream fields for /status."""
-        allowed = {
-            "last_upstream_status", "upstream_request_id", "rate_limit_scope",
-            "rate_limit_scope_source", "retry_not_before", "retry_admission_reason",
-            "physical_attempt_count", "estimated_tokens_basis", "provider_error_code",
-            "provider_error_type", "retry_after_seconds", "remaining_retry_budget_ms",
-            "upstream_failure_category", "gateway_error_code",
-            "actual_token_estimate_basis", "actual_input_tokens", "actual_output_tokens",
-            "wire_payload_bytes",
-        }
-        with self._condition:
-            self._last_attempt_diagnostics = {
-                key: value for key, value in diagnostics.items() if key in allowed
-            }
-
-    def estimate_actual_tokens(self, model: str, body: bytes,
-                               chars_per_token: float = 3.5) -> Dict[str, Any]:
-        raw_estimate = estimate_serialized_input_tokens(body, chars_per_token)
-        model_key = self._model_key(model)
-        with self._condition:
-            state = self._token_calibration.get(model_key, {})
-            ratio = float(state.get("ratio", 1.0))
-            samples = int(state.get("samples", 0))
-            estimate = max(1, int(round(raw_estimate * ratio))) if raw_estimate else 0
-            return {
-                "raw_estimate": raw_estimate,
-                "estimated_input_tokens": estimate,
-                "calibration_ratio": ratio,
-                "calibration_samples": samples,
-                "basis": "provider_usage_calibrated" if samples else "serialized_bytes_fallback",
-            }
-
-    def record_token_usage(self, model: str, raw_estimate: int, actual_input_tokens: int):
-        """Calibrate a model's byte estimate from successful provider usage."""
-        if raw_estimate <= 0 or actual_input_tokens <= 0:
-            return
-        ratio = max(0.1, min(8.0, actual_input_tokens / raw_estimate))
-        model_key = self._model_key(model)
-        with self._condition:
-            state = self._token_calibration.get(model_key)
-            if state is None:
-                state = {"ratio": ratio, "samples": 1, "last_actual_input_tokens": actual_input_tokens}
-            else:
-                state["ratio"] = 0.2 * ratio + 0.8 * float(state["ratio"])
-                state["samples"] = int(state["samples"]) + 1
-                state["last_actual_input_tokens"] = actual_input_tokens
-            self._token_calibration[model_key] = state
-
-    def record_large_request(self, method: str, path: str, model: str, body: bytes,
-                             estimated_tokens: int,
-                             incoming_request_id: str = "") -> Dict[str, Any]:
-        """Correlate repeated large submissions with a process-keyed fingerprint."""
-        if estimated_tokens < self.config.small_threshold:
-            return {}
-        material = b"\0".join((method.encode(), path.encode(), model.encode(), body))
-        fingerprint = hmac.new(
-            self._request_fingerprint_key, material, hashlib.sha256
-        ).hexdigest()[:20]
-        now = self._clock()
-        with self._condition:
-            stale = [
-                key for key, entry in self._recent_large_requests.items()
-                if now - entry["last_seen"] > 900.0
-            ]
-            for key in stale:
-                self._recent_large_requests.pop(key, None)
-            prior = self._recent_large_requests.pop(fingerprint, None)
-            if prior is None:
-                count = 1
-                previous_seconds = -1.0
-                first_seen = now
-            else:
-                count = int(prior["count"]) + 1
-                previous_seconds = max(0.0, now - float(prior["last_seen"]))
-                first_seen = float(prior["first_seen"])
-            self._recent_large_requests[fingerprint] = {
-                "count": count,
-                "first_seen": first_seen,
-                "last_seen": now,
-            }
-            while len(self._recent_large_requests) > 512:
-                self._recent_large_requests.popitem(last=False)
-            self._last_large_request_diagnostic = {
-                "fingerprint": fingerprint,
-                "model": self._model_key(model),
-                "request_path": path[:128],
-                "estimated_tokens": estimated_tokens,
-                "repeat_count": count,
-                "repeated": count > 1,
-                "previous_request_seconds_ago": previous_seconds,
-                "incoming_request_id": _safe_provider_identifier(incoming_request_id, 160),
-            }
-            return {
-                "fingerprint": fingerprint,
-                "repeat_count": count,
-                "repeated": count > 1,
-                "previous_request_seconds_ago": previous_seconds,
-            }
-
-    def _can_admit(self, client: str, priority: int, model: str = "") -> bool:
-        reason = self._admission_failure_reason(client, priority, model)
-        if reason:
-            self._last_rejection_reason = reason
-            return False
-        return True
-
-    def _update_health_state(self):
-        """Auto-transition health state based on conditions."""
-        now = self._clock()
-        for route in self._circuits.values():
-            route.can_attempt(now)  # also performs OPEN -> HALF_OPEN transition
-        if self._health_state == "rate_limited" and not self._is_in_cooldown():
-            if len(self._recent_5xx_window) >= self.config.circuit_breaker_threshold:
-                self._health_state = "degraded"
-                self._degraded_since = self._clock()
-            else:
-                self._health_state = "healthy"
-        elif self._health_state == "degraded":
-            elapsed = self._clock() - self._degraded_since
-            if elapsed > self.config.circuit_breaker_recovery_seconds:
-                if len(self._recent_5xx_window) == 0 and not self._any_circuit("OPEN"):
-                    self._health_state = "healthy"
-
-    # ---- public API ----
-
-    def acquire(self, client: str, priority: int = 1, timeout: float = 120.0,
-                model: str = "", wait_for_cooldown: bool = False,
-                result_diagnostic: Optional[Dict[str, Any]] = None) -> Optional[threading.Event]:
-        """
-        Request admission. Returns an Event that will be set when admitted,
-        or None if rejected.
-        """
-        deadline = self._clock() + timeout
-        entry = threading.Event()
-
-        with self._condition:
-            self._last_rejection_reason = ""
-            if result_diagnostic is not None:
-                result_diagnostic.clear()
-
-            def reject(reason: str):
-                self._last_rejection_reason = reason
-                if result_diagnostic is not None:
-                    result_diagnostic["rejection_reason"] = reason
-                return None
-
-            self._prune_windows()
-            self._update_health_state()
-
-            initial_reason = self._admission_failure_reason(client, priority, model)
-            if initial_reason in {"rate_limit_backoff", "model_paused"} and not wait_for_cooldown:
-                # New client submissions fail fast during known throttles.
-                # Only the gateway-owned retry path opts into waiting, and it
-                # supplies that logical request's bounded retry deadline.
-                return reject(initial_reason)
-
-            # Fast path: admit immediately when no already-eligible waiter has
-            # precedence. A waiter blocked on model A must not stall healthy
-            # model B, but equal-priority eligible work still gets the queue's
-            # fair turn.
-            eligible_queued = [
-                item for item in self._queue
-                if self._can_admit(item[1], item[2], item[3])
-            ]
-            can_admit_now = self._can_admit(client, priority, model)
-            queued_priority = min((item[2] for item in eligible_queued), default=None)
-            if (
-                can_admit_now
-                and (queued_priority is None or priority < queued_priority)
-            ):
-                self._admit(client, priority, model, entry)
-                entry.set()
-                if result_diagnostic is not None:
-                    result_diagnostic["admitted"] = True
-                return entry
-
-            # An OPEN circuit whose recovery window has NOT yet elapsed fails
-            # fast for every caller. Previously this was gated on `and not
-            # model`, so a request naming a known model skipped the reject and
-            # fell through to enqueue-and-wait -- parking a thread for the whole
-            # queue wait while holding a queue slot, which contributed to the
-            # saturation that wedged admission.
-            #
-            # A circuit whose window HAS elapsed is probe-ready: letting the
-            # caller through as the probe is how recovery happens, so it is not
-            # rejected here. `_admission_failure_reason` exempts that probe from
-            # the generic capacity/degraded rejections.
-            route = self._route(model)
-            if route.state == "OPEN" and not route.can_attempt(self._clock()):
-                # The recovery window has not elapsed. Wait for it only if this
-                # caller will actually be here when it arrives: waiting is the
-                # recovery path, but waiting past the caller's own deadline just
-                # parks a thread and holds a queue slot. That parking is what
-                # saturated admission while circuits were open.
-                #
-                # `timeout` is this caller's patience; comparing against the
-                # global max_queue_wait_seconds instead would let a 30s probe
-                # window swallow a caller that asked to be told sooner.
-                if not model:
-                    # No model means no safe route to resume onto.
-                    return reject("provider_circuit_open")
-                if route.next_probe_at - self._clock() > timeout:
-                    return reject("provider_circuit_open")
-
-            # During rate_limited/degraded, P2 is rejected immediately
-            if priority >= 2 and self._health_state in ("rate_limited", "degraded"):
-                return reject(
-                    "rate_limit_backoff" if self._health_state == "rate_limited"
-                    else "admission_capacity"
-                )
-
-            # Per-client limit reached
-            if self._client_inflight[client] >= self.config.max_concurrent_per_client:
-                return reject("admission_capacity")
-
-            # Queue full?
-            if len(self._queue) >= self.config.max_queue_size:
-                return reject("admission_capacity")
-
-            # Enqueue and wait
-            queue_entry = (entry, client, priority, model)
-            self._queue.append(queue_entry)
-
-            while True:
-                remaining = deadline - self._clock()
-                if remaining <= 0:
-                    try:
-                        self._queue.remove(queue_entry)
-                    except ValueError:
-                        pass
-                    reason = self._admission_failure_reason(client, priority, model)
-                    return reject(reason or "admission_timeout")
-
-                wake_for = min(remaining, 1.0)
-                route = self._route(model)
-                now = self._clock()
-                if route.state == "OPEN" and route.next_probe_at > now:
-                    wake_for = min(wake_for, route.next_probe_at - now)
-                model_key = self._model_key(model)
-                paused_until = self._model_paused_until.get(model_key, 0.0)
-                if paused_until > now:
-                    wake_for = min(wake_for, paused_until - now)
-                account_not_before = self._account_rate_limit.not_before
-                if account_not_before > now:
-                    wake_for = min(wake_for, account_not_before - now)
-                self._condition.wait(timeout=max(0.001, wake_for))
-                self._update_health_state()
-                self._try_admit_next()
-
-                if entry.is_set():
-                    if result_diagnostic is not None:
-                        result_diagnostic["admitted"] = True
-                    return entry
-
-                if self._clock() >= deadline:
-                    try:
-                        self._queue.remove(queue_entry)
-                    except ValueError:
-                        pass
-                    reason = self._admission_failure_reason(client, priority, model)
-                    return reject(reason or "admission_timeout")
-
-    def _admit(self, client: str, priority: int, model: str = "", entry=None):
-        self._active_count += 1
-        self._active_by_priority[priority] += 1
-        self._client_inflight[client] += 1
-        self._client_total[client] += 1
-        canonical = self._model_key(model)
-        self._active_by_model[canonical] += 1
-        self._route(model).begin_attempt(self._clock())
-        self._total_requests += 1
-        self._recent_request_times.append(self._clock())
-
-    def release(self, client: str, priority: int = 1, model: str = "", cancelled: bool = False):
-        """Release a completed request and wake next waiter."""
-        with self._condition:
-            if cancelled:
-                self._route(model).cancel_attempt(self._clock())
-            self._active_count = max(0, self._active_count - 1)
-            self._active_by_priority[priority] = max(0, self._active_by_priority[priority] - 1)
-            self._client_inflight[client] = max(0, self._client_inflight[client] - 1)
-            canonical = self._model_key(model)
-            self._active_by_model[canonical] = max(0, self._active_by_model[canonical] - 1)
-            self._try_admit_next()
-
-    def _try_admit_next(self):
-        """Try to admit the next queued request."""
-        if not self._queue:
-            return
-
-        # Find the highest-priority eligible class, then rotate clients within
-        # that class so one busy terminal cannot monopolize the model queue.
-        eligible = [
-            (i, item) for i, item in enumerate(self._queue)
-            if self._can_admit(item[1], item[2], item[3])
-        ]
-        if not eligible:
-            return
-        best_priority = min(item[1][2] for item in eligible)
-        candidates = [(i, item) for i, item in eligible if item[2] == best_priority]
-        clients = []
-        for _, item in candidates:
-            if item[1] not in clients:
-                clients.append(item[1])
-        cursor = self._fair_cursor.get(best_priority, "")
-        if cursor in clients:
-            start = (clients.index(cursor) + 1) % len(clients)
-            clients = clients[start:] + clients[:start]
-        selected_client = clients[0]
-        best_idx, _ = next((i, item) for i, item in candidates
-                           if item[1] == selected_client)
-        self._fair_cursor[best_priority] = selected_client
-
-        if best_idx < 0:
-            return
-
-        entry, client, priority, model = self._queue[best_idx]
-        del self._queue[best_idx]
-        self._admit(client, priority, model, entry)
-        entry.set()
-
-    def _bounded_model_rate_state(self, model_key: str) -> RateLimitState:
-        state = self._model_rate_limits.pop(model_key, None)
-        if state is None:
-            state = RateLimitState()
-        self._model_rate_limits[model_key] = state
-        while len(self._model_rate_limits) > self._max_model_rate_limit_states:
-            self._model_rate_limits.popitem(last=False)
-        return state
-
-    def _rate_limit_duration(self, state: RateLimitState, now: float,
-                             retry_after: Optional[str]) -> float:
-        reset_after = max(0.0, self.config.rate_limit_streak_reset_seconds)
-        if state.last_failure_at and now - state.last_failure_at >= reset_after:
-            state.failure_streak = 0
-        state.failure_streak += 1
-        state.last_failure_at = now
-        parsed_retry_after = retry_after_seconds(retry_after)
-        if parsed_retry_after is not None:
-            # Retry-After is provider evidence. Do not apply negative jitter
-            # that could send another request before the provider permits it.
-            return min(self.config.cooldown_max_seconds, parsed_retry_after)
-        base = self.config.cooldown_base_seconds * (
-            self.config.cooldown_multiplier ** (state.failure_streak - 1)
-        )
-        jitter = base * self.config.cooldown_jitter * (2 * random.random() - 1)
-        return min(self.config.cooldown_max_seconds, max(0.0, base + jitter))
-
-    def report_429(self, retry_after: Optional[str] = None, model: str = "",
-                   scope: str = "unknown", scope_source: str = "unknown"):
-        """Record a scoped 429; unknown scope is conservatively account-wide."""
-        with self._condition:
-            now = self._clock()
-            effective_scope = scope if scope in {"account", "model"} else "unknown"
-            if effective_scope == "model" and not model:
-                # The provider declared model scope, but this request has no
-                # model key. Enforce conservatively without claiming an
-                # account-wide provider limit.
-                effective_scope = "unknown"
-                scope_source = "unknown"
-            if effective_scope == "model" and model:
-                model_key = self._model_key(model)
-                state = self._bounded_model_rate_state(model_key)
-                duration = self._rate_limit_duration(state, now, retry_after)
-                state.not_before = max(state.not_before, now + duration)
-                state.scope_source = scope_source if scope_source in {"header", "body"} else "unknown"
-                state.reason = "upstream_429"
-                self._model_paused_until[model_key] = max(
-                    self._model_paused_until.get(model_key, 0.0), state.not_before
-                )
-                self._model_pause_reason[model_key] = "429"
-                # A paused route returns through one controlled probe, even
-                # if it had previously grown beyond one concurrent request.
-                self._model_limits[model_key] = 1
-            else:
-                state = self._account_rate_limit
-                duration = self._rate_limit_duration(state, now, retry_after)
-                state.not_before = max(state.not_before, now + duration)
-                state.scope_source = scope_source if scope_source in {"header", "body"} else "unknown"
-                state.reason = "upstream_429"
-                self._health_state = "rate_limited"
-            self._last_429_time = now
-            self._last_retry_after = retry_after or ""
-            self._total_429s += 1
-            self._recent_429_window.append(now)
-            self._condition.notify_all()
-
-    def report_5xx(self, status: int = 503, model: str = ""):
-        """Report a 5xx error. May trigger degraded state."""
-        with self._condition:
-            now = self._clock()
-            self._5xx_timestamps.append(now)
-            self._recent_5xx_window.append(now)
-            self._total_5xxs += 1
-            self._prune_windows()
-            self._route(model).record_failure(
-                "upstream_5xx", status, now
-            )
-            if model:
-                model_key = self._model_key(model)
-                self._model_limits[model_key] = 1
-                self._model_successes[model_key] = 0
-
-            if (self._health_state == "healthy" and
-                    len(self._recent_5xx_window) >= self.config.circuit_breaker_threshold):
-                self._health_state = "degraded"
-                self._degraded_since = self._clock()
-
-            self._condition.notify_all()
-
-    def report_transport_error(self, error_type: str = "unknown", model: str = ""):
-        """Report a transport/TLS error."""
-        with self._condition:
-            lowered = (error_type or "").lower()
-            if model and (
-                "keypoolexhausted" in lowered
-                or "allcircuitsopen" in lowered
-                or "all provider circuits" in lowered
-            ):
-                model_key = self._model_key(model)
-                duration = self.config.circuit_breaker_recovery_seconds
-                self._model_paused_until[model_key] = max(
-                    self._model_paused_until.get(model_key, 0.0),
-                    self._clock() + duration,
-                )
-                self._model_pause_reason[model_key] = "provider_route_exhausted"
-                self._model_limits[model_key] = 1
-            self._total_transport_errors += 1
-            self._recent_transport_error_window.append(self._clock())
-            self._prune_windows()
-            category = classify_failure(0, error_type)
-            self._route(model).record_failure(category, 0, self._clock())
-            if model:
-                model_key = self._model_key(model)
-                self._model_limits[model_key] = (
-                    1 if category == "provider_route_exhausted"
-                    else max(1, self._model_limit(model) // 2)
-                )
-                self._model_successes[model_key] = 0
-            if self._route(model).state == "OPEN":
-                self._health_state = "degraded"
-                self._degraded_since = self._degraded_since or self._clock()
-            self._condition.notify_all()
-
-    def report_success(self, model: str = "", latency_seconds: Optional[float] = None):
-        """Report a successful response."""
-        with self._condition:
-            now = self._clock()
-            reset_after = max(0.0, self.config.rate_limit_streak_reset_seconds)
-            account_state = self._account_rate_limit
-            if account_state.last_failure_at and now >= account_state.not_before:
-                if now - account_state.last_failure_at >= reset_after:
-                    account_state.failure_streak = 0
-                else:
-                    account_state.failure_streak = max(0, account_state.failure_streak - 1)
-            model_key = self._model_key(model)
-            model_state = self._model_rate_limits.get(model_key)
-            if model_state and model_state.last_failure_at and now >= model_state.not_before:
-                if now - model_state.last_failure_at >= reset_after:
-                    model_state.failure_streak = 0
-                else:
-                    model_state.failure_streak = max(0, model_state.failure_streak - 1)
-            self._route(model).record_success(now)
-            if model:
-                if latency_seconds is not None and latency_seconds >= 0:
-                    latency = float(latency_seconds)
-                    previous = self._model_ewma_latency.get(model_key)
-                    alpha = 0.2
-                    self._model_ewma_latency[model_key] = (
-                        latency if previous is None else alpha * latency + (1 - alpha) * previous
-                    )
-                    self._model_latency_baseline.setdefault(model_key, latency)
-                    baseline = self._model_latency_baseline[model_key]
-                    if self._model_ewma_latency[model_key] > baseline * 2.0:
-                        self._model_limits[model_key] = max(1, self._model_limit(model) // 2)
-                        self._model_successes[model_key] = 0
-                self._model_successes[model_key] += 1
-                if (
-                    self._model_successes[model_key] >= 3
-                    and now - self._model_last_recovery[model_key]
-                    >= self.config.adaptive_recovery_interval_seconds
-                ):
-                    ceiling = self.config.model_max_concurrent or self.config.max_concurrent_global
-                    self._model_limits[model_key] = min(
-                        ceiling,
-                        self._model_limit(model) + max(1, self.config.adaptive_recovery_step),
-                    )
-                    self._model_successes[model_key] = 0
-                    self._model_last_recovery[model_key] = now
-            if not self._any_circuit("OPEN") and not self._any_circuit("HALF_OPEN") and not self._is_in_cooldown():
-                self._health_state = "healthy"
-                self._recent_5xx_window.clear()
-            self._update_health_state()
-            self._condition.notify_all()
-
-    def close(self):
-        """Shut down the admission controller."""
-        with self._condition:
-            self._shutdown = True
-            self._condition.notify_all()
-
-    def get_status(self) -> Dict[str, Any]:
-        """Diagnostic snapshot."""
-        with self._condition:
-            self._prune_windows()
-            self._update_health_state()
-            now = self._clock()
-            account_state = self._account_rate_limit
-            last_attempt = dict(self._last_attempt_diagnostics)
-            last_large_request = dict(self._last_large_request_diagnostic)
-            large_state = self._recent_large_requests.get(
-                last_large_request.get("fingerprint", "")
-            )
-            if large_state:
-                last_large_request["last_seen_age_seconds"] = max(
-                    0.0, now - float(large_state["last_seen"])
-                )
-            account_scope = (
-                "unknown" if account_state.scope_source == "unknown" else "account"
-            )
-            return {
-                "health_state": self._health_state,
-                "active_upstream": self._active_count,
-                "max_concurrent_global": self.config.max_concurrent_global,
-                "effective_max_concurrent": self._effective_max_concurrent(),
-                "active_by_priority": dict(self._active_by_priority),
-                "active_by_client": dict(self._client_inflight),
-                "active_by_model": dict(self._active_by_model),
-                "queued": len(self._queue),
-                "queued_by_model": {
-                    canonical_model_id(item[3]) or "__unknown__": sum(
-                        1 for queued in self._queue
-                        if (canonical_model_id(queued[3]) or "__unknown__")
-                        == (canonical_model_id(item[3]) or "__unknown__")
-                    )
-                    for item in self._queue
-                },
-                "cooldown": "yes" if self._is_in_cooldown() else "no",
-                "cooldown_remaining_seconds": round(self._cooldown_remaining(), 1),
-                "consecutive_429s": account_state.failure_streak,
-                "account_rate_limit": {
-                    "active": account_state.not_before > now,
-                    "scope": account_scope,
-                    "scope_source": account_state.scope_source,
-                    "failure_streak": account_state.failure_streak,
-                    "last_failure_age_seconds": (
-                        max(0.0, now - account_state.last_failure_at)
-                        if account_state.last_failure_at else None
-                    ),
-                    "not_before": self._wall_time_for_deadline(account_state.not_before),
-                    "remaining_seconds": max(0.0, account_state.not_before - now),
-                    "reason": account_state.reason,
-                },
-                "model_rate_limits": {
-                    model: {
-                        "active": state.not_before > now,
-                        "scope": "model",
-                        "scope_source": state.scope_source,
-                        "failure_streak": state.failure_streak,
-                        "last_failure_age_seconds": max(0.0, now - state.last_failure_at),
-                        "not_before": self._wall_time_for_deadline(state.not_before),
-                        "remaining_seconds": max(0.0, state.not_before - now),
-                        "reason": state.reason,
-                    }
-                    for model, state in self._model_rate_limits.items()
-                },
-                "last_upstream_status": last_attempt.get("last_upstream_status", 0),
-                "upstream_failure_category": last_attempt.get("upstream_failure_category", ""),
-                "upstream_request_id": last_attempt.get("upstream_request_id", ""),
-                "rate_limit_scope_source": last_attempt.get("rate_limit_scope_source", ""),
-                "retry_not_before": last_attempt.get("retry_not_before", ""),
-                "retry_admission_reason": last_attempt.get("retry_admission_reason", ""),
-                "remaining_retry_budget_ms": last_attempt.get("remaining_retry_budget_ms"),
-                "physical_attempt_count": last_attempt.get("physical_attempt_count", 0),
-                "estimated_tokens_basis": last_attempt.get("estimated_tokens_basis", ""),
-                "actual_token_estimate_basis": last_attempt.get("actual_token_estimate_basis", ""),
-                "actual_input_tokens": last_attempt.get("actual_input_tokens", -1),
-                "actual_output_tokens": last_attempt.get("actual_output_tokens", -1),
-                "wire_payload_bytes": last_attempt.get("wire_payload_bytes", 0),
-                "gateway_error_code": last_attempt.get("gateway_error_code", ""),
-                "last_attempt": last_attempt,
-                "last_large_request": last_large_request,
-                "token_estimator_calibration": {
-                    model: {
-                        "ratio": round(float(state["ratio"]), 4),
-                        "samples": int(state["samples"]),
-                        "basis": "provider_usage",
-                    }
-                    for model, state in self._token_calibration.items()
-                },
-                "total_requests": self._total_requests,
-                "total_429s": self._total_429s,
-                "total_5xxs": self._total_5xxs,
-                "total_transport_errors": self._total_transport_errors,
-                "recent_5xx_count": len(self._recent_5xx_window),
-                "recent_429_count": len(self._recent_429_window),
-                "recent_transport_error_count": len(self._recent_transport_error_window),
-                "requests_last_60s": len(self._recent_request_times),
-                "circuit_breaker_threshold": self.config.circuit_breaker_threshold,
-                "last_429_time": self._last_429_time,
-                "last_retry_after": self._last_retry_after,
-                "client_totals": dict(self._client_total),
-                "provider_id": self._provider_id,
-                "endpoint_id": self._endpoint_id,
-                "environment": self.route.environment,
-                "availability_state": (
-                    "OPEN" if self._any_circuit("OPEN") else
-                    "HALF_OPEN" if self._any_circuit("HALF_OPEN") else "CLOSED"
-                ),
-                "last_rejection_reason": self._last_rejection_reason,
-                "model_capacity": {
-                    model: {
-                        "active": self._active_by_model.get(model, 0),
-                        "concurrency_limit": limit,
-                        "ceiling": self.config.model_max_concurrent or self.config.max_concurrent_global,
-                        "paused": self._model_paused_until.get(model, 0.0) > self._clock(),
-                        "paused_remaining_seconds": max(
-                            0.0, self._model_paused_until.get(model, 0.0) - self._clock()
-                        ),
-                        "pause_reason": self._model_pause_reason.get(model, ""),
-                        "latency_ewma_seconds": self._model_ewma_latency.get(model),
-                        "latency_baseline_seconds": self._model_latency_baseline.get(model),
-                    }
-                    for model, limit in self._model_limits.items()
-                },
-                "circuits": [route.snapshot() for route in self._circuits.values()],
-            }
-
-
-
-
-# ===========================================================================
-# Streaming helpers
-# ===========================================================================
-
-
-def _iter_bytes(data: bytes):
-    """Yield a single bytes object (small buffered error bodies)."""
-    if data:
-        yield data
-
-
-def _set_transport_timeout(resp, timeout: float):
-    """Apply a socket deadline to http.client's owned transport.
-
-    http.client does not expose the socket publicly, but its concrete
-    ``HTTPResponse.fp`` is a SocketIO with an owned ``raw._sock``. Failure to
-    locate or configure that socket is fatal rather than silently ignored.
-    """
-    if timeout <= 0:
-        raise TimeoutError("upstream stream deadline exceeded")
-    fp = getattr(resp, "fp", None)
-    if fp is None:
-        return
-    raw = getattr(fp, "raw", None)
-    sock = getattr(raw, "_sock", None)
-    if sock is None:
-        # Some Python builds expose the SocketIO through a private owner.
-        owner = getattr(fp, "raw", None)
-        sock = getattr(owner, "_sock", None)
-    settimeout = getattr(sock, "settimeout", None)
-    if not callable(settimeout):
-        raise RuntimeError("streaming transport does not expose an enforceable socket timeout")
-    settimeout(timeout)
-
-
-def _iter_read(resp, chunk_size: int = 16 * 1024, deadline: Optional[float] = None,
-              first_byte_timeout: Optional[float] = None,
-              read_idle_timeout: Optional[float] = None):
-    """Yield true transport chunks using read1 with enforceable socket deadlines."""
-    first = True
-    while True:
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("stream overall deadline exceeded")
-            phase_timeout = first_byte_timeout if first else read_idle_timeout
-            active = min(remaining, phase_timeout) if phase_timeout is not None else remaining
-        else:
-            active = first_byte_timeout if first else read_idle_timeout
-        if active is not None:
-            _set_transport_timeout(resp, max(0.001, active))
-        read1 = getattr(resp, "read1", None)
-        if not callable(read1):
-            raise RuntimeError("streaming transport does not expose read1()")
-        try:
-            chunk = read1(min(max(1, chunk_size), 16 * 1024))
-        except TimeoutError as exc:
-            raise TimeoutError(
-                "upstream first-byte timeout" if first else "upstream read-idle timeout"
-            ) from exc
-        except http.client.IncompleteRead as exc:
-            if exc.partial:
-                first = False
-                yield bytes(exc.partial)
-            raise
-        if not chunk:
-            return
-        first = False
-        yield chunk
-
-
-def _parse_sse_event(event: bytes) -> Dict[str, Any]:
-    event_type = ""
-    data_lines: List[str] = []
-    for raw_line in event.replace(b"\r\n", b"\n").split(b"\n"):
-        line = raw_line.decode("utf-8", errors="replace")
-        if not line or line.startswith(":"):
-            continue
-        field, separator, value = line.partition(":")
-        if not separator:
-            value = ""
-        elif value.startswith(" "):
-            value = value[1:]
-        if field == "event":
-            event_type = value
-        elif field == "data":
-            data_lines.append(value)
-    data = "\n".join(data_lines)
-    parsed: Any = data
-    if data and data != "[DONE]":
-        try:
-            parsed = json.loads(data)
-        except json.JSONDecodeError:
-            pass
-    return {"event": event_type, "data": data, "json": parsed}
-
-
-def _sse_terminal_result(event: bytes, endpoint: str) -> Tuple[Optional[str], Optional[str]]:
-    parsed = _parse_sse_event(event)
-    names = {parsed["event"]} if parsed["event"] else set()
-    payload = parsed["json"]
-    if isinstance(payload, dict):
-        kind = payload.get("type") or payload.get("event")
-        if kind:
-            names.add(str(kind))
-        response = payload.get("response")
-        if isinstance(response, dict) and (response.get("status") or response.get("type")):
-            names.add(str(response.get("status") or response.get("type")))
-    short = {name.split(".", 1)[-1] for name in names}
-    failed = bool({"failed", "error"} & short)
-    completed = bool({"completed", "complete"} & short)
-    if "/v1/messages" in endpoint:
-        completed = completed or "message_stop" in names
-        failed = failed or "error" in names
-    if "/v1/chat/completions" in endpoint:
-        completed = completed or parsed["data"] == "[DONE]" or (
-            isinstance(payload, dict) and payload.get("finish_reason") is not None
-        )
-        failed = failed or isinstance(payload, dict) and payload.get("error") is not None
-    return ("completed" if completed else None, "failed" if failed else None)
-
-
-def _extract_output_text(payload: Any) -> str:
-    """
-    Assistant-visible text for a provider payload.
-
-    Delegates to the shared adapter so gateway and library cannot drift on how
-    provider output is located.
-    """
-    if _RG is not None:
-        from runaway_guard.adapters.sse import extract_output_text as _extract
-        return _extract(payload)
-    texts: List[str] = []
-
-    def walk(node: Any, depth: int = 0) -> None:
-        if depth > 8:
-            return
-        if isinstance(node, str):
-            texts.append(node)
-            return
-        if isinstance(node, list):
-            for item in node:
-                walk(item, depth + 1)
-            return
-        if not isinstance(node, dict):
-            return
-        direct = node.get("output_text")
-        if isinstance(direct, str):
-            texts.append(direct)
-        for key in ("content", "output"):
-            content = node.get(key)
-            if isinstance(content, str) and content:
-                texts.append(content)
-            if isinstance(content, list):
-                for block in content:
-                    if isinstance(block, dict):
-                        value = block.get("text")
-                        if isinstance(value, str):
-                            texts.append(value)
-                    elif isinstance(block, str):
-                        texts.append(block)
-        for key in ("delta", "message", "response", "choices", "items"):
-            if key in node:
-                walk(node[key], depth + 1)
-
-    walk(payload)
-    return "\n".join(texts)
-
-
-def _legacy_non_progressing(event: bytes, config: "GatewayConfig") -> bool:
-    """
-    Fallback no-progress probe used only when the shared guard is unavailable.
-
-    Kept minimal on purpose: the reusable package is the authority, and this
-    exists so the gateway is never left unprotected if it cannot be imported.
-    """
-    try:
-        parsed = _parse_sse_event(event)
-    except Exception:
-        return False
-    payload = parsed["json"]
-    if not isinstance(payload, dict):
-        return False
-    if _extract_output_text(payload).strip():
-        return False
-    response = payload.get("response")
-    usage = payload.get("usage")
-    if not isinstance(usage, dict) and isinstance(response, dict):
-        usage = response.get("usage")
-    if isinstance(usage, dict):
-        out = usage.get("output_tokens")
-        if isinstance(out, (int, float)) and out > 0:
-            return False
-    return True
-
-
-def _legacy_classify_terminal(event: bytes, endpoint: str,
-                             config: "GatewayConfig",
-                             input_tokens: int) -> Optional[str]:
-    """Fallback terminal classifier used only when the shared guard is absent."""
-    parsed = _parse_sse_event(event)
-    completed, failed = _sse_terminal_result(event, endpoint)
-    if not completed or failed:
-        return None
-    payload = parsed["json"]
-    if not isinstance(payload, dict):
-        return None
-    text = _extract_output_text(payload).strip()
-    lowered = text.lower()
-    if getattr(config, "stub_phrase_detection_enabled", True):
-        for phrase in ("the model is starting up", "model is starting up",
-                       "model is warming up", "warming up the model",
-                       "model is loading, please wait",
-                       "loading the model, please wait"):
-            if phrase in lowered:
-                return "model_warming"
-    if not getattr(config, "stub_empty_detection_enabled", True):
-        return None
-    if input_tokens >= getattr(config, "stub_large_prompt_tokens", 32_000) and not text:
-        return "empty_completion"
-    return None
 
 
 def _make_guard_bridge(logical_request_id: str):
@@ -2441,109 +431,8 @@ def _make_guard_bridge(logical_request_id: str):
         return None
 
 
-def _iter_sse_events(chunks):
-    """Yield complete events immediately; discard incomplete terminal data."""
-    pending = bytearray()
-    for chunk in chunks:
-        pending.extend(chunk)
-        while True:
-            boundary = pending.find(b"\n\n")
-            crlf_boundary = pending.find(b"\r\n\r\n")
-            if crlf_boundary >= 0 and (boundary < 0 or crlf_boundary < boundary):
-                boundary, separator_size = crlf_boundary, 4
-            elif boundary >= 0:
-                separator_size = 2
-            else:
-                break
-            event = bytes(pending[:boundary + separator_size])
-            del pending[:boundary + separator_size]
-            if event:
-                yield event
     # Any remaining bytes are incomplete framing and are intentionally dropped.
 
-def _upstream_body(resp, encoding: str, expected_length: Optional[int] = None,
-                   buffer_until_complete: bool = False,
-                   stream_deadline: Optional[float] = None,
-                   first_byte_timeout: Optional[float] = None,
-                   read_idle_timeout: Optional[float] = None,
-                   sse_aware: bool = False,
-):
-    """Yield body chunks, validating completion before buffered responses."""
-    bytes_read = 0
-    buffered = []
-
-    def read_chunks():
-        nonlocal bytes_read
-        chunks = _iter_read(
-            resp, 16 * 1024, stream_deadline,
-            first_byte_timeout, read_idle_timeout,
-        )
-        if sse_aware:
-            chunks = _iter_sse_events(chunks)
-        for chunk in chunks:
-            bytes_read += len(chunk)
-            yield chunk
-
-    def validate_length():
-        if expected_length is not None and bytes_read != expected_length:
-            raise ValueError(
-                f"response body length mismatch: expected {expected_length}, "
-                f"received {bytes_read}"
-            )
-
-    try:
-        if encoding in ("gzip", "x-gzip"):
-            d = zlib.decompressobj(16 + zlib.MAX_WBITS)  # gzip wrapper
-            for chunk in read_chunks():
-                out = d.decompress(chunk)
-                if out:
-                    if buffer_until_complete:
-                        buffered.append(out)
-                    else:
-                        yield out
-            if not d.eof:
-                raise ValueError("incomplete gzip response body")
-            validate_length()
-            tail = d.flush()
-            if tail:
-                if buffer_until_complete:
-                    buffered.append(tail)
-                else:
-                    yield tail
-        elif encoding == "deflate":
-            d = zlib.decompressobj()  # zlib wrapper
-            for chunk in read_chunks():
-                out = d.decompress(chunk)
-                if out:
-                    if buffer_until_complete:
-                        buffered.append(out)
-                    else:
-                        yield out
-            if not d.eof:
-                raise ValueError("incomplete deflate response body")
-            validate_length()
-            tail = d.flush()
-            if tail:
-                if buffer_until_complete:
-                    buffered.append(tail)
-                else:
-                    yield tail
-        else:
-            for chunk in read_chunks():
-                if buffer_until_complete:
-                    buffered.append(chunk)
-                else:
-                    yield chunk
-            validate_length()
-        if buffer_until_complete:
-            payload = b"".join(buffered)
-            if payload:
-                yield payload
-    finally:
-        try:
-            resp.close()
-        except Exception:
-            pass
 
 
 # ===========================================================================
@@ -2551,7 +440,118 @@ def _upstream_body(resp, encoding: str, expected_length: Optional[int] = None,
 # ===========================================================================
 
 
-class GatewayHandler(BaseHTTPRequestHandler):
+#: Client label constraints for cooperative identity mode. The label is
+#: caller-supplied, so it identifies a cooperating local client -- it does not
+#: authenticate one. Validated rather than truncated: truncation collapsed two
+#: labels sharing a prefix into a single fairness bucket.
+MAX_CLIENT_LABEL_BYTES = 64
+CLIENT_LABEL_PATTERN = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+class ClientIdentityError(ValueError):
+    """Raised when a caller-supplied client label cannot be used as an identity."""
+
+
+def _validate_client_label(label: str) -> str:
+    """Validate a caller-supplied client label for cooperative identity mode.
+
+    Returns the label unchanged, or raises :class:`ClientIdentityError`. The check
+    is deliberately conservative: a label that cannot be represented safely is a
+    client error, not a silent identity collision.
+    """
+    if not label:
+        raise ClientIdentityError("client label must not be empty")
+    encoded_length = len(label.encode("utf-8", errors="replace"))
+    if encoded_length > MAX_CLIENT_LABEL_BYTES:
+        raise ClientIdentityError(
+            f"client label exceeds {MAX_CLIENT_LABEL_BYTES} UTF-8 bytes"
+        )
+    if not CLIENT_LABEL_PATTERN.match(label):
+        raise ClientIdentityError(
+            "client label may contain only letters, digits, '.', '_' and '-', "
+            "must start with a letter or digit, and be at most "
+            f"{MAX_CLIENT_LABEL_BYTES} characters"
+        )
+    return label
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """Cap request workers before parsing headers or reading request bodies."""
+
+    daemon_threads = True
+
+    def __init__(self, server_address, handler_class, *, max_workers: int,
+                 header_timeout: float = 15.0):
+        self._worker_slots = threading.BoundedSemaphore(max(1, int(max_workers)))
+        self._header_timeout = max(0.1, float(header_timeout))
+        super().__init__(server_address, handler_class)
+
+    def process_request(self, request, client_address):
+        if not self._worker_slots.acquire(blocking=False):
+            request.close()
+            return
+        try:
+            request.settimeout(self._header_timeout)
+            super().process_request(request, client_address)
+        except Exception:
+            self._worker_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._worker_slots.release()
+
+
+class WatchedLogFile:
+    """Append JSONL and reopen after external rename-and-create rotation."""
+
+    def __init__(self, path: str):
+        self.path = os.path.abspath(path)
+        self._handle = open(self.path, "a", buffering=1)
+
+    def write(self, text: str) -> int:
+        current = os.stat(self.path)
+        opened = os.fstat(self._handle.fileno())
+        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+            replacement = open(self.path, "a", buffering=1)
+            old, self._handle = self._handle, replacement
+            old.close()
+        written = self._handle.write(text)
+        self._handle.flush()
+        return written
+
+    def flush(self):
+        self._handle.flush()
+
+    def close(self):
+        self._handle.close()
+
+
+class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
+                   StreamResponseWriter, RequestIdentity,
+                   ProviderHealthReporter, BaseHTTPRequestHandler):
     """HTTP handler for the FI gateway."""
 
     # Class-level references (set by main())
@@ -2577,8 +577,183 @@ class GatewayHandler(BaseHTTPRequestHandler):
     guard_bridge = None
     log_file_handle = None
     log_lock = threading.Lock()
+    log_degraded = False
+    log_failure_reported = False
+    #: Resolver that turns a validated credential -- or a cooperative label --
+    #: into a Principal carrying permissions, quotas and audit metadata.
+    #: Rebound by main() from the effective configuration. The default grants
+    #: traffic access with no quotas, which preserves the pre-Principal
+    #: behaviour for an unconfigured deployment.
+    principal_resolver: PrincipalResolver = PrincipalResolver()
+    #: OPT-IN managed upstream credentials. When None (the default), the
+    #: gateway resolves upstream keys from environment variables exactly as
+    #: before (resolve_upstream_credential). When set, the ACTIVE credential
+    #: record for the route's EXACT (provider, account) is selected, bracketed
+    #: with acquire()/release(), and its real secret forwarded upstream.
+    credential_manager: Optional[CredentialManager] = None
+    #: OPT-IN model router (gateway.router.Router). When None (the default),
+    #: model resolution is unchanged. When set, a request naming a model must
+    #: resolve through it or FAIL LOUDLY — the live path never silently
+    #: substitutes a different model (conservative fallback stays opt-in).
+    model_router: Optional[object] = None
+    #: OPT-IN provider adapter (gateway.providers.ProviderAdapter). When None
+    #: (the default), the outbound auth scheme is the historical Bearer and
+    #: behaviour is byte-for-byte unchanged. When set, the ADAPTER owns the
+    #: outbound credential scheme: build_outbound_headers receives
+    #: ``adapter.capabilities().auth_scheme.value`` ("bearer" | "x-api-key" |
+    #: "none"), so a provider expecting X-Api-Key gets its credential there
+    #: and a local engine gets no credential header at all. Only the SCHEME
+    #: crosses the boundary — header hygiene stays in build_outbound_headers
+    #: (deny-by-default), so pass-through mode (no managed key -> the client
+    #: credential IS the upstream credential) is preserved exactly.
+    provider_adapter: Optional[ProviderAdapter] = None
+
+    #: OPT-IN adapter-owned stream terminal detection. When False (the
+    #: default) the legacy ``_sse_terminal_result`` classifies terminal SSE
+    #: frames exactly as before. When True AND a provider_adapter with a
+    #: ``terminal_result`` method is configured, the terminal DECISION is
+    #: delegated to the adapter while the gateway keeps iterating raw bytes
+    #: (the runaway-guard stub-suppression path needs the raw frame).
+    adapter_terminal_detection: bool = False
+
+    #: OPT-IN per-environment provider adapters, keyed by route environment.
+    #: Built ONCE at startup by _bind_provider_adapter_from_env from
+    #: FI_GW_ENVIRONMENT_PROVIDERS: every environment whose bound provider is
+    #: a REGISTERED provider name maps to the shared registry adapter
+    #: instance. Environments with an unregistered provider (and deployments
+    #: with no binding table) have no entry and fall through to the global
+    #: ``provider_adapter`` (or legacy behaviour). Read per request ONLY via
+    #: ``_route_adapter()`` — never mutated on the request path, so
+    #: concurrent requests to different environments cannot flip each
+    #: other's adapter.
+    environment_adapters: Optional[Dict[str, ProviderAdapter]] = None
+
+    #: OPT-IN lifecycle v2 (env switch FI_GW_LIFECYCLE_V2, resolved once in
+    #: main()). When False (the default) the existing retry branches are the
+    #: code path that executes, byte-for-byte. When True, the physical-attempt
+    #: loop drives a gateway.lifecycle.LogicalRequest: one per logical
+    #: request, begin_attempt() per physical attempt, mark_transport_unknown()
+    #: when the upstream outcome is unobservable (UNCERTAIN, never replayed),
+    #: evaluate_retry() for every retry decision, commit_output() when
+    #: client-visible output is committed. The FI stub retry budget
+    #: (config.stub_retry_budget) stays gateway-side: lifecycle.py does not
+    #: model it.
+    lifecycle_v2: bool = False
+
+    #: OPT-IN operational views (gateway.observability.views.OperationalViews).
+    #: When None (the default) nothing is recorded and the status payload has
+    #: no ``operational_views`` key. When set, the live path feeds it:
+    #: record_provider_result on upstream success/failure, set_route_capacity
+    #: from the admission controller status, record_client_request per
+    #: completed request, record_stream_opened/closed around each stream, and
+    #: record_error on failures. No cost is recorded (the gateway has no cost
+    #: data source) and no credential status is invented.
+    operational_views: Optional[object] = None
+    #: OPT-IN distinct liveness/readiness (gateway.observability.health.
+    #: HealthService). When None (the default) the new /__fi_gateway_liveness
+    #: and /__fi_gateway_readiness endpoints report structural defaults and
+    #: the plain-text health endpoint is exactly as before.
+    health_service: Optional[object] = None
+    #: OPT-IN configuration generation management (gateway.config.ConfigManager
+    #: + SIGHUP + POST admin reload). When None (the default) the startup
+    #: config stays the only generation and nothing changes. When set, every
+    #: request takes ONE snapshot at acceptance and is served entirely under
+    #: that generation; an authenticated reload installs a new generation
+    #: atomically; an invalid candidate leaves the previous one active.
+    config_manager: Optional[object] = None
+    #: OPT-IN audit log for configuration changes (B5); None until the
+    #: FI_GW_CONFIG_RELOAD opt-in wires it in main().
+    operational_audit_log: Optional[object] = None
+
+    @classmethod
+    def _report_log_failure(cls, exc: Exception):
+        cls.log_degraded = True
+        if not cls.log_failure_reported:
+            print(
+                f"[fi-gateway] telemetry logging degraded ({type(exc).__name__})",
+                file=sys.stderr,
+            )
+            cls.log_failure_reported = True
 
     protocol_version = "HTTP/1.1"
+
+    def handle_one_request(self):
+        """Apply one aggregate deadline to the request line and all headers."""
+        timed_out = threading.Event()
+
+        def interrupt_header_read():
+            timed_out.set()
+            try:
+                self.connection.shutdown(socket.SHUT_RD)
+            except OSError:
+                pass
+
+        deadline = max(0.1, float(self.config.request_header_timeout))
+        timer = threading.Timer(deadline, interrupt_header_read)
+        timer.daemon = True
+        timer.start()
+        request_method = None
+        # Safe defaults so stdlib send_error -> send_response -> log_request
+        # can never raise AttributeError before parse_request() has run (the
+        # 414 branch below relies on the same invariant).
+        self.requestline = ""
+        self.request_version = ""
+        self.command = ""
+        try:
+            self.raw_requestline = self.rfile.readline(65537)
+            if len(self.raw_requestline) > 65536:
+                self.requestline = ""
+                self.request_version = ""
+                self.command = ""
+                self.send_error(414)
+                return
+            if not self.raw_requestline:
+                self.close_connection = True
+                if timed_out.is_set():
+                    try:
+                        self.send_error(408, "request header deadline exceeded")
+                    except OSError:
+                        pass
+                return
+            if not self.parse_request():
+                return
+            if timed_out.is_set():
+                self.close_connection = True
+                self.send_error(408, "request header deadline exceeded")
+                return
+            method_name = "do_" + self.command
+            if not hasattr(self, method_name):
+                self.send_error(501, "Unsupported method (%r)" % self.command)
+                return
+            request_method = getattr(self, method_name)
+        except TimeoutError as exc:
+            self.close_connection = True
+            if timed_out.is_set():
+                try:
+                    self.send_error(408, "request header deadline exceeded")
+                except OSError:
+                    pass
+            else:
+                # The socket read timed out before the aggregate timer fired:
+                # the header deadline still expired, so answer 408 rather
+                # than only logging and closing silently.
+                self.send_error(408, "request header deadline exceeded")
+            return
+        finally:
+            timer.cancel()
+        if timed_out.is_set():
+            self.close_connection = True
+            try:
+                self.send_error(408, "request header deadline exceeded")
+            except OSError:
+                pass
+            return
+        try:
+            request_method()
+            self.wfile.flush()
+        except TimeoutError as exc:
+            self.log_error("Request timed out: %r", exc)
+            self.close_connection = True
 
     def log_message(self, fmt, *args):
         """Suppress default logging."""
@@ -2672,6 +847,20 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return self.admission_controller
         raise RuntimeError("no admission controller configured")
 
+    def _active_config(self) -> GatewayConfig:
+        """The ACTIVE configuration generation.
+
+        Control-plane handlers are fresh instances that never pass through
+        _proxy()'s per-request generation pinning, so their ``self.config``
+        would resolve to the STARTUP class attribute even after a reload.
+        This accessor follows the ConfigManager's current snapshot when the
+        reload opt-in is configured, and falls back to ``self.config``
+        otherwise (opt-in off -> byte-for-byte the previous behaviour).
+        NEVER call this inside _proxy()'s data path: an in-flight request
+        must stay pinned to the generation it was accepted under.
+        """
+        return active_generation_config(self)
+
     def do_GET(self):
         if not self._is_origin_form_target():
             self._send_invalid_target()
@@ -2681,6 +870,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._handle_status()
         elif path == "/__fi_gateway_health":
             self._handle_health()
+        elif path == "/__fi_gateway_liveness":
+            self._handle_liveness()
+        elif path == "/__fi_gateway_readiness":
+            self._handle_readiness()
         elif self._is_proxy_path(path):
             self._proxy(method="GET")
         else:
@@ -2693,12 +886,37 @@ class GatewayHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if self._is_proxy_path(path):
             self._proxy(method="POST")
+        elif path == "/__fi_gateway_reload":
+            self._handle_reload()
         else:
             self.send_error(404, "not found")
 
     def _is_origin_form_target(self) -> bool:
-        """Reject absolute-form and authority-form targets before routing."""
-        return self.path.startswith("/") and not self.path.startswith("//")
+        """Reject absolute-form and authority-form request targets.
+
+        ``self.path`` correctly rejects absolute-form targets (e.g.
+        ``http://evil.invalid/x``), which do not start with "/" at all. It
+        CANNOT reject authority-form targets: CPython's stdlib
+        ``BaseHTTPRequestHandler.parse_request`` normalizes a leading ``//``
+        to a single ``/`` BEFORE the handler runs (gh-87389), so a
+        protocol-relative target such as ``//evil.invalid/x`` reaches this
+        method already rewritten to ``/evil.invalid/x``. The raw request
+        line is therefore inspected instead: it still carries the original
+        target. A leading ``//`` (authority-form) or a scheme separator
+        ``://`` (absolute-form) is rejected; a ``//`` that appears only
+        mid-path (e.g. ``/v1/models//x``) is not a target-form violation
+        and is accepted. An ``OPTIONS *`` target is also accepted.
+        """
+        if not self.path.startswith("/") or self.path.startswith("//"):
+            return False
+        # Defensive: requestline has the form "METHOD TARGET HTTP/x.y"; a
+        # missing or odd request line falls back to the self.path check.
+        parts = getattr(self, "requestline", "").split()
+        if len(parts) >= 2:
+            raw_target = parts[1]
+            if raw_target.startswith("//") or "://" in raw_target:
+                return False
+        return True
 
     def _send_invalid_target(self) -> None:
         """Return a local error without reflecting an untrusted request target."""
@@ -2715,6 +933,27 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
+        self.close_connection = True
+
+    def _send_client_error(self, status: int, code: str, message: str) -> None:
+        """Send a JSON error response for a request the gateway itself rejects."""
+        body = json.dumps({
+            "error": {
+                "type": "invalid_request_error",
+                "code": code,
+                "message": message,
+            }
+        }).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except Exception:
+            # Client already went away; nothing further to report.
+            pass
         self.close_connection = True
 
     def _is_proxy_path(self, path: str) -> bool:
@@ -2741,7 +980,47 @@ class GatewayHandler(BaseHTTPRequestHandler):
         return False
 
     def _handle_status(self):
-        status = self.admission_controller.get_status()
+        """Diagnostics for every environment, not only the primary one.
+
+        The primary environment's fields stay at the top level so existing
+        consumers keep working; ``environments`` adds the per-environment view,
+        so a staging 429, degraded streak, or open circuit is diagnosable
+        without changing production's numbers.
+        """
+        controller_configs = [
+            controller.config
+            for controller in (self.admission_controllers or {}).values()
+        ] + [active_generation_config(self)]
+        if any(item.client_identity_mode == "authenticated" for item in controller_configs):
+            presented = self.headers.get(GATEWAY_STATUS_HEADER, "")
+            status_secret = active_generation_config(self).status_api_key
+            authorized = bool(
+                presented and status_secret
+                and hmac.compare_digest(presented, status_secret)
+            )
+            if not authorized:
+                self._send_client_error(401, "gateway_authentication_required",
+                                        "A valid status credential is required.")
+                return
+        status = dict(self.admission_controller.get_status())
+        status["telemetry_logging_degraded"] = bool(self.log_degraded)
+        environments: Dict[str, Any] = {}
+        for name, controller in (self.admission_controllers or {}).items():
+            try:
+                environments[name] = controller.get_status()
+            except Exception:
+                continue
+        if not environments:
+            environments[status.get("environment", "primary")] = status
+        status["environments"] = environments
+        # OPT-IN operational views: an ADDITIONAL sub-object behind the SAME
+        # auth gate (or absent entirely when the views are unconfigured).
+        views = getattr(self, "operational_views", None)
+        if views is not None:
+            try:
+                status["operational_views"] = views.snapshot()
+            except Exception:
+                status["operational_views"] = {"error": "views_unavailable"}
         body = json.dumps(status, indent=2).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -2758,246 +1037,178 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"ok")
 
-    # ---- proxy logic ----
+    def _authorize_control_endpoint(self) -> bool:
+        """The status credential gate, shared by the new control endpoints.
 
-    def _identify_client(self) -> str:
-        explicit = self.headers.get("X-FI-Local-Client", "").strip()
-        if explicit:
-            return explicit
-        path = self.path.split("?", 1)[0]
-        if path.startswith("/anthropic/") or path == "/v1/messages":
-            return "claude"
-        if path == "/v1/responses":
-            return "codex"
-        if path == "/v1/chat/completions":
-            return "openai-compatible"
-        return "unknown"
+        UNCONDITIONALLY authenticated (unlike _handle_status, which gates only
+        when some environment is in authenticated identity mode): a mutating
+        or diagnostic control endpoint must never be answerable without the
+        credential, whatever the identity mode.
+        """
+        presented = self.headers.get(GATEWAY_STATUS_HEADER, "")
+        status_secret = active_generation_config(self).status_api_key
+        return bool(
+            presented and status_secret
+            and hmac.compare_digest(presented, status_secret)
+        )
 
-    def _send_stream_response(self, status: int, headers: Dict[str, str], body_iter,
-                              endpoint: str = "", expect_sse_terminal: bool = False,
-                              estimated_input_tokens: int = 0):
-        stub_input_tokens = max(0, int(estimated_input_tokens or 0))
-        metrics = {
-            "headers_committed": False, "body_finished": False, "bytes_sent": 0,
-            "first_event_latency_ms": 0.0, "last_event_at": 0.0,
-            "terminal_event_present": None, "terminal_failure": False,
-            "cancellation_cause": "", "stub_reason": "", "stub_text": "",
-            "suppressed_terminal": False, "pre_commit_no_progress": False,
-            # Shared-guard telemetry (see runaway_guard.compat).
-            "guard_disposition": "", "guard_detector": "", "guard_fingerprint": "",
-            "guard_tripped": False, "guard_retry": False,
-            "guard_wasted_tokens": 0, "guard_reason": "",
-            "actual_input_tokens": -1, "actual_output_tokens": -1,
-        }
-        stream_error = None
-        client_disconnected = False
-        started = time.monotonic()
+    def _handle_liveness(self):
+        """Distinct PROCESS-liveness probe (OPT-IN health service).
 
-        def note_stub(chunk: bytes, reason: str):
-            metrics["stub_reason"] = reason
-            metrics["stub_text"] = _extract_output_text(
-                _parse_sse_event(chunk)["json"]).strip()[:200]
+        Plain-text "ok"/"unready" so probe scripts stay trivial; a dead
+        upstream says nothing about process liveness.
+        """
+        health = getattr(self, "health_service", None)
+        payload = health.liveness() if health is not None else {
+            "status": "healthy", "process_alive": True}
+        body = str(payload.get("status", "healthy")).encode("ascii")
+        self.send_response(200 if payload.get("process_alive", True) else 503)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
 
-        def classify(chunk: bytes) -> Optional[str]:
-            """
-            Ask the shared guard whether this terminal event represents real
-            work. Returns a no-progress reason, or None to forward it.
+    def _handle_readiness(self):
+        """Distinct SERVING-readiness probe (OPT-IN health service).
 
-            When the reusable package is unavailable this falls back to the
-            legacy inline behaviour so the gateway still protects itself.
-            """
-            if not expect_sse_terminal:
-                return None
-            bridge = getattr(self, "guard_bridge", None)
-            if bridge is not None:
-                verdict = bridge.classify(
-                    chunk, input_tokens=stub_input_tokens,
-                    http_status=status or None, endpoint=endpoint)
-                metrics["guard_disposition"] = verdict.disposition
-                metrics["guard_detector"] = verdict.detector
-                metrics["guard_fingerprint"] = verdict.fingerprint
-                metrics["guard_tripped"] = verdict.tripped
-                metrics["guard_retry"] = verdict.retry
-                metrics["guard_wasted_tokens"] = verdict.wasted_tokens
-                if verdict.tripped:
-                    metrics["guard_reason"] = verdict.reason
-                return verdict.reason if verdict.is_no_progress else None
-            return _legacy_classify_terminal(chunk, endpoint, self.config,
-                                             stub_input_tokens)
+        Per-provider-degradable: one failed OPTIONAL provider degrades only
+        its route; the gateway is unready only when no CORE provider is
+        usable. Unconfigured, reports structurally-derived defaults from the
+        live admission controllers without inventing provider health.
+        """
+        health = getattr(self, "health_service", None)
+        if health is not None:
+            payload = health.readiness()
+        else:
+            payload = {"status": "unknown", "ready": False,
+                       "core_usable": [], "degraded_providers": []}
+        body = json.dumps(payload, indent=2).encode("utf-8")
+        self.send_response(200 if payload.get("ready") else 503)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
 
-        def write_chunk(chunk: bytes):
-            usage = _provider_usage(chunk, expect_sse_terminal)
-            if "actual_input_tokens" in usage:
-                metrics["actual_input_tokens"] = usage["actual_input_tokens"]
-            if "actual_output_tokens" in usage:
-                metrics["actual_output_tokens"] = usage["actual_output_tokens"]
-            self.wfile.write(("%X\r\n" % len(chunk)).encode("ascii"))
-            self.wfile.write(chunk)
-            self.wfile.write(b"\r\n")
-            self.wfile.flush()
-            metrics["bytes_sent"] += len(chunk)
-            if metrics["first_event_latency_ms"] == 0:
-                metrics["first_event_latency_ms"] = (time.monotonic() - started) * 1000
-            metrics["last_event_at"] = time.time()
-            if expect_sse_terminal:
-                completed, failed = _sse_terminal_result(chunk, endpoint)
-                if completed:
-                    metrics["terminal_event_present"] = True
-                if failed:
-                    metrics["terminal_failure"] = True
+    def _handle_reload(self):
+        """Authenticated administrative config reload (OPT-IN config_manager).
 
-        def write_terminal(chunk: bytes):
-            """Classify a terminal event *before* forwarding it.
-
-            A stub must never reach the client: a forwarded
-            ``response.completed`` is indistinguishable from real work, and the
-            Codex goal loop treats it as a successful turn and continues. When
-            headers are already committed the terminal event is suppressed so
-            the client observes a truncated stream (a failure) rather than a
-            success it would act on.
-            """
-            reason = classify(chunk)
-            if not reason:
-                write_chunk(chunk)
-                return
-            note_stub(chunk, reason)
-            metrics["suppressed_terminal"] = True
-            metrics["pre_commit_no_progress"] = True
-            raise RuntimeError(
-                f"upstream returned non-progressing completion ({reason})")
-
-        try:
-            first_chunk = None
-            if not expect_sse_terminal:
-                try:
-                    first_chunk = next(body_iter, None)
-                except Exception as exc:
-                    stream_error = exc
-            else:
-                # Pre-commit gate. Providers commonly answer a warmup stub as a
-                # single terminal event, so classify the first chunk BEFORE any
-                # header is sent. This keeps headers_committed False, which is
-                # what makes a same-logical-turn retry possible.
-                try:
-                    first_chunk = next(body_iter, None)
-                except Exception as exc:
-                    stream_error = exc
-                if stream_error is None and first_chunk is not None:
-                    pre_reason = classify(first_chunk)
-                    bridge_probe = getattr(self, "guard_bridge", None)
-                    probe_reason = None
-                    if bridge_probe is not None:
-                        probe = bridge_probe.classify(
-                            first_chunk, input_tokens=stub_input_tokens,
-                            http_status=status or None, endpoint=endpoint)
-                        probe_reason = probe.reason if probe.is_no_progress else None
-                    # The shared guard is the authority. The legacy probe may only
-                    # speak when the guard is unavailable, and only for a
-                    # *terminal* event.
-                    #
-                    # This guard exists precisely because the legacy probe was
-                    # wrong: applied to the first chunk of a normal stream it
-                    # sees an event that legitimately carries no assistant text
-                    # yet (`response.created`) and concluded the whole response
-                    # was empty, withholding every healthy request. The guard
-                    # classifies that same chunk as VALID; that verdict must not
-                    # be discarded by a weaker signal.
-                    legacy_may_speak = (
-                        bridge_probe is None
-                        and _sse_terminal_result(first_chunk, endpoint)[0] is not None
-                    )
-                    if (
-                        not pre_reason
-                        and probe_reason is None
-                        and legacy_may_speak
-                        and _legacy_non_progressing(first_chunk, self.config)
-                    ):
-                        # Unrecognised no-progress shape: withhold the
-                        # completion (the client must not act on it) but leave
-                        # stub_reason empty so the fuse tier, not the stub tier,
-                        # is what bounds it.
-                        metrics["pre_commit_no_progress"] = True
-                        metrics["stub_text"] = _extract_output_text(
-                            _parse_sse_event(first_chunk)["json"]).strip()[:200]
-                        stream_error = RuntimeError(
-                            "upstream returned a non-progressing completion")
-                        first_chunk = None
-                    elif pre_reason:
-                        note_stub(first_chunk, pre_reason)
-                        metrics["pre_commit_no_progress"] = True
-                        stream_error = RuntimeError(
-                            "upstream returned non-progressing completion "
-                            f"({pre_reason})")
-                        first_chunk = None
-            if stream_error is None:
-                try:
-                    self.send_response(status if status > 0 else 502)
-                    for key, value in headers.items():
-                        if key.lower() in (
-                            "connection", "transfer-encoding", "content-length", "content-encoding"
-                        ):
-                            continue
-                        self.send_header(key, value)
-                    self.send_header("Transfer-Encoding", "chunked")
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    metrics["headers_committed"] = True
-                    if first_chunk:
-                        try:
-                            if expect_sse_terminal and _sse_terminal_result(
-                                    first_chunk, endpoint)[0]:
-                                write_terminal(first_chunk)
-                            else:
-                                write_chunk(first_chunk)
-                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                            client_disconnected = True
-                            metrics["cancellation_cause"] = "client_disconnected"
-                    if not client_disconnected:
-                        try:
-                            for chunk in body_iter:
-                                if not chunk:
-                                    continue
-                                if expect_sse_terminal and _sse_terminal_result(
-                                        chunk, endpoint)[0]:
-                                    write_terminal(chunk)
-                                else:
-                                    write_chunk(chunk)
-                            # A stub detected mid-stream already raised in
-                            # write_terminal; reaching here means the stream
-                            # was clean.
-                            if expect_sse_terminal:
-                                if metrics["terminal_failure"]:
-                                    raise RuntimeError("upstream SSE terminal failure event received")
-                                if not metrics["terminal_event_present"]:
-                                    raise RuntimeError("HTTP body ended without required SSE terminal event")
-                            self.wfile.write(b"0\r\n\r\n")
-                            self.wfile.flush()
-                            metrics["body_finished"] = True
-                        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                            client_disconnected = True
-                            metrics["cancellation_cause"] = "client_disconnected"
-                        except Exception as exc:
-                            stream_error = exc
-                            metrics["cancellation_cause"] = type(exc).__name__
-                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                    client_disconnected = True
-                    metrics["cancellation_cause"] = "client_disconnected"
-                except Exception as exc:
-                    stream_error = exc
-                    metrics["cancellation_cause"] = type(exc).__name__
-        finally:
+        UNCONDITIONALLY requires the status credential — unlike _handle_status,
+        which only gates in authenticated identity mode: a mutating control
+        action must never be answerable without the credential. The candidate
+        is validated COMPLETELY by ConfigManager.install before publication:
+        on failure the previous valid generation stays active and unchanged.
+        Body: {"config": {...GatewayConfig kwargs...}} (optional; absent ->
+        rebuild from the current FI_GW_* environment).
+        """
+        config_manager = getattr(self, "config_manager", None)
+        if config_manager is None:
+            self._send_client_error(
+                404, "config_reload_unavailable",
+                "configuration reload is not enabled on this gateway",
+            )
+            return
+        presented = self.headers.get(GATEWAY_STATUS_HEADER, "")
+        status_secret = active_generation_config(self).status_api_key
+        if not (
+            presented and status_secret
+            and hmac.compare_digest(presented, status_secret)
+        ):
+            self._send_client_error(
+                401, "invalid_status_key",
+                "a valid X-FI-Gateway-Status-Key is required for reload",
+            )
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b""
+        candidate_kwargs: Dict[str, Any] = {}
+        if raw.strip():
             try:
-                close = getattr(body_iter, "close", None)
-                if close:
-                    close()
+                parsed = json.loads(raw.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ValueError("reload body must be a JSON object")
+                candidate_kwargs = parsed.get("config") or {}
+                if not isinstance(candidate_kwargs, dict):
+                    raise ValueError("'config' must be a JSON object")
+            except (ValueError, UnicodeDecodeError) as exc:
+                self._send_client_error(
+                    400, "invalid_reload_payload", str(exc))
+                return
+        previous_generation = config_manager.generation
+        try:
+            if candidate_kwargs:
+                # Compose on the ACTIVE generation: a body reload must layer
+                # onto the currently installed config, never onto the stale
+                # startup one (consecutive reloads would otherwise revert
+                # each other).
+                candidate = replace(active_generation_config(self), **{
+                    k: v for k, v in candidate_kwargs.items()
+                })
+                candidate.generation = 0
+                new_generation = config_manager.install(
+                    candidate, source="admin-reload")
+            else:
+                # Env rebuild. The credential that authorised THIS reload is
+                # the one active at this moment; _env_rebuild_candidate
+                # carries it over when the environment does not mention
+                # FI_GW_STATUS_API_KEY (an empty key would fail closed and
+                # lock the operator out of the control plane).
+                new_generation = config_manager.install(
+                    env_rebuild_candidate(status_secret), source="env")
+        except Exception as exc:
+            # ConfigValidationError (or any candidate-construction failure):
+            # the PREVIOUS generation stays active and unchanged.
+            self._send_client_error(
+                400, "config_reload_rejected",
+                f"configuration rejected; generation {previous_generation} "
+                f"remains active ({exc})",
+            )
+            return
+        audit_log = getattr(self, "operational_audit_log", None)
+        if audit_log is not None:
+            try:
+                audit_log.record_configuration_change(
+                    actor="admin-reload",
+                    target="gateway.config",
+                    detail={
+                        "previous_generation": previous_generation,
+                        "new_generation": new_generation,
+                        "source": config_manager.snapshot.source,
+                    },
+                )
             except Exception:
                 pass
-            self.close_connection = True
-        return metrics, stream_error, client_disconnected
+        # The class attribute follows the newly active generation, so the
+        # control plane can never observe a stale startup config. In-flight
+        # requests are unaffected: they pinned their generation per request
+        # in _proxy() as an INSTANCE attribute, which shadows this class
+        # attribute for the duration of that request.
+        type(self).config = config_manager.snapshot.config
+        body = json.dumps({
+            "ok": True,
+            "generation": new_generation,
+            "previous_generation": previous_generation,
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    # ---- proxy logic ----
+
+
+
+
+
 
     def _gateway_response_headers(self, model: str, attempt: int) -> Dict[str, str]:
         """Expose safe control-plane metadata without changing provider JSON."""
-        status = self.admission_controller.get_status()
+        # The controller for THIS request's environment: reading the primary
+        # controller here reported production's state on staging responses.
+        status = self._ctl().get_status()
         model_status = status.get("model_capacity", {}).get(model, {})
         safe_model = re.sub(r"[^A-Za-z0-9._:-]", "_", model)[:128]
         return {
@@ -3012,34 +1223,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
         }
 
     def _retry_delay(self, attempt: int, retry_after: Optional[str]) -> float:
-        """Return bounded exponential backoff with small release jitter."""
-        advertised = retry_after_seconds(retry_after)
-        base = (
-            advertised
-            if advertised is not None
-            else self.config.retry_base_seconds * (2 ** max(0, attempt))
-        )
-        base = min(self.config.retry_max_seconds, max(0.0, base))
-        jitter = base * self.config.retry_jitter * (2 * random.random() - 1)
-        return min(self.config.retry_max_seconds, max(0.0, base + jitter))
+        """Delegates to gateway.lifecycle.retry_delay (single policy owner)."""
+        return retry_delay(self.config, attempt, retry_after)
+
 
     @staticmethod
     def _retryable_failure(status: int, category: str) -> bool:
-        """
-        Whether a failed attempt is worth repeating.
+        """Delegates to gateway.lifecycle.retryable_failure (single policy owner)."""
+        return retryable_failure(status, category)
 
-        ``edge_rejection`` is deliberately excluded. A WAF/CDN refusal is
-        deterministic for this client, so an immediate retry only repeats the
-        same blocked request -- and would keep an upstream circuit open against
-        a provider that is actually healthy. The caller should fix its client
-        identity rather than hammer the edge.
-        """
-        if category in {"edge_rejection", "upstream_redirect_rejected"}:
-            return False
-        return status == 429 or category in {
-            "provider_route_exhausted", "upstream_5xx", "timeout", "tls",
-            "connection", "transport",
-        }
+
 
     def _new_guard_bridge(self, logical_request_id: str):
         """One bridge per logical request: retries share logical-turn state."""
@@ -3047,28 +1240,177 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.guard_bridge = bridge
         return bridge
 
+    # ---- lifecycle v2 (OPT-IN via FI_GW_LIFECYCLE_V2) -----------------------
+
+
+
+
+
     def _proxy(self, method: str):
         # Environment is resolved exactly once, before anything is forwarded,
         # and is bound to this request for every retry and streaming attempt.
         # An unknown environment fails here locally: no upstream is contacted,
         # so a staging request can never be served from production.
+        # OPT-IN generation pinning (FI_GW_CONFIG_RELOAD): take ONE config
+        # snapshot per request at acceptance. Every read in this request goes
+        # through the pinned generation, so a mid-flight reload can never mix
+        # two configurations inside one logical request.
+        pinned_manager = getattr(self, "config_manager", None)
+        if pinned_manager is not None:
+            try:
+                pinned_snapshot = pinned_manager.snapshot
+                self.config = pinned_snapshot.config
+            except Exception:
+                pass  # pinning must never block request acceptance
         route = self._select_route()
         if route is None:
             self._send_route_error()
             return
         self.active_route = route
+        # The provider identity owning this request's route environment,
+        # resolved ONCE per logical request and used for credential selection
+        # below. Adapter binding is decided per request by _route_adapter()
+        # from the startup-built environment map — shared class state is
+        # never mutated on the request path.
+        try:
+            route_provider = _route_provider(self.config, route.environment)
+        except (RouteProviderConfigError, RouteProviderUnconfigured) as exc:
+            # A non-empty binding table that omits this environment is a
+            # gateway configuration defect, not a client error: fail closed
+            # with a clear 500 that names the environment and the mapping.
+            # Both the config-owned error and the security-layer
+            # translation are accepted here.
+            self._send_client_error(exc.status, exc.code, str(exc))
+            return
+        # ---- identity and authorization, before any request bytes are read ----
+        # An unauthenticated or unauthorized caller must not be able to make
+        # the gateway buffer a 64 MiB body: authenticate and authorize first,
+        # then read the body inside the already-authorized budget.
+        try:
+            principal = self._identify_client()
+        except ClientIdentityError as exc:
+            self._send_client_error(400, "invalid_client_identity", str(exc))
+            return
+        except PrincipalError as exc:
+            self._send_client_error(exc.status, exc.code, str(exc))
+            return
+        # The stable identity string used for admission, fairness and logs.
+        client = principal.name
+        try:
+            self.principal_resolver.authorize(principal)
+            self._authorize_destination(principal, route)
+            self.principal_resolver.check_rate_limit(principal)
+        except PrincipalError as exc:
+            self._send_client_error(exc.status, exc.code, str(exc))
+            return
+        # Resolve the upstream credential once for this logical request, bound to
+        # the selected environment, and preserve it across every retry and
+        # streaming attempt. Never re-read per attempt: that would let a request
+        # whose environment is fixed at selection use a different key later.
+        # With a credential manager configured, the record for the route's
+        # EXACT (provider, account) is selected instead and its real secret
+        # forwarded; the record is bracketed with acquire()/release() below so
+        # an in-flight request keeps its assigned version across a rotation.
+        # The account family names the upstream account (e.g. "production");
+        # the registry-backed selection below uses the route's exact provider
+        # and account identities with no cross-identity fallback. ARGUMENT 2
+        # is the route's own provider (with a binding table it can differ
+        # from the global provider id, and selecting on the global id would
+        # pick another provider's key or silently fall back to pass-through).
+        # The LAST argument stays config.provider_id: it names the PRIMARY
+        # environment — the only identity allowed the FI_GW_API_KEY alias —
+        # never a route provider, so a secondary environment can never
+        # inherit the primary secret through the alias.
+        credential_manager = self.credential_manager
+        credential_record, upstream_api_key = resolve_managed_credential(
+            credential_manager,
+            route_provider,
+            _route_account_identity(route.environment),
+            route.environment,
+            self.config.provider_id,
+        )
+        # Bracket the selected credential version for this logical request.
+        # acquire() pins in-flight use so a promoted-over version keeps its
+        # secret until this request settles; release() runs EXACTLY once, in
+        # the logical-request finally. ``admitted``/``admission_event`` are
+        # defined below; the release path tolerates early exits too.
+        if credential_record is not None:
+            credential_manager.acquire(credential_record)
+        # Collect, once per logical request, every secret VALUE that could be
+        # echoed back by the upstream and cross the gateway->client boundary
+        # in a response header or body:
+        #   1. the managed upstream credential used for THIS request (the
+        #      critical one);
+        #   2. in pass-through mode (no managed key) the client's own
+        #      Authorization / X-Api-Key values, which build_outbound_headers
+        #      forwards upstream AS the upstream credential;
+        #   3. defense in depth: the gateway's own configured secrets (client
+        #      credential secrets and the status API key), which a hostile or
+        #      misbehaving upstream could learn and echo.
+        # Invariant: a value sent upstream must never reappear downstream.
+        # Redaction is DOWNSTREAM-ONLY — what is sent upstream is untouched.
+        downstream_secrets = self._collect_downstream_secrets(
+            upstream_api_key,
+        )
         # Bodyless requests (notably GET /v1/models) do not require or expect
         # Content-Length. Only body-bearing methods go through _read_body().
         body = b"" if method in {"GET", "HEAD", "DELETE"} else self._read_body()
         if body is None:
             return
+        request_has_safeguards = False
+        if body:
+            try:
+                request_payload = json.loads(body)
+                request_has_safeguards = (
+                    isinstance(request_payload, dict)
+                    and "safeguards" in request_payload
+                )
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                pass
         body, sanitized_patterns = sanitize_unsupported_schema_patterns(body)
-
-        # Identify client
-        client = self._identify_client()
-        session_id = self.headers.get("X-FI-Local-Session", "")
+        session_id = _safe_provider_identifier(
+            self.headers.get("X-FI-Local-Session", ""), 128
+        )
         raw_model = self._extract_model(body)
         route_model = canonical_model_id(raw_model)
+        # Model scope is enforced here, after the body is read but BEFORE
+        # admission: a denied request must not consume a queue slot or
+        # contact the upstream.
+        try:
+            self._authorize_model(principal, raw_model, route_model, method)
+        except PrincipalError as exc:
+            self._send_client_error(exc.status, exc.code, str(exc))
+            return
+
+        # OPT-IN router resolution: when a model router is configured, the
+        # requested model must resolve through it or the request FAILS
+        # LOUDLY. An explicit model request is never silently served by a
+        # different model: the router only substitutes through an explicitly
+        # permitted fallback or a declared equivalent_group, and the live
+        # path does not enable fallback at all — resolve() either returns the
+        # requested model's own target or raises. Unconfigured (router None),
+        # this is a no-op and model handling is unchanged.
+        if self.model_router is not None and route_model:
+            # Scope families with NO grants are unrestricted in the gateway's
+            # own authorization model, so a principal holding no scope token
+            # at all resolves without a permission filter; a scoped principal
+            # is filtered exactly as the router enforces it.
+            permissions = (
+                principal.permissions
+                if any(
+                    token.startswith(("provider:", "account:", "model:"))
+                    for token in principal.permissions
+                )
+                else None
+            )
+            try:
+                self.model_router.resolve(route_model, permissions=permissions)
+            except (UnknownRequestModelError, NotPermittedError) as exc:
+                self._send_client_error(404, "model_not_routed", str(exc))
+                return
+            except RoutingError as exc:
+                self._send_client_error(503, "model_unroutable", str(exc))
+                return
 
         # Estimate tokens and classify
         est_tokens = estimate_tokens(body, self.config.chars_per_token)
@@ -3089,34 +1431,97 @@ class GatewayHandler(BaseHTTPRequestHandler):
             incoming_request_id,
         )
         size_bucket = classify_request_size(est_tokens, self.config)
-        request_kind = classify_request_kind(
-            body, self.headers.get("X-FI-Request-Intent", "")
+        priority = self._request_priority(body, client)
+        request_kind = {0: "primary", 1: "unknown", 2: "classifier"}.get(
+            priority, "unknown"
         )
-        priority = kind_to_priority(request_kind)
 
-        # Acquire admission
-        admission_event = self._ctl().acquire(
+        # Build a payload-free request record before admission so queued and
+        # rejected requests have the same correlation identity as upstream work.
+        request_id = hashlib.sha256(
+            f"{time.time()}{random.random()}".encode()
+        ).hexdigest()[:12]
+        self._gateway_request_id = request_id
+        logical_monotonic_started = time.monotonic()
+        log_entry = RequestLogEntry(
+            request_id=request_id,
+            logical_request_id=request_id,
+            incoming_request_id=incoming_request_id,
+            monotonic_started=logical_monotonic_started,
+            timestamp_started=time.time(),
             client=client,
-            priority=priority,
-            timeout=self.config.max_queue_wait_seconds,
-            model=route_model,
+            credential_id=principal.credential_id,
+            client_identity_mode=principal.identity_mode,
+            session_id=session_id,
+            endpoint=_bounded_log_field(self.path.split("?", 1)[0]),
+            model=_bounded_log_field(raw_model),
+            resolved_model=_bounded_log_field(route_model),
+            provider_id=self._ctl()._provider_id,
+            endpoint_id=self._ctl()._endpoint_id,
+            request_body_size=len(body),
+            wire_payload_bytes=len(body),
+            estimated_input_tokens=est_tokens,
+            estimated_actual_input_tokens=actual_token_estimate["estimated_input_tokens"],
+            raw_estimated_input_tokens=actual_token_estimate["raw_estimate"],
+            conservative_admission_cost=est_tokens,
+            token_estimator_calibration_samples=actual_token_estimate["calibration_samples"],
+            actual_token_estimate_basis=actual_token_estimate["basis"],
+            estimated_tokens_basis="serialized_json_bytes_conservative_estimate",
+            request_fingerprint=large_request_diagnostic.get("fingerprint", ""),
+            repeated_submission_count=large_request_diagnostic.get("repeat_count", 0),
+            seconds_since_previous_identical_request=large_request_diagnostic.get(
+                "previous_request_seconds_ago", -1.0
+            ),
+            request_kind=request_kind,
+            request_priority=priority,
+            request_size_bucket=size_bucket,
+            stream_requested=self._extract_stream_requested(body),
+            active_upstream_count=self._ctl().get_status()["active_upstream"],
+            queue_depth=self._ctl().get_status()["queued"],
+        )
+        route = self._ctl()._route(route_model)
+        log_entry.circuit_id = route.circuit_id
+        log_entry.circuit_state = route.state
+
+        admission_result: Dict[str, Any] = {}
+        admission_budget = self._effective_queue_wait_seconds()
+        admission_event = self._admit_request(
+            log_entry,
+            client,
+            priority,
+            route_model,
+            timeout=admission_budget,
+            result_diagnostic=admission_result,
         )
         if admission_event is None:
-            # Rejected — use request-local diagnostic state, not shared mutable status.
+            reason = admission_result.get("rejection_reason", "")
+            if reason == "client_disconnected":
+                log_entry.cancellation_cause = "client_disconnected"
+                log_entry.downstream_outcome = "disconnected"
+                log_entry.downstream_status = 499
+                log_entry.http_status = 499
+                log_entry.gateway_error_code = "CLIENT_DISCONNECTED_BEFORE_ADMISSION"
+                log_entry.error = "client disconnected while waiting for admission"
+                log_entry.final_gateway_outcome = "client_disconnected"
+                self.close_connection = True
+                self._complete_request_log(log_entry)
+                return
+
+            # Rejected — use request-local diagnostics, not shared mutable status.
             status = self._ctl().get_status()
             diagnostic = self._ctl().admission_diagnostic(
                 client, priority, route_model
             )
+            diagnostic.update(admission_result)
             reason = diagnostic.get("rejection_reason", "")
             rate_limited = reason == "rate_limit_backoff"
             circuit_open = reason == "provider_circuit_open"
-            model_capacity = status.get("model_capacity", {}).get(route_model, {})
             model_paused = reason == "model_paused"
             retry_after = max(1, int(float(diagnostic.get("retry_after_seconds", 0)) + 0.999))
             model_rate_limited = model_paused and diagnostic.get("model_pause_reason") == "429"
             upstream_rate_limited = rate_limited or model_rate_limited
             if circuit_open:
-                error_message = "all provider circuits are open"
+                error_message = "the requested provider route is temporarily unavailable"
                 error_code = "ALL_PROVIDER_CIRCUITS_OPEN"
             elif rate_limited:
                 error_message = "upstream rate limit cooldown is active"
@@ -3127,9 +1532,20 @@ class GatewayHandler(BaseHTTPRequestHandler):
             elif model_paused:
                 error_message = "model capacity is paused"
                 error_code = "MODEL_CAPACITY_PAUSED"
+            elif reason == "admission_timeout":
+                error_message = "gateway queue wait exceeded its request budget"
+                error_code = "GATEWAY_QUEUE_TIMEOUT"
             else:
                 error_message = "gateway at capacity"
                 error_code = "GATEWAY_AT_CAPACITY"
+            downstream_status = 429 if upstream_rate_limited else 503
+            log_entry.http_status = downstream_status
+            log_entry.downstream_status = downstream_status
+            log_entry.gateway_error_code = error_code
+            log_entry.retry_admission_reason = reason
+            log_entry.error = error_message
+            log_entry.failure_category = "gateway_capacity"
+            log_entry.final_gateway_outcome = error_code
             resp_body = json.dumps({
                 "error": error_message,
                 "error_code": error_code,
@@ -3139,7 +1555,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "retry_after_seconds": retry_after,
                 "gateway_state": status["health_state"],
                 "upstream_status": 429 if upstream_rate_limited else None,
-                "downstream_status": 429 if upstream_rate_limited else 503,
+                "downstream_status": downstream_status,
                 "gateway_error_code": error_code,
                 "rate_limit_scope": diagnostic.get("rate_limit_scope", ""),
                 "rate_limit_scope_source": diagnostic.get("rate_limit_scope_source", ""),
@@ -3168,83 +1584,89 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "upstream_failure_category": "rate_limited" if upstream_rate_limited else "",
                 "gateway_error_code": error_code,
             })
-            self.send_response(429 if upstream_rate_limited else 503)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Retry-After", str(retry_after))
-            for key, value in self._gateway_response_headers(route_model, 1).items():
-                self.send_header(key, value)
-            self.send_header("Connection", "close")
-            self.send_header("Content-Length", str(len(resp_body)))
-            self.end_headers()
-            self.wfile.write(resp_body)
-            self.close_connection = True
+            try:
+                self.send_response(downstream_status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", str(retry_after))
+                for key, value in self._gateway_response_headers(route_model, 1).items():
+                    self.send_header(key, value)
+                self.send_header("Connection", "close")
+                self.send_header("Content-Length", str(len(resp_body)))
+                self.end_headers()
+                self.wfile.write(resp_body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                log_entry.cancellation_cause = "client_disconnected"
+                log_entry.downstream_outcome = "disconnected"
+            finally:
+                self.close_connection = True
+                self._complete_request_log(log_entry)
             return
 
-        # Wait for admission
-        if not admission_event.wait(timeout=self.config.max_queue_wait_seconds):
-            self.send_error(504, "gateway admission timeout")
-            return
-
-        # Build log entry
-        request_id = hashlib.sha256(
-            f"{time.time()}{random.random()}".encode()
-        ).hexdigest()[:12]
-        self._gateway_request_id = request_id
-        # One shared-guard bridge per logical request. Every provider retry for
-        # this request reuses it, so transient recovery stays inside a single
-        # logical turn and shares fingerprint/fuse accounting.
+        # One shared-guard bridge per logical request: retries share its state.
         self._new_guard_bridge(request_id)
-        logical_monotonic_started = time.monotonic()
-        log_entry = RequestLogEntry(
-            request_id=request_id,
-            logical_request_id=request_id,
-            incoming_request_id=incoming_request_id,
-            monotonic_started=logical_monotonic_started,
-            timestamp_started=time.time(),
-            client=client,
-            session_id=session_id,
-            endpoint=self.path.split("?", 1)[0],
-            model=raw_model,
-            resolved_model=route_model,
-            provider_id=self._ctl()._provider_id,
-            endpoint_id=self._ctl()._endpoint_id,
-            request_body_size=len(body),
-            wire_payload_bytes=len(body),
-            estimated_input_tokens=est_tokens,
-            estimated_actual_input_tokens=actual_token_estimate["estimated_input_tokens"],
-            raw_estimated_input_tokens=actual_token_estimate["raw_estimate"],
-            conservative_admission_cost=est_tokens,
-            token_estimator_calibration_samples=actual_token_estimate["calibration_samples"],
-            actual_token_estimate_basis=actual_token_estimate["basis"],
-            estimated_tokens_basis="serialized_json_bytes_conservative_estimate",
-            request_fingerprint=large_request_diagnostic.get("fingerprint", ""),
-            repeated_submission_count=large_request_diagnostic.get("repeat_count", 0),
-            seconds_since_previous_identical_request=large_request_diagnostic.get(
-                "previous_request_seconds_ago", -1.0
-            ),
-            request_kind=request_kind,
-            request_priority=priority,
-            request_size_bucket=size_bucket,
-            active_upstream_count=self._ctl().get_status()["active_upstream"],
-            queue_depth=self._ctl().get_status()["queued"],
-        )
-        route = self._ctl()._route(route_model)
-        log_entry.circuit_id = route.circuit_id
-        log_entry.circuit_state = route.state
+
+        # OPT-IN lifecycle v2 (FI_GW_LIFECYCLE_V2): one LogicalRequest owns
+        # the logical-request state machine for this request. Unset -> None
+        # and every existing retry branch executes byte-for-byte as before.
+        logical = None
+        if self.lifecycle_v2:
+            logical = self._lifecycle_begin_logical(
+                request_id, route, principal, credential_record
+            )
+        self._logical_request = logical
 
         # Forward to upstream. Retries are owned here so a logical client
         # request cannot multiply through independent client/SDK retry loops.
         started = False
         admitted = True
+        client_disconnected = False
         active_priority = priority
         attempt = 0
         max_retries = max_retries_for_size(size_bucket, self.config)
         retry_started = time.monotonic()
         attempt_started = time.monotonic()
+        attempt_log = None
+        upstream_byte_counter = None
         try:
             while True:
+                if attempt_log is not None and upstream_byte_counter is not None:
+                    # Flush the PREVIOUS attempt's upstream byte count exactly
+                    # once, before the next _forward installs a fresh counter.
+                    attempt_log["upstream_bytes"] = upstream_byte_counter[0]
+                    upstream_byte_counter = None
                 attempt_started = time.monotonic()
-                resp_status, resp_headers, body_iter, error = self._forward(method, body)
+                # OPT-IN lifecycle v2: one PhysicalAttempt per physical try.
+                lifecycle_attempt = (
+                    logical.begin_attempt() if logical is not None else None
+                )
+                resp_status, resp_headers, body_iter, error = self._forward(
+                    method, body, upstream_api_key
+                )
+                # Independent upstream-byte counter: wrap the raw iterator
+                # BEFORE the redaction choke point so the count reflects what
+                # the upstream actually sent (redaction rewrites secret bytes
+                # to "[redacted]", changing lengths). One counter per physical
+                # attempt; a retry gets a fresh one with its next _forward.
+                upstream_byte_counter = [0]
+                body_iter = _counting_body_iter(body_iter, upstream_byte_counter)
+                # ---- secret-redaction choke point (P0) ----
+                # Everything the upstream returned first becomes visible
+                # HERE, before any consumer (log fields, provider metadata,
+                # 429 diagnostics, the downstream response) can observe it.
+                # An upstream may echo the credential the gateway sent it in
+                # a response header or body; that value must never cross the
+                # gateway->client boundary. Headers keep their names and
+                # shape; bodies are wrapped so every byte forwarded —
+                # including the 429 join at `error_body` below and the
+                # streaming path — is redacted with a sliding window that
+                # catches secrets split across chunk boundaries. Outbound
+                # (upstream-bound) bytes are not touched: redaction is
+                # downstream-only.
+                if downstream_secrets:
+                    resp_headers = redact_header_values(
+                        resp_headers, downstream_secrets
+                    )
+                    body_iter = redact_stream(body_iter, downstream_secrets)
                 known_categories = {
                     "rate_limited", "authentication", "provider_route_exhausted",
                     "model_unavailable", "upstream_5xx", "timeout", "tls",
@@ -3255,9 +1677,41 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     error if error in known_categories
                     else classify_failure(resp_status, error)
                 )
+                # OPT-IN operational views: one provider-result record per
+                # physical attempt (success = a usable upstream response),
+                # keyed by the ROUTE ENVIRONMENT so several providers behind
+                # one gateway are attributed to their own identity (the
+                # health service and admission controllers are
+                # environment-keyed too).
+                views = getattr(self, "operational_views", None)
+                if views is not None:
+                    views.record_provider_result(
+                        self.route.environment,
+                        ok=(resp_status >= 200 and resp_status < 300),
+                        error=None if resp_status else (error or "transport"),
+                    )
+                # OPT-IN health service: the same outcome drives readiness
+                # (429 excluded: a throttle is not an outage).
+                self._report_provider_health(self.route.environment, resp_status)
                 retry_after = retry_after_from_headers(resp_headers)
                 provider_metadata: Dict[str, Any] = {}
-                downstream_status = resp_status
+                downstream_status = resp_status if resp_status > 0 else 502
+                if resp_status <= 0:
+                    # Preserve upstream_status=0 as transport evidence while
+                    # giving the client and request record a real gateway code.
+                    resp_headers = {"content-type": "application/json"}
+                    error_body = json.dumps({
+                        "error": {
+                            "type": "upstream_error",
+                            "code": "upstream_transport_error",
+                            "message": "Gateway could not obtain an upstream response.",
+                        },
+                        "error_code": "UPSTREAM_TRANSPORT_ERROR",
+                        "upstream_status": 0,
+                        "downstream_status": 502,
+                        "upstream_failure_category": failure_category,
+                    }).encode("utf-8")
+                    body_iter = _iter_bytes(error_body)
                 if failure_category == "upstream_redirect_rejected":
                     # The upstream redirect is diagnostic input only. Do not
                     # expose its Location or body, and never follow it with the
@@ -3393,6 +1847,30 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     })
                 log_entry.header_latency_ms = (time.monotonic() - attempt_started) * 1000
                 retryable = self._retryable_failure(resp_status, failure_category)
+                # ---- OPT-IN lifecycle v2: transport-failure outcome gate ----
+                # When the switch is on and the request was sent but its
+                # outcome was never observed, the logical request terminates
+                # UNCERTAIN and is NOT replayed — regardless of which retry
+                # branch would otherwise fire. A definitively NOT_SENT
+                # transport failure keeps the existing branches (retry-safe).
+                if (logical is not None and resp_status == 0
+                        and lifecycle_attempt is not None
+                        and not lifecycle_attempt.cancelled):
+                    outcome, uncertain = self._lifecycle_transport_outcome(
+                        logical, attempt_log
+                    )
+                    logical.complete_attempt(
+                        lifecycle_attempt,
+                        status=resp_status,
+                        outcome_category=failure_category or "transport",
+                        execution_outcome=outcome,
+                    )
+                    if uncertain:
+                        self._lifecycle_finalize_uncertain(
+                            logical, lifecycle_attempt, attempt_log,
+                            log_entry, route_model, error,
+                        )
+                        break
                 retry_deadline = retry_started + self.config.retry_total_seconds
                 retry_time_remaining = retry_deadline - time.monotonic()
                 if (resp_status == 429 and retryable and attempt < max_retries
@@ -3401,7 +1879,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     # closed before the next physical attempt is admitted.
                     for _ in body_iter:
                         pass
-                    self._ctl().release(client, active_priority, route_model)
+                    self._ctl().release(
+                        client, active_priority, route_model, ticket=admission_event
+                    )
                     admitted = False
                     readiness = self._ctl().retry_readiness(
                         client, 1, route_model, retry_deadline
@@ -3516,22 +1996,29 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     # the known monotonic cooldown deadline. No second sleep is
                     # needed, and its timeout is this request's remaining budget.
                     admission_result: Dict[str, Any] = {}
-                    admission_event = self._ctl().acquire(
+                    admission_event = self._admit_request(
+                        log_entry,
                         client=client,
                         # Fresh requests retain preference, but retries age
                         # into P1 so they cannot starve indefinitely.
-                        priority=1,
+                        priority=1, model=route_model,
                         timeout=max(0.001, min(
-                            self.config.max_queue_wait_seconds,
+                            self._effective_queue_wait_seconds(),
                             remaining,
                         )),
-                        model=route_model,
+                        attempt=attempt + 2,
                         wait_for_cooldown=True,
                         result_diagnostic=admission_result,
                     )
-                    if admission_event is None or not admission_event.wait(
-                        timeout=max(0.001, retry_deadline - time.monotonic())
-                    ):
+                    if admission_event is None:
+                        if admission_result.get("rejection_reason") == "client_disconnected":
+                            client_disconnected = True
+                            log_entry.cancellation_cause = "client_disconnected"
+                            log_entry.downstream_outcome = "disconnected"
+                            log_entry.final_gateway_outcome = "client_disconnected"
+                            log_entry.retry_decision = "cancelled_client_disconnected"
+                            attempt_log["retry_decision"] = log_entry.retry_decision
+                            break
                         diagnostic = self._ctl().retry_readiness(
                             client, 1, route_model, retry_deadline
                         )
@@ -3586,26 +2073,38 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     # the controller's authoritative monotonic deadline.
                     for _ in body_iter:
                         pass
-                    self._ctl().release(client, active_priority, route_model)
+                    self._ctl().release(
+                        client, active_priority, route_model, ticket=admission_event
+                    )
                     admitted = False
                     time.sleep(min(self._retry_delay(attempt, retry_after), retry_time_remaining))
+                    admission_result: Dict[str, Any] = {}
                     if time.monotonic() >= retry_deadline:
                         log_entry.retry_budget_exhausted = True
                         log_entry.retry_decision = "retry_budget_exhausted"
                         admission_event = None
                     else:
-                        admission_event = self._ctl().acquire(
+                        admission_result: Dict[str, Any] = {}
+                        admission_event = self._admit_request(
+                            log_entry,
                             client=client,
                             priority=1,
                             timeout=max(0.001, min(
-                                self.config.max_queue_wait_seconds,
+                                self._effective_queue_wait_seconds(),
                                 retry_deadline - time.monotonic(),
                             )),
                             model=route_model,
+                            attempt=attempt + 2,
+                            result_diagnostic=admission_result,
                         )
-                    if admission_event is None or not admission_event.wait(
-                        timeout=max(0.001, retry_deadline - time.monotonic())
-                    ):
+                    if admission_event is None:
+                        if admission_result.get("rejection_reason") == "client_disconnected":
+                            client_disconnected = True
+                            log_entry.cancellation_cause = "client_disconnected"
+                            log_entry.downstream_outcome = "disconnected"
+                            log_entry.final_gateway_outcome = "client_disconnected"
+                            log_entry.retry_decision = "cancelled_client_disconnected"
+                            break
                         diagnostic = self._ctl().retry_readiness(
                             client, 1, route_model, retry_deadline
                         )
@@ -3658,6 +2157,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 log_entry.attempt = attempt + 1
                 log_entry.http_status = downstream_status
                 log_entry.downstream_status = downstream_status
+                log_entry.logical_status = downstream_status
                 log_entry.upstream_status = resp_status
                 attempt_log["downstream_status"] = downstream_status
                 # Keep physical-attempt header latency independent of the
@@ -3669,9 +2169,24 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     log_entry.gateway_error_code = "upstream_redirect_rejected"
                     log_entry.final_gateway_outcome = "upstream_redirect_rejected"
                     attempt_log["gateway_error_code"] = "upstream_redirect_rejected"
+                elif resp_status <= 0:
+                    log_entry.gateway_error_code = "UPSTREAM_TRANSPORT_ERROR"
+                    log_entry.final_gateway_outcome = "upstream_transport_error"
+                    attempt_log["gateway_error_code"] = "UPSTREAM_TRANSPORT_ERROR"
                 log_entry.circuit_state = route.state
-                for h in ["retry-after", "x-ratelimit-limit", "x-ratelimit-remaining",
-                          "x-ratelimit-reset", "x-ratelimit-scope", "x-request-id"]:
+                # OPT-IN operational views: failures are recorded per
+                # attempt (category from the failure classification).
+                if views is not None and (resp_status <= 0 or resp_status >= 400):
+                    views.record_error(
+                        failure_category or "upstream_error",
+                        log_entry.error or f"upstream status {resp_status}",
+                        provider=self.route.environment,
+                        client=client,
+                        detail={"http_status": resp_status},
+                    )
+                for h in ["retry-after", "x-ratelimit-limit",
+                          "x-ratelimit-remaining", "x-ratelimit-reset",
+                          "x-ratelimit-scope", "x-request-id"]:
                     if h in resp_headers:
                         log_entry.rate_limit_headers[h] = str(resp_headers[h])[:160]
                 log_entry.upstream_request_id = _safe_provider_identifier(
@@ -3680,12 +2195,33 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 # Propagate HI's served-backend identity (sanitized headers).
                 # Additive: ``model``/``resolved_model`` are untouched; these are
                 # the endpoint/provider that actually served. Empty if absent.
-                log_entry.served_model = resp_headers.get("x-fi-served-model", "")
-                log_entry.served_endpoint_id = resp_headers.get("x-fi-served-endpoint", "")
-                log_entry.served_provider = resp_headers.get("x-fi-served-provider", "")
+                log_entry.served_model = _safe_provider_identifier(
+                    resp_headers.get("x-fi-served-model", ""), 160
+                )
+                log_entry.served_endpoint_id = _safe_provider_identifier(
+                    resp_headers.get("x-fi-served-endpoint", ""), 160
+                )
+                log_entry.served_provider = _safe_provider_identifier(
+                    resp_headers.get("x-fi-served-provider", ""), 160
+                )
 
                 started = True
+                # OPT-IN operational views: the stream open/close window.
+                views = getattr(self, "operational_views", None)
+                stream_view_id = ""
+                if views is not None:
+                    stream_view_id = f"{request_id}-s{attempt + 1}"
+                    relay_route = self.active_route or route
+                    views.record_stream_opened(
+                        stream_view_id, client, relay_route.environment)
                 response_headers = dict(resp_headers)
+                # Cookie hygiene: an upstream Set-Cookie must never reach the
+                # client, or any provider could drop cookies into the client's
+                # origin. Strip at the copy so the value is not even handed to
+                # the downstream sender; headers the gateway itself generates
+                # (merged just below) are unaffected.
+                response_headers.pop("set-cookie", None)
+                response_headers.pop("set-cookie2", None)
                 response_headers.update(
                     self._gateway_response_headers(route_model, attempt + 1)
                 )
@@ -3694,11 +2230,19 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 stream_metrics, stream_error, client_disconnected = (
                     self._send_stream_response(
                         downstream_status, response_headers, body_iter,
-                        self.path.split("?", 1)[0], is_sse,
+                        self.path.split("?", 1)[0],
+                        is_sse and not request_has_safeguards,
                         estimated_input_tokens=log_entry.estimated_input_tokens,
                     )
                 )
                 bytes_sent = stream_metrics["bytes_sent"]
+                # OPT-IN lifecycle v2: client-visible output is now committed
+                # — automatic replay is refused from here on (ReplayBlocked).
+                if logical is not None and stream_metrics["headers_committed"]:
+                    try:
+                        logical.commit_output("response headers committed")
+                    except Exception:
+                        pass
                 log_entry.first_event_latency_ms = stream_metrics["first_event_latency_ms"]
                 log_entry.last_event_at = stream_metrics["last_event_at"]
                 log_entry.downstream_bytes = bytes_sent
@@ -3708,6 +2252,26 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 )
                 log_entry.actual_output_tokens = int(
                     stream_metrics.get("actual_output_tokens", -1)
+                )
+                # Legacy duplicate of actual_output_tokens. Kept populated so a
+                # consumer reading this field gets the real count rather than the
+                # -1 default it carried for the lifetime of the field.
+                log_entry.output_tokens = log_entry.actual_output_tokens
+                log_entry.cached_input_tokens = int(
+                    stream_metrics.get("cached_input_tokens", -1)
+                )
+                log_entry.raw_cached_input_tokens = int(
+                    stream_metrics.get("raw_cached_input_tokens", -1)
+                )
+                log_entry.usage_observation = stream_metrics.get("usage_observation", "")
+                log_entry.cache_ratio = _cache_ratio(
+                    log_entry.cached_input_tokens, log_entry.actual_input_tokens
+                )
+                log_entry.cache_usage_anomaly = (
+                    _cache_usage_anomaly(
+                        log_entry.cached_input_tokens, log_entry.actual_input_tokens
+                    )
+                    or stream_metrics.get("cache_usage_anomaly", "")
                 )
                 self._ctl().record_attempt_diagnostics({
                     "last_upstream_status": resp_status,
@@ -3726,13 +2290,21 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     "actual_token_estimate_basis": log_entry.actual_token_estimate_basis,
                     "actual_input_tokens": log_entry.actual_input_tokens,
                     "actual_output_tokens": log_entry.actual_output_tokens,
+                    "cached_input_tokens": log_entry.cached_input_tokens,
+                    "raw_cached_input_tokens": log_entry.raw_cached_input_tokens,
+                    "cache_ratio": log_entry.cache_ratio,
+                    "cache_usage_anomaly": log_entry.cache_usage_anomaly,
                     "wire_payload_bytes": log_entry.wire_payload_bytes,
                 })
                 log_entry.headers_committed = stream_metrics["headers_committed"]
+                # OPT-IN operational views: close the stream window opened above.
+                if views is not None and stream_view_id:
+                    views.record_stream_closed(stream_view_id)
                 log_entry.body_finished = stream_metrics["body_finished"]
                 log_entry.cancellation_cause = stream_metrics["cancellation_cause"]
+                log_entry.stream_diagnostics = stream_metrics.get("stream_diagnostics", {})
                 log_entry.stub_reason = stream_metrics.get("stub_reason", "")
-                log_entry.stub_text = stream_metrics.get("stub_text", "")
+                log_entry.stub_text_length = stream_metrics.get("stub_text_length", 0)
                 log_entry.guard_disposition = stream_metrics.get("guard_disposition", "")
                 log_entry.guard_detector = stream_metrics.get("guard_detector", "")
                 log_entry.guard_fingerprint = stream_metrics.get("guard_fingerprint", "")
@@ -3741,7 +2313,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     "disconnected" if client_disconnected else
                     "finished" if stream_metrics["body_finished"] else "interrupted"
                 )
-                log_entry.upstream_bytes = bytes_sent
+                if upstream_byte_counter is not None:
+                    log_entry.upstream_bytes = upstream_byte_counter[0]
+                    attempt_log["upstream_bytes"] = upstream_byte_counter[0]
+                    upstream_byte_counter = None
                 attempt_log.update({
                     "stub_reason": log_entry.stub_reason,
                     "guard_disposition": log_entry.guard_disposition,
@@ -3750,18 +2325,26 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     "headers_committed": log_entry.headers_committed,
                     "body_committed": log_entry.downstream_bytes > 0,
                     "body_finished": log_entry.body_finished,
-                    "upstream_bytes": log_entry.upstream_bytes,
+                    "upstream_bytes": attempt_log["upstream_bytes"],
                     "downstream_bytes": log_entry.downstream_bytes,
                     "terminal_event_present": log_entry.terminal_event_present,
                     "cancellation_cause": log_entry.cancellation_cause,
+                    "stream_diagnostics": log_entry.stream_diagnostics,
+                    "usage_observation": log_entry.usage_observation,
                 })
                 if stream_error is not None:
                     # A response can have a valid HTTP status and still fail
                     # while its body is being read or decoded. Count that as
                     # an upstream transport failure; otherwise the adaptive
                     # controller would incorrectly learn from a partial 200.
-                    error_detail = f"response body: {stream_error}"
-                    failure_category = classify_failure(0, error_detail)
+                    error_detail = (
+                        "downstream client disconnected"
+                        if client_disconnected else f"response body: {stream_error}"
+                    )
+                    failure_category = (
+                        "client_disconnected" if client_disconnected
+                        else classify_failure(0, error_detail)
+                    )
                     log_entry.error = error_detail
                     log_entry.failure_category = failure_category
                     # A non-progressing completion is a provider semantic
@@ -3843,12 +2426,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         "overall" if "overall deadline" in error_detail else
                         "connect" if resp_status == 0 and "timed out" in error_detail.lower() else ""
                     )
-                    if log_entry.retry_decision != "stub_budget_exhausted":
+                    if client_disconnected:
+                        log_entry.retry_decision = "cancelled_client_disconnected"
+                    elif log_entry.retry_decision != "stub_budget_exhausted":
                         log_entry.retry_decision = (
                             "retry_eligible" if attempt < max_retries else "exhausted")
-                    self._ctl().report_transport_error(
-                        error_detail, model=route_model
-                    )
+                    if not client_disconnected:
+                        self._ctl().report_transport_error(
+                            error_detail, model=route_model
+                        )
                     log_entry.circuit_state = route.state
                     log_entry.upstream_outcome = "interrupted"
                     log_entry.final_gateway_outcome = (
@@ -3870,7 +2456,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         # provider failure. Fail the logical request loudly
                         # instead of handing the client a generic 502, so Codex
                         # stops rather than starting another root turn.
-                        log_entry.http_status = 503
+                        log_entry.logical_status = 503
                         log_entry.retry_decision = "stub_budget_exhausted"
                         log_entry.failure_category = "provider_stub"
                         log_entry.upstream_outcome = "stub_budget_exhausted"
@@ -3879,18 +2465,21 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             f"provider returned {log_entry.stub_reason} "
                             f"{max(1, int(getattr(self.config, 'stub_retry_budget', 2)))} "
                             "times; refusing further attempts")
-                        started = True
-                        self._send_stream_response(
-                            503,
-                            {"Content-Type": "application/json",
-                             **self._gateway_response_headers(route_model, attempt + 1)},
-                            _iter_bytes(json.dumps({
-                                "error": log_entry.error,
-                                "error_code": "GATEWAY_PROVIDER_STUB",
-                                "model": route_model,
-                                "stub_reason": log_entry.stub_reason,
-                            }).encode("utf-8")),
-                        )
+                        if not stream_metrics["headers_committed"]:
+                            log_entry.http_status = 503
+                            log_entry.downstream_status = 503
+                            started = True
+                            self._send_stream_response(
+                                503,
+                                {"Content-Type": "application/json",
+                                 **self._gateway_response_headers(route_model, attempt + 1)},
+                                _iter_bytes(json.dumps({
+                                    "error": log_entry.error,
+                                    "error_code": "GATEWAY_PROVIDER_STUB",
+                                    "model": route_model,
+                                    "stub_reason": log_entry.stub_reason,
+                                }).encode("utf-8")),
+                            )
                         break
                     if (
                         not client_disconnected
@@ -3903,23 +2492,34 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         ) > 0
                     ):
                         self._ctl().release(
-                            client, active_priority, route_model
+                            client, active_priority, route_model,
+                            ticket=admission_event,
                         )
                         admitted = False
                         time.sleep(self._retry_delay(attempt, None))
                         if time.monotonic() - retry_started >= self.config.retry_total_seconds:
                             log_entry.retry_budget_exhausted = True
                             admission_event = None
+                            admission_result = {"rejection_reason": "admission_timeout"}
                         else:
-                            admission_event = self._ctl().acquire(
+                            admission_result: Dict[str, Any] = {}
+                            admission_event = self._admit_request(
+                                log_entry,
                                 client=client,
                                 priority=2,
-                                timeout=self.config.max_queue_wait_seconds,
+                                timeout=self._effective_queue_wait_seconds(),
                                 model=route_model,
+                                attempt=attempt + 2,
+                                result_diagnostic=admission_result,
                             )
-                        if admission_event is None or not admission_event.wait(
-                            timeout=self.config.max_queue_wait_seconds
-                        ):
+                        if admission_event is None:
+                            if admission_result.get("rejection_reason") == "client_disconnected":
+                                client_disconnected = True
+                                log_entry.cancellation_cause = "client_disconnected"
+                                log_entry.downstream_outcome = "disconnected"
+                                log_entry.final_gateway_outcome = "client_disconnected"
+                                log_entry.retry_decision = "cancelled_client_disconnected"
+                                break
                             gateway_body = json.dumps({
                                 "error": "gateway retry admission timeout",
                                 "error_code": "GATEWAY_RETRY_ADMISSION_TIMEOUT",
@@ -3967,9 +2567,24 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         )
                 elif stream_metrics["body_finished"] and 200 <= resp_status < 300:
                     # Only a fully consumed response is a success signal.
+                    # Upstream service time only: ``attempt_started`` is the
+                    # monotonic start of this physical attempt, so this excludes
+                    # the admission/queue wait and any retry backoff. Passing
+                    # total logical-request time here made queue congestion
+                    # inflate the latency the controller used to decide whether
+                    # to shrink the model's concurrency.
+                    log_entry.upstream_service_ms = max(
+                        0.0, (time.monotonic() - attempt_started) * 1000
+                    )
                     self._ctl().report_success(
                         model=route_model,
-                        latency_seconds=max(0.0, time.time() - log_entry.timestamp_started),
+                        latency_seconds=max(0.0, time.monotonic() - attempt_started),
+                        output_tokens=(
+                            log_entry.actual_output_tokens
+                            if log_entry.actual_output_tokens
+                            and log_entry.actual_output_tokens > 0
+                            else None
+                        ),
                     )
                     if log_entry.actual_input_tokens > 0:
                         self._ctl().record_token_usage(
@@ -3993,50 +2608,197 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     log_entry.upstream_outcome = "completed"
                     log_entry.final_gateway_outcome = "success"
                     attempt_log["error"] = ""
+                    # OPT-IN operational views: upstream success recorded,
+                    # keyed by the route environment (see the failure branch).
+                    views = getattr(self, "operational_views", None)
+                    if views is not None:
+                        views.record_provider_result(
+                            self.route.environment, True
+                        )
+                    self._report_provider_health(self.route.environment, resp_status)
                 break
 
         except Exception as e:
             log_entry.error = str(e)
             log_entry.http_status = 0
-            self._ctl().report_transport_error(
-                str(type(e).__name__), model=route_model
-            )
+            if not client_disconnected:
+                self._ctl().report_transport_error(
+                    str(type(e).__name__), model=route_model
+                )
             if not started:
                 self.send_error(502, "upstream request failed")
         finally:
-            log_entry.monotonic_completed = time.monotonic()
-            log_entry.timestamp_completed = time.time()
-            log_entry.duration_ms = (
-                log_entry.monotonic_completed - log_entry.monotonic_started
-            ) * 1000
-            self._log_request(log_entry)
+            # Flush the FINAL attempt's upstream byte count exactly once (the
+            # streaming path already wrote it, so only assign when not already
+            # recorded this iteration), then derive the logical request total
+            # as the sum over all physical attempts.
+            if attempt_log is not None and upstream_byte_counter is not None:
+                attempt_log["upstream_bytes"] = upstream_byte_counter[0]
+                upstream_byte_counter = None
+            # OPT-IN lifecycle v2: record the terminal outcome EXACTLY ONCE
+            # (lifecycle raises on a second terminal transition).
+            if logical is not None:
+                self._lifecycle_record_terminal(
+                    logical, log_entry, client_disconnected, started
+                )
+            # OPT-IN operational views: one per-request usage record and one
+            # route-capacity observation per logical request.
+            views = getattr(self, "operational_views", None)
+            if views is not None:
+                views.record_client_request(
+                    client,
+                    tokens=max(0, int(log_entry.actual_output_tokens or 0)),
+                )
+                try:
+                    status_snapshot = self._ctl().get_status()
+                    capacity_route = getattr(self, "active_route", None) or route
+                    views.set_route_capacity(
+                        getattr(capacity_route, "environment", ""),
+                        int(status_snapshot.get("active_upstream", 0)),
+                        int(status_snapshot.get("active_upstream", 0)),
+                        int(status_snapshot.get("max_concurrent_global", 0)),
+                    )
+                except Exception:
+                    pass
+            log_entry.upstream_bytes = sum(
+                int(a.get("upstream_bytes") or 0)
+                for a in (log_entry.physical_attempts or [])
+            )
+            self._complete_request_log(log_entry)
             if admitted:
                 self._ctl().release(
                     client, active_priority, route_model,
                     cancelled=log_entry.cancellation_cause == "client_disconnected",
+                    ticket=admission_event,
                 )
+            # The managed credential version is released exactly once per
+            # logical request, when the request settles (success, failure,
+            # cancellation or disconnect) — never per physical attempt, so
+            # retries keep the version they were assigned.
+            if credential_record is not None:
+                credential_manager.release(credential_record)
 
-    def _forward(self, method: str, body: bytes):
-        """Forward one physical request and return an incremental body iterator."""
+    def _collect_downstream_secrets(self, upstream_api_key: str) -> Tuple[str, ...]:
+        """Collect the secret VALUES that must not cross the client boundary.
+
+        See ``gateway.security.secrets`` for why value-based redaction is
+        required: the upstream can echo a credential the gateway sent it,
+        under an arbitrary header name or inside a body. Only values this
+        request actually sent upstream (plus the gateway's own configured
+        secrets as defense in depth) are collected — never the client's
+        unforwarded input. Empty values are ignored by the redaction
+        helpers.
+        """
+        secrets: List[str] = [upstream_api_key]
+        if not upstream_api_key:
+            # Pass-through mode: the client's own credential headers ARE the
+            # upstream credential (build_outbound_headers keeps them only
+            # when no managed key is set), so they can be echoed too. Both
+            # the raw header value and, for "scheme credentials" shaped
+            # values (RFC 9110), the bare credentials part are collected —
+            # an upstream that echoes the token omits the scheme.
+            for header_name in ("Authorization", "X-Api-Key"):
+                value = self.headers.get(header_name, "")
+                secrets.append(value)
+                parts = value.split(" ", 1)
+                if len(parts) == 2 and parts[0] and parts[1]:
+                    secrets.append(parts[1])
+        for credential in self.config.client_credentials:
+            secrets.append(credential.secret)
+        secrets.append(self.config.status_api_key)
+        return tuple(secrets)
+
+
+    def _route_adapter(self) -> Optional[ProviderAdapter]:
+        """The provider adapter for THIS request's route environment.
+
+        Resolution order: the per-environment map
+        (``GatewayHandler.environment_adapters``, built once at startup from
+        FI_GW_ENVIRONMENT_PROVIDERS), then the global
+        FI_GW_PROVIDER_ADAPTER binding, then None. Never raises: a missing
+        route (test doubles, control-plane paths) falls through to the
+        global binding via the module-level ``_resolve_route_adapter``.
+        """
+        return _resolve_route_adapter(self)
+
+    def _outbound_auth_scheme(self) -> str:
+        """The outbound credential scheme for this request's provider.
+
+        OPT-IN: with no adapter bound for the request's route (the default)
+        this returns the historical "bearer" and build_outbound_headers
+        behaves exactly as before. When an adapter IS bound — globally via
+        FI_GW_PROVIDER_ADAPTER, or for the route's own environment via
+        FI_GW_ENVIRONMENT_PROVIDERS (``_route_adapter``) — the ADAPTER owns
+        the scheme (gateway.providers.base.AuthScheme -> plain string,
+        because gateway.security is a leaf and must not import the provider
+        package). An adapter whose capabilities() raises still falls back to
+        bearer rather than blocking the request — scheme selection must
+        never turn a healthy route into an outage — but the downgrade is
+        recorded EXPLICITLY (logger warning + operational audit record) so a
+        misbehaving adapter can never downgrade the scheme silently.
+        """
+        adapter = _resolve_route_adapter(self)
+        if adapter is None:
+            return "bearer"
+        try:
+            scheme = adapter.capabilities().auth_scheme
+        except Exception as exc:
+            logger.warning(
+                "provider adapter %s capabilities() failed (%s); "
+                "outbound auth scheme downgraded to bearer",
+                type(adapter).__name__, type(exc).__name__,
+            )
+            audit_log = getattr(self, "operational_audit_log", None)
+            if audit_log is not None:
+                try:
+                    audit_log.record(
+                        action="adapter.auth_scheme_fallback",
+                        actor="gateway",
+                        target="outbound_auth_scheme",
+                        detail={
+                            "adapter": type(adapter).__name__,
+                            "reason": type(exc).__name__,
+                            "fallback_scheme": "bearer",
+                        },
+                    )
+                except Exception:
+                    pass  # the warning above already makes the downgrade visible
+            return "bearer"
+        value = getattr(scheme, "value", scheme)
+        return str(value) if value else "bearer"
+
+    def _terminal_result(self, chunk: bytes, endpoint: str):
+        """GatewayHandler entry point for the module-level terminal decision."""
+        return _classify_terminal(self, chunk, endpoint)
+
+    def _forward(self, method: str, body: bytes, upstream_api_key: str = ""):
+        """Forward one physical request and return an incremental body iterator.
+
+        ``upstream_api_key`` is the credential resolved once for the whole
+        logical request (see ``_proxy``) and preserved across every retry and
+        streaming attempt, so the upstream identity cannot drift between attempts
+        or be re-read from the environment mid-request.
+        """
         route = self.route
+        self._current_stream_diagnostics = None
+        self._forward_outcome_phase = ""  # "" on a completed HTTP exchange
         upstream_url = join_upstream_url(
             route.upstream_root, route.forwarded_path or self.path
         )
-        headers = {}
-        # Only gateway-local client decoration is stripped. The environment is
-        # selected by the local path prefix and is deliberately NOT accepted
-        # from any header, so no request header can relabel a request into
-        # another environment.
-        for key, value in self.headers.items():
-            lower = key.lower()
-            if lower.startswith("x-fi-local-") or lower in (
-                "connection", "transfer-encoding", "content-length", "host", "accept-encoding"
-            ):
-                continue
-            headers[key] = value
-        headers["Content-Length"] = str(len(body))
-        headers["Accept-Encoding"] = "identity"
-        headers["Connection"] = "close"
+        # Deny-by-default outbound headers: only explicitly allowlisted client
+        # headers cross the gateway->upstream boundary. This is what keeps a
+        # client from relaying the gateway's own control headers (the status
+        # credential, the gateway credential, the request-intent control
+        # header) or hop-by-hop/proxy/cookie metadata to an upstream. The
+        # environment is selected by the local path prefix and is deliberately
+        # NOT accepted from any header, so no request header can relabel a
+        # request into another environment.
+        headers = build_outbound_headers(
+            dict(self.headers.items()),
+            upstream_api_key=upstream_api_key,
+            body_length=len(body),
+            auth_scheme=self._outbound_auth_scheme(),
+        )
         request = urllib.request.Request(
             upstream_url, data=body, method=method, headers=headers
         )
@@ -4074,7 +2836,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 _iter_bytes(raw),
                 classify_failure(exc.code, detail, normalized),
             )
+        except urllib.error.URLError as exc:
+            # Connect/DNS phase: the request never reached the provider, so
+            # the execution outcome is definitively NOT_SENT (safe to retry).
+            self._forward_outcome_phase = "not_sent"
+            return 0, {}, _iter_bytes(b""), str(getattr(exc, "reason", exc))
         except Exception as exc:
+            # Sent or at least dispatched into the socket layer; whether the
+            # provider executed it is unobservable here. The caller (with the
+            # lifecycle-v2 opt-in) records UNKNOWN and refuses to replay.
+            self._forward_outcome_phase = "unknown"
             return 0, {}, _iter_bytes(b""), str(exc)
 
         status = response.status
@@ -4100,6 +2871,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
         normalized.pop("content-encoding", None)
         is_sse = "text/event-stream" in content_type
         overall = min(self.config.stream_overall_timeout, self.config.upstream_timeout)
+        diagnostics = StreamDiagnostics(time.monotonic()) if is_sse else None
+        self._current_stream_diagnostics = diagnostics
+        # Swap in a reader whose over-read bytes stay visible to the
+        # transport readiness poll; without this the select()-gated relay
+        # can sit on an empty kernel buffer while decoded body bytes are
+        # already buffered, delaying the first downstream write until more
+        # upstream bytes arrive (whole-body buffering of the response).
+        response = _install_accounted_upstream_reader(response)
         return status, normalized, _upstream_body(
             response,
             encoding,
@@ -4113,6 +2892,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
             first_byte_timeout=self.config.first_byte_timeout if is_sse else None,
             read_idle_timeout=(self.config.read_idle_timeout or self.config.client_timeout) if is_sse else None,
             sse_aware=is_sse,
+            disconnect_check=self._client_is_disconnected,
+            sse_read_size=self.config.sse_read_size,
+            max_sse_event_size=self.config.max_sse_event_size,
+            raw_chunk_observer=(diagnostics.observe_raw_chunk if diagnostics else None),
+            sse_frame_observer=(diagnostics.observe_sse_frame if diagnostics else None),
         ), ""
 
     def _read_body(self) -> Optional[bytes]:
@@ -4140,7 +2924,38 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.send_error(413, "request body too large")
             return None
-        body = self.rfile.read(length) if length else b""
+        body_parts = []
+        remaining = length
+        deadline = time.monotonic() + self.config.request_body_timeout
+        try:
+            while remaining:
+                time_left = deadline - time.monotonic()
+                if time_left <= 0:
+                    raise TimeoutError("request body deadline exceeded")
+                self.connection.settimeout(time_left)
+                # read1 returns available bytes without waiting to fill the
+                # requested length, allowing the aggregate deadline to be
+                # rechecked between slow upload fragments.
+                read1 = getattr(self.rfile, "read1", self.rfile.read)
+                chunk = read1(remaining)
+                if not chunk:
+                    self.close_connection = True
+                    return None
+                body_parts.append(chunk)
+                remaining -= len(chunk)
+        except (TimeoutError, socket.timeout):
+            self.close_connection = True
+            try:
+                self.send_error(408, "request body read timeout")
+            except (OSError, ValueError):
+                pass
+            return None
+        finally:
+            try:
+                self.connection.settimeout(self.config.request_header_timeout)
+            except OSError:
+                pass
+        body = b"".join(body_parts)
         if len(body) != length:
             self.close_connection = True
             return None
@@ -4154,19 +2969,107 @@ class GatewayHandler(BaseHTTPRequestHandler):
         model = request.get("model") if isinstance(request, dict) else ""
         return model if isinstance(model, str) else ""
 
+    @staticmethod
+    def _extract_stream_requested(body: bytes) -> bool:
+        """Return only the stream flag; never retain or log visual input data."""
+        try:
+            request = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return False
+        return isinstance(request, dict) and request.get("stream") is True
+
+    def _client_is_disconnected(self) -> bool:
+        """Check for a closed downstream socket without consuming request data."""
+        connection = getattr(self, "connection", None)
+        if connection is None:
+            return True
+        try:
+            readable, _, _ = select.select([connection], [], [], 0)
+            if not readable:
+                return False
+            try:
+                return connection.recv(1, socket.MSG_PEEK) == b""
+            except (BlockingIOError, InterruptedError):
+                return False
+        except (OSError, ValueError):
+            return True
+
+
+
+
+    def _complete_request_log(self, entry: RequestLogEntry):
+        """Finalize once, including requests rejected or cancelled in the queue."""
+        if entry.timestamp_completed:
+            return
+        entry.monotonic_completed = time.monotonic()
+        entry.timestamp_completed = time.time()
+        entry.duration_ms = max(
+            0.0, (entry.monotonic_completed - entry.monotonic_started) * 1000
+        )
+        self._log_request(entry)
+
     def _log_request(self, entry: RequestLogEntry):
         if not self.log_file_handle or not self.config.log_enabled:
             return
         try:
             with self.log_lock:
                 self.log_file_handle.write(json.dumps(asdict(entry)) + "\n")
-        except Exception:
-            pass
+            self.log_degraded = False
+        except Exception as exc:
+            self._report_log_failure(exc)
 
 
 # ===========================================================================
 # Main
 # ===========================================================================
+
+
+def _reload_config_from_env():
+    """Reload the active configuration generation from the FI_GW_* environment.
+
+    Shared by the SIGHUP signal worker in main(). On success the
+    GatewayHandler class attribute is rebound to the newly active
+    configuration, so the control plane can never observe a stale startup
+    generation. An invalid environment raises ConfigValidationError and the
+    previous generation stays active and unchanged (the caller logs and keeps
+    running). Returns ``(previous_generation, new_generation)``, or None when
+    no ConfigManager is configured.
+    """
+    manager = GatewayHandler.config_manager
+    if manager is None:
+        return None
+    previous = manager.generation
+    previous_key = manager.snapshot.config.status_api_key
+    # Same source as reload_from_env(), with the control credential carried
+    # over when the environment does not mention FI_GW_STATUS_API_KEY.
+    new_generation = manager.install(
+        env_rebuild_candidate(previous_key), source="env")
+    # Class-attribute rebind: fresh control-plane handler instances resolve
+    # self.config through the class, so it must track the active generation.
+    # In-flight requests pinned their generation in _proxy() as an INSTANCE
+    # attribute and are untouched by this rebinding.
+    GatewayHandler.config = manager.snapshot.config
+    audit_log = GatewayHandler.operational_audit_log
+    if audit_log is not None:
+        try:
+            audit_log.record_configuration_change(
+                actor="sighup", target="gateway.config",
+                detail={
+                    "previous_generation": previous,
+                    "new_generation": new_generation,
+                    "source": "env",
+                },
+            )
+        except Exception:
+            pass
+    return previous, new_generation
+
+
+
+
+def _bind_provider_adapter_from_env(handler=GatewayHandler) -> None:
+    """Backward-compatible wrapper: see gateway.providers.binding."""
+    bind_provider_adapters(handler, getattr(handler, "config", None))
 
 
 def main():
@@ -4195,37 +3098,129 @@ def main():
         endpoint_id = validate_gateway_config(config)
     except ValueError as exc:
         parser.error(str(exc))
+    # NOTE: a binding-table provider that is NOT a registered adapter name is
+    # deliberately NOT a startup failure (_bind_provider_adapter_from_env
+    # logs it and leaves that route on the legacy scheme/terminal rule); only
+    # an unknown FI_GW_PROVIDER_ADAPTER fails startup below.
+    if config.fuse_enabled and not GUARD_ENABLED:
+        parser.error(
+            "FI_GW_FUSE is enabled but runaway_guard is unavailable; install it "
+            "or explicitly disable the fuse"
+        )
     print(
         f"[fi-gateway] provider={config.provider_id} endpoint={endpoint_id}",
         file=sys.stderr,
     )
-    environments = resolve_environments(config)
-    # One controller per environment. Each owns its own concurrency budget,
-    # 429 cooldown, and circuit breakers, so pressure on one environment
-    # cannot throttle or open circuits against another.
-    controllers: Dict[str, AdmissionController] = {}
-    for name, upstream in environments.items():
-        route = RouteContext(
-            environment=name, upstream_root=upstream, forwarded_path="/"
-        )
-        controllers[name] = AdmissionController(config, route=route)
-        print(
-            f"[fi-gateway] environment={name} endpoint={route.endpoint}",
-            file=sys.stderr,
-        )
-    GatewayHandler.environments = environments
+    controllers = build_controllers(config)
+    # Opt-in gateway-wide shared admission budget. The default environment
+    # variable keeps the previous per-controller behaviour; setting it makes
+    # every controller reserve from ONE process-wide budget, so N environments
+    # can no longer collectively admit more than the gateway-wide ceiling.
+    shared_budget = None
+    if os.environ.get("FI_GW_SHARED_ADMISSION", "").strip().lower() in (
+        "1", "true", "yes", "on"
+    ):
+        shared_budget = SharedAdmissionBudget.from_config(config)
+        for name, controller in controllers.items():
+            controller.shared_budget = shared_budget
+            controller.account = controller.account or name
+    GatewayHandler.environments = resolve_environments(config)
     GatewayHandler.admission_controllers = controllers
     GatewayHandler.admission_controller = controllers.get(config.provider_id)
     GatewayHandler.config = config
+    GatewayHandler.credential_manager = None  # opt-in; env-var path unchanged
+    GatewayHandler.model_router = None  # opt-in; model resolution unchanged
+    GatewayHandler.provider_adapter = None  # opt-in; outbound Bearer unchanged
+    GatewayHandler.environment_adapters = None  # opt-in; per-route adapters
+    GatewayHandler.adapter_terminal_detection = False  # opt-in; legacy classifier
+    # OPT-IN provider adapter (FI_GW_PROVIDER_ADAPTER): bind the adapter from
+    # the provider registry. Unset leaves the two defaults above untouched
+    # (byte-for-byte unchanged); an unknown name fails loudly at startup.
+    try:
+        _bind_provider_adapter_from_env()
+    except UnknownProviderError as exc:
+        parser.error(str(exc))
+    # OPT-IN lifecycle v2 (FI_GW_LIFECYCLE_V2): UNCERTAIN-instead-of-replay.
+    # Unset/off keeps the existing retry branches as the executed code path.
+    GatewayHandler.lifecycle_v2 = os.environ.get(
+        "FI_GW_LIFECYCLE_V2", "").strip().lower() in ("1", "true", "yes", "on")
+    # OPT-IN operational views + distinct liveness/readiness
+    # (FI_GW_OPERATIONAL_VIEWS). Unset -> None: nothing is recorded and the
+    # new endpoints report structural defaults.
+    if os.environ.get("FI_GW_OPERATIONAL_VIEWS", "").strip().lower() in (
+        "1", "true", "yes", "on"
+    ):
+        GatewayHandler.operational_views = OperationalViews()
+        GatewayHandler.health_service = HealthService()
+        # Readiness must be meaningful BEFORE any traffic: seed every
+        # configured environment (primary = CORE, others = OPTIONAL) as
+        # usable so a healthy gateway reports ready immediately.
+        seed_provider_health(
+            GatewayHandler.health_service,
+            resolve_environments(config),
+            config.provider_id,
+        )
+    else:
+        GatewayHandler.operational_views = None
+        GatewayHandler.health_service = None
+    # OPT-IN configuration generation management (FI_GW_CONFIG_RELOAD):
+    # a ConfigManager owns the active generation, SIGHUP triggers an
+    # env-based reload, and POST /__fi_gateway_reload performs the
+    # authenticated administrative reload. Unset -> None: the startup
+    # config is the only generation and none of the reload machinery runs.
+    GatewayHandler.config_manager = None
+    GatewayHandler.operational_audit_log = None
+    if os.environ.get("FI_GW_CONFIG_RELOAD", "").strip().lower() in (
+        "1", "true", "yes", "on"
+    ):
+        GatewayHandler.config_manager = ConfigManager(config, source="startup")
+        GatewayHandler.operational_audit_log = OperationalAuditLog()
+
+        def _on_sighup(signum, frame):
+            # Signal handlers may only do async-safe work: hand the reload to
+            # a short-lived worker thread so the accept loop never blocks and
+            # a reload failure can never kill the process.
+            def _worker():
+                try:
+                    result = _reload_config_from_env()
+                    if result is None:
+                        return
+                    previous, new_generation = result
+                    print(
+                        f"[fi-gateway] SIGHUP: configuration generation "
+                        f"{previous} -> {new_generation}",
+                        file=sys.stderr,
+                    )
+                except Exception as exc:
+                    print(
+                        f"[fi-gateway] SIGHUP reload rejected; previous "
+                        f"generation remains active ({exc})",
+                        file=sys.stderr,
+                    )
+            threading.Thread(target=_worker, name="sighup-reload",
+                             daemon=True).start()
+
+        if hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, _on_sighup)
+    # Principal resolver: per-client permission and quota grants from the
+    # effective configuration. Unconfigured clients fall back to the
+    # resolver defaults (traffic access, no quotas).
+    GatewayHandler.principal_resolver = PrincipalResolver(
+        permissions_by_client=config.client_permissions,
+        quotas_by_client=config.client_quotas,
+    )
     # The shared guard supplies classification, fingerprinting and the
     # wasted-work fuse. Bridges are created per logical request in _proxy().
     if config.log_enabled and config.log_file:
         try:
-            GatewayHandler.log_file_handle = open(config.log_file, "a", buffering=1)
-        except OSError:
-            pass
-    server = ThreadingHTTPServer((config.bind, config.port), GatewayHandler)
-    server.daemon_threads = True
+            GatewayHandler.log_file_handle = WatchedLogFile(config.log_file)
+        except OSError as exc:
+            parser.error(f"unable to initialize required gateway telemetry log ({type(exc).__name__})")
+    server = BoundedThreadingHTTPServer(
+        (config.bind, config.port), GatewayHandler,
+        max_workers=config.max_inbound_connections,
+        header_timeout=config.request_header_timeout,
+    )
     print(f"FI Gateway listening on {config.bind}:{config.port}")
     print(f"Upstream: {config.upstream}")
     print(f"Log: {config.log_file}")

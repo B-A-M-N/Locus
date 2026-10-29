@@ -1,0 +1,829 @@
+"""Provider-adapter contract: capabilities, canonical/serialized types,
+normalized errors, stream-event vocabulary, and the shared transport/hygiene
+plumbing every adapter reuses.
+
+Design rules encoded here (from the provider-abstraction audit):
+
+1. Adapters declare a translation mode: NATIVE_PASSTHROUGH forwards a
+   near-native payload unchanged; TRANSLATED converts between unrelated
+   protocol families. Neither is universal -- each adapter owns its own.
+2. Translation must only advertise features it can preserve correctly. The
+   capability check below turns a request for an unpreservable feature into an
+   explicit :class:`AdapterCapabilitiesError`, never a silent degradation.
+3. Terminal stream events are provider-specific: every adapter declares
+   ``stream_terminal_kinds`` from ITS OWN event vocabulary. There is no
+   generic "saw a [DONE]" authority here.
+4. A 200 whose body does not match the provider's declared shape is a
+   protocol violation, not success.
+
+This module is a LEAF: stdlib plus the generic ``gateway.security.headers``
+allowlist and the generic token estimator in ``gateway.usage``. It imports no
+gateway scheduling, admission, or transport authority.
+"""
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import (
+    Any,
+    Dict,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Optional,
+    Tuple,
+)
+
+from gateway.security.headers import (
+    ALLOWED_CLIENT_HEADERS,
+    GATEWAY_HEADER_PREFIX,
+    HOP_BY_HOP_HEADERS,
+)
+
+
+# ---------------------------------------------------------------------------
+# Enumerations
+# ---------------------------------------------------------------------------
+
+
+class TranslationMode(str, Enum):
+    """How an adapter relates a canonical request to the provider protocol."""
+
+    NATIVE_PASSTHROUGH = "native_passthrough"
+    TRANSLATED = "translated"
+
+
+class AuthScheme(str, Enum):
+    """How the credential becomes the provider's auth header."""
+
+    BEARER = "bearer"          # Authorization: Bearer <secret>
+    X_API_KEY = "x-api-key"    # x-api-key: <secret>
+    NONE = "none"              # local engines: no auth header at all
+
+
+class ProviderErrorKind(str, Enum):
+    """The one internal error taxonomy every adapter normalizes into."""
+
+    AUTH_FAILURE = "auth_failure"
+    RATE_LIMITED = "rate_limited"
+    QUOTA_EXHAUSTED = "quota_exhausted"
+    OVERLOAD = "overload"
+    INVALID_REQUEST = "invalid_request"
+    UPSTREAM_OUTAGE = "upstream_outage"
+    PROTOCOL_VIOLATION = "protocol_violation"
+    UNKNOWN = "unknown"
+    #: Raised by the GATEWAY (not the provider) when a request asks for a
+    #: feature the adapter cannot preserve correctly.
+    CAPABILITY_ERROR = "capability_error"
+    #: FI-specific: an edge/WAF refusal that never reached the credential
+    #: check. Only the FreeInference adapter classifies into this kind; it is
+    #: deliberately NOT universal behaviour.
+    EDGE_REJECTION = "edge_rejection"
+
+
+class UsageProvenance(str, Enum):
+    """Whether a usage number is provider-reported or gateway-estimated."""
+
+    REPORTED = "reported"
+    ESTIMATED = "estimated"
+
+
+class StreamEventKind(str, Enum):
+    """The one internal stream-event vocabulary every adapter maps into."""
+
+    TEXT_DELTA = "text_delta"
+    TOOL_CALL_DELTA = "tool_call_delta"
+    REASONING_DELTA = "reasoning_delta"
+    USAGE = "usage"
+    TERMINAL = "terminal"
+    ERROR = "error"
+
+
+# ---------------------------------------------------------------------------
+# Feature constants
+# ---------------------------------------------------------------------------
+
+FEATURE_TOOLS = "tools"
+FEATURE_STRUCTURED_OUTPUT = "structured_output"
+FEATURE_STREAMING = "streaming"
+FEATURE_MULTIMODAL = "multimodal"
+FEATURE_REASONING = "reasoning"
+FEATURE_USAGE_IN_STREAM = "usage_in_stream"
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProviderError(Exception):
+    """A normalized upstream failure. Everything non-2xx funnels here."""
+
+    kind: ProviderErrorKind
+    message: str = ""
+    status: int = 0
+    provider_code: str = ""
+    retry_after: Optional[float] = None
+    rate_limit_scope: str = ""
+    raw: Optional[Mapping[str, Any]] = None
+
+    def __str__(self) -> str:  # pragma: no cover - trivial
+        return f"provider {self.kind.value}: {self.message or '(no detail)'}"
+
+
+class AdapterCapabilitiesError(ProviderError):
+    """A request asks for a feature the adapter cannot preserve correctly.
+
+    Raised by ``build_request`` BEFORE any bytes are serialized or sent. The
+    feature must be refused, never silently dropped or distorted.
+    """
+
+    def __init__(self, message: str, feature: str = "") -> None:
+        super().__init__(kind=ProviderErrorKind.CAPABILITY_ERROR, message=message)
+        self.feature = feature
+
+
+class UnknownProviderError(KeyError):
+    """Registry lookup for a provider name that has no adapter.
+
+    Deliberately a hard error: unknown provider names must never fall back to
+    some default adapter silently.
+    """
+
+    def __init__(self, name: str, known: Iterable[str]) -> None:
+        self.name = name
+        self.known = tuple(sorted(known))
+        super().__init__(
+            f"unknown provider {name!r}; known providers: {', '.join(self.known)}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Request / response types
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CanonicalRequest:
+    """A provider-neutral request.
+
+    ``endpoint`` is the intent: ``chat`` | ``messages`` | ``responses`` |
+    ``completion`` | ``models``. ``payload`` carries the near-native body the
+    gateway forwards or translates; structured fields mirror it for capability
+    checking so an adapter can refuse unpreservable features before
+    serialization. ``client_headers`` are inbound headers a caller wants
+    forwarded; adapters apply the deny-by-default hygiene filter before use.
+    """
+
+    endpoint: str
+    model: str = ""
+    stream: bool = False
+    tools: Tuple[Mapping[str, Any], ...] = ()
+    response_format: Optional[Mapping[str, Any]] = None
+    reasoning: Optional[Mapping[str, Any]] = None
+    payload: Mapping[str, Any] = field(default_factory=dict)
+    client_headers: Mapping[str, str] = field(default_factory=dict)
+    extra: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ProviderRequest:
+    """The serialized request: everything needed to put bytes on the wire."""
+
+    method: str
+    url: str
+    headers: Mapping[str, str]
+    body: bytes
+
+
+@dataclass(frozen=True)
+class ProviderResponse:
+    """One upstream response: status, headers, buffered body, stream handle."""
+
+    status: int
+    headers: Mapping[str, str] = field(default_factory=dict)
+    body: bytes = b""
+    stream: Optional[Any] = None
+
+    @property
+    def content_type(self) -> str:
+        normalized = {str(k).lower(): str(v) for k, v in self.headers.items()}
+        return (normalized.get("content-type") or "").lower()
+
+    @property
+    def is_sse(self) -> bool:
+        return "text/event-stream" in self.content_type
+
+
+@dataclass(frozen=True)
+class ProviderTarget:
+    """Where a request goes: the selected upstream root and its extras."""
+
+    base_url: str
+    extra_headers: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ProviderCredential:
+    """The credential material an adapter turns into its auth header."""
+
+    secret: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Usage
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TokenCount:
+    """One token number plus its provenance."""
+
+    value: int
+    provenance: UsageProvenance
+
+
+@dataclass(frozen=True)
+class ProviderUsage:
+    """Provider-reported (or estimated) token accounting.
+
+    Every number carries its own provenance: REPORTED when the provider
+    published it, ESTIMATED when the gateway had to guess. ``raw`` preserves
+    the provider's usage block for diagnostics.
+    """
+
+    input_tokens: Optional[TokenCount] = None
+    output_tokens: Optional[TokenCount] = None
+    cached_input_tokens: Optional[TokenCount] = None
+    cache_write_tokens: Optional[TokenCount] = None
+    model: str = ""
+    raw: Mapping[str, Any] = field(default_factory=dict)
+
+
+def _int_or_none(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value < 0:
+        return None
+    return int(value)
+
+
+def usage_block_from(response: ProviderResponse) -> Optional[Dict[str, Any]]:
+    """Extract the ``usage`` dict from a buffered JSON response body."""
+    try:
+        payload = json.loads(response.body.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    usage = payload.get("usage")
+    if isinstance(usage, dict):
+        return dict(usage)
+    nested = payload.get("response")
+    if isinstance(nested, dict) and isinstance(nested.get("usage"), dict):
+        return dict(nested["usage"])
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Stream events
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class StreamEvent:
+    """One normalized stream event.
+
+    ``terminal`` events with ``incomplete=True`` mean the raw stream ENDED
+    without the adapter's own terminal marker: reported as incomplete, never
+    as a successful completion.
+    """
+
+    kind: StreamEventKind
+    text: str = ""
+    tool_name: str = ""
+    tool_arguments: str = ""
+    finish_reason: str = ""
+    usage: Optional[ProviderUsage] = None
+    error: Optional[ProviderError] = None
+    terminal_kind: str = ""
+    incomplete: bool = False
+    detail: str = ""
+
+
+# ---------------------------------------------------------------------------
+# SSE / NDJSON framing (mirrors gateway.streaming conventions, self-contained)
+# ---------------------------------------------------------------------------
+
+
+class StreamFrameTooLarge(ValueError):
+    """An upstream stream frame exceeded the configured bounded frame size."""
+
+
+def _parse_sse_event(event: bytes) -> Dict[str, Any]:
+    """Parse one complete SSE event into {event, data, json}."""
+    event_type = ""
+    data_lines = []
+    for raw_line in event.replace(b"\r\n", b"\n").split(b"\n"):
+        line = raw_line.decode("utf-8", errors="replace")
+        if not line or line.startswith(":"):
+            continue
+        field_name, separator, value = line.partition(":")
+        if not separator:
+            value = ""
+        elif value.startswith(" "):
+            value = value[1:]
+        if field_name == "event":
+            event_type = value
+        elif field_name == "data":
+            data_lines.append(value)
+    data = "\n".join(data_lines)
+    parsed: Any = data
+    if data and data != "[DONE]":
+        try:
+            parsed = json.loads(data)
+        except json.JSONDecodeError:
+            pass
+    return {"event": event_type, "data": data, "json": parsed}
+
+
+def iter_sse_events(chunks: Iterable[bytes], max_event_size: int = 1024 * 1024) -> Iterator[bytes]:
+    """Yield complete SSE events from raw transport chunks."""
+    if max_event_size <= 0:
+        raise ValueError("max_event_size must be positive")
+    pending = bytearray()
+    for chunk in chunks:
+        pending.extend(chunk)
+        while True:
+            boundary = pending.find(b"\n\n")
+            crlf_boundary = pending.find(b"\r\n\r\n")
+            if crlf_boundary >= 0 and (boundary < 0 or crlf_boundary < boundary):
+                boundary, separator_size = crlf_boundary, 4
+            elif boundary >= 0:
+                separator_size = 2
+            else:
+                if len(pending) > max_event_size:
+                    raise StreamFrameTooLarge(
+                        f"upstream SSE event exceeded {max_event_size} bytes"
+                    )
+                break
+            if boundary + separator_size > max_event_size:
+                raise StreamFrameTooLarge(
+                    f"upstream SSE event exceeded {max_event_size} bytes"
+                )
+            event = bytes(pending[: boundary + separator_size])
+            del pending[: boundary + separator_size]
+            if event:
+                yield event
+
+
+def iter_ndjson(chunks: Iterable[bytes], max_line_size: int = 1024 * 1024) -> Iterator[Dict[str, Any]]:
+    """Yield parsed JSON objects from an NDJSON stream (one object per line)."""
+    if max_line_size <= 0:
+        raise ValueError("max_line_size must be positive")
+    pending = bytearray()
+    for chunk in chunks:
+        pending.extend(chunk)
+        while True:
+            newline = pending.find(b"\n")
+            if newline < 0:
+                if len(pending) > max_line_size:
+                    raise StreamFrameTooLarge(
+                        f"upstream NDJSON line exceeded {max_line_size} bytes"
+                    )
+                break
+            line = bytes(pending[:newline])
+            del pending[: newline + 1]
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped.decode("utf-8", errors="strict"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise StreamFrameTooLarge(
+                    "upstream NDJSON line is not valid JSON"
+                ) from exc
+            if not isinstance(obj, dict):
+                raise StreamFrameTooLarge("upstream NDJSON line is not a JSON object")
+            yield obj
+
+
+def _has_image_content(node: Any, depth: int = 0) -> bool:
+    """Whether a payload carries image parts (multimodal detection)."""
+    if depth > 8:
+        return False
+    if isinstance(node, list):
+        return any(_has_image_content(item, depth + 1) for item in node)
+    if not isinstance(node, dict):
+        return False
+    if "image_url" in node or node.get("type") in {"image", "input_image"}:
+        return True
+    return any(
+        _has_image_content(value, depth + 1)
+        for key, value in node.items()
+        if key in {"content", "delta", "message", "messages", "input", "parts"}
+    )
+
+
+# ---------------------------------------------------------------------------
+# Outbound-header hygiene (deny by default; mirrors gateway.security.headers)
+# ---------------------------------------------------------------------------
+
+_COOKIE_HEADERS = frozenset({"cookie", "cookie2", "set-cookie"})
+_CREDENTIAL_HEADERS = frozenset({"authorization", "x-api-key"})
+_FORBIDDEN_PREFIXES = (GATEWAY_HEADER_PREFIX, "proxy-")
+
+
+def sanitize_client_headers(headers: Mapping[str, str]) -> Dict[str, str]:
+    """Keep only explicitly allowlisted client headers.
+
+    Gateway control headers (``X-FI-*``), hop-by-hop headers, cookies,
+    proxy-authentication metadata and client credentials never cross the
+    adapter boundary: adapters build their OWN auth header from the
+    credential, and no header can relabel the request.
+    """
+    outbound: Dict[str, str] = {}
+    for name, value in (headers or {}).items():
+        lowered = str(name).lower()
+        if lowered.startswith(_FORBIDDEN_PREFIXES):
+            continue
+        if lowered in HOP_BY_HOP_HEADERS or lowered in _COOKIE_HEADERS:
+            continue
+        if lowered in _CREDENTIAL_HEADERS or lowered in MANAGED_OUTBOUND_HEADERS:
+            continue
+        if lowered not in ALLOWED_CLIENT_HEADERS:
+            continue
+        outbound[str(name)] = str(value)
+    return outbound
+
+
+MANAGED_OUTBOUND_HEADERS = frozenset({
+    "content-length", "host", "accept-encoding", "expect", "connection",
+})
+
+
+# ---------------------------------------------------------------------------
+# URL joining
+# ---------------------------------------------------------------------------
+
+
+def join_upstream_url(base: str, path: str) -> str:
+    """Join a base URL and an endpoint path without duplicating a version root."""
+    base = (base or "").rstrip("/")
+    if not base:
+        raise ValueError("upstream base URL must not be empty")
+    if path.startswith("/v1/") and (base.endswith("/v1") or base.endswith("/v1/")):
+        path = path[len("/v1"):]
+    return base + path
+
+
+# ---------------------------------------------------------------------------
+# Transport policy (the adapter owns its own transport, not build_opener())
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TransportPolicy:
+    """Per-adapter outbound transport policy.
+
+    ``use_environment_proxies=False`` builds the opener with an explicit empty
+    ProxyHandler, so inherited proxy/TLS behaviour from the environment can
+    never silently route upstream traffic. ``follow_redirects=False`` refuses
+    redirects: credentials must not cross a route boundary via a 30x.
+    """
+
+    follow_redirects: bool = False
+    use_environment_proxies: bool = False
+    allow_http: bool = False
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse upstream redirects; they must not carry credentials onward."""
+
+    def redirect_request(self, req, fp, code, msg, hdrs, newurl):  # noqa: D401
+        return None
+
+
+def build_isolated_opener() -> urllib.request.OpenerDirector:
+    """Build a fresh opener with no inherited proxies and no redirects."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), NoRedirectHandler()
+    )
+
+
+@dataclass
+class Execution:
+    """A handle carrying enough state for ``cancel()`` to abort in flight."""
+
+    provider: str
+    request: ProviderRequest
+    response: Optional[ProviderResponse] = None
+    raw_handle: Optional[Any] = None
+    cancelled: bool = False
+
+    def cancel(self) -> None:
+        self.cancelled = True
+        handle = self.raw_handle
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# The adapter contract
+# ---------------------------------------------------------------------------
+
+
+class ProviderAdapter(ABC):
+    """The provider-adapter contract.
+
+    Subclasses own: request serialization, authentication, capability
+    declaration and refusal, transport policy, error normalization, stream
+    interpretation (including terminal-event detection), and usage extraction.
+    """
+
+    name: str = ""
+
+    @abstractmethod
+    def capabilities(self) -> "ProviderCapabilities":
+        """Declare this provider's protocol capabilities."""
+
+    @abstractmethod
+    def build_request(
+        self,
+        request: CanonicalRequest,
+        target: ProviderTarget,
+        credential: ProviderCredential,
+    ) -> ProviderRequest:
+        """Serialize a canonical request into provider-shaped wire bytes."""
+
+    @abstractmethod
+    def classify_error(self, response: ProviderResponse) -> Optional[ProviderError]:
+        """Normalize a response; ``None`` only when it matches the declared
+        success shape. A 200 with an unexpected body is a protocol violation."""
+
+    @abstractmethod
+    def parse_usage(
+        self,
+        response: ProviderResponse,
+        *,
+        request: Optional[CanonicalRequest] = None,
+        request_body: bytes = b"",
+    ) -> ProviderUsage:
+        """Extract token accounting with per-number provenance."""
+
+    @abstractmethod
+    def interpret_stream(self, chunks: Iterable[bytes]) -> Generator[StreamEvent, None, None]:
+        """Translate raw stream chunks into the internal event vocabulary.
+
+        Always yields a TERMINAL event: either the adapter's own terminal
+        marker (``incomplete=False``) or, when the stream ends without one, an
+        ``incomplete=True`` terminal so a truncated stream is never success.
+        """
+
+    @abstractmethod
+    def transport_policy(self) -> TransportPolicy:
+        """Declare this adapter's outbound transport policy."""
+
+    def outbound_extra_headers(self) -> Dict[str, str]:
+        """Provider-owned outbound headers injected on every upstream request.
+
+        Empty by default. A provider that needs attribution headers (for
+        example OpenRouter's HTTP-Referer / X-OpenRouter-Title) returns them
+        here. The gateway applies these LAST through
+        gateway.security.headers.build_outbound_headers(extra_headers=...),
+        so a provider may deliberately override a managed header.
+        """
+        return {}
+
+    def send(
+        self,
+        request: ProviderRequest,
+        *,
+        timeout: float = 60.0,
+    ) -> Execution:
+        """Send one serialized request under the adapter's transport policy."""
+        policy = self.transport_policy()
+        execution = Execution(provider=self.name, request=request)
+        parsed = urllib.request.urlsplit(request.url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("upstream must be an HTTP(S) URL with a hostname")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("credential-bearing upstream URLs are not allowed")
+        if parsed.scheme == "http" and not policy.allow_http:
+            raise ValueError(
+                f"{self.name}: plain-text HTTP upstream is not allowed by transport policy"
+            )
+        if not policy.follow_redirects:
+            headers = dict(request.headers)
+            headers["Connection"] = "close"
+        else:  # pragma: no cover - no adapter ships follow_redirects today
+            headers = dict(request.headers)
+        http_request = urllib.request.Request(
+            request.url,
+            data=request.body if request.body else None,
+            method=request.method,
+            headers=headers,
+        )
+        opener = build_isolated_opener()
+        try:
+            response = opener.open(http_request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            body = exc.read(65_536) if exc.fp else b""
+            headers_map = {str(k).lower(): str(v) for k, v in (exc.headers or {}).items()}
+            execution.response = ProviderResponse(
+                status=exc.code, headers=headers_map, body=body, stream=None
+            )
+            exc.close()
+            return execution
+        headers_map = {str(k).lower(): str(v) for k, v in response.headers.items()}
+        execution.response = ProviderResponse(
+            status=response.status, headers=headers_map, body=b"", stream=response
+        )
+        execution.raw_handle = response
+        return execution
+
+    def cancel(self, execution: Execution) -> None:
+        """Abort an in-flight execution."""
+        execution.cancel()
+
+
+@dataclass(frozen=True)
+class ProviderCapabilities:
+    """Frozen capability record for one provider."""
+
+    provider: str
+    protocol_family: str
+    translation_mode: TranslationMode
+    auth_scheme: AuthScheme
+    features: frozenset
+    stream_terminal_kinds: Tuple[str, ...] = ()
+    context_window: Optional[int] = None
+    extras: Mapping[str, Any] = field(default_factory=dict)
+
+    def has_feature(self, feature: str) -> bool:
+        return feature in self.features
+
+
+class FramedStreamAdapter(ProviderAdapter):
+    """Shared stream machinery: framing strategy + terminal/incomplete rule.
+
+    Subclasses implement ``_frame_chunks`` / ``_decode_frame`` for their wire
+    format (SSE or NDJSON) and ``_interpret_frame`` for their event schema.
+    """
+
+    max_frame_bytes: int = 1024 * 1024
+
+    def transport_policy(self) -> TransportPolicy:
+        return TransportPolicy()
+
+    def _frame_chunks(self, chunks: Iterable[bytes]) -> Iterator[Any]:
+        yield from iter_sse_events(chunks, self.max_frame_bytes)
+
+    def _decode_frame(self, frame: Any) -> Dict[str, Any]:
+        return frame if isinstance(frame, dict) else _parse_sse_event(frame)
+
+    def _interpret_frame(
+        self, decoded: Dict[str, Any], state: Dict[str, Any]
+    ) -> Iterator[StreamEvent]:
+        raise NotImplementedError  # pragma: no cover - abstract
+
+    def interpret_stream(self, chunks: Iterable[bytes]) -> Generator[StreamEvent, None, None]:
+        state: Dict[str, Any] = {}
+        terminal = False
+        error_seen = False
+        for frame in self._frame_chunks(chunks):
+            try:
+                decoded = self._decode_frame(frame)
+            except StreamFrameTooLarge as exc:
+                yield StreamEvent(
+                    kind=StreamEventKind.ERROR,
+                    error=ProviderError(
+                        kind=ProviderErrorKind.PROTOCOL_VIOLATION,
+                        message=str(exc),
+                    ),
+                )
+                return
+            for event in self._interpret_frame(decoded, state):
+                if event.kind is StreamEventKind.TERMINAL and not event.incomplete:
+                    terminal = True
+                elif event.kind is StreamEventKind.ERROR:
+                    error_seen = True
+                yield event
+                if terminal:
+                    return
+        if not terminal and not error_seen:
+            yield StreamEvent(
+                kind=StreamEventKind.TERMINAL,
+                incomplete=True,
+                terminal_kind="",
+                detail="no_terminal_event",
+            )
+
+
+# ---------------------------------------------------------------------------
+# Capability gate (rule 2: refuse, never silently degrade)
+# ---------------------------------------------------------------------------
+
+
+def require_feature(capabilities: ProviderCapabilities, feature: str) -> None:
+    """Raise AdapterCapabilitiesError unless the provider preserves ``feature``."""
+    if not capabilities.has_feature(feature):
+        raise AdapterCapabilitiesError(
+            f"provider {capabilities.provider!r} cannot preserve feature {feature!r}; "
+            "refusing instead of silently degrading",
+            feature=feature,
+        )
+
+
+def check_feature_request(
+    capabilities: ProviderCapabilities, request: CanonicalRequest
+) -> None:
+    """Refuse any request feature the adapter cannot preserve correctly."""
+    caps = capabilities
+    if request.tools and not caps.has_feature(FEATURE_TOOLS):
+        raise AdapterCapabilitiesError(
+            f"provider {caps.provider!r} cannot preserve tool calling; "
+            "refusing instead of silently dropping tools",
+            feature=FEATURE_TOOLS,
+        )
+    if request.response_format and not caps.has_feature(FEATURE_STRUCTURED_OUTPUT):
+        raise AdapterCapabilitiesError(
+            f"provider {caps.provider!r} cannot preserve structured output; "
+            "refusing instead of silently ignoring response_format",
+            feature=FEATURE_STRUCTURED_OUTPUT,
+        )
+    if request.reasoning and not caps.has_feature(FEATURE_REASONING):
+        raise AdapterCapabilitiesError(
+            f"provider {caps.provider!r} cannot preserve reasoning metadata; "
+            "refusing instead of silently dropping it",
+            feature=FEATURE_REASONING,
+        )
+    if request.stream and not caps.has_feature(FEATURE_STREAMING):
+        raise AdapterCapabilitiesError(
+            f"provider {caps.provider!r} does not support streaming",
+            feature=FEATURE_STREAMING,
+        )
+    if not request.stream and not request.payload:
+        pass  # payload presence is validated by each adapter's serializer
+    # Feature detection must also cover the RAW PAYLOAD: a request whose
+    # structured mirror fields are empty but whose near-native body carries a
+    # feature-requesting key is asking for that feature just as much. Forward
+    # it verbatim to a provider that cannot preserve it and the feature is
+    # silently degraded (dropped, or distorted by an engine that ignores it).
+    _payload_features: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+        (("tools", "functions"), FEATURE_TOOLS),
+        (("response_format", "json_schema"), FEATURE_STRUCTURED_OUTPUT),
+        (("reasoning",), FEATURE_REASONING),
+    )
+    for keys, feature in _payload_features:
+        requested = any(bool(request.payload.get(key)) for key in keys)
+        if requested and not caps.has_feature(feature):
+            raise AdapterCapabilitiesError(
+                f"provider {caps.provider!r} cannot preserve feature {feature!r} "
+                f"requested via payload key(s) {', '.join(keys)}; "
+                "refusing instead of silently degrading",
+                feature=feature,
+            )
+    if _has_image_content(dict(request.payload)) and not caps.has_feature(FEATURE_MULTIMODAL):
+        raise AdapterCapabilitiesError(
+            f"provider {caps.provider!r} cannot preserve multimodal image input; "
+            "refusing instead of silently dropping image parts",
+            feature=FEATURE_MULTIMODAL,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Shared body helpers
+# ---------------------------------------------------------------------------
+
+
+def serialize_json(payload: Mapping[str, Any]) -> bytes:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def decode_json_body(response: ProviderResponse) -> Optional[Any]:
+    try:
+        return json.loads(response.body.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+        return None
+
+
+def extract_retry_after(headers: Mapping[str, str]) -> Optional[float]:
+    normalized = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    raw = normalized.get("retry-after")
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 else None

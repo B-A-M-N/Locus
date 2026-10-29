@@ -8,6 +8,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -22,6 +23,32 @@ from fi_gateway import (
     RouteContext,
     resolve_route,
 )
+
+
+def _scrub_managed_credential_env():
+    """Remove the FI_GW_API_KEY / FI_GW_<NAME>_API_KEY family for one test.
+
+    The gateway resolves managed upstream credentials from the environment
+    at request time (``resolve_upstream_credential``), so a host-configured
+    managed key would silently replace the client's own credential on the
+    upstream request. Tests asserting client-credential pass-through must be
+    hermetic against that. Returns a restore callable that puts back the
+    exact prior values, including deleting keys that were previously absent.
+    """
+    managed = {
+        name for name in os.environ
+        if name == "FI_GW_API_KEY"
+        or (name.startswith("FI_GW_") and name.endswith("_API_KEY"))
+    }
+    saved = {name: os.environ[name] for name in managed}
+    for name in managed:
+        os.environ.pop(name, None)
+
+    def restore():
+        for name, value in saved.items():
+            os.environ[name] = value
+
+    return restore
 
 
 class OriginState:
@@ -83,6 +110,7 @@ def origin_handler(state):
 
 class GatewayBoundaryTests(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(_scrub_managed_credential_env())
         self.saved = {
             name: getattr(GatewayHandler, name)
             for name in (
@@ -159,15 +187,19 @@ class GatewayBoundaryTests(unittest.TestCase):
     def url(self, name):
         return f"http://127.0.0.1:{self.origins[name].server_port}"
 
-    def request(self, path, method="GET", body=None, token="synthetic-token"):
+    def request(self, path, method="GET", body=None, token="synthetic-token",
+                request_id=None):
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        if request_id:
+            headers["X-Request-ID"] = request_id
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.gateway.server_port}{path}",
             data=body,
             method=method,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
+            headers=headers,
         )
         try:
             with urllib.request.urlopen(request, timeout=3) as response:
@@ -254,9 +286,11 @@ class GatewayBoundaryTests(unittest.TestCase):
                     "stream": True,
                     "input": "synthetic redirect regression",
                 }).encode()
+                request_id = f"redirect-{source_name}-{target_name}-{redirect_status}"
                 status, headers, body = self.request(
                     local_path, method="POST", body=payload,
                     token=f"{source_name}-synthetic",
+                    request_id=request_id,
                 )
                 self.assertEqual(status, 502)
                 self.assertEqual(
@@ -280,7 +314,15 @@ class GatewayBoundaryTests(unittest.TestCase):
                     self.assertEqual(len(target.snapshot()), target_before + 1)
                 else:
                     self.assertEqual(len(target.snapshot()), target_before)
-                entry = self.read_log()[-1]
+                deadline = time.monotonic() + 2
+                entry = None
+                while time.monotonic() < deadline:
+                    entry = next((item for item in self.read_log()
+                                  if item.get("incoming_request_id") == request_id), None)
+                    if entry is not None:
+                        break
+                    time.sleep(0.01)
+                self.assertIsNotNone(entry, "redirect request log was not written")
                 self.assertEqual(entry["provider_id"], "staging" if source_name == "staging" else "freeinference")
                 self.assertEqual(entry["endpoint_id"], self.url(source_name) + "/")
                 self.assertEqual(entry["upstream_status"], redirect_status)

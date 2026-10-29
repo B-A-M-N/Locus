@@ -1,0 +1,89 @@
+"""Capability metadata per model/target (Phase 3b: model registry).
+
+Feature-name constants are imported from ``gateway.providers.base`` when
+available so the two layers never drift; this package falls back to its own
+identical constants so it stays importable while the provider package is
+being edited concurrently.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, FrozenSet, Mapping
+
+try:  # pragma: no cover - import path depends on provider package state
+    from gateway.providers.base import (  # type: ignore
+        FEATURE_MULTIMODAL,
+        FEATURE_REASONING,
+        FEATURE_STREAMING,
+        FEATURE_STRUCTURED_OUTPUT,
+        FEATURE_TOOLS,
+        FEATURE_USAGE_IN_STREAM,
+    )
+except Exception:  # pragma: no cover - standalone fallback
+    FEATURE_TOOLS = "tools"
+    FEATURE_STRUCTURED_OUTPUT = "structured_output"
+    FEATURE_STREAMING = "streaming"
+    FEATURE_MULTIMODAL = "multimodal"
+    FEATURE_REASONING = "reasoning"
+    FEATURE_USAGE_IN_STREAM = "usage_in_stream"
+
+__all__ = [
+    "FEATURE_TOOLS",
+    "FEATURE_STRUCTURED_OUTPUT",
+    "FEATURE_STREAMING",
+    "FEATURE_MULTIMODAL",
+    "FEATURE_REASONING",
+    "FEATURE_USAGE_IN_STREAM",
+    "ModelCapabilities",
+]
+
+
+@dataclass(frozen=True)
+class ModelCapabilities:
+    """Frozen capability record for one model on one target.
+
+    ``features`` is the set of supported feature names; ``context_window`` is
+    the maximum prompt+completion token budget (``None`` means unbounded/unknown
+    and is treated as unlimited for routing purposes). ``metadata`` carries any
+    per-model extras (price tier, deprecation notes, ...).
+    """
+
+    features: FrozenSet[str] = frozenset()
+    context_window: int | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def has_feature(self, feature: str) -> bool:
+        return feature in self.features
+
+    def supports_all(self, required) -> bool:
+        """True when every required feature is present."""
+        required_set = frozenset(required)
+        return required_set.issubset(self.features)
+
+    def supports_context(self, required_tokens: int | None) -> bool:
+        """True when the model can carry the request's token budget."""
+        if required_tokens is None:
+            return True
+        if self.context_window is None:
+            return True
+        return required_tokens <= self.context_window
+
+    def as_dict(self) -> dict:
+        return {
+            "features": tuple(sorted(self.features)),
+            "context_window": self.context_window,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any] | None) -> "ModelCapabilities":
+        raw = raw or {}
+        features = raw.get("features", ())
+        if isinstance(features, str):
+            features = (features,)
+        return cls(
+            features=frozenset(features),
+            context_window=raw.get("context_window"),
+            metadata=dict(raw.get("metadata", {})),
+        )

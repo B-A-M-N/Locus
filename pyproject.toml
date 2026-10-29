@@ -1,0 +1,80 @@
+# Reproducible packaging contract for FI Gateway Release.
+#
+# The gateway CORE is standard-library only.  Importing fi_gateway and every
+# gateway.* module must work on a bare CPython install with no third-party
+# distribution present.  Every third-party library is an OPTIONAL extra and
+# is pinned to an exact version in requirements-lock.txt.
+#
+# See README.md, section "Reproducible packaging".
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fi-gateway-release"
+version = "1.0.0"
+description = "Provider-agnostic central inference gateway: credential brokering, policy routing and hierarchical admission control"
+readme = "README.md"
+requires-python = ">=3.9"
+keywords = ["inference", "gateway", "llm", "routing"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: Proxy Servers",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+# Intentionally empty: the gateway core imports only the standard library.
+dependencies = []
+
+[project.optional-dependencies]
+# Encrypted-at-rest credential storage plus the OS keyring backend.
+credentials = [
+    "cryptography==49.0.0",
+    "keyring==25.7.0",
+]
+# TOML configuration files on Python versions whose standard library has no
+# tomllib module.
+toml = [
+    "tomli==2.4.0;python_version<\"3.11\"",
+]
+# The test suite.
+dev = [
+    "pytest==9.0.3",
+]
+all = [
+    "fi-gateway-release[credentials,toml]",
+]
+
+[project.scripts]
+fi-gateway = "fi_gateway:main"
+
+[tool.setuptools]
+# Explicit package list.  A new subpackage under gateway/ must be added here
+# deliberately, and neither the acceptance harness (verify/) nor the
+# top-level test modules may ship with the distribution.
+packages = [
+    "gateway",
+    "gateway.accounting",
+    "gateway.credentials",
+    "gateway.models",
+    "gateway.observability",
+    "gateway.providers",
+    "gateway.router",
+    "gateway.security",
+]
+py-modules = ["fi_gateway"]
+
+[tool.fi-gateway]
+# Source dependency that is not published to a package index.  Build a
+# reproducible wheel from a checkout pinned to the commit below:
+#   python3 ops/build_runaway_guard_wheel.py --source <checkout> --outdir dist
+runaway_guard-version = "0.1.0"
+runaway_guard-commit = "ee3969adc03e1ad3fae7c13876873615e42a7844"

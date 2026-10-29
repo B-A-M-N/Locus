@@ -1,0 +1,235 @@
+"""Resolves the caller and enforces the scope grants for one request.
+
+Owner: ``gateway.security``. The ``PrincipalResolver`` and the
+``PermissionSet`` already live here; what was still in the HTTP layer is
+the part that binds them to a request: resolving the presented credential,
+choosing the effective identity policy for THIS request's environment,
+deriving the cooperative client label, and enforcing the provider/account/
+model scope grants.
+
+It is a MIXIN: the host supplies ``config``, ``headers``, ``path``,
+``route``, ``principal_resolver`` and ``_ctl()``.
+
+Behaviour is preserved byte-for-byte from the previous in-handler
+implementation; this is a move, not a rewrite.
+"""
+
+from __future__ import annotations
+
+import hmac
+from typing import Optional
+
+from gateway.config import (
+    GATEWAY_CREDENTIAL_HEADER,
+    ClientCredential,
+    RouteContext,
+)
+from gateway.config import RouteProviderConfigError as ConfigRouteProviderError
+from gateway.config import route_provider
+from gateway.retries import classify_request_kind, kind_to_priority
+from gateway.security.authorization import (
+    PERMISSION_MODEL_PREFIX,
+    allows_account_scope,
+    allows_model_scope,
+    allows_provider_scope,
+    scope_family_present,
+)
+from gateway.security.auth import (
+    AuthenticationFailed,
+    AuthorizationDenied,
+    Principal,
+    RouteProviderUnconfigured,
+)
+from gateway.security.secrets import credential_fingerprint
+
+__all__ = ["RequestIdentity"]
+
+
+class RequestIdentity:
+    """Resolves the caller and enforces the scope grants for one request.
+
+    The host supplies ``config``, ``headers``, ``path``, ``route``,
+    ``principal_resolver`` and ``_ctl()``.
+    """
+
+    def _resolve_authenticated_credential(self) -> Optional[ClientCredential]:
+        """Return the configured credential matching the presented secret.
+
+        Returns None when the credential header is absent or does not match
+        any configured secret. Comparison is constant-time. The returned
+        object carries both the client name and the secret, so the caller
+        can derive a non-reversible credential id without re-reading the
+        header.
+        """
+        presented = self.headers.get(GATEWAY_CREDENTIAL_HEADER, "")
+        if not presented:
+            return None
+        for credential in self.config.client_credentials:
+            if hmac.compare_digest(presented, credential.secret):
+                return credential
+        return None
+
+
+    def _identify_client(self) -> Principal:
+        # Resolve the effective identity policy for THIS request's environment.
+        # Environment overrides (including CLIENT_IDENTITY_MODE) are applied to
+        # each environment's admission controller config, not to the shared base
+        # handler config. Reading self.config.client_identity_mode here meant an
+        # environment configured for authenticated identity was still handled
+        # with the base policy -- an authentication bypass for that environment.
+        # _ctl() resolves the active route's controller, whose config already
+        # carries the merged overrides; fall back to the base config only when no
+        # route is bound yet.
+        effective = self._ctl().config
+        if effective.client_identity_mode == "authenticated":
+            credential = self._resolve_authenticated_credential()
+            if credential is None:
+                # Never fall back to cooperative mode: that would let a caller
+                # opt out of authentication simply by omitting the credential.
+                raise AuthenticationFailed(
+                    f"a valid gateway client credential is required when "
+                    f"client_identity_mode is 'authenticated' for environment "
+                    f"{self.route.environment!r}"
+                )
+            # The credential id is the truncated SHA-256 fingerprint, so
+            # rotating the secret changes the id (a credential-version audit
+            # trail) and the secret itself is never recorded.
+            return self.principal_resolver.resolve_authenticated(
+                credential.name, credential_fingerprint(credential.secret)
+            )
+        explicit = self.headers.get("X-FI-Local-Client", "").strip()
+        if explicit:
+            # Validated, never truncated: truncation collapsed two labels sharing
+            # a 64-character prefix into one fairness bucket. An unusable label is
+            # a client error, reported before admission.
+            label = _validate_client_label(explicit)
+            return self.principal_resolver.resolve_cooperative(
+                label, source="client_label"
+            )
+        # Classify from the environment-resolved upstream path, so the same
+        # surface reached through an environment prefix (/staging/v1/responses)
+        # is identified exactly like the primary one. ``self.route`` is resolved
+        # once at request entry; matching on the raw local path left every
+        # /<environment>/v1/... request classified as "unknown", which silently
+        # disabled per-client attribution for that environment.
+        path = (self.route.forwarded_path or self.path).split("?", 1)[0]
+        if path.startswith("/anthropic/") or path == "/v1/messages":
+            label = "claude"
+        elif path == "/v1/responses":
+            label = "codex"
+        elif path == "/v1/chat/completions":
+            label = "openai-compatible"
+        else:
+            label = "unknown"
+        return self.principal_resolver.resolve_cooperative(
+            label, source="path_default"
+        )
+
+
+    def _authorize_destination(self, principal: Principal,
+                               route: RouteContext) -> None:
+        """Enforce this principal's provider/account scope grants.
+
+        A scope family with NO grants is unrestricted: a grant list describes
+        RESTRICTIONS, not an allowlist of everything that must be listed, so a
+        client granted only ``traffic:use`` may use any configured provider.
+        A family IS enforced only when the principal holds at least one grant
+        in it, and then only a non-empty identifier can match.
+
+        The provider family names the upstream service implementation, but an
+        operator also thinks of "which FreeInference deployment" as the
+        provider, so the selected environment is accepted in either family.
+        The account family names the environment: the environment owns the
+        upstream credential and the rate-limit budget.
+        """
+        permissions = principal.permissions
+        environment = route.environment
+        # The ROUTE's provider, never the global provider id: with a binding
+        # table the environment can name a different provider, and accepting
+        # the global id as an alternative here would let a client scoped to
+        # the primary provider ride another provider's environment — a
+        # privilege leak. With FI_GW_ENVIRONMENT_PROVIDERS unset the route's
+        # provider IS config.provider_id, so legacy behaviour is identical.
+        try:
+            provider = route_provider(self.config, environment)
+        except ConfigRouteProviderError as exc:
+            # gateway.config cannot import gateway.security, so it raises its
+            # own error. Translate it here, at the boundary, into the
+            # security-layer error the HTTP layer catches (a PrincipalError
+            # with a 500 status).
+            raise RouteProviderUnconfigured(str(exc)) from None
+        # The decision comes from the ONE shared scope policy
+        # (gateway.security.authorization), the same policy the model router
+        # applies. A scope family with NO grants is UNRESTRICTED; a family
+        # the principal DID restrict is always enforced. The environment is an
+        # accepted alternative spelling of the provider (an operator thinks of
+        # "which deployment" as the provider) and of the account (the
+        # environment owns the credential and the rate-limit budget).
+        if not allows_provider_scope(permissions, provider, environment):
+            raise AuthorizationDenied(
+                f"provider '{provider}' is not permitted for this client"
+            )
+        if not allows_account_scope(permissions, environment):
+            raise AuthorizationDenied(
+                f"account '{environment}' is not permitted for this client"
+            )
+
+
+    def _authorize_model(self, principal: Principal, raw_model: str,
+                         route_model: str, method: str) -> None:
+        """Enforce this principal's model-scope grants.
+
+        The model a client asks for lives in the request body, so this check
+        runs AFTER the body is read -- but still BEFORE admission, so a denied
+        request never occupies a queue slot or contacts the upstream. The
+        body is read inside the already-authenticated budget, so this stays
+        inside the authorized window.
+
+        As with the provider and account families: a family with NO grants is
+        unrestricted. A request that names NO model on a method that cannot
+        carry a model (GET / HEAD / DELETE, for example GET /v1/models) is
+        skipped -- an absent model is not a denied model there. But a
+        BODY-BEARING method (POST, PUT, ...) that names no model would
+        otherwise be forwarded unchanged and silently use the PROVIDER's
+        default model, letting a scope-limited client omit the "model" field
+        to escape its grants entirely. The decision therefore keys on the
+        HTTP METHOD, not on body emptiness: an empty POST body is the same
+        bypass.
+
+        The canonical identifier is checked first and the raw one second, so
+        an operator may grant either the id the client sends or the id the
+        gateway routes under. This cannot widen the grant: a bypass would
+        still require presenting a model id that IS granted. For every
+        ordinary model name canonical_model_id is the identity, so raw and
+        canonical coincide.
+        """
+        permissions = principal.permissions
+        # Unrestricted when the principal holds no model grant at all: the
+        # shared scope policy owns that rule, so the request path and the
+        # model router can never disagree about it.
+        if not scope_family_present(permissions, PERMISSION_MODEL_PREFIX):
+            return
+        identifier = route_model or raw_model
+        if not identifier:
+            # Method-based rule: only metadata methods may omit the model.
+            if method in {"GET", "HEAD", "DELETE"}:
+                return
+            raise AuthorizationDenied(
+                "request carries no model; the provider default is not "
+                "permitted for this client"
+            )
+        if allows_model_scope(permissions, identifier, raw_model):
+            return
+        raise AuthorizationDenied(
+            f"model '{identifier}' is not permitted for this client"
+        )
+
+
+    def _request_priority(self, body: bytes, client: str) -> int:
+        """Honor explicit priority claims only for authorized authenticated IDs."""
+        effective = self._ctl().config
+        intent = self.headers.get("X-FI-Request-Intent", "")
+        if (effective.client_identity_mode == "authenticated"
+                and client not in effective.priority_clients):
+            intent = ""
+        return kind_to_priority(classify_request_kind(body, intent))

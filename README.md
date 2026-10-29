@@ -64,9 +64,25 @@ All settings via environment variables (prefix `FI_GW_`):
 | `FI_GW_BIND` | 127.0.0.1 | Bind address (loopback only) |
 | `FI_GW_UPSTREAM` | https://freeinference.org | FI base URL |
 | `FI_GW_PROVIDER_ID` | freeinference | Non-secret provider identity |
+| `FI_GW_API_KEY` | (unset) | Primary upstream API key; when set, replaces client auth on forwarded requests |
+| `FI_GW_STAGING_API_KEY` | (unset) | Staging upstream API key; when set, replaces client auth on `/staging/...` requests |
+| `FI_GW_MAX_INBOUND_CONNECTIONS` | 128 | Maximum concurrent inbound request workers, including pre-admission uploads |
+| `FI_GW_REQUEST_HEADER_TIMEOUT` | 15 | Aggregate request-line and header deadline in seconds |
+| `FI_GW_REQUEST_BODY_TIMEOUT` | 120 | Aggregate upload deadline in seconds |
+| `FI_GW_MAX_SSE_EVENT_SIZE` | 1048576 | Maximum buffered SSE event size in bytes |
+| `FI_GW_SSE_READ_SIZE` | 16384 | Upstream streaming read size; maximum 16384 bytes |
+| `FI_GW_MAX_USAGE_JSON_BYTES` | 4194304 | Maximum response JSON retained for usage extraction |
+| `FI_GW_CLIENT_IDENTITY_MODE` | cooperative | `cooperative` (self-declared local labels) or `authenticated` (gateway credential required) |
+| `FI_GW_CLIENT_CREDENTIALS` | (unset) | Comma-separated `name:secret` pairs; REQUIRED when identity mode is `authenticated` |
+| `FI_GW_CLIENT_PERMISSIONS` | (empty) | Per-client permission grants, format `name:perm,perm;other:perm` |
+| `FI_GW_CLIENT_QUOTAS` | (empty) | Per-client quotas, format `name:key=value;other:key=value` |
+| `FI_GW_PRIORITY_CLIENTS` | (empty) | Authenticated client names allowed to assert request priority |
+| `FI_GW_STATUS_API_KEY` | (unset) | Separate credential required by status endpoint when any environment uses authenticated identity |
+| `FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH` | 0 | Explicitly permit sending an upstream key to a remote HTTP endpoint |
 | `FI_GW_MAX_CONCURRENT` | 8 | Max global concurrent requests |
 | `FI_GW_MAX_PER_CLIENT` | 4 | Max concurrent per client |
 | `FI_GW_MAX_PER_MODEL` | 1 | Initial concurrent requests per model |
+| `FI_GW_MAX_QUEUE_WAIT` | 25 | Queue wait seconds; values above 25 are capped |
 | `FI_GW_MODEL_CEILING` | 0 | Adaptive per-model ceiling; 0 uses global max |
 | `FI_GW_CB_THRESHOLD` | 3 | qualifying failures in the sliding window to open a route |
 | `FI_GW_CB_WINDOW` | 10 | Circuit failure window in seconds |
@@ -81,6 +97,731 @@ All settings via environment variables (prefix `FI_GW_`):
 | `FI_GW_RETRY_JITTER` | 0.1 | Retry backoff jitter ratio |
 | `FI_GW_LOG_FILE` | (auto) | Path to JSONL request log |
 | `FI_GW_LOG_ENABLED` | 1 | Enable request logging |
+
+The JSONL writer detects rename-and-create log rotation and reopens the new
+file. Configure retention with the host's log rotation policy. If logging is
+enabled but the file cannot be opened at startup, the gateway refuses to start;
+runtime write failures emit one warning and set
+`telemetry_logging_degraded` in status.
+
+### Client identity, permissions and quotas
+
+#### Identity modes
+
+`FI_GW_CLIENT_IDENTITY_MODE` selects how the gateway decides who is calling.
+
+- **`cooperative` (default)** — the client self-declares via the
+  `X-FI-Local-Client` header (or the gateway derives a default identity such
+  as `claude`, `codex`, `openai-compatible`, `unknown` from the request path).
+  There is no authentication: the label is a grouping hint among cooperating
+  local clients, and a caller can change it per request. The gateway refuses
+  any non-loopback bind address (`FI_GW_BIND` accepts only `127.0.0.1`,
+  `::1`, and `localhost`), so this mode is only reachable locally.
+- **`authenticated`** — the client MUST present `X-FI-Gateway-Credential`
+  matching one of the `FI_GW_CLIENT_CREDENTIALS` secrets. The identity is the
+  credential's configured name, not the caller's label. A missing or invalid
+  credential is rejected with 401 **before the request body is read**, so an
+  unauthenticated caller cannot make the gateway buffer a large body.
+  There is no fallback to cooperative mode.
+
+#### Permissions
+
+Per-client grants come from `FI_GW_CLIENT_PERMISSIONS`
+(`name:perm,perm;other:perm`). A grant list describes **RESTRICTIONS, not an
+allowlist**: a scope family with no grants is unrestricted, and a family is
+enforced only when the client holds at least one grant in it. A client granted
+only `traffic:use` may therefore use any configured provider, account
+(environment), and model.
+
+**REPLACE RULE: for an authenticated client, a configured grant list REPLACES
+the default permission set — and the default set is just `traffic:use`. If
+you configure `FI_GW_CLIENT_PERMISSIONS` for a client, you MUST include
+`traffic:use` explicitly, or that client gets 403 on every inference request.**
+
+```bash
+# Correct: keep traffic access and pin the client to one environment
+FI_GW_CLIENT_PERMISSIONS="ci:traffic:use,account:freeinference"
+```
+
+Permission names accepted by the configuration (unknown names fail at
+startup): the bare `*` wildcard granting everything; `traffic:use`
+(inference traffic); `diagnostics:read`; `credentials:manage`;
+`admin:reload`; plus scoped grants under three prefixes (scoped values may be
+a wildcard, e.g. `provider:*`):
+
+- `provider:` — the upstream service implementation, e.g. `provider:freeinference`.
+- `account:` — the environment (production vs staging), e.g. `account:staging`.
+- `model:` — a model alias, e.g. `model:glm-5.3-flash`. Unlike the other
+  scoped families, this one names the REQUESTED model, so it IS enforced
+  against what the client asks for: the grant is compared against the
+  canonical model id first (with a trailing `[decorator]` stripped) and the
+  raw requested model second, so an operator may grant either spelling.
+  `model:*` covers both.
+
+The `account:` family names the environment, not a billing account: at
+request time the gateway compares the grant against the environment selected
+by the local path prefix (`freeinference` for the primary `/v1` surface, or a
+configured secondary such as `staging` for `/staging/v1/...`). The
+`provider:` family accepts either the provider id or that environment name.
+
+**Caveat: per-client permission and quota grants apply to `authenticated`
+identities only.** A cooperative identity always receives the default
+permission and quota profile, because a self-declared label cannot be trusted
+to identify a client. In `cooperative` mode, `FI_GW_CLIENT_PERMISSIONS` and
+`FI_GW_CLIENT_QUOTAS` have no effect. To restrict clients, use
+`authenticated` mode.
+
+Like the provider and account families, a client holding no `model:` grant is
+unrestricted in that family. When the client DOES hold `model:` grants, the
+request that names NO model is treated by method:
+
+- `GET`, `HEAD` and `DELETE` are allowed — these are metadata requests such as
+  `GET /v1/models`; an absent model is not a denied model there.
+- Every OTHER method (POST, PUT, ...) is **denied with 403
+  `gateway_forbidden`**. The reason: the body would otherwise be forwarded
+  unchanged and the PROVIDER's default model would be used, letting a
+  scope-limited client escape its grants by simply omitting the `"model"`
+  field. The decision keys on the HTTP METHOD, not on body emptiness — an
+  empty POST body is the same bypass.
+
+Because the model lives in the request body, a model-scope denial happens
+AFTER the body is read — but still BEFORE admission and before any upstream
+contact — so a denied request never occupies an admission slot and costs no
+upstream work. The log records a bounded form for long model ids (see
+[Bounded log fields](#bounded-log-fields) below), but the upstream still
+receives the client's original model value unchanged. The denial is the same
+403 `gateway_forbidden` JSON as every other authorization denial.
+
+#### Quotas
+
+Per-client quotas come from `FI_GW_CLIENT_QUOTAS`
+(`name:max_requests_per_minute=10;other:max_concurrent_requests=2`). Accepted
+keys (unknown keys and negative values fail at startup): integer keys
+`max_concurrent_requests`, `max_requests_per_minute`,
+`max_input_tokens_per_day`; float keys `max_daily_spend_usd`,
+`max_monthly_spend_usd`. Zero or an absent key means unlimited.
+
+The only quota enforced today is `max_requests_per_minute`: a per-identity
+60-second sliding window over request timestamps, so a client exceeding its
+limit gets 429 until older requests slide out of the window. Like
+permissions, quotas apply to authenticated clients only.
+
+#### Enforced scopes and reserved permission names
+
+`traffic:use` and the three scope families (`provider:`, `account:`,
+`model:`) are enforced at request time, per request, against the selected
+destination. Each family is enforced only when the principal holds at least
+one grant in it; a family with no grants is unrestricted, not denied. The
+exact permission token syntax is `<family>:<value>` (for example
+`provider:freeinference`, `account:staging`, `model:glm-5.3-flash`); a scoped
+value may be the wildcard `*` (e.g. `provider:*`), and an unknown token fails
+at startup.
+
+What each scope is checked against:
+
+- `provider:` — checked against the configured provider id AND the selected
+  environment (`gateway/security/authorization.py::PermissionSet.allows_provider`,
+  called from `fi_gateway.py::_authorize_destination`): a grant naming either
+  satisfies the check.
+- `account:` — checked against the selected environment (production or a
+  configured secondary such as `staging`), decided by the local path prefix.
+- `model:` — checked against the model the request carries, not against what
+  is served: the grant is compared against the canonical model id first
+  (with a trailing `[decorator]` stripped) and the raw requested model
+  second, so an operator may grant either spelling. `model:*` covers both.
+
+Three further permission names are **reserved but not enforced**:
+`diagnostics:read`, `credentials:manage`, and `admin:reload`. They are
+accepted (so an operator's configuration does not fail at startup) but grant
+nothing today: the gateway exposes no credential-management or
+configuration-reload endpoint yet. `diagnostics:read` in particular is not a
+gap: the status endpoint is gated by its own separate credential
+(`FI_GW_STATUS_API_KEY`, compared with `hmac.compare_digest`), not by the
+permission, and it fails closed — with no status key configured, the status
+endpoint returns 401 even for a legitimate operator. The permission name is
+reserved for a future authorization model; today's control is the separate
+status credential. The bare `*` wildcard is NOT in that reserved list: as a
+*permission name*, `*` is a FULL grant that is enforced — it satisfies
+`traffic:use` and every scope family. A wildcard used as a *scope value*
+(e.g. `provider:*`) is honoured within its own family only: `provider:*`
+covers every provider, but it does NOT grant `traffic:use`, `account:`, or
+`model:` access by itself.
+
+Of the quota keys, only `max_requests_per_minute` is enforced (the sentence
+above). The remaining keys — `max_concurrent_requests`,
+`max_daily_spend_usd`, `max_monthly_spend_usd`, and
+`max_input_tokens_per_day` — are parsed, validated, and stored on the
+Principal, but the live request path does not read them yet. In particular
+`max_concurrent_requests` is NOT enforced by the admission controller's
+per-client in-flight limit: that limit is a separate global configuration
+knob (`FI_GW_MAX_PER_CLIENT` / `max_concurrent_per_client`), not a per-client
+quota.
+
+#### Bounded internal state
+
+Several internal maps keyed by client-supplied values were previously
+unbounded; each is now capped at a fixed constant. Eviction is
+least-recently-used, and eviction never discards state that is actively in
+use.
+
+- **Principal resolver identities** (`gateway/security/auth.py`,
+  `MAX_TRACKED_IDENTITIES = 1024`): the identity-keyed audit entries and
+  rate windows (`_audit`, `_rate_windows`) are LRU-bounded. The reason is
+  cooperative identity mode: the client label there is caller-controlled, so
+  the maps must not grow with attacker-chosen labels. An identity is
+  protected from eviction only when evicting it would hand back an ENFORCED
+  rate budget — a live window belonging to an operator-configured quota — so
+  every identity holding an enforced quota is protected, and the shipped
+  configuration never sets a default quota for unconfigured clients.
+- **Admission model state** (`gateway/admission.py`,
+  `MAX_TRACKED_MODELS = 512`): model-keyed state (limits, success counts,
+  token calibration, circuits) is LRU-bounded, as is client-keyed state
+  (`MAX_TRACKED_CLIENTS = 1024`). Eviction never discards a live
+  reservation, an active cooldown, an active throttle, or a non-CLOSED
+  circuit.
+- **Admission model state KEY length** (`gateway/admission.py`,
+  `MAX_MODEL_KEY_LENGTH = 128`): the model id is client-supplied, and an
+  unbounded id was previously retained in memory and in the JSONL log. A
+  model id of 128 characters or fewer is used verbatim as the internal state
+  key; a longer one becomes `<first 64 characters>#<sha256[:32]>`, so
+  distinct long ids can never collide. This affects only INTERNAL STATE
+  KEYING — the upstream still receives the client's original model value
+  unchanged in the request body.
+
+#### HTTP error semantics
+
+All four errors are emitted as JSON through the single
+`X-Content-Type-Options: nosniff`-style client-error path (body shape below).
+
+| Status | JSON `code` | Produced when |
+|--------|-------------|---------------|
+| 401 | `gateway_authentication_required` | Missing or invalid `X-FI-Gateway-Credential` in authenticated mode |
+| 403 | `gateway_forbidden` | Authenticated but not permitted: missing `traffic:use`, a provider/account scope that does not allow the destination, or a model scope that does not allow the requested model |
+| 429 | `gateway_client_quota_exceeded` | Per-minute request quota exhausted |
+| 400 | `invalid_client_identity` | A malformed cooperative client label — a client error, NOT a 401; this distinction is an established contract |
+
+Body shape (all fields always present):
+
+```json
+{"error": {"type": "invalid_request_error", "code": "<code>", "message": "<detail>"}}
+```
+
+#### Outbound header policy (deny by default)
+
+Incoming client headers are NOT copied to the upstream. Only an explicit
+allowlist crosses the gateway→upstream boundary. Always stripped: every
+`X-FI-*` header (including `X-FI-Gateway-Status-Key`, the gateway status
+credential, `X-FI-Gateway-Credential`, and the `X-FI-Request-Intent` control
+header), hop-by-hop headers (`Connection`, `Keep-Alive`,
+`Proxy-Authenticate`, `Proxy-Authorization`, `Proxy-Connection`, `TE`,
+`Trailer`, `Transfer-Encoding`, `Upgrade`), `Cookie`, and `Host` /
+`Content-Length` / `Accept-Encoding` / `Expect` (recomputed by the gateway).
+
+Crossing the boundary, when the client sends them: `Accept`,
+`Accept-Language`, `Accept-Charset`, `Content-Type`, `Content-Encoding`,
+`User-Agent`, provider SDK headers (`Anthropic-Version`, `Anthropic-Beta`,
+`X-Stainless-*`, `X-Goog-Api-Client`), and request correlation headers
+(`X-Request-Id`, `X-Client-Request-Id`, `Idempotency-Key`).
+
+`Authorization` / `X-Api-Key` from the client are preserved ONLY when the
+gateway has no managed upstream key (pass-through mode) — there they ARE the
+upstream credential. When a managed key is configured (`FI_GW_API_KEY` or a
+per-environment key), the gateway injects
+`Authorization: Bearer <managed key>` and the client's auth header does NOT
+reach the upstream.
+
+#### Upstream secret redaction
+
+An upstream can echo the credential the gateway sent it — under an arbitrary
+header name or inside the response body. To stop that value crossing the
+gateway→client boundary, the gateway redacts its own secret values from
+upstream responses.
+
+**What is redacted** (value-based, not name-based):
+
+- the managed upstream credential the request actually used (`FI_GW_API_KEY`
+  or the per-environment key);
+- in pass-through mode (no managed key configured), the client's own
+  `Authorization` / `X-Api-Key` values AND their scheme-stripped credential
+  part (an upstream commonly echoes the bare token without the `Bearer `
+  prefix);
+- as defence in depth, every configured client credential secret and the
+  status API key.
+
+**Where**: a single choke point in `_proxy`, immediately after the upstream
+response is received — before any consumer (log fields, provider metadata,
+the 429 path, the downstream response) can observe the value.
+
+**Direction**: redaction is DOWNSTREAM-ONLY. What is sent upstream is never
+modified; the upstream always receives the real credential.
+
+**Headers**: a response header that carries a secret keeps its NAME and
+shape — only the secret substring is replaced with `[redacted]` (e.g.
+`Bearer [redacted]`). Non-secret upstream headers (`content-type`,
+`retry-after`, `x-request-id`) reach the client unchanged. A response
+containing no secret reaches the client byte-identical.
+
+**Bodies**: response bodies are redacted with a sliding window, so a secret
+split across two chunks of the same response is still caught. The carry is
+adaptive (not a fixed window) so event-aligned SSE frames are not split,
+because the gateway classifies SSE terminal events per chunk. A secret split
+across two SEPARATE SSE events is not contiguous in the byte stream and
+therefore cannot be caught by byte-level redaction — that is a plain
+limitation.
+
+**Minimum length**: secrets shorter than `MIN_REDACTABLE_SECRET_LENGTH` =
+**8** characters (`gateway/security/secrets.py`) are not redacted. A
+one-character secret would match everywhere and corrupt every response, and
+value-based redaction exists to stop an upstream echoing a whole credential,
+not to scrub fragments.
+
+**Framing**: length-changing redaction is framing-safe because the gateway
+always sends `Transfer-Encoding: chunked` downstream and never forwards an
+upstream `Content-Length`.
+
+#### Byte accounting fields
+
+The JSONL log carries two INDEPENDENT byte counters for each request:
+
+- `upstream_bytes` — what the upstream actually sent, measured on the RAW
+  upstream body iterator (`_counting_body_iter` in `fi_gateway.py`) BEFORE
+  secret redaction changes byte lengths.
+- `downstream_bytes` — what was actually committed to the client, measured at
+  the downstream send path.
+
+These counters legitimately diverge and are never assumed equal. Examples:
+a suppressed 429 body (upstream sent bytes, nothing committed downstream),
+or a mid-stream client disconnect (upstream kept sending, downstream stopped).
+Redaction itself can also change lengths: a response carrying a secret is
+redacted between the two measurement points, so `downstream_bytes` reflects
+the redacted bytes actually shipped. Treat them as two separate measurements
+of two different boundaries, not as aliases.
+
+#### Audit log fields
+
+The JSONL request log now carries `credential_id` — the first 12 hex
+characters of the SHA-256 fingerprint of the credential secret, so it is
+non-reversible and changes when the secret is rotated (credential-version
+auditing) — plus `client_identity_mode` (`cooperative` or `authenticated`),
+empty for cooperative identities. The secret itself is never logged.
+
+#### Bounded log fields
+
+The JSONL log's `endpoint`, `model` and `resolved_model` fields are
+BOUNDED (`MAX_LOG_FIELD_LENGTH = 128`, prefix length 64, in
+`fi_gateway.py`): a value of at most 128 characters is written VERBATIM —
+every realistic model name and path is unchanged — while a longer value
+becomes `<first 64 characters>#<sha256 hex[:32]>` (97 characters). This is
+the same convention the admission controller uses for its bounded
+model-state key, so there is one rule in the codebase.
+
+The reason: previously a single request naming a 1 MiB model id produced a
+2,100,954-byte log line (the id was stored twice, as `model` and
+`resolved_model`) — a client-controlled disk-amplification vector.
+
+The bound applies to the LOG ONLY. Routing, admission keying, the upstream
+request body and response headers all use the original value — the upstream
+still receives the client's original model unchanged.
+
+#### Upstream Set-Cookie stripping
+
+Upstream `Set-Cookie` (and `Set-Cookie2`) response headers are NOT forwarded
+to the client: an upstream must not be able to drop cookies into the
+client's origin. Other upstream headers (`content-type`, `retry-after`,
+`x-request-id`) still flow unchanged.
+
+#### Migrating an existing deployment
+
+`cooperative` mode is unchanged and remains the default, so an existing
+deployment needs no change. Switching to `authenticated` mode requires
+setting `FI_GW_CLIENT_CREDENTIALS` (a missing credential set fails at
+startup, never at first request) and re-pointing clients at the gateway
+credential header `X-FI-Gateway-Credential`.
+
+## Credential manager
+
+`gateway/credentials/` implements a versioned credential manager
+(`gateway/credentials/manager.py::CredentialManager`). A provider account can
+hold MULTIPLE credential records; each credential has an immutable
+`credential_id` and immutable integer versions
+(`gateway/credentials/store.py::CredentialRecord`, with `_IMMUTABLE_FIELDS`).
+
+The lifecycle is register → stage → validate → promote → retire:
+
+1. `register` creates a new credential lineage with its first version.
+2. `stage_candidate` adds a replacement version without disturbing the live
+   assignment.
+3. An optional provider adapter (`gateway/credentials/providers.py`)
+   validates the staged candidate against the provider's own
+   credential-validation API when it supports that.
+4. `promote` / `activate` atomically makes the validated version the one
+   assigned to new requests; the old version is retired. A restart is not
+   required, and in-flight requests keep the credential version they were
+   assigned (`acquire` / `release` / `inflight_count` track in-flight
+   ownership).
+5. `revoke`, `quarantine`, `expire`, and `purge` remove versions from
+   selection. `gateway/credentials/rotation.py::RotationTransaction` wraps the
+   stage/validate/promote/retire sequence as one transaction.
+
+Guarantees:
+
+- No cross-provider or cross-account fallback: a credential is selected only
+  for the provider and account it was registered under.
+- Revoked, quarantined, or expired versions are never newly selected
+  (`gateway/credentials/store.py` status vocabulary: `active`, `inactive`,
+  `revoked`, `quarantined`, `expired`; only `active` is assignable).
+- Expiration is detected from the record's expiry time
+  (`CredentialRecord.is_expired`); a confirmed upstream auth failure moves the
+  version to `quarantined`.
+- Secrets are wrapped in `SecretValue` (`__str__`/`__repr__` redact by
+  design), so secrets never appear in status output, logs, exports, or
+  exception messages.
+
+Secret-store backends, in auto-selection order
+(`gateway/credentials/store.py::open_credential_store` with
+`secret_backend="auto"`):
+
+1. OS keyring (`KeyringSecretStore`);
+2. Fernet-encrypted file store (`EncryptedFileSecretStore`, master key from
+   the `FI_GATEWAY_CREDENTIALS_MASTER_KEY` environment variable or the
+   keyring entry `fi-gateway-credentials` / `master-key`);
+3. an opt-in plaintext file at mode `0600` (`PlaintextSecretStore`), refused
+   unless explicitly enabled via `allow_plaintext=True` or the
+   `FI_GATEWAY_ALLOW_PLAINTEXT_SECRETS` environment variable, and never part
+   of the auto-selection order. It is a clearly-labelled last resort.
+
+The SQLite metadata store (`SqliteMetadataStore`, `credentials.sqlite3`)
+holds METADATA ONLY: credential records, versions, statuses, and audit
+events. It never holds plaintext provider keys.
+
+> Integration status: **wired into the live request path, opt-in.** The handler
+> attribute `GatewayHandler.credential_manager` is `None` by default, so an
+> unconfigured deployment keeps the environment-variable behaviour byte for
+> byte. When a manager IS configured, the live path selects the ACTIVE
+> credential for the exact `(provider, account)` pair; it never crosses a
+> provider or an account, never selects a revoked, quarantined or expired
+> version, and falls back to the client credential rather than to another
+> identity when the manager holds no record. The selected record is acquired
+> for the logical request and released in a finally path, so an in-flight
+> stream stays pinned to its credential version across a rotation.
+
+## Provider adapters
+
+`gateway/providers/` implements one adapter per upstream protocol
+(`gateway/providers/base.py::ProviderAdapter`): `freeinference.py`,
+`openai.py`, `openai_compatible.py` (configurable base for OpenAI-compatible
+services), `anthropic.py`, `ollama.py`, and `llama_cpp.py`, with
+`registry.py` mapping names to adapters
+(`select_adapter_for_request`). Each adapter owns:
+
+- its auth scheme (`gateway/providers/base.py::AuthScheme`): `bearer`
+  (`Authorization: Bearer <secret>`), `x-api-key` (`x-api-key: <secret>`),
+  or `none` (local engines send no auth header). FreeInference uses `bearer`;
+  Anthropic uses `x-api-key`; Ollama and llama.cpp use `none`.
+- its stream terminal-event vocabulary, mapped into the one internal
+  `StreamEventKind` vocabulary (`text_delta`, `tool_call_delta`,
+  `reasoning_delta`, `usage`, `terminal`, `error`);
+- error normalization into the one `ProviderErrorKind` taxonomy (`auth_failure`,
+  `rate_limited`, `quota_exhausted`, `overload`, `invalid_request`,
+  `upstream_outage`, `protocol_violation`, `capability_error`, `edge_rejection`,
+  `unknown`);
+- usage extraction (provider-reported tokens, with `UsageProvenance`
+  `reported` vs `estimated`);
+- its capability surface (`ProviderCapabilities`).
+
+The refusal rule: a feature an adapter cannot preserve is REFUSED with an
+explicit capability error
+(`gateway/providers/base.py::AdapterCapabilitiesError`), never silently
+degraded. The gate is `check_feature_request(capabilities, request)`, which
+inspects both the structured request mirror (tools, response_format,
+reasoning, streaming, multimodal image content) and the RAW payload, so a
+feature requested only through a near-native body key (`tools`,
+`functions`, `json_schema`, `reasoning`) is caught too.
+
+> Integration status: **wired into the live request path, opt-in.** The handler
+> attribute `GatewayHandler.provider_adapter` (default `None`) selects the
+> adapter for the request. The adapter owns the outbound authentication scheme
+> (`bearer`, `x-api-key` or `none`), so the allowlisted header builder receives
+> the provider's scheme instead of a hard-coded `Bearer`; with no adapter
+> configured the outbound header set is unchanged byte for byte. The adapter
+> also owns the SSE terminal-event vocabulary via
+> `GatewayHandler.adapter_terminal_detection`: the raw response bytes still
+> reach the client exactly as before, but the terminal DECISION is delegated to
+> `adapter.terminal_result`, so the runaway-guard terminal-stub suppression
+> still sees the exact frame it suppresses.
+>
+> Operator switch: `FI_GW_PROVIDER_ADAPTER` names the adapter to bind, looked
+> up through `gateway/providers/registry.py`. Unset or empty, the adapter stays
+> `None` and adapter-owned terminal detection stays off, so the gateway is
+> byte-for-byte unchanged. A known name binds the registry adapter and turns
+> terminal detection on only when that adapter carries its own
+> `terminal_result` vocabulary. An unknown name is rejected at startup with a
+> usage error: the gateway never silently falls back to a default adapter.
+>
+
+### OpenRouter and NVIDIA NIM adapters
+
+Two additional OpenAI-compatible adapters ship in `gateway/providers/`:
+
+- **`openrouter.py`** (`OpenRouterAdapter`) — OpenRouter's chat-completions
+  surface. Base URL `https://openrouter.ai/api/v1` (EU in-region for
+  Business/Enterprise: `https://eu.openrouter.ai/api/v1`); the adapter
+  normalizes any base (bare host, host+`/api`, or host+`/api/v1`) onto the
+  versioned base, with `POST <base>/chat/completions` and `GET <base>/models`.
+  Auth: `Authorization: Bearer <key>` (`FI_GW_OPENROUTER_API_KEY` for an
+  environment named `openrouter`). OPTIONAL leaderboard attribution headers
+  `HTTP-Referer` and `X-OpenRouter-Title` are read ONLY from the adapter
+  configuration via `FI_GW_OPENROUTER_HTTP_REFERER` and
+  `FI_GW_OPENROUTER_TITLE` — a client can never assert its own leaderboard
+  identity, and an empty config value means the header is not sent at all.
+- **`nvidia_nim.py`** (`NvidiaNimAdapter`) — NVIDIA NIM's OpenAI-compatible
+  surface (base `https://integrate.api.nvidia.com/v1`, bearer auth via
+  `FI_GW_NIM_API_KEY` for an environment named `nim`).
+
+Both adapters register in `gateway/providers/registry.py` (names
+`openrouter` and `nvidia_nim`, with aliases `open_router`, `nim`,
+`nvidia-nim`, `nvidia`). To route an environment to one of them, bind it
+with `FI_GW_ENVIRONMENT_PROVIDERS` — a comma-separated
+`name=provider` table, e.g.:
+
+```
+FI_GW_UPSTREAMS=openrouter=https://openrouter.ai/api
+FI_GW_ENVIRONMENT_PROVIDERS=freeinference=freeinference,openrouter=openrouter
+```
+
+When the binding table is non-empty it must be COMPLETE: every configured
+environment (including the primary one) must be mapped, or startup fails —
+a half-mapped deployment would silently bill an environment's requests to
+the primary provider identity.
+
+## Model registry, aliases and routing
+
+`gateway/models/` (`registry.py::ModelRegistry`, `aliases.py::AliasTable`,
+`capabilities.py::ModelCapabilities`) and `gateway/router/`
+(`resolver.py::Router`, `policy.py::RouteTarget`, `fallback.py`) keep five
+identities distinct: provider (the service implementation), account (the
+environment that owns the upstream credential and rate-limit budget),
+credential (a reference to one upstream key generation, never a secret),
+model (the upstream model id), and route.
+
+A stable alias (`AliasTable.resolve`) maps a client-facing name to a
+canonical model id. A `ModelSpec` may declare an `equivalent_group` /
+`model_family`.
+
+The hard rule: an explicit model request is NEVER silently substituted.
+`gateway/router/fallback.py::conservative_fallback` only returns a fallback
+to a target the operator explicitly permitted (`permitted_fallbacks`) or to a
+model in the same declared `equivalent_group`; otherwise it refuses
+(`FallbackDeniedError`) rather than substitute. The router
+(`gateway/router/resolver.py::Router.resolve_with_fallback`) records every
+rejection with a reason instead of picking a different model.
+
+> Integration status: **wired into the live request path, opt-in.** The handler
+> attribute `GatewayHandler.model_router` is `None` by default, so the live
+> gateway keeps resolving routes through `gateway.config.resolve_route` /
+> `RouteContext` exactly as before. When a router IS configured it resolves
+> the requested model, and an explicit model that the router does not resolve
+> fails loudly: the gateway never silently substitutes a different model.
+
+## Request lifecycle
+
+`gateway/lifecycle.py` implements a deterministic state machine per logical
+request (`RequestState`):
+
+```
+RECEIVED → AUTHORIZED → ROUTED → QUEUED → ADMITTED → DISPATCHED
+        → RESPONSE_STARTED → COMPLETED
+```
+
+Terminal states: `COMPLETED`, `REJECTED`, `CANCELLED`, `FAILED`, and
+`UNCERTAIN`. The transition table (`LEGAL_TRANSITIONS`) rejects illegal
+transitions (`IllegalTransition`), recording a terminal state twice
+(`TerminalAlreadyRecorded`), replaying committed output (`ReplayBlocked`), and
+changing a pinned selection (`SelectionPinned`).
+
+- Retries are PHYSICAL attempts under ONE logical request
+  (`LogicalRequest.begin_attempt` / `PhysicalAttempt`); the logical request
+  stays in `DISPATCHED` between attempts.
+- No automatic replay after client-visible output is committed:
+  `LogicalRequest.commit_output` pins the request so a retry can never resend
+  a body the client already saw (`ReplayBlocked`).
+- An unknown execution outcome (sent, but never observed) is recorded as
+  `UNCERTAIN` (`ExecutionOutcome.UNKNOWN`, `mark_transport_unknown`), never
+  silently treated as success or failure.
+
+> Integration status: **wired into the live request path, opt-in.** With
+> `FI_GW_LIFECYCLE_V2` unset, the existing retry branches are the executed code
+> path and nothing changes. With the switch on, one `LogicalRequest` owns the
+> logical request's transitions and `begin_attempt()` runs per physical
+> attempt; an attempt whose upstream execution outcome is unknown is recorded
+> as `UNCERTAIN` and answered with `504 UPSTREAM_OUTCOME_UNCERTAIN` instead of
+> being replayed, while an attempt that was never sent is still retried.
+
+## Hierarchical admission
+
+`gateway/admission.py::SharedAdmissionBudget` implements hierarchical
+admission: gateway-wide → per-client → per-provider → per-account →
+per-model/route. One `SharedAdmissionBudget` instance is shared across every
+environment's controller, so two environments each configured for eight
+requests can no longer collectively admit more than eight.
+
+Enforcement per level, as reported truthfully by
+`SharedAdmissionBudget.snapshot()["hierarchy_levels"]`:
+
+- `gateway_wide`: enforced.
+- `client`: enforced.
+- `provider`: tracked.
+- `account`: represented; enforced when a `max_concurrent_requests` quota
+  names the account in client quotas, tracked (atomically reserved/released,
+  not independently limited) otherwise.
+- `model_route`: tracked; enforced per-model ceilings remain in
+  `AdmissionController`.
+
+Bounded model-state cardinality AND key length
+(`gateway/admission.py` constants):
+
+| Constant | Value | Bounds |
+|----------|-------|--------|
+| `MAX_BUDGET_TRACKED_CLIENTS` | 1024 | client-keyed state entries |
+| `MAX_BUDGET_TRACKED_PROVIDERS` | 64 | provider-keyed state entries |
+| `MAX_BUDGET_TRACKED_ACCOUNTS` | 256 | account-keyed state entries |
+| `MAX_BUDGET_TRACKED_MODELS` | 512 | model-keyed state entries |
+| `MAX_BUDGET_CLIENT_KEY_LENGTH` | 128 | client identity key length (longer keys are hashed) |
+
+> Integration status: **wired into the live request path, opt-in.** Setting
+> `FI_GW_SHARED_ADMISSION=1` builds one `SharedAdmissionBudget` from the
+> gateway configuration and opts EVERY environment controller into it, so two
+> environments configured for eight requests can no longer collectively admit
+> more than eight. The default keeps the previous per-controller
+> `max_concurrent_global` behaviour exactly.
+
+## Usage, cost and budgets
+
+`gateway/accounting/` (`usage.py`, `pricing.py`, `budgets.py`, `ledger.py`):
+
+- `normalize_usage` (`usage.py`) produces a `UsageObservation` with
+  provenance: each token count is `reported` (provider-reported) or
+  `estimated` (gateway-estimated), with cached input distinguished into
+  cache-read and cache-write categories.
+- `compute_cost` / `observation_cost` (`pricing.py`) compute actual cost from
+  reported tokens and estimated cost otherwise. Pricing is versioned per
+  provider (`PriceTable`, `PriceVersion`); an unrecognized model resolves to
+  `NoPrice` and never inherits an unrelated model's price.
+- `BudgetGuard` (`budgets.py`) enforces daily and monthly spend limits
+  (`BudgetPeriod`) and per-client budgets (`BudgetGuard.client_daily` /
+  `client_monthly`) against the `SpendLedger` (`ledger.py`).
+
+> Integration status: available as a package with its own tests
+> (`test_gateway_accounting.py`); the live request path estimates tokens for
+> admission but does not yet build `UsageObservation` or enforce
+> `BudgetGuard` limits.
+
+## Configuration file and hot reload
+
+`gateway/config.py` (extended in this phase) adds
+`build_config_from_file`, `load_initial_config`, `ConfigManager`,
+`ConfigSnapshot`, `ConfigValidationError`, `ConfigFileError`,
+`validate_secret_reference`, and `resolve_secret_reference`.
+
+The config file format supported by `build_config_from_file` is TOML
+(stdlib `tomllib`) with these tables:
+
+- `[gateway]` and `[policies]` — scalar keys matching `GatewayConfig` field
+  names, coerced fail-closed to the field type;
+- `[[providers]]` — `name` (unique) and `url`;
+- `[[accounts]]` — `name` (unique) and `upstream` (secondary environments);
+- `[[models]]` — `id` (unique) and `provider` (must reference a declared
+  provider);
+- `[secrets]` — name = reference string.
+
+Unknown tables and unknown keys are rejected loudly. Precedence: a key
+present in the file OVERRIDES the environment; keys absent from the file fall
+back to `FI_GW_*` environment variables and their defaults, so a deployment
+with no config file behaves exactly as before.
+
+Secret fields hold REFERENCES, never literal values. The accepted schemes
+(`SECRET_REFERENCE_SCHEMES`) are `env:NAME` (also spelled `ref:NAME`, both
+read `os.environ[NAME]`) and `file:/path` (reads the first line of the file,
+trimmed). A bare literal value is rejected by
+`validate_secret_reference` before it can be stored or echoed by an error,
+log line, or status output; `resolve_secret_reference` resolves the reference
+at load time.
+
+Configuration is validated as a complete candidate snapshot
+(`ConfigSnapshot`) and installed atomically by `ConfigManager`. An invalid
+reload raises (`ConfigValidationError` / `ConfigFileError`) and leaves the
+previous valid generation active.
+
+> Integration status: **wired into the live request path, opt-in.** The handler
+> attribute `GatewayHandler.config_manager` (default `None`) installs a
+> validated candidate snapshot atomically, and each accepted request pins ONE
+> generation for its whole lifetime, so an in-flight request never mixes
+> configuration generations. The opt-in switch `FI_GW_CONFIG_RELOAD` enables the
+> authenticated administrative action `POST /__fi_gateway_reload` (401 without the
+> status credential, 400 with a rejected candidate that leaves the previous valid
+> generation active and unchanged, 200 with the new generation on success) and a
+> `SIGHUP` handler that reloads the same way. `fi_gateway.py` builds its configuration
+> through `gateway.config`, and `load_initial_config` supports a config file path;
+> `ConfigManager` reload is exercised by `test_gateway_config_reload.py` and by the
+> Phase 2-5 integration tests.
+>
+> The status endpoint's authentication gate follows the ACTIVE generation, not
+> the startup one. The gate is enforced when EITHER an admission controller's
+> configuration OR the active generation is in `authenticated` identity mode, so
+> an administrative reload that switches a cooperative gateway to authenticated
+> mode gates the status endpoint from that point on instead of leaving it
+> ungated until the next restart. Including the active generation in that set
+> can only make the gate MORE restrictive, never less, and the credential it
+> compares against is the active generation's status key.
+
+## Operational views
+
+`gateway/observability/` (`views.py::OperationalViews`, `audit.py`,
+`health.py`, `redaction.py`) exposes seven operational views:
+`provider_health`, `credential_status`, `route_capacity`, `client_usage`,
+`active_streams`, `errors`, and `cost` (`OperationalViews.snapshot()`).
+`client_usage` is visible per client only: the snapshot exposes ONE client's
+own usage, never another client's.
+
+The durable audit log (`gateway/observability/audit.py::OperationalAuditLog`)
+records three first-class categories:
+
+- `configuration.change`
+- `credential.rotation`
+- `access_policy.update`
+
+Health distinguishes process LIVENESS from serving READINESS
+(`gateway/observability/health.py`): a process that is alive but unable to
+serve is not reported ready, and an optional provider failing degrades that
+provider's route, not the whole gateway.
+
+> Integration status: **wired into the live request path, opt-in.** The handler
+> attribute `GatewayHandler.operational_views` (default `None`) is fed by the
+> live request path, so provider health, credential status, route capacity,
+> client usage, active streams, errors and cost are recorded as requests are
+> served, and the status endpoint carries the snapshot under
+> `operational_views`. `GatewayHandler.health_service` exposes two DISTINCT
+> probes: `/__fi_gateway_liveness` (process liveness) and
+> `/__fi_gateway_readiness` (serving readiness), so one failed optional
+> provider degrades only its own route. The pre-existing
+> `/__fi_gateway_health` endpoint still returns exactly the two bytes `ok`.
+>
+> Liveness and readiness answer different questions and are computed
+> independently:
+>
+> - `/__fi_gateway_liveness` answers "is the process alive?". It consults no
+>   provider state, so an upstream outage can never make the process look dead.
+>   It reports unready only while the process is explicitly marked as stopping.
+> - `/__fi_gateway_readiness` answers "can the gateway serve traffic right
+>   now?". It is seeded at startup from the configured environment table (the
+>   primary environment is CORE, the rest are OPTIONAL, all initially usable)
+>   and is then fed by the live request path: a 2xx marks the provider usable,
+>   a transport error or a 5xx marks it unusable, and a 429 or any other 4xx is
+>   NOT reported, because a throttle is not an outage. Readiness is therefore
+>   per-provider-degradable: one optional provider failing degrades only that
+>   route, and the gateway becomes unready only when no CORE provider is
+>   usable.
+>
 
 ## Routing clients through the gateway
 
@@ -146,6 +887,10 @@ The status endpoint returns:
 }
 ```
 
+If any environment uses `FI_GW_CLIENT_IDENTITY_MODE=authenticated`, status
+requests must also send `X-FI-Gateway-Status-Key` with the separate
+`FI_GW_STATUS_API_KEY`. Client credentials cannot read status diagnostics.
+
 Every proxied response also carries non-invasive gateway headers so compatible
 clients can observe control-plane decisions without depending on gateway JSON:
 
@@ -164,21 +909,88 @@ Provider response bodies remain unchanged. Final provider headers such as
 admission failures use JSON with a gateway-specific `error_code` and
 `Retry-After`.
 
+Admission requests are logged as soon as they enter the queue, with a stable
+gateway request ID and payload-free queue metadata. A disconnected caller's
+queued request is withdrawn before it can reach FreeInference. Queue admission
+wait is capped at 25 seconds, leaving five seconds of margin under ActiveTab's
+30-second model deadline. This cap does not shorten upstream generation or SSE
+stream deadlines; active streams retain their configured limits and close the
+upstream response promptly when the downstream client disconnects.
+
 ## Health states
 
 | State | Trigger | Behavior |
 |-------|---------|----------|
 | `healthy` | Normal operation | Full concurrency allowed |
-| `degraded` | 3+ 5xx in 10s window | Concurrency reduced, P2 background rejected |
-| `rate_limited` | 429 received | P0 only, concurrency = 1, cooldown timer |
+| `degraded` | Failure evidence spans the configured minimum number of distinct models, or the unattributed 5xx threshold is reached | Concurrency reduced; P2 background work is rejected |
+| `rate_limited` | An account or model scoped 429 cooldown is active | Admission is limited according to scope and configured cooldown capacity |
 
-States auto-recover after conditions clear.
+Circuits and cooldowns recover as their configured probe and expiry windows allow.
 
 ## Running tests
 
 ```bash
-python3 -m pytest test_fi_governor_comprehensive.py test_fi_gateway_integration.py -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider
 ```
+
+Admission behavior is tested against the live `gateway.admission.AdmissionController`
+and gateway request paths. The superseded `fi_governor.py` implementation and
+its standalone tests were archived outside this release checkout.
+
+## Reproducible packaging
+
+The gateway core is standard-library only. Every third-party import in the
+shipped code is lazy, so importing `fi_gateway` works on a bare CPython
+install with no third-party distribution present.
+
+`pyproject.toml` declares that contract:
+
+| Extra | Purpose | Pins |
+|-------|---------|------|
+| (core) | The gateway itself | none |
+| `credentials` | Encrypted-at-rest credential store and the OS keyring backend | `cryptography==49.0.0`, `keyring==25.7.0` |
+| `toml` | TOML configuration files on Python without a stdlib `tomllib` | `tomli==2.4.0` |
+| `dev` | The test suite | `pytest==9.0.3` |
+
+The explicit package list ships every `gateway` subpackage and ships neither
+the acceptance harness (`verify/`) nor the top-level test modules.
+
+`requirements-lock.txt` pins every third-party distribution to an exact
+version. There are no version ranges and no compatible-release operators, so
+a rebuild from the file resolves to the same distributions.
+
+### The runaway guard dependency
+
+`runaway_guard` is a shared local project with no published distribution and
+no build manifest of its own, so it cannot be installed from an index. It is
+pinned by version **and** commit, and the commit pin is verified before the
+artifact is built:
+
+``@bash
+python3 ops/build_runaway_guard_wheel.py \
+    --source /path/to/runaway_guard \
+    --commit ee3969adc03e1ad3fae7c13876873615e42a7844 \
+    --outdir dist
+python3 -m pip install dist/runaway_guard-0.1.0-py3-none-any.whl
+``@
+
+The wheel is byte-reproducible: entries are sorted, timestamps are fixed and
+the `RECORD` carries the content hashes, so two builds of the same checkout
+produce the same file. A commit pin that cannot be verified fails the build
+rather than silently producing an unpinned artifact.
+
+`gateway/guard.py` discovers the shared guard in this order:
+
+1. `RUNAWAY_GUARD_HOME` (explicit override)
+2. a sibling `runaway_guard` checkout next to the repository root
+3. the repository root itself
+4. an **installed** `runaway_guard` distribution on `sys.path`
+
+The first three are the local development arrangement and keep both their
+order and their precedence. The fourth is the deployment contract: a
+pip-installed copy lives on `sys.path` and matches none of the checkout
+paths, so without it a deployed installation would silently run with the
+shared guard disabled.
 
 ## Security
 
@@ -202,3 +1014,25 @@ probe before increasing concurrency again.
 - **Retry ownership is local** — clients should disable their own redundant
   retry loops where possible. The gateway bounds retries for each request size
   and reports final upstream errors unchanged.
+- **No throttle on failed authentication attempts** — a client credential can
+  be guessed without rate limiting. A failed attempt has no identity to
+  rate-limit, because the credential did not resolve. This matters for a
+  central deployment.
+- **Environment-level identity-mode override disables the security model** —
+  `FI_GW_<ENV>_CLIENT_IDENTITY_MODE=cooperative` silently disables BOTH
+  authentication AND all per-client permission scopes for that environment.
+  It is operator-controlled, but a single environment override can turn off
+  the security model for that environment.
+- **Secrets shorter than 8 characters are not redacted** from upstream
+  responses (see [Upstream secret redaction](#upstream-secret-redaction)).
+- **A client secret containing a comma cannot be configured** —
+  `FI_GW_CLIENT_CREDENTIALS` is parsed by splitting on `,`, so such a secret
+  fails startup with a message about "name:secret pairs" that does not
+  mention the comma.
+- **A missing managed upstream credential falls back to pass-through client
+  authentication rather than failing closed** — deliberate in this phase (an
+  existing regression test asserts it) and scheduled for a later phase.
+- **Cooperative identity mode is reachable only on loopback** — a
+  non-loopback bind is refused at startup, so the mode is not exposed to a
+  remote network. This is the mitigation that makes the cooperative mode
+  acceptable today.
