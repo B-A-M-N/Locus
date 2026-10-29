@@ -17,7 +17,20 @@ compatibility launcher that wires it together and re-exports the legacy
 public surface.
 
 **Extraction progress:** `fi_gateway.py` has gone **4616 → 3241 lines**
-(-1375). The full suite is **896 passed, 98 subtests, 0 failed**.
+(-1375). The full suite is **1084 passed, 132 subtests, 0 failed**
+(Waves A–D committed: `8aec91e`, `ddf069`, `9239d11`, `533282c`).
+
+### 1.5 Recomposition waves A–D (all committed, all gates green)
+
+| Wave | Commit | What landed |
+|---|---|---|
+| A — generation integrity | `8aec91e` | `gateway/runtime/` created (`context`, `composition`, `composition_helpers`, `coordinator`, `http`, `server`); `RuntimeGeneration` with frozen mappings; atomic `install_generation`; shared-budget rebind outside creation branch; adapter maps rebuilt from candidate every generation |
+| B — coordinator integration | `ddf069` | `resolve_plan`/`resolve_execution`/`acquire_credential` (target-bound provider+account, env credential policy for passthrough), `RequestResources` owns lease/admission/budget scope |
+| C — executable provider integration | `9239d11` | `gateway/providers/execution.py::execute_attempt` (capability check, `build_request`, shared transport, classify/parse/interpret, `OutcomeEvidence`); fail-closed auth-scheme (no Bearer default) |
+| D — accounting + observability | `533282c` | `build_generation` constructs/attaches `AccountingService` (disabled/memory/durable modes, fail-closed `REQUIRE_PRICING`/missing-path startup errors, previous-service reuse across reloads, fresh durable opens reconcile to `UNCERTAIN`); ledger lifecycle (`note_dispatch`/`reconcile_unsettled`/`attempt_state`, both backends, idempotent dupe attempts); coordinator `note_attempt_dispatch` + `record_attempt_result` (REPORTED provenance preserved); `observation_from_attempt` bridge in `gateway/accounting/usage.py` |
+
+Per-wave gates: `pytest -q`, `verify/run_all.py` 11/11, `git diff --check` +
+`--cached --check` clean, `python3 -m build`, clean-env wheel import.
 
 ### 1.1 What has been extracted (each step kept the suite green)
 
@@ -102,22 +115,34 @@ that owns the behaviour:
 | `_guard_budget`, `_make_guard_bridge` | `gateway/guard.py` | 49 |
 | `_validate_client_label`, `ClientIdentityError` | `gateway/security/` | 25 |
 
-### 2.2 The `gateway/runtime/` package does not exist yet
-
-This is the biggest remaining gap. It needs:
+### 2.2 The `gateway/runtime/` package now exists (Waves A–D)
 
 ```
 gateway/runtime/
-  context.py       RequestContext — pinned generation + route + principal + lease
-  http.py          the HTTP verbs and the error responses
+  context.py       RuntimeGeneration (frozen mappings) + RequestPlan + RequestResources
+  composition.py   build_runtime()/build_generation()/prepare+install_generation
+  composition_helpers.py  controller construction
+  coordinator.py   resolve_plan/resolve_execution/acquire_credential/check_budget/
+                   record_attempt_usage/record_attempt_result/settle + note_attempt_dispatch
+  http.py          HTTP verbs and error responses
   server.py        BoundedThreadingHTTPServer
-  composition.py   build_runtime() -> Runtime, the composition root
 ```
 
-The `RequestContext` is the "one authoritative request context" the earlier
-review asked for. It is what makes P0-01 (runtime-generation consistency),
-P0-02 (lease ownership) and P1-01 (executable routing) fixable *inside their
-owners* rather than in the handler.
+`RequestResources` is the "one authoritative request context": it owns the
+credential lease, budget reservation, admission ticket and transport handles
+for exactly one logical request and releases each exactly once.
+
+**Deliberately not yet moved** (operator constraint: do not destabilise the
+working monolith mid-migration): `RequestCoordinator.execute_logical_request()`
+is still `NotImplementedError`, and the live `_proxy()`/`_forward()` paths in
+`fi_gateway.py` still execute requests. The coordinator already exposes every
+stage the live path needs; cutover happens behind a compatibility switch after
+socket-level parity is proven, and only then is old execution authority
+removed. The following residuals all require monolith edits and are therefore
+deferred to that cutover: premature `phase="completed"` at header receipt in
+`_proxy()`, `BufferedByteBudget` wired into the live buffering path,
+`ResponseCommit` consolidation, config-file `main()`, TOML catalog compilation,
+and request-driven credential rotation.
 
 ### 2.3 Subsystems implemented but never executed by the live path
 
@@ -146,7 +171,7 @@ owners* rather than in the handler.
 
 ## 4. Verification rules for every further step
 
-1. The existing suite is the regression baseline: **896 passed, 98 subtests**.
+1. The existing suite is the regression baseline: **1084 passed, 132 subtests**.
 2. Each extraction must keep the suite green *and* add an integration test
    that exercises the **new** modular path, not the old monolithic one.
 3. `python3 verify/run_all.py` must stay 11/11.
@@ -168,16 +193,21 @@ needs the escalation:
 
 ```bash
 cd /home/bamn/FI-gateway-release
-python3 -m pytest -q                                    # 896 passed, 98 subtests
+python3 -m pytest -q                                    # 1084 passed, 132 subtests
 python3 verify/run_all.py                               # 11/11 acceptance checks
-git diff --check                                        # clean
+git diff --check && git diff --cached --check            # clean
+python3 -m build                                        # wheel + sdist
+# clean-env wheel check: fresh venv, pip install dist/*.whl, import
+# gateway.runtime.composition + gateway.accounting.service
 ```
 
 ---
 
-## 6. Working-tree state and what is NOT committed
+## 6. Working-tree state
 
 * Branch `feat/security-principal`, base `e16cef7`.
+* Waves A–D are **committed** (`8aec91e`, `ddf069`, `9239d11`, `533282c`).
+  No push, merge or deployment has been performed.
 * The 768 MB `fi-gateway-log.jsonl`, `build/`, `__pycache__` and `.env` are
   gitignored and were **not** staged.
 * `build/architecture/RECOVERY-INVENTORY.md` holds the full ownership
@@ -185,30 +215,40 @@ git diff --check                                        # clean
   every finding from the previous review (genuine defect vs integration gap).
   It is inside the gitignored `build/` tree, so it is a working document, not
   a committed artefact.
-* **No commit, push, merge or deployment has been performed.**
 
 ---
 
 ## 7. Recommended next steps, in order
 
-1. **S9** — create `gateway/runtime/` (`context.py`, `http.py`, `server.py`,
-   `composition.py`) and move the HTTP verbs, the server, and `main()` into
-   it. `fi_gateway.py` becomes a launcher that calls `build_runtime()`.
-2. **S10** — move `_proxy` into `gateway/runtime/` as the request
-   orchestrator, driven by a `RequestContext`.
-3. **S11** — wire `CredentialLease` into the request context so the lease
-   covers every return path (finishes P0-02).
-4. **S12** — make the router's `RoutingDecision` the executable destination
-   (finishes P1-01).
-5. **S13** — introduce `ProviderAdapter.execute_attempt()` and route live
-   execution through it (finishes P1-02, P1-03).
-6. **S14** — put `gateway/accounting/` on the live path (finishes P1-08).
-7. **S15** — the `RuntimeGeneration` object and the pinned security policy
-   (finishes P0-01).
-8. **S16** — the remaining P2s: durable ledger, buffered-byte ceiling,
-   bounded admin body reader, one final serialization boundary.
-9. **S17** — reduce `fi_gateway.py` to startup delegation + the compat
-   exports, and add the acceptance tests that prove the **recomposed** runtime
-   satisfies multi-provider routing, credential isolation, admission/release
-   accounting, retries, streaming, cancellation, config reload and telemetry
-   with no hidden dependency on the former monolith.
+1. **S9** — **DONE (Wave A).** `gateway/runtime/` exists with `context.py`,
+   `composition.py`, `composition_helpers.py`, `coordinator.py`, `http.py`,
+   `server.py`. `fi_gateway.py` re-exports the runtime owners; `main()`
+   startup sequencing stays in the launcher until the cutover.
+2. **S10** — **Coordinator stages DONE (Waves B–D); cutover PENDING.**
+   The coordinator exposes every orchestration stage, but
+   `execute_logical_request()` is still `NotImplementedError` and live
+   `_proxy()` still executes. Next: implement it behind a compatibility
+   switch, prove socket-level parity (incl. FreeInference error/retry
+   semantics), then remove old execution authority.
+3. **S11** — **DONE (Wave B).** `acquire_credential()` leases the executable
+   target's credential and registers it with `RequestResources` immediately.
+4. **S12** — **DONE (Wave B).** `resolve_execution()` accepts the router's
+   authorized `RouteTarget` or returns a typed routing failure; spend and
+   credential both follow the executable target.
+5. **S13** — **DONE (Wave C)** module-side (`execute_attempt` + fail-closed
+   auth-scheme). Live `_forward()` cutover rides with S10.
+6. **S14** — **DONE (Wave D)** module-side (service construction, lifecycle,
+   UNCERTAIN recovery, coordinator preflight/record/settle). Live `_proxy()`
+   wiring rides with S10.
+7. **S15** — **DONE (Wave A).** Frozen `RuntimeGeneration`, atomic
+   `install_generation` as the only publication API.
+8. **S16** — **PARTIAL.** Durable ledger + lifecycle recovery DONE (Wave D).
+   Still deferred (all need monolith edits at cutover): buffered-byte
+   ceiling in the live path, `ResponseCommit` consolidation, bounded admin
+   body reader unification, TOML catalog compilation, config-file `main()`.
+9. **S17** — **PENDING cutover + launcher reduction.** Packaging already
+   lists `gateway.runtime` explicitly and the clean-env wheel check passes.
+   Final acceptance (S10 parity run) must prove the recomposed runtime
+   satisfies multi-provider routing, credential isolation,
+   admission/release accounting, retries, streaming, cancellation, config
+   reload and telemetry with no hidden dependency on the former monolith.
