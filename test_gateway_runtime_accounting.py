@@ -666,6 +666,44 @@ class AttemptLifecycleTests(unittest.TestCase):
         self.assertEqual(len(ledger), 1)
         self.assertEqual(entry2.attempt_id, "pa-1")
 
+    def test_coordinator_dispatch_carries_reservation_metadata(self):
+        # The coordinator stamps the reservation's estimate with the
+        # executable target's identities, so a crash after this point
+        # leaves a quantified, scope-matched liability behind.
+        ledger = SpendLedger()
+        guard = BudgetGuard(
+            ledger,
+            (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                     Decimal("1.00")),),
+            now=lambda: AT,
+        )
+        service = AccountingService(
+            ledger, guard, make_table(), strict_unpriced=False)
+        coordinator = RequestCoordinator(SimpleNamespace())
+        plan = SimpleNamespace(
+            generation=SimpleNamespace(accounting_service=service),
+            route=SimpleNamespace(environment="route-a"),
+            principal=SimpleNamespace(name="client-1"),
+            client_identity="client-1",
+            target_model="gpt-test",
+            upstream_model_id="",
+            target=SimpleNamespace(provider="openai", account="acct-1"),
+        )
+        status, reservation = coordinator.check_budget(
+            plan, Decimal("0.25"))
+        self.assertEqual(status, "reserved")
+        coordinator.note_attempt_dispatch(
+            plan, attempt_id="pa-meta", reservation=reservation)
+        rows = ledger.outstanding_liabilities(states=("dispatched",))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["estimate_usd"], Decimal("0.25"))
+        self.assertEqual(rows[0]["provider"], "openai")
+        self.assertEqual(rows[0]["account"], "acct-1")
+        self.assertEqual(rows[0]["model"], "gpt-test")
+        self.assertEqual(rows[0]["price_version"], "2026-03")
+        self.assertEqual(rows[0]["client_identity"], "client-1")
+        service.settle(reservation, "completed")
+
     def test_coordinator_dispatch_skipped_without_service(self):
         coordinator = RequestCoordinator(SimpleNamespace())
         plan = SimpleNamespace(

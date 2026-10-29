@@ -263,6 +263,15 @@ class AccountingService:
             return record(entry)
         return self._ledger.record(entry)
 
+    @property
+    def price_version(self) -> str:
+        """Version of the price table behind this service.
+
+        Stamped on dispatch markers so a restarted gateway knows which
+        prices quantified the retained liability.
+        """
+        return getattr(self._prices, "version", "") or ""
+
     def note_dispatch(
         self,
         attempt_id: str,

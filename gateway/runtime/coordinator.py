@@ -214,20 +214,41 @@ class RequestCoordinator:
         return service.record_attempt(observation, attempt_id=attempt_id)
 
     def note_attempt_dispatch(self, plan: RequestPlan, *,
-                              attempt_id: str) -> None:
+                              attempt_id: str,
+                              reservation: Any = None) -> None:
         """Mark an attempt dispatched BEFORE the upstream call.
 
         Leaves a recoverable ledger marker so a crash between dispatch
         and settlement reconciles to UNCERTAIN instead of assuming
-        unspent. No-op when the generation configures no accounting
-        service (or a ledger without lifecycle tracking).
+        unspent. The marker carries the reservation's estimated
+        liability with the executable target's identities, so a
+        restarted gateway stays conservative until an operator
+        reconciles the actuals. No-op when the generation configures
+        no accounting service (or a ledger without lifecycle
+        tracking).
         """
         service = self._accounting_service(plan)
         if service is None:
             return
         note = getattr(service, "note_dispatch", None)
-        if callable(note):
-            note(attempt_id)
+        if not callable(note):
+            return
+        target = getattr(plan, "target", None)
+        reservation_amount = getattr(reservation, "amount", None)
+        price_version = getattr(service, "price_version", "") or ""
+        note(
+            attempt_id,
+            provider=(getattr(reservation, "provider", None)
+                      or (getattr(target, "provider", "") or None)),
+            account=(getattr(reservation, "account", None)
+                     or (getattr(target, "account", "") or None)),
+            model=(getattr(plan, "target_model", "")
+                   or getattr(plan, "upstream_model_id", "")),
+            estimate=reservation_amount,
+            price_version=price_version or None,
+            client_identity=(getattr(reservation, "client_identity", None)
+                            or getattr(plan, "client_identity", None)),
+        )
 
     def record_attempt_result(self, plan: RequestPlan, result: Any, *,
                                 attempt_id: str,
