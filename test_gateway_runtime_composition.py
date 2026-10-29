@@ -816,3 +816,90 @@ def test_installed_config_scalars_and_catalog_are_sealed():
     assert frozen == config
     resealed = freeze_config(frozen)
     assert resealed == config and resealed is not frozen
+
+
+def _declared_config():
+    return _file_config("""
+        [[providers]]
+        name = "freeinference"
+        url = "https://freeinference.org"
+
+        [[accounts]]
+        name = "production"
+        upstream = "https://prod.example.org"
+
+        [[models]]
+        id = "glm-5.3-flash"
+        provider = "freeinference"
+        account = "production"
+        environment = "production"
+    """)
+
+
+def test_declared_provider_installs_adapter_binding():
+    gen = build_generation(_declared_config(),
+                           generation_number=1, source="test")
+    assert "freeinference" in gen.provider_adapters
+    assert gen.provider_adapters["freeinference"].name == "freeinference"
+
+
+def test_declared_unknown_provider_fails_generation():
+    import pytest as _pytest
+    config = _file_config("""
+        [[providers]]
+        name = "no-such-provider"
+        url = "https://nope.example.org"
+    """)
+    with _pytest.raises(Exception):
+        build_generation(config, generation_number=1, source="test")
+
+
+def test_declared_unknown_provider_allowed_with_passthrough_opt_in():
+    import os as _os
+    config = _file_config("""
+        [[providers]]
+        name = "no-such-provider"
+        url = "https://nope.example.org"
+    """)
+    saved = _os.environ.get("FI_GW_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH")
+    _os.environ["FI_GW_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH"] = "1"
+    try:
+        gen = build_generation(config, generation_number=1, source="test")
+    finally:
+        if saved is None:
+            del _os.environ["FI_GW_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH"]
+        else:
+            _os.environ["FI_GW_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH"] = saved
+    assert "no-such-provider" not in gen.provider_adapters
+
+
+def test_declared_spec_unknown_account_fails_generation():
+    import pytest as _pytest
+    config = _file_config("""
+        [[providers]]
+        name = "freeinference"
+        url = "https://freeinference.org"
+
+        [[models]]
+        id = "m"
+        provider = "freeinference"
+        account = "ghost-account"
+    """)
+    with _pytest.raises(Exception):
+        build_generation(config, generation_number=1, source="test")
+
+
+def test_declared_spec_unknown_environment_fails_generation():
+    import pytest as _pytest
+    config = _file_config("""
+        [[providers]]
+        name = "freeinference"
+        url = "https://freeinference.org"
+
+        [[models]]
+        id = "m"
+        provider = "freeinference"
+        environment = "ghost-env"
+    """)
+    with _pytest.raises(Exception):
+        build_generation(config, generation_number=1, source="test")

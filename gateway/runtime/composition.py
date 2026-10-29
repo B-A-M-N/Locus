@@ -248,6 +248,12 @@ def build_generation(
     # configuration change leave stale executable routing state.
     credential_manager = getattr(previous, "credential_manager", None)
     model_router = _build_model_router(config)
+    # Declared-catalog references are validated here, not at first use:
+    # a dangling provider/account/environment must reject the candidate
+    # instead of routing half-configured. Provider adapters install onto
+    # the generation fresh every build (never inherited).
+    _validate_declared_spec_references(config, environments)
+    provider_bindings = _compile_declared_provider_bindings(config)
 
     shared_budget = getattr(previous, "shared_budget", None)
     if _shared_admission_requested():
@@ -321,6 +327,7 @@ def build_generation(
         model_router=model_router,
         provider_adapter=provider_adapter,
         environment_adapters=environment_adapters,
+        provider_adapters=provider_bindings,
         operational_views=operational_views,
         health_service=health_service,
         shared_budget=shared_budget,
@@ -554,6 +561,75 @@ def _compile_spend_limits(config: Any, ledger: Any) -> list:
                 "FI_GW_GLOBAL_DAILY_SPEND_USD must be non-negative")
         limits.append(_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY, cap))
     return limits
+
+
+def _compile_declared_provider_bindings(config: Any) -> Dict[str, Any]:
+    """Validate file-declared ``[[providers]]`` and install adapters.
+
+    Every declared provider must resolve through the adapter registry;
+    an unregistered name fails generation construction loudly unless
+    the explicit legacy-passthrough opt-in
+    (``FI_GW_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH=1``) is set --
+    the same rule as the environment binding table, so a typo'd
+    provider can never sit silently inert in configuration. Bindings
+    are built fresh from the candidate every time and never inherited,
+    so removing a provider removes its adapter. Returns
+    ``{provider_name: adapter}`` (empty when nothing is declared).
+    """
+    from gateway.providers import UnknownProviderError
+    from gateway.providers.registry import get
+
+    declared = getattr(config, "declared_providers", None) or ()
+    bindings: Dict[str, Any] = {}
+    if not declared:
+        return bindings
+    passthrough = os.environ.get(
+        "FI_GW_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH", "",
+    ).strip().lower() in ("1", "true", "yes", "on")
+    for entry in declared:
+        name = (entry.get("name", "") if isinstance(entry, Mapping)
+                else "")
+        if not name:
+            continue
+        try:
+            bindings[name] = get(name)
+        except UnknownProviderError:
+            if passthrough:
+                continue
+            raise
+    return bindings
+
+
+def _validate_declared_spec_references(config: Any,
+                                       environments: Any) -> None:
+    """Fail closed on dangling model spec references.
+
+    A declared model naming an account that is neither a declared
+    ``[[accounts]]`` entry nor a known route, or an environment that is
+    not a known environment, can never execute: the credential lookup
+    and the route selection would both miss. Reject the candidate at
+    generation construction instead of routing half-configured.
+    """
+    from gateway.config import declared_model_specs
+
+    declared = getattr(config, "declared_accounts", None) or ()
+    account_names = {
+        entry.get("name", "") for entry in declared
+        if isinstance(entry, Mapping)
+    }
+    known_accounts = set(account_names) | set(environments or {})
+    known_envs = set(environments or {})
+    for spec in declared_model_specs(config):
+        account = spec.get("account", "")
+        if account and account not in known_accounts:
+            raise ValueError(
+                f"declared model {spec.get('model_id', '')!r} references "
+                f"unknown account {account!r}")
+        environment = spec.get("environment", "")
+        if environment and environment not in known_envs:
+            raise ValueError(
+                f"declared model {spec.get('model_id', '')!r} references "
+                f"unknown environment {environment!r}")
 
 
 def _build_model_router(config: Any) -> Any:

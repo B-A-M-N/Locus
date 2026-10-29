@@ -36,6 +36,11 @@ class RuntimeGeneration:
     model_router: Any = None
     provider_adapter: Any = None
     environment_adapters: Dict[str, Any] = field(default_factory=dict)
+    # Adapters for file-declared [[providers]], keyed by provider name.
+    # Installed per generation (never inherited), so removing a provider
+    # from configuration removes its binding. Executable targets resolve
+    # their adapter through this map instead of re-deriving it.
+    provider_adapters: Dict[str, Any] = field(default_factory=dict)
     operational_views: Any = None
     health_service: Any = None
     shared_budget: Any = None
@@ -72,6 +77,9 @@ class RuntimeGeneration:
         object.__setattr__(
             self, "environment_adapters",
             MappingProxyType(dict(self.environment_adapters or {})))
+        object.__setattr__(
+            self, "provider_adapters",
+            MappingProxyType(dict(self.provider_adapters or {})))
         object.__setattr__(
             self, "uncertain_attempts",
             tuple(self.uncertain_attempts or ()))
