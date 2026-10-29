@@ -432,3 +432,97 @@ def test_legacy_handler_names_resolve_to_runtime_owners():
 
     assert fi_gateway.BoundedThreadingHTTPServer is server_owner.BoundedThreadingHTTPServer
     assert fi_gateway.WatchedLogFile is logging_owner.WatchedLogFile
+def _file_config(toml_text):
+    import tempfile
+    from gateway.config import build_config_from_file
+    handle = tempfile.NamedTemporaryFile(
+        "w", suffix=".toml", delete=False, encoding="utf-8")
+    handle.write(toml_text)
+    handle.close()
+    try:
+        return build_config_from_file(handle.name)
+    finally:
+        import os as _os
+        _os.unlink(handle.name)
+
+
+def test_no_declarations_means_no_router():
+    # Legacy behavior preserved: without [[models]] the generation
+    # carries no router and model resolution is unchanged.
+    gen = build_generation(_minimal_config(), generation_number=1,
+                           source="test")
+    assert gen.model_router is None
+
+
+def test_declared_models_compile_to_routable_targets():
+    config = _file_config("""
+        [[providers]]
+        name = "freeinference"
+        url = "https://freeinference.org"
+
+        [[accounts]]
+        name = "staging"
+        upstream = "https://staging.example.org"
+
+        [[models]]
+        id = "glm-5.3-flash"
+        provider = "freeinference"
+    """)
+    assert config.declared_models, "declarations must survive loading"
+    gen = build_generation(config, generation_number=1, source="test")
+    assert gen.model_router is not None
+    decision = gen.model_router.resolve("glm-5.3-flash")
+    assert decision.served_model == "glm-5.3-flash"
+    assert decision.target.provider == "freeinference"
+    assert decision.target.model_id == "glm-5.3-flash"
+    import pytest as _pytest
+    with _pytest.raises(Exception):
+        gen.model_router.resolve("not-declared-anywhere")
+
+
+def test_reload_rebuilds_router_without_stale_models():
+    # Removing a model from the configuration must remove it from
+    # routing: the new generation never inherits the old router.
+    config = _file_config("""
+        [[providers]]
+        name = "freeinference"
+        url = "https://freeinference.org"
+
+        [[models]]
+        id = "glm-5.3-flash"
+        provider = "freeinference"
+
+        [[models]]
+        id = "retired-model"
+        provider = "freeinference"
+    """)
+    runtime = build_runtime(config, source="test")
+    assert runtime.generation.model_router is not None
+    assert (runtime.generation.model_router.resolve("retired-model")
+            .served_model == "retired-model")
+    slim = _file_config("""
+        [[providers]]
+        name = "freeinference"
+        url = "https://freeinference.org"
+
+        [[models]]
+        id = "glm-5.3-flash"
+        provider = "freeinference"
+    """)
+    prepared = runtime.prepare_generation(slim, source="test-slim")
+    installed = runtime.install_generation(
+        prepared, expected=runtime.generation.generation)
+    import pytest as _pytest
+    with _pytest.raises(Exception):
+        installed.model_router.resolve("retired-model")
+    assert (installed.model_router.resolve("glm-5.3-flash")
+            .served_model == "glm-5.3-flash")
+
+
+def test_misshapen_declaration_fails_closed():
+    from gateway.config import GatewayConfig, declared_model_specs
+    config = _minimal_config(
+        declared_models=({"id": "m", "provider": "p", "account": 42},))
+    import pytest as _pytest
+    with _pytest.raises(Exception):
+        declared_model_specs(config)

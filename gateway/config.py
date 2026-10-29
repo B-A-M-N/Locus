@@ -13,7 +13,7 @@ import math
 import re
 import threading
 from dataclasses import dataclass, field, fields, replace
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Mapping, Tuple
 from urllib.parse import urlsplit
 
 from gateway.routing import endpoint_id_from_url, validate_route_identities
@@ -278,6 +278,15 @@ class GatewayConfig:
     #: Format: ``name:key=value,key=value``. Values are numeric; zero or an
     #: absent key means unlimited.
     client_quotas: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    #: Validated declarative catalog from a configuration file: the raw
+    #: ``[[providers]]`` / ``[[accounts]]`` / ``[[models]]`` tables, kept
+    #: as data (not just validated-then-dropped) so the composition root
+    #: can compile them into executable bindings per generation. Tuples
+    #: of plain mappings; :func:`freeze_config` deep-freezes them on
+    #: install. Empty when configured from the environment alone.
+    declared_providers: Tuple[Mapping[str, Any], ...] = ()
+    declared_accounts: Tuple[Mapping[str, Any], ...] = ()
+    declared_models: Tuple[Mapping[str, Any], ...] = ()
     #: The status credential. Excluded from ``repr()``/``str()`` for the same
     #: reason as :attr:`ClientCredential.secret`: the configuration object is
     #: printed in diagnostics and must not carry the credential.
@@ -1623,12 +1632,88 @@ def build_config_from_file(path: str) -> GatewayConfig:
 
     # --- File is the base, environment overrides it ---
     candidate = GatewayConfig.from_env()
+    # Keep the validated declarations as data: provider/model catalog
+    # compilation belongs to the composition root (per generation), not
+    # to the file parser -- but the parser must not drop them either.
+    candidate.declared_providers = tuple(dict(p) for p in providers)
+    candidate.declared_accounts = tuple(dict(a) for a in accounts)
+    candidate.declared_models = tuple(dict(m) for m in models)
     for key, value in file_overrides.items():
         setattr(candidate, key, value)
     # File-declared accounts win over same-name env routes, matching the
     # file-overrides-environment precedence rule.
     candidate.upstreams.update(routes)
     return candidate
+
+
+_MODEL_SPEC_STR_KEYS = (
+    "provider",
+    "account",
+    "upstream_model_id",
+    "environment",
+    "upstream_root",
+    "forwarded_path",
+    "credential_id",
+    "equivalent_group",
+    "model_family",
+)
+
+
+def declared_model_specs(config: GatewayConfig) -> List[Dict[str, Any]]:
+    """Translate preserved ``[[models]]`` declarations into spec data.
+
+    Returns plain dicts keyed by :class:`ModelSpec` field names, ready
+    for :class:`ModelRegistry` construction by the composition root.
+    Parsing/validation of the declarations lives here with the file
+    parser; building executable components does not.
+
+    ``id`` and ``provider`` were validated at load; optional keys keep
+    their declared value when they have the right type and fall back to
+    an empty default otherwise. A wrong-typed optional key raises
+    :class:`ConfigFileError` instead of silently compiling a broken
+    spec: the file is the operator's explicit intent, and a misshapen
+    entry must fail at startup, never route half-configured.
+    """
+    specs: List[Dict[str, Any]] = []
+    for entry in getattr(config, "declared_models", None) or ():
+        if not isinstance(entry, Mapping):
+            raise ConfigFileError(
+                "declared [[models]] entries must be tables")
+        model_id = entry.get("id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise ConfigFileError(
+                "declared [[models]] entries need a nonempty 'id'")
+        spec: Dict[str, Any] = {"model_id": model_id}
+        for key in _MODEL_SPEC_STR_KEYS:
+            value = entry.get(key, "")
+            if value is None:
+                value = ""
+            if not isinstance(value, str):
+                raise ConfigFileError(
+                    f"declared model {model_id!r} key {key!r} "
+                    "must be a string")
+            spec[key] = value
+        if not spec["provider"]:
+            spec["provider"] = config.provider_id
+        if not spec["upstream_model_id"]:
+            spec["upstream_model_id"] = model_id
+        aliases = entry.get("aliases", ())
+        if isinstance(aliases, str):
+            aliases = (aliases,)
+        if not isinstance(aliases, (list, tuple)) or any(
+                not isinstance(a, str) for a in aliases):
+            raise ConfigFileError(
+                f"declared model {model_id!r} 'aliases' must be a "
+                "string or list of strings")
+        spec["aliases"] = tuple(aliases)
+        capabilities = entry.get("capabilities", {})
+        if not isinstance(capabilities, Mapping):
+            raise ConfigFileError(
+                f"declared model {model_id!r} 'capabilities' must be "
+                "a table")
+        spec["capabilities"] = dict(capabilities)
+        specs.append(spec)
+    return specs
 
 
 def load_initial_config(path: str = "") -> GatewayConfig:

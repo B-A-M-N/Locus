@@ -218,11 +218,13 @@ def build_generation(
 
     principal_resolver = _build_principal_resolver(config)
     # Previous generation supplies ONLY intentionally stateful objects
-    # (credential/model handles, views, health). Declarative decisions --
-    # adapter bindings, controller set, budget attachment -- are rebuilt
-    # from the candidate every time so a removed binding disappears.
+    # (credential handles, views, health). Declarative decisions --
+    # adapter bindings, controller set, budget attachment, AND the model
+    # router -- are rebuilt from the candidate every time so a removed
+    # binding disappears. Inheriting the previous router would let a
+    # configuration change leave stale executable routing state.
     credential_manager = getattr(previous, "credential_manager", None)
-    model_router = getattr(previous, "model_router", None)
+    model_router = _build_model_router(config)
 
     shared_budget = getattr(previous, "shared_budget", None)
     if _shared_admission_requested():
@@ -463,6 +465,28 @@ def _compile_spend_limits(config: Any, ledger: Any) -> list:
                 "FI_GW_GLOBAL_DAILY_SPEND_USD must be non-negative")
         limits.append(_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY, cap))
     return limits
+
+
+def _build_model_router(config: Any) -> Any:
+    """Compile declared ``[[models]]`` into a fresh Router per generation.
+
+    Declarative routing state is rebuilt from the candidate every time:
+    the previous generation's router is never inherited, so removing a
+    model from the configuration removes it from routing instead of
+    leaving a stale executable target behind. No declarations means no
+    router (None) -- legacy model resolution is unchanged and stays
+    opt-in. A duplicate or misshapen declaration raises instead of
+    partially installing.
+    """
+    from gateway.config import declared_model_specs
+    from gateway.models.registry import ModelRegistry
+    from gateway.router.policy import RoutingPolicy
+    from gateway.router.resolver import Router
+
+    specs = declared_model_specs(config)
+    if not specs:
+        return None
+    return Router(ModelRegistry(specs), RoutingPolicy())
 
 
 def _build_accounting_service(config: Any, previous: Any = None) -> Any:
