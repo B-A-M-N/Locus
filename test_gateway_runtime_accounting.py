@@ -483,6 +483,29 @@ class CoordinatorBudgetTests(unittest.TestCase):
                 client_identity="client-1", account="acct-1",
                 route_id="route-a", model="gpt-test", attempt_id="c-2")
 
+    def test_budget_follows_executable_target(self):
+        # Spend is charged to the provider/account that will execute,
+        # not the inbound route's provider.
+        generation = SimpleNamespace(
+            accounting_service=self.service)
+        plan = SimpleNamespace(
+            generation=generation,
+            route_provider="route-provider",
+            target_provider="",
+            route=SimpleNamespace(environment="route-a"),
+            principal=SimpleNamespace(name="client-1"),
+            target=SimpleNamespace(
+                provider="target-provider", account="target-acct"),
+        )
+        status, reservation = self.coordinator.check_budget(
+            plan, Decimal("0.05"), attempt_id="t-1")
+        self.assertEqual(status, "reserved")
+        try:
+            self.assertEqual(reservation.provider, "target-provider")
+            self.assertEqual(reservation.account, "target-acct")
+        finally:
+            reservation.release()
+
 
 if __name__ == "__main__":
     unittest.main()

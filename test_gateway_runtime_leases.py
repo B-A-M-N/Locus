@@ -166,6 +166,71 @@ class CoordinatorAcquireTests(unittest.TestCase):
         self.assertEqual(
             manager.inflight_count(record.credential_id, record.version), 0)
 
+    def test_acquire_prefers_executable_target_over_route(self):
+        # Same environment, two provider accounts: the bound executable
+        # target -- not the inbound route -- selects the credential.
+        manager = CredentialManager()
+        manager.register("openai", "main", SECRET_A, actor="op")
+        manager.register("openai", "other", SECRET_B, actor="op")
+        generation = SimpleNamespace(
+            credential_manager=manager,
+            config=SimpleNamespace(provider_id="production"),
+        )
+        plan = SimpleNamespace(
+            generation=generation,
+            route=SimpleNamespace(environment="main"),
+            route_provider="openai",
+            target_provider="",
+            target=SimpleNamespace(provider="openai", account="other"),
+        )
+        coordinator = RequestCoordinator(SimpleNamespace())
+        resources = RequestResources()
+        with resources:
+            binding = coordinator.acquire_credential(plan, resources)
+            self.assertEqual(binding.mode, "managed")
+            self.assertEqual(binding.secret, SECRET_B)
+            self.assertEqual(binding.lease.record.account, "other")
+        self.assertEqual(manager.inflight_count(
+            binding.lease.record.credential_id,
+            binding.lease.record.version), 0)
+
+    def test_acquire_managed_absent_fails_closed(self):
+        # Manager configured but nothing assignable for the target: typed
+        # local failure, no lease, zero upstream calls possible.
+        manager = CredentialManager()
+        generation = SimpleNamespace(
+            credential_manager=manager,
+            config=SimpleNamespace(provider_id="production"),
+        )
+        plan = SimpleNamespace(
+            generation=generation,
+            route=SimpleNamespace(environment="main"),
+            route_provider="openai",
+            target_provider="",
+            target=SimpleNamespace(provider="openai", account="main"),
+        )
+        coordinator = RequestCoordinator(SimpleNamespace())
+        with self.assertRaises(ManagedCredentialUnavailable):
+            with RequestResources() as resources:
+                coordinator.acquire_credential(plan, resources)
+
+    def test_acquire_without_manager_keeps_passthrough(self):
+        generation = SimpleNamespace(
+            credential_manager=None,
+            config=SimpleNamespace(provider_id="production"),
+        )
+        plan = SimpleNamespace(
+            generation=generation,
+            route=SimpleNamespace(environment="main"),
+            route_provider="openai",
+            target_provider="",
+        )
+        coordinator = RequestCoordinator(SimpleNamespace())
+        with RequestResources() as resources:
+            binding = coordinator.acquire_credential(plan, resources)
+            self.assertEqual(binding.mode, "passthrough")
+            self.assertIsNone(binding.lease)
+
 
 class LivePathLeaseTests(unittest.TestCase):
     """Early returns must not leak; settled requests release exactly once."""

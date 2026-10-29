@@ -95,6 +95,28 @@ class RequestCoordinator:
         """Create the scoped resource owner for this logical request."""
         return RequestResources()
 
+    # -- stage 2b: bind the executable target (post-body) ------------------
+    def bind_executable_target(self, plan: RequestPlan,
+                               decision: Any) -> RequestPlan:
+        """Attach the router's authorized decision to the plan.
+
+        Second half of request planning: runs after bounded body parsing,
+        when capabilities and context requirements are known. Stores the
+        already-validated ``RouteTarget`` as one immutable value and
+        mirrors its identities onto the plan's string fields, so every
+        downstream stage (credential, budget, execution) shares one
+        executable target. Returns a NEW plan; the inbound plan is
+        frozen and untouched.
+        """
+        target = decision.target
+        return replace(
+            plan,
+            target=target,
+            target_provider=getattr(target, "provider", "") or "",
+            target_model=getattr(decision, "served_model", "") or "",
+            upstream_model_id=getattr(target, "model_id", "") or "",
+        )
+
     def resolve_execution(self, *, router: Any, requested_model: str,
                             permissions: Any, inbound_environment: str,
                             required_features: Any = (),
@@ -153,15 +175,22 @@ class RequestCoordinator:
         service = self._accounting_service(plan)
         if service is None:
             return ("skipped", None)
+        # Spend MUST follow the executable target: the provider/account
+        # charged are the provider/account that will actually execute.
+        # Explicit arguments win; then the bound target; then the legacy
+        # route-derived fields (pre-routing plans only).
+        target = getattr(plan, "target", None)
         reservation = service.preflight(
             client_identity=(client_identity if client_identity is not None
                              else getattr(plan, "client_identity", None)
                              or getattr(getattr(plan, "principal", None),
                                         "name", None)),
             provider=(provider if provider is not None
-                      else getattr(plan, "route_provider", None)
-                      or getattr(plan, "target_provider", None)),
-            account=account,
+                      else (getattr(target, "provider", "") or None)
+                      or getattr(plan, "target_provider", None)
+                      or getattr(plan, "route_provider", None)),
+            account=(account if account is not None
+                     else (getattr(target, "account", "") or None)),
             route_id=route_id
             or getattr(getattr(plan, "route", None), "environment", ""),
             model=model,
@@ -201,25 +230,47 @@ class RequestCoordinator:
                            resources: RequestResources) -> Any:
         """Atomically lease the plan's executable credential into scope.
 
-        Uses ``lease_for_target`` (select + pin + secret under one lock)
-        and registers the lease with ``resources`` immediately, so its
-        lifetime ends in resource-scope cleanup — never in a retry or
-        error branch. Returns the ``CredentialBinding`` (managed, or
-        passthrough when the plan's environment permits it).
+        Uses the EXECUTABLE target (``plan.target``) when routing has
+        bound one -- provider AND account come from the target, never
+        from the inbound route alone -- and falls back to the
+        route-derived identity only for pre-routing plans. Uses
+        ``lease_for_target`` (select + pin + secret under one lock) and
+        registers the lease with ``resources`` immediately, so its
+        lifetime ends in resource-scope cleanup -- never in a retry or
+        error branch. Returns the ``CredentialBinding``.
+
+        Passthrough policy: with no credential manager configured the
+        environment keeps the historical client-passthrough fallback;
+        with a manager configured the environment is managed and an
+        absent credential fails closed (typed local failure, zero
+        upstream calls) instead of silently downgrading.
         """
-        from gateway.credentials.resolution import resolve_credential_binding
+        from gateway.credentials.resolution import (
+            resolve_credential_binding,
+            route_account_identity,
+        )
 
         generation = plan.generation
+        route = getattr(plan, "route", None)
+        environment = getattr(route, "environment", "") or ""
+        target = getattr(plan, "target", None)
+        if target is not None and getattr(target, "provider", ""):
+            provider = target.provider
+            account = (getattr(target, "account", "")
+                       or route_account_identity(environment))
+        else:
+            provider = (getattr(plan, "route_provider", "")
+                        or getattr(plan, "target_provider", ""))
+            account = route_account_identity(environment)
+        manager = getattr(generation, "credential_manager", None)
         binding = resolve_credential_binding(
-            generation.credential_manager,
-            plan.route_provider or plan.target_provider,
-            plan.route.environment
-            if hasattr(plan.route, "environment") else "",
-            plan.route.environment
-            if hasattr(plan.route, "environment") else "",
-            generation.config.provider_id
-            if generation.config is not None else "",
-            allow_passthrough=True,
+            manager,
+            provider,
+            account,
+            environment,
+            getattr(getattr(generation, "config", None),
+                    "provider_id", ""),
+            allow_passthrough=(manager is None),
         )
         if binding.lease is not None:
             resources.register_lease(binding.lease)

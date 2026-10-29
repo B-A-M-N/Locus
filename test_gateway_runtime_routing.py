@@ -43,6 +43,7 @@ from gateway.router.execution import (
     resolve_executable_target,
 )
 from gateway.runtime.coordinator import RequestCoordinator
+from gateway.runtime.context import RequestPlan, RuntimeGeneration
 from gateway.security import PERMISSION_ALL, PermissionSet
 
 
@@ -282,6 +283,37 @@ class RoutingDenialTests(unittest.TestCase):
         self.assertEqual(
             outcome[:3],
             ("routing_error", 403, "cross_environment_fallback_denied"))
+
+
+class BindExecutableTargetTests(unittest.TestCase):
+    """The router's decision binds onto the plan as one immutable target."""
+
+    def test_bind_attaches_validated_target(self):
+        router = make_router(make_registry(
+            "https://alpha.example", "https://beta.example"))
+        perms = PermissionSet(
+            ("provider:beta", "account:lab", "model:deep"))
+        decision = resolve_executable_target(
+            router=router, requested_model="deep", permissions=perms,
+            inbound_environment=INBOUND_ENV)
+        self.assertEqual(decision.target.provider, "beta")
+        inbound = RequestPlan(
+            logical_request_id="bind-1",
+            generation=RuntimeGeneration(generation=1, config=None),
+            route=SimpleNamespace(environment=INBOUND_ENV),
+            principal=SimpleNamespace(name="client-1"),
+            route_provider="alpha",
+        )
+        bound = RequestCoordinator(SimpleNamespace()).bind_executable_target(
+            inbound, decision)
+        self.assertIs(bound.target, decision.target)
+        self.assertEqual(bound.target_provider, decision.target.provider)
+        self.assertEqual(bound.target_model, decision.served_model)
+        self.assertEqual(
+            bound.upstream_model_id, decision.target.model_id)
+        # The frozen inbound plan is untouched.
+        self.assertIsNone(inbound.target)
+        self.assertEqual(inbound.target_provider, "")
 
 
 class LiveExecutableRoutingTests(unittest.TestCase):

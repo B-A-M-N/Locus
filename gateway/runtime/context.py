@@ -79,6 +79,10 @@ class RequestPlan:
     target_model: str = ""
     upstream_model_id: str = ""
     stream_requested: bool = False
+    # Validated executable target (RouteTarget) once routing has run.
+    # Stored as one immutable value, not duplicated fields: credential,
+    # budget and execution stages must all read the SAME target.
+    target: Any = None
 
 
 class RequestResources:
