@@ -420,6 +420,64 @@ class RequestCoordinator:
             resources.register_lease(binding.lease)
         return binding
 
+    def bind_executable_plan(self, plan: RequestPlan, body: bytes,
+                             raw_model: Any, route_model: str,
+                             method: str) -> Any:
+        """Enforce model scope, resolve the executable target, bind it.
+
+        Runs after the body is read but before admission: a denied or
+        unroutable request must not consume a queue slot or contact the
+        upstream. Returns ``("ok", new_plan, new_body, new_route_model,
+        served_model)`` or ``("error", status, code, message)`` with the
+        legacy path's exact mapping. The plan is immutable: binding
+        returns a NEW plan, the inbound plan is untouched.
+        """
+        from gateway.security.auth import PrincipalError
+
+        handler = self.handler
+        try:
+            handler._authorize_model(
+                plan.principal, raw_model, route_model, method)
+        except PrincipalError as exc:
+            return ("error", exc.status, exc.code, str(exc))
+        router = getattr(handler, "model_router", None)
+        if router is None or not route_model:
+            return ("ok", plan, body, route_model, route_model)
+        permissions = (
+            plan.principal.permissions
+            if any(
+                token.startswith(("provider:", "account:", "model:"))
+                for token in plan.principal.permissions
+            )
+            else None
+        )
+        from gateway.router.execution import (
+            apply_target_model,
+            request_requirements,
+        )
+        from gateway.usage import estimate_tokens
+
+        req_features, _ = request_requirements(body)
+        routed = self.resolve_execution(
+            router=router,
+            requested_model=route_model,
+            permissions=permissions,
+            inbound_environment=getattr(plan.route, "environment", ""),
+            required_features=req_features,
+            context_tokens=estimate_tokens(
+                body, handler.config.chars_per_token),
+        )
+        if routed[0] != "ok":
+            _, status, code, message = routed
+            return ("error", status, code, message)
+        decision = routed[1]
+        bound = self.bind_executable_target(plan, decision)
+        target_model_id = getattr(decision.target, "model_id", "") or ""
+        if target_model_id:
+            body, _ = apply_target_model(body, target_model_id)
+            route_model = target_model_id
+        return ("ok", bound, body, route_model, decision.served_model)
+
     def decide_after_failure(self, logical: Any, attempt: Any, *,
                              idempotent: bool = True,
                              provider_supports_retry: bool = True,

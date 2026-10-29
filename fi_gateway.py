@@ -1339,82 +1339,22 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         )
         raw_model = self._extract_model(body)
         route_model = canonical_model_id(raw_model)
-        # Model scope is enforced here, after the body is read but BEFORE
-        # admission: a denied request must not consume a queue slot or
-        # contact the upstream.
-        try:
-            self._authorize_model(principal, raw_model, route_model, method)
-        except PrincipalError as exc:
-            self._send_client_error(exc.status, exc.code, str(exc))
+        # Model scope, executable routing, and target binding run through
+        # the coordinator: a denied or unroutable request fails here,
+        # before admission, without consuming a queue slot or contacting
+        # the upstream. The bound plan carries the validated target every
+        # downstream stage reads from.
+        _bound = _coordinator.bind_executable_plan(
+            _plan, body, raw_model, route_model, method)
+        if _bound[0] != "ok":
+            _, _status, _code, _message = _bound
+            self._send_client_error(_status, _code, _message)
             return
-
-        # OPT-IN router resolution: when a model router is configured, the
-        # requested model must resolve through it or the request FAILS
-        # LOUDLY. The RoutingDecision is captured (never discarded) and
-        # becomes the executable target: its provider/account select the
-        # credential, its upstream root selects the destination, and its
-        # upstream model id is what the body carries. An explicit model
-        # request is never silently served by a different model: the router
-        # only substitutes through an explicitly permitted fallback or a
-        # declared equivalent_group, and the live path does not enable
-        # fallback at all — resolve() either returns the requested model's
-        # own target or raises. Unconfigured (router None), this is a no-op
-        # and model handling is unchanged.
-        self._executable_target = None
-        if self.model_router is not None and route_model:
-            # Scope families with NO grants are unrestricted in the gateway's
-            # own authorization model, so a principal holding no scope token
-            # at all resolves without a permission filter; a scoped principal
-            # is filtered exactly as the router enforces it.
-            permissions = (
-                principal.permissions
-                if any(
-                    token.startswith(("provider:", "account:", "model:"))
-                    for token in principal.permissions
-                )
-                else None
-            )
-            # Request capabilities and context travel into routing alongside
-            # permissions, so a tools/structured-output/streaming request
-            # cannot land on a target that lacks them.
-            req_features, _ = request_requirements(body)
-            try:
-                executable_decision = resolve_executable_target(
-                    router=self.model_router,
-                    requested_model=route_model,
-                    permissions=permissions,
-                    inbound_environment=route.environment,
-                    required_features=req_features,
-                    context_tokens=estimate_tokens(
-                        body, self.config.chars_per_token),
-                )
-            except CrossEnvironmentFallbackDenied as exc:
-                # Model equivalence alone never authorizes changing
-                # credential accounts or security domains: zero upstream
-                # calls, fail closed at the boundary.
-                self._send_client_error(403, "cross_environment_fallback_denied",
-                                        str(exc))
-                return
-            except AuthorizationDenied as exc:
-                self._send_client_error(exc.status, exc.code, str(exc))
-                return
-            except (UnknownRequestModelError, NotPermittedError) as exc:
-                self._send_client_error(404, "model_not_routed", str(exc))
-                return
-            except RoutingError as exc:
-                self._send_client_error(503, "model_unroutable", str(exc))
-                return
-            self._executable_target = executable_decision.target
-            # The outbound request carries the target's upstream model id;
-            # requested (route_model as received), resolved (served id) and
-            # actually-served (backend headers) stay distinct in the log.
-            if executable_decision.target.model_id:
-                body, _ = apply_target_model(
-                    body, executable_decision.target.model_id)
-                route_model = executable_decision.target.model_id
-            route_model_resolved = executable_decision.served_model
-        else:
-            route_model_resolved = route_model
+        _, _plan, body, route_model, route_model_resolved = _bound
+        # Bridge for the downstream readers below (credential selection,
+        # destination, logging): they consume the bound target until the
+        # execution stages own them.
+        self._executable_target = _plan.target
 
         # Estimate tokens and classify
         est_tokens = estimate_tokens(body, self.config.chars_per_token)

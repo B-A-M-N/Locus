@@ -314,3 +314,61 @@ class TestPrepareRequestShadowing:
         assert handler.admission_controller is generation.controllers["primary"]
         assert handler.environments is generation.environments
         assert handler.lifecycle_v2 is True
+
+
+class TestBindExecutablePlan:
+    def _plan(self, **overrides):
+        from gateway.runtime.context import RequestPlan
+
+        handler = _stub_handler(**overrides)
+        generation = RequestCoordinator(handler).prepare_request()
+        return RequestCoordinator(handler), handler, RequestPlan(
+            logical_request_id="test-1",
+            generation=generation,
+            route=_StubRoute(),
+            principal=_StubPrincipal(),
+            route_provider="freeinference",
+        )
+
+    def test_no_router_passes_body_through(self):
+        coord, handler, plan = self._plan()
+        handler._authorize_model = lambda *a: None
+        result = coord.bind_executable_plan(
+            plan, b'{"model":"m"}', "m", "m", "POST")
+        assert result[0] == "ok"
+        _, bound, body, route_model, served = result
+        assert bound.target is None
+        assert body == b'{"model":"m"}'
+        assert route_model == served == "m"
+
+    def test_model_denial_is_typed_tuple(self):
+        from gateway.security.auth import AuthorizationDenied
+
+        coord, handler, plan = self._plan()
+
+        def _deny(principal, raw, route_model, method):
+            raise AuthorizationDenied("no scope")
+
+        handler._authorize_model = _deny
+        result = coord.bind_executable_plan(
+            plan, b'{"model":"m"}', "m", "m", "POST")
+        assert result[0] == "error"
+        assert result[1] == 403
+
+    def test_unknown_model_is_404_without_upstream(self):
+        from gateway.router.errors import UnknownRequestModelError
+
+        coord, handler, plan = self._plan()
+        handler._authorize_model = lambda *a: None
+
+        class _Router:
+            def resolve(self, *a, **k):
+                raise UnknownRequestModelError("no-such-model")
+
+        handler.model_router = _Router()
+        result = coord.bind_executable_plan(
+            plan, b'{"model":"no-such-model"}',
+            "no-such-model", "no-such-model", "POST")
+        assert result[0] == "error"
+        assert result[1] == 404
+        assert result[2] == "model_not_routed"
