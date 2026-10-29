@@ -380,8 +380,19 @@ class RequestCoordinator:
 
     # -- internals ---------------------------------------------------------
     def _legacy_generation(self) -> RuntimeGeneration:
+        from gateway.config import freeze_config
+
         handler = self.handler
         config = getattr(handler, "config", None)
+        # Pin an immutable snapshot, not the live mutable handler config:
+        # otherwise a reload mid-request mixes the new config with the
+        # old generation's components. Freeze a copy; the handler's own
+        # object is left untouched for the legacy path.
+        if config is not None:
+            try:
+                config = freeze_config(config)
+            except Exception:
+                pass
         return RuntimeGeneration(
             generation=getattr(config, "generation", 0) or 0,
             config=config,

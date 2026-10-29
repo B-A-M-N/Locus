@@ -139,7 +139,24 @@ class RebuildBindingsTests(unittest.TestCase):
             )
             second = rebuild_runtime_bindings(config, previous=previous)
             for controller in second["controllers"].values():
-                self.assertIs(controller.shared_budget, budget)
+                view = controller.shared_budget
+                # New policy VIEW, not the active object: preparation must
+                # never mutate live state. The view shares the live
+                # counters and enforces the same policy snapshot.
+                self.assertIsNot(view, budget)
+                self.assertEqual(
+                    view.config.max_concurrent_global,
+                    budget.config.max_concurrent_global)
+            # Live counters are shared: a hold on the active budget is
+            # visible through the rebuilt view (no reset on reload).
+            ticket = budget.reserve("client-1", provider="p", model="m")
+            self.assertIsNotNone(ticket)
+            try:
+                for controller in second["controllers"].values():
+                    self.assertEqual(
+                        controller.shared_budget._gateway_active, 1)
+            finally:
+                budget.release(ticket)
         finally:
             os.environ.pop("FI_GW_SHARED_ADMISSION", None)
 

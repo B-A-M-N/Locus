@@ -11,6 +11,7 @@ zero); and the coordinator's thin preflight/record/settle delegation.
 from __future__ import annotations
 
 import dataclasses
+import os
 import tempfile
 import threading
 import unittest
@@ -672,6 +673,240 @@ class AttemptLifecycleTests(unittest.TestCase):
         coordinator.note_attempt_dispatch(plan, attempt_id="pa-x")
         self.assertIsNone(
             coordinator.record_attempt_usage(plan, make_obs()))
+
+
+class DerivedGuardTests(unittest.TestCase):
+    """add_limit shares holds with its parent -- both directions visible."""
+
+    def test_release_visible_across_derived_guards(self):
+        ledger = SpendLedger()
+        base = BudgetGuard(
+            ledger,
+            (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                     Decimal("1.00")),),
+            now=lambda: AT,
+        )
+        derived = base.add_limit(
+            _Limit(BudgetScope.CLIENT, BudgetPeriod.DAILY,
+                   Decimal("0.50"), client_identity="client-1"))
+        hold = derived.reserve(
+            client_identity="client-1", provider="openai",
+            account="acct-1", amount=Decimal("0.40"))
+        try:
+            # The parent sees the derived guard's outstanding hold:
+            # 0.40 held of the 1.00 global cap, so 0.70 more is denied
+            # while the hold stands.
+            with self.assertRaises(BudgetExceededError):
+                base.reserve(
+                    client_identity="other", provider="openai",
+                    account="acct-1", amount=Decimal("0.70"))
+        finally:
+            hold.release()
+        # Released through the derived guard, the capacity is visible
+        # from the parent too (no stale aliased list).
+        second = base.reserve(
+            client_identity="other", provider="openai",
+            account="acct-1", amount=Decimal("0.70"))
+        second.release()
+
+
+class IdempotencyConflictTests(unittest.TestCase):
+    """A reused attempt ID with different content raises, never overwrites."""
+
+    def _backends(self):
+        yield SpendLedger()
+        yield SqliteSpendLedger(in_memory=True)
+
+    def test_conflicting_duplicate_raises_and_preserves_original(self):
+        from gateway.accounting import IdempotencyConflictError
+
+        for ledger in self._backends():
+            first = ledger.record_idempotent(make_entry("a-conflict"))
+            clash = make_entry("a-conflict")
+            object.__setattr__(clash, "provider", "other-provider")
+            with self.assertRaises(IdempotencyConflictError) as ctx:
+                ledger.record_idempotent(clash)
+            self.assertEqual(ctx.exception.attempt_id, "a-conflict")
+            self.assertEqual(ctx.exception.existing.cost, first.cost)
+            # Nothing overwritten: the original row still stands alone.
+            self.assertEqual(len(ledger), 1)
+            self.assertEqual(ledger.entries()[0].provider, "openai")
+            self.assertEqual(ledger.entries()[0].cost, first.cost)
+
+    def test_equivalent_replay_returns_existing(self):
+        for ledger in self._backends():
+            first = ledger.record_idempotent(make_entry("a-same"))
+            second = ledger.record_idempotent(make_entry("a-same"))
+            self.assertEqual(len(ledger), 1)
+            self.assertEqual(second.attempt_id, "a-same")
+            self.assertEqual(second.cost, first.cost)
+
+
+class ProvenanceRoundTripTests(unittest.TestCase):
+    """Usage detail (counts + provenance) survives SQLite close/reopen."""
+
+    def _detailed_obs(self):
+        from gateway.providers.base import (
+            TokenCount,
+            UsageProvenance,
+        )
+
+        def reported(v):
+            return TokenCount(
+                value=v, provenance=UsageProvenance.REPORTED)
+
+        def estimated(v):
+            return TokenCount(
+                value=v, provenance=UsageProvenance.ESTIMATED)
+
+        return dataclasses.replace(
+            make_obs(),
+            input_tokens=reported(100),
+            output_tokens=reported(10),
+            cached_input_tokens=estimated(5),
+            cache_read_tokens=None,
+            cache_write_tokens=estimated(2),
+        )
+
+    def test_provenance_round_trips_through_sqlite(self):
+        from gateway.accounting.service import AccountingService
+        from gateway.providers.base import UsageProvenance
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "spend.db")
+            ledger = SqliteSpendLedger(path)
+            guard, _ = guard_with(
+                money_limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY, "10.00"),
+                ledger=ledger,
+            )
+            service = AccountingService(
+                ledger, guard, make_table(), strict_unpriced=False)
+            entry = service.record_attempt(
+                self._detailed_obs(), attempt_id="a-prov")
+            ledger.close()
+            reopened = SqliteSpendLedger(path)
+            try:
+                rows = reopened.entries()
+                self.assertEqual(len(rows), 1)
+                back = rows[0]
+                self.assertEqual(back.attempt_id, "a-prov")
+                self.assertEqual(back.cost, entry.cost)
+                self.assertEqual(back.price_version, entry.price_version)
+                self.assertTrue(back.priced)
+                self.assertEqual(back.wasted, entry.wasted)
+                obs = back.observation
+                self.assertEqual(obs.input_tokens.value, 100)
+                self.assertEqual(
+                    obs.input_tokens.provenance,
+                    UsageProvenance.REPORTED)
+                self.assertEqual(obs.output_tokens.value, 10)
+                self.assertEqual(
+                    obs.cached_input_tokens.provenance,
+                    UsageProvenance.ESTIMATED)
+                self.assertIsNone(obs.cache_read_tokens)
+                self.assertEqual(obs.cache_write_tokens.value, 2)
+                self.assertEqual(obs.raw_usage, {})
+            finally:
+                reopened.close()
+
+    def test_pre_detail_row_reads_as_identity_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "spend.db")
+            conn_holder = SqliteSpendLedger(path)
+            conn_holder._conn.execute(
+                "INSERT INTO spend_entries (attempt_id, provider, account, "
+                "model, route_id, client_identity, credential_id, "
+                "credential_version, attempt, wasted, cost, priced, "
+                "price_version, recorded_at) VALUES "
+                "('a-legacy','openai','acct-1','gpt-test','route-a',"
+                "'client-1','cred-1','v7',1,0,'0.01',1,'2026-03',"
+                "'2026-03-04T12:00:00+00:00')")
+            conn_holder._conn.commit()
+            conn_holder.close()
+            reopened = SqliteSpendLedger(path)
+            try:
+                rows = reopened.entries()
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0].cost, Decimal("0.01"))
+                self.assertIsNone(
+                    rows[0].observation.input_tokens)
+            finally:
+                reopened.close()
+
+
+class PricingLoaderTests(unittest.TestCase):
+    """Validated price files load loudly or not at all."""
+
+    def _write(self, tmp, payload):
+        import json
+
+        path = os.path.join(tmp, "prices.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        return path
+
+    def test_single_provider_table_loads(self):
+        from gateway.accounting.pricing import load_price_table
+
+        with tempfile.TemporaryDirectory() as tmp:
+            table = load_price_table(self._write(tmp, {
+                "provider": "openai",
+                "version": "2026-01",
+                "rates": {"gpt-test": {"input_rate": "0.001",
+                                       "output_rate": "0.002"}},
+            }))
+            result = table.lookup("gpt-test")
+            self.assertTrue(result.priced)
+            self.assertEqual(result.version, "2026-01")
+            self.assertFalse(table.lookup("nope").priced)
+
+    def test_multi_provider_and_ambiguity(self):
+        from gateway.accounting.pricing import load_price_table
+
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog = load_price_table(self._write(tmp, {
+                "version": "2026-01",
+                "providers": {
+                    "openai": {
+                        "version": "v1",
+                        "rates": {"gpt-test": {"input_rate": "0.001",
+                                              "output_rate": "0.002"}}},
+                    "other": {
+                        "version": "v1",
+                        "rates": {"gpt-test": {"input_rate": "0.009",
+                                              "output_rate": "0.009"},
+                                  "solo": {"input_rate": "0.001",
+                                           "output_rate": "0.001"}}},
+                },
+            }))
+            # Unambiguous model resolves; doubly-priced model fails
+            # closed instead of charging one provider's rate.
+            self.assertTrue(catalog.lookup("solo").priced)
+            self.assertFalse(catalog.lookup("gpt-test").priced)
+            self.assertFalse(catalog.lookup("missing").priced)
+
+    def test_invalid_files_raise(self):
+        from gateway.accounting.pricing import load_price_table
+
+        cases = [
+            {"provider": "openai", "version": "v1", "rates": {}},
+            {"provider": "openai", "version": "v1",
+             "rates": {"m": {"input_rate": 0.001, "output_rate": "0.002"}}},
+            {"provider": "openai", "version": "v1",
+             "rates": {"m": {"input_rate": "0.001"}}},
+            {"provider": "openai", "version": "v1",
+             "rates": {"m": {"input_rate": "0.001", "output_rate": "0.002",
+                             "bogus": "1"}}},
+            {"provider": "openai", "version": "v1",
+             "rates": {"m": {"input_rate": "-0.1", "output_rate": "0.002"}}},
+            {"providers": {}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for i, payload in enumerate(cases):
+                with self.assertRaises(ValueError, msg="case %d" % i):
+                    load_price_table(self._write(tmp, payload))
+            with self.assertRaises(ValueError):
+                load_price_table(os.path.join(tmp, "does-not-exist.json"))
 
 
 def make_entry(attempt_id: str):

@@ -535,6 +535,40 @@ class GatewayConfig:
         )
 
 
+def freeze_config(config: GatewayConfig) -> GatewayConfig:
+    """Return an installed copy with every mapping deeply frozen.
+
+    ``RuntimeGeneration`` wraps its binding maps in ``MappingProxyType``,
+    but the installed ``GatewayConfig`` itself stayed mutable: any holder
+    of the object could rewrite limits, permissions, or upstream
+    mappings mid-generation. The composition root installs only this
+    frozen copy, so reload-sensitive policy cannot drift after
+    publication. Scalars, tuples, and domain objects (credentials) are
+    shared by reference; dicts become read-only proxies (recursively),
+    lists become tuples. The caller's original object is never mutated,
+    so a rejected candidate's source config stays usable for retry.
+    """
+    from types import MappingProxyType
+
+    def _freeze(value):
+        if isinstance(value, MappingProxyType):
+            return value
+        if isinstance(value, dict):
+            return MappingProxyType(
+                {key: _freeze(item) for key, item in value.items()})
+        if isinstance(value, list):
+            return tuple(_freeze(item) for item in value)
+        if isinstance(value, (set, frozenset)):
+            return frozenset(value)
+        return value
+
+    return replace(
+        config,
+        **{item.name: _freeze(getattr(config, item.name))
+           for item in fields(config)},
+    )
+
+
 def validate_gateway_config(config: GatewayConfig) -> str:
     """Validate the single configured route before opening the listener."""
     for item in fields(config):

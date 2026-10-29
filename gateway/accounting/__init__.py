@@ -8,6 +8,7 @@ from gateway.accounting.budgets import (
     BudgetScope,
 )
 from gateway.accounting.ledger import (
+    IdempotencyConflictError,
     SpendEntry,
     SpendLedger,
     SpendQuery,
@@ -38,6 +39,7 @@ __all__ = [
     "BudgetPeriod",
     "BudgetReservation",
     "BudgetScope",
+    "IdempotencyConflictError",
     "SpendEntry",
     "SpendLedger",
     "SpendQuery",

@@ -76,7 +76,9 @@ def test_coordinator_prepare_pins_generation_without_runtime():
     handler.health_service = None
     coord = RequestCoordinator(handler)
     gen = coord.prepare_request()
-    assert gen.config is handler.config
+    # Pinned snapshot: equal in value, but never the live mutable object.
+    assert gen.config == handler.config
+    assert gen.config is not handler.config
     assert gen.source == "legacy-handler"
 
 
@@ -113,3 +115,59 @@ def test_control_body_bounds():
         assert exc.status == 413
     else:
         raise AssertionError("oversize control body must be rejected")
+
+
+def test_resources_reject_registration_after_close():
+    from gateway.runtime.context import RequestResources
+
+    with RequestResources() as resources:
+        pass
+    import pytest
+
+    with pytest.raises(RuntimeError):
+        resources.register_lease(_FakeLease())
+    with pytest.raises(RuntimeError):
+        resources.register_reservation(_FakeHold())
+    assert resources.release_errors == []
+
+
+def test_lease_release_failure_is_recorded_not_swallowed():
+    from gateway.runtime.context import RequestResources
+
+    class _BadLease:
+        released = False
+
+        def release(self):
+            type(self).released = True
+            raise OSError("revocation endpoint down")
+
+    with RequestResources() as resources:
+        resources.register_lease(_BadLease())
+    assert _BadLease.released
+    # One unconfirmed release, identified by kind -- never silent.
+    assert len(resources.release_errors) == 1
+    kind, detail = resources.release_errors[0]
+    assert kind == "credential-lease"
+    assert "OSError" in detail
+
+
+class _FakeLease:
+    released = False
+
+    def release(self):
+        type(self).released = True
+
+
+class _FakeHold:
+    def __init__(self):
+        self.released = False
+
+    def release(self):
+        self.released = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False

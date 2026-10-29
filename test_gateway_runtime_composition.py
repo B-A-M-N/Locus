@@ -26,7 +26,13 @@ def test_build_runtime_owns_components():
     runtime = build_runtime(config, source="test")
     gen = runtime.generation
     assert isinstance(gen, RuntimeGeneration)
-    assert gen.config is config
+    # Installed config is an immutable snapshot, not the caller's mutable
+    # object: equal in value, frozen in its mappings.
+    assert gen.config == config
+    assert gen.config is not config
+    import pytest as _pytest
+    with _pytest.raises(TypeError):
+        gen.config.upstreams["evil"] = "http://127.0.0.1:9"
     assert gen.generation >= 1
     assert gen.controllers, "one controller per environment expected"
     assert gen.principal_resolver is not None
@@ -188,6 +194,215 @@ def test_reload_reuses_accounting_service_and_holds():
         _restore_env(saved)
     # Reload must not drop the guard that owns in-flight holds.
     assert second.accounting_service is service
+
+
+def test_failed_candidate_leaves_active_budget_untouched():
+    # Release-blocking regression test (§6): hold capacity under
+    # generation 8, prepare generation 9 with tighter limits, never
+    # install it. The active budget must keep its own policy AND its
+    # live counters; the candidate gets a policy view sharing the
+    # counters without mutating the active object.
+    saved = _with_env(FI_GW_SHARED_ADMISSION="1",
+                      FI_GW_PROVIDER_ADAPTER=None,
+                      FI_GW_REQUIRE_PRICING=None,
+                      FI_GW_BUDGET_MODE=None)
+    try:
+        runtime = build_runtime(
+            _minimal_config(max_concurrent_global=8), source="test")
+        budget = runtime.generation.shared_budget
+        assert budget is not None
+        ticket = budget.reserve("client-1", provider="test", model="m")
+        assert ticket is not None
+        prepared = runtime.prepare_generation(
+            _minimal_config(max_concurrent_global=1), source="test")
+    finally:
+        _restore_env(saved)
+    try:
+        assert runtime.generation.shared_budget is budget
+        assert budget.config.max_concurrent_global == 8
+        assert budget._gateway_active == 1
+        assert prepared.shared_budget is not budget
+        assert prepared.shared_budget.config.max_concurrent_global == 1
+        assert prepared.shared_budget._gateway_active == 1
+        # The candidate's tighter policy applies to ITS view only: a new
+        # admission that fits generation 8 is still admitted there.
+        assert budget.probe("client-2", provider="test", model="m") == ""
+    finally:
+        budget.release(ticket)
+
+
+def test_concurrent_reload_loser_gets_conflict():
+    import pytest
+    from gateway.config import GenerationConflict
+
+    saved = _with_env(FI_GW_REQUIRE_PRICING=None, FI_GW_BUDGET_MODE=None)
+    try:
+        runtime = build_runtime(_minimal_config(), source="test")
+        base = runtime.generation.generation
+        first = runtime.prepare_generation(_minimal_config(), source="t1")
+        second = runtime.prepare_generation(_minimal_config(), source="t2")
+        runtime.install_generation(first, expected=base)
+        with pytest.raises(GenerationConflict):
+            runtime.install_generation(second, expected=base)
+        # The stale base is rejected even without an explicit expected:
+        # a no-precondition install must not publish a stale derivation.
+        with pytest.raises(GenerationConflict):
+            runtime.install_generation(second)
+    finally:
+        _restore_env(saved)
+
+
+def _write_prices_file(path, payload):
+    import json
+
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle)
+    return path
+
+
+def _enforce_env(tmp, prices_payload, **extra):
+    import tempfile
+
+    path = os.path.join(tmp, "prices.json")
+    _write_prices_file(path, prices_payload)
+    values = {
+        "FI_GW_ACCOUNTING_MODE": "sqlite",
+        "FI_GW_LEDGER_PATH": os.path.join(tmp, "spend.db"),
+        "FI_GW_BUDGET_MODE": "enforce",
+        "FI_GW_PRICES_PATH": path,
+        "FI_GW_REQUIRE_PRICING": None,
+    }
+    values.update(extra)
+    return _with_env(**values)
+
+
+def _one_dollar_prices():
+    return {
+        "provider": "openai",
+        "version": "2026-01",
+        "rates": {"gpt-test": {"input_rate": "0.001",
+                               "output_rate": "0.002"}},
+    }
+
+
+def test_enforce_mode_builds_strict_service_and_denies_over_budget():
+    import tempfile
+    from decimal import Decimal
+
+    from gateway.accounting import BudgetExceededError
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _enforce_env(
+            tmp, _one_dollar_prices(),
+            FI_GW_GLOBAL_DAILY_SPEND_USD="1.00")
+        try:
+            gen = build_generation(
+                _minimal_config(
+                    client_quotas={"ci": {"max_daily_spend_usd": 5.0}}),
+                generation_number=1, source="test")
+        finally:
+            _restore_env(saved)
+    service = gen.accounting_service
+    assert service is not None
+    first = service.preflight(
+        client_identity="ci", provider="openai", account="a",
+        route_id="r", model="gpt-test", estimate=Decimal("0.60"),
+        attempt_id="e-1",
+    )
+    try:
+        import pytest
+
+        # $0.60 held of a $1.00 global cap: a second $0.60 estimate is
+        # refused with zero upstream contact and zero recorded spend.
+        with pytest.raises(BudgetExceededError):
+            service.preflight(
+                client_identity="ci", provider="openai", account="a",
+                route_id="r", model="gpt-test",
+                estimate=Decimal("0.60"), attempt_id="e-2",
+            )
+        assert len(service._ledger) == 0
+    finally:
+        first.release()
+
+
+def test_enforce_mode_fails_closed_without_durable_storage():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _with_env(FI_GW_ACCOUNTING_MODE="memory",
+                          FI_GW_LEDGER_PATH=None,
+                          FI_GW_BUDGET_MODE="enforce",
+                          FI_GW_PRICES_PATH=os.path.join(tmp, "p.json"),
+                          FI_GW_REQUIRE_PRICING=None,
+                          FI_GW_GLOBAL_DAILY_SPEND_USD="1.00")
+        try:
+            import pytest
+
+            with pytest.raises(RuntimeError):
+                build_generation(
+                    _minimal_config(), generation_number=1, source="test")
+        finally:
+            _restore_env(saved)
+
+
+def test_enforce_mode_fails_closed_without_prices_or_limits():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = os.path.join(tmp, "spend.db")
+        # No prices file.
+        saved = _with_env(FI_GW_ACCOUNTING_MODE="sqlite",
+                          FI_GW_LEDGER_PATH=db,
+                          FI_GW_BUDGET_MODE="enforce",
+                          FI_GW_PRICES_PATH=None,
+                          FI_GW_REQUIRE_PRICING=None,
+                          FI_GW_GLOBAL_DAILY_SPEND_USD="1.00")
+        try:
+            import pytest
+
+            with pytest.raises(RuntimeError):
+                build_generation(
+                    _minimal_config(), generation_number=1, source="test")
+        finally:
+            _restore_env(saved)
+        # Prices present but no limits configured anywhere.
+        path = os.path.join(tmp, "prices.json")
+        _write_prices_file(path, _one_dollar_prices())
+        saved = _with_env(FI_GW_ACCOUNTING_MODE="sqlite",
+                          FI_GW_LEDGER_PATH=db,
+                          FI_GW_BUDGET_MODE="enforce",
+                          FI_GW_PRICES_PATH=path,
+                          FI_GW_REQUIRE_PRICING=None,
+                          FI_GW_GLOBAL_DAILY_SPEND_USD=None)
+        try:
+            import pytest
+
+            with pytest.raises(RuntimeError):
+                build_generation(
+                    _minimal_config(), generation_number=1, source="test")
+        finally:
+            _restore_env(saved)
+
+
+def test_freeze_config_snapshot_is_immutable_and_equal():
+    from gateway.config import freeze_config
+
+    config = _minimal_config()
+    config.upstreams["staging"] = "http://127.0.0.1:9"
+    frozen = freeze_config(config)
+    assert frozen == config
+    assert frozen is not config
+    # Nested mappings are read-only proxies, recursively.
+    import pytest
+
+    with pytest.raises(TypeError):
+        frozen.upstreams["evil"] = "http://127.0.0.1:9"
+    with pytest.raises(TypeError):
+        frozen.client_quotas["x"] = {}
+    # The source object is never mutated by freezing.
+    assert config.upstreams["staging"] == "http://127.0.0.1:9"
+    config.upstreams["late"] = "http://127.0.0.1:10"
+    assert "late" not in frozen.upstreams
 
 
 def test_durable_restart_reconciles_uncertain_into_generation():

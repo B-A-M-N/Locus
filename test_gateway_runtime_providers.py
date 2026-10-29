@@ -664,6 +664,72 @@ class ExecuteAttemptTests(unittest.TestCase):
         # The provider did execute; the gateway refused the oversize body.
         self.assertEqual(result.evidence, OutcomeEvidence.EXECUTED)
 
+    def test_predispatch_refusal_is_proven_not_sent(self):
+        from gateway.providers.base import PreDispatchValidationError
+
+        assert issubclass(PreDispatchValidationError, ValueError)
+        target = ProviderTarget(base_url="ftp://example.invalid/v1/chat/x")
+        result = execute_attempt(
+            adapter=self.adapter,
+            target=target,
+            request=CanonicalRequest(
+                endpoint="chat", model="m", payload={"model": "m"}),
+            credential=ProviderCredential(secret="upstream-secret-001"),
+            timeout=10.0,
+        )
+        # The typed pre-dispatch refusal proves no socket was opened:
+        # zero upstream contact and certain non-dispatch.
+        self.assertEqual(self.Upstream.hits, 0)
+        self.assertIsNotNone(result.error)
+        assert result.error is not None
+        self.assertEqual(
+            result.error.kind, ProviderErrorKind.INVALID_REQUEST)
+        self.assertEqual(result.evidence, OutcomeEvidence.NOT_SENT)
+
+    def test_ambiguous_adapter_value_error_is_unknown(self):
+        class _BoomAdapter(_FakeTestAdapter):
+            def send(self, request, *, timeout=60.0):
+                raise ValueError("boom: maybe after sending")
+
+        result = execute_attempt(
+            adapter=_BoomAdapter(),
+            target=self._target("ok"),
+            request=CanonicalRequest(
+                endpoint="chat", model="m", payload={"model": "m"}),
+            credential=ProviderCredential(secret="upstream-secret-001"),
+            timeout=10.0,
+        )
+        # A bare ValueError from send() cannot prove non-dispatch: the
+        # adapter may have raised after transmitting. UNKNOWN, and the
+        # old certain-NOT_SENT default must never come back.
+        self.assertIsNotNone(result.error)
+        assert result.error is not None
+        self.assertNotEqual(result.evidence, OutcomeEvidence.NOT_SENT)
+        self.assertEqual(result.evidence, OutcomeEvidence.UNKNOWN)
+
+    def test_stream_byte_bound_stops_accumulation(self):
+        result = self._attempt("sse-ok", max_stream_bytes=10)
+        # The upstream sent ~60 bytes; the 10-byte bound stops the read
+        # early: incomplete stream, never a clean terminal, bounded
+        # memory regardless of chunk/event counts.
+        self.assertTrue(result.terminal_incomplete)
+        self.assertIsNotNone(result.error)
+        assert result.error is not None
+        self.assertIn("bytes", result.error.message)
+        self.assertEqual(result.evidence, OutcomeEvidence.UNKNOWN)
+
+    def test_default_response_bound_is_finite(self):
+        from gateway.providers import execution as execution_mod
+
+        bound = execution_mod.DEFAULT_MAX_RESPONSE_BYTES
+        self.assertIsInstance(bound, int)
+        self.assertGreater(bound, 0)
+        self.assertLessEqual(bound, 256 * 1024 * 1024)
+        # A None limit resolves to the finite default, never unbounded.
+        result = self._attempt("ok", max_body_bytes=None)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.evidence, OutcomeEvidence.EXECUTED)
+
 
 if __name__ == "__main__":
     unittest.main()

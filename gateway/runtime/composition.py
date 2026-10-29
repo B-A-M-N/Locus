@@ -29,12 +29,15 @@ class Runtime:
 
     def prepare_generation(self, candidate: Any, source: str = "") -> RuntimeGeneration:
         """Validate candidate and build components without publishing."""
-        return build_generation(
+        prepared = build_generation(
             candidate,
             generation_number=self.generation.generation + 1,
             source=source or "reload",
             previous=self.generation,
         )
+        object.__setattr__(
+            prepared, "base_generation", self.generation.generation)
+        return prepared
 
     def install_generation(self, prepared: RuntimeGeneration,
                            expected: int | None = None) -> RuntimeGeneration:
@@ -60,6 +63,13 @@ class Runtime:
                     and expected != self.generation.generation):
                 raise GenerationConflict(
                     expected, self.generation.generation)
+            base = getattr(prepared, "base_generation", None)
+            if base is not None and base != self.generation.generation:
+                # Prepared against an older active generation (concurrent
+                # reload won the race): reject rather than publish stale
+                # derived bindings. Generations built without a recorded
+                # base (initial startup, tests) skip this check.
+                raise GenerationConflict(base, self.generation.generation)
             if self.manager is not None:
                 # Supported manager transaction (owns its lock, counter,
                 # and validation): never assign manager internals directly.
@@ -113,11 +123,15 @@ def rebuild_runtime_bindings(config: Any, *, previous: Any = None) -> dict:
     gateway-wide budget) is inherited from the previous controllers so a
     reload never resets global concurrency accounting.
     """
-    from gateway.config import resolve_environments
+    from gateway.config import freeze_config, resolve_environments
     from gateway.runtime.composition_helpers import (
         build_controllers_for_config,
     )
 
+    # Same installed-copy discipline as build_generation: compile from
+    # an immutable policy snapshot so a later mutation of the source
+    # config cannot retarget already-built bindings.
+    config = freeze_config(config)
     shared_budget = None
     prev_controllers: dict = {}
     if previous is not None:
@@ -137,9 +151,10 @@ def rebuild_runtime_bindings(config: Any, *, previous: Any = None) -> dict:
         shared_budget = SharedAdmissionBudget.from_config(config)
     controllers = build_controllers_for_config(config)
     if shared_budget is not None:
-        # Same retained-budget discipline as build_generation: keep
-        # in-flight reservations, enforce the new limits going forward.
-        shared_budget.config = config
+        # Same retained-budget discipline as build_generation: a new
+        # policy view shares the live counters without mutating the
+        # active budget, so a rejected candidate rolls back cleanly.
+        shared_budget = shared_budget.with_policy(config)
         for name, controller in controllers.items():
             controller.shared_budget = shared_budget
             controller.account = controller.account or name
@@ -189,9 +204,15 @@ def build_generation(
     reused from ``previous`` when compatible (credential store rows and
     accounting state are referenced, not copied).
     """
-    from gateway.config import resolve_environments
+    from gateway.config import freeze_config, resolve_environments
     from gateway.runtime.composition_helpers import build_controllers_for_config
 
+    # Install an immutable policy snapshot: every component below is
+    # built from (and the generation publishes) this frozen copy, so no
+    # holder of the config object can rewrite limits, permissions, or
+    # upstream mappings mid-generation. The caller's original is never
+    # mutated, keeping rejected candidates reusable.
+    config = freeze_config(config)
     environments = dict(resolve_environments(config))
     controllers = build_controllers_for_config(config)
 
@@ -210,12 +231,12 @@ def build_generation(
 
             shared_budget = SharedAdmissionBudget.from_config(config)
         else:
-            # Retained budget keeps in-flight reservations; repoint it at
-            # the new config so reloaded limits apply to NEW admissions.
-            # The budget reads limits dynamically per admission, and the
-            # swap is a single attribute store, so in-flight checks see
-            # either the old or the new valid config, never a mix.
-            shared_budget.config = config
+            # Retained budget keeps in-flight reservations; the new
+            # generation gets a policy view sharing those live counters.
+            # The ACTIVE budget object is never mutated during
+            # preparation, so a rejected candidate leaves old limits and
+            # reservations exactly as they were.
+            shared_budget = shared_budget.with_policy(config)
         for name, controller in controllers.items():
             controller.shared_budget = shared_budget
             controller.account = controller.account or name
@@ -324,6 +345,16 @@ def adopt_handler_runtime(handler: Any, manager: Any = None,
     ``install_generation`` like any other runtime.
     """
     controllers = dict(getattr(handler, "admission_controllers", None) or {})
+    from gateway.config import freeze_config as _freeze_config
+
+    adopted_config = getattr(handler, "config", None)
+    # Adopted generations pin an immutable snapshot too: the live
+    # handler object may keep mutating under the legacy reload path.
+    if adopted_config is not None:
+        try:
+            adopted_config = _freeze_config(adopted_config)
+        except Exception:
+            pass
     shared_budget = None
     for controller in controllers.values():
         candidate = getattr(controller, "shared_budget", None)
@@ -334,7 +365,7 @@ def adopt_handler_runtime(handler: Any, manager: Any = None,
         generation=(manager.generation if manager is not None
                     else int(getattr(getattr(handler, "config", None),
                                      "generation", 0) or 0)),
-        config=getattr(handler, "config", None),
+        config=adopted_config,
         environments=dict(getattr(handler, "environments", None) or {}),
         controllers=controllers,
         principal_resolver=getattr(handler, "principal_resolver", None),
@@ -382,29 +413,90 @@ def _accounting_mode() -> str:
     return os.environ.get("FI_GW_ACCOUNTING_MODE", "memory").strip().lower()
 
 
+def _budget_mode() -> str:
+    return os.environ.get("FI_GW_BUDGET_MODE", "observe").strip().lower()
+
+
+def _compile_spend_limits(config: Any, ledger: Any) -> list:
+    """Compile enforceable spend limits from actual configuration.
+
+    Per-client daily/monthly USD caps come from ``client_quotas`` (the
+    same quota map admission already enforces for concurrency); an
+    optional ``FI_GW_GLOBAL_DAILY_SPEND_USD`` env adds a gateway-wide
+    daily cap shared across routes. No configured limit means nothing
+    to enforce -- the caller must fail closed rather than run an
+    "enforce" mode with an empty guard.
+    """
+    from decimal import Decimal
+
+    from gateway.accounting.budgets import (
+        BudgetPeriod,
+        BudgetScope,
+        _Limit,
+    )
+
+    limits = []
+    quotas = getattr(config, "client_quotas", None) or {}
+    for client, grant in quotas.items():
+        if not isinstance(grant, dict):
+            continue
+        daily = grant.get("max_daily_spend_usd")
+        if daily is not None:
+            limits.append(_Limit(
+                BudgetScope.CLIENT, BudgetPeriod.DAILY,
+                Decimal(str(daily)), client_identity=client))
+        monthly = grant.get("max_monthly_spend_usd")
+        if monthly is not None:
+            limits.append(_Limit(
+                BudgetScope.CLIENT, BudgetPeriod.MONTHLY,
+                Decimal(str(monthly)), client_identity=client))
+    raw_global = os.environ.get("FI_GW_GLOBAL_DAILY_SPEND_USD", "").strip()
+    if raw_global:
+        try:
+            cap = Decimal(raw_global)
+        except Exception as exc:
+            raise RuntimeError(
+                "FI_GW_GLOBAL_DAILY_SPEND_USD is not a valid decimal: %r"
+                % (raw_global,)) from exc
+        if cap < 0:
+            raise RuntimeError(
+                "FI_GW_GLOBAL_DAILY_SPEND_USD must be non-negative")
+        limits.append(_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY, cap))
+    return limits
+
+
 def _build_accounting_service(config: Any, previous: Any = None) -> Any:
     """Construct (or reuse) the generation's accounting service.
 
-    Modes (``FI_GW_ACCOUNTING_MODE``):
+    Storage (``FI_GW_ACCOUNTING_MODE``) and enforcement
+    (``FI_GW_BUDGET_MODE``) are independent settings -- ``durable``
+    storage is NOT enforcement:
 
     - ``disabled``: no service; the coordinator skips preflight/record.
-    - ``memory`` (default): in-process ledger, unbounded guard -- every
-      attempt is accounted, nothing is denied.
-    - ``durable``: SQLite WAL ledger at ``FI_GW_LEDGER_PATH`` so spend
-      survives restarts; startup fails loudly when the path is missing
-      or unwritable.
+    - ``memory`` (default): in-process ledger.
+    - ``durable``/``sqlite``: SQLite WAL ledger at ``FI_GW_LEDGER_PATH``
+      so spend survives restarts; startup fails loudly when the path is
+      missing or unwritable.
 
-    A previous generation's service is reused wholesale: its guard owns
-    outstanding in-flight holds, which must never be dropped by a
-    reload. When a durable ledger is freshly opened, dispatched-but-
-    unsettled attempts left by a killed process are reconciled to
-    UNCERTAIN (returned alongside the service) -- never silently
-    released as if no spending occurred.
+    Budget mode:
+
+    - ``observe`` (default): unbounded guard + empty price table --
+      every attempt is accounted, nothing is denied.
+    - ``enforce``: strictly-priced guard compiled from real limits
+      (per-client quota caps + optional global daily cap) over a
+      validated price file (``FI_GW_PRICES_PATH``) on durable storage.
+      Missing prices, missing limits, or non-durable storage raise at
+      startup instead of silently running observe-only.
+
+    A previous generation's service is reused wholesale when storage
+    AND budget mode both match: its guard owns outstanding in-flight
+    holds, which must never be dropped by a reload. When a durable
+    ledger is freshly opened, dispatched-but-unsettled attempts left by
+    a killed process are reconciled to UNCERTAIN (returned alongside
+    the service) -- never silently released as if no spending occurred.
 
     Fail-closed: ``FI_GW_REQUIRE_PRICING=1`` demands a configured price
-    source before startup; without one, "enforced" budgets would deny
-    everything (strict) or price nothing, so startup raises instead of
-    running a silently unenforced gateway.
+    source before startup even in observe mode.
     """
     from gateway.accounting.budgets import BudgetGuard
     from gateway.accounting.pricing import PriceTable
@@ -413,10 +505,16 @@ def _build_accounting_service(config: Any, previous: Any = None) -> Any:
     mode = _accounting_mode()
     if mode in ("disabled", "off", "none"):
         return None, []
+    budget = _budget_mode()
+    if budget not in ("observe", "enforce"):
+        raise RuntimeError(
+            f"unknown FI_GW_BUDGET_MODE={budget!r}; expected 'observe' "
+            "or 'enforce'")
 
     prev_service = getattr(previous, "accounting_service", None)
     if (prev_service is not None
-            and getattr(prev_service, "accounting_mode", "memory") == mode):
+            and getattr(prev_service, "accounting_mode", "memory") == mode
+            and getattr(prev_service, "budget_mode", "observe") == budget):
         return prev_service, []
 
     if os.environ.get("FI_GW_REQUIRE_PRICING", "").strip().lower() in (
@@ -430,33 +528,69 @@ def _build_accounting_service(config: Any, previous: Any = None) -> Any:
             "lenient (observe-only) mode."
         )
 
-    if mode == "durable":
+    if mode in ("durable", "sqlite"):
         from gateway.accounting.ledger import SqliteSpendLedger
 
         ledger_path = os.environ.get("FI_GW_LEDGER_PATH", "").strip()
         if not ledger_path:
             raise RuntimeError(
-                "FI_GW_ACCOUNTING_MODE=durable requires FI_GW_LEDGER_PATH"
+                "durable accounting storage requires FI_GW_LEDGER_PATH"
             )
         ledger = SqliteSpendLedger(ledger_path)
         fresh_open = True
+        durable = True
     elif mode in ("memory", ""):
         from gateway.accounting.ledger import SpendLedger
 
         ledger = SpendLedger()
         fresh_open = False
+        durable = False
     else:
         raise RuntimeError(
             f"unknown FI_GW_ACCOUNTING_MODE={mode!r}; expected 'disabled', "
-            "'memory', or 'durable'"
+            "'memory', 'durable', or 'sqlite'"
         )
 
-    guard = BudgetGuard.unbounded_global(ledger)
-    prices = PriceTable(provider="*", version="empty", rates={})
-    service = AccountingService(
-        ledger, guard, prices, strict_unpriced=False,
-    )
+    if budget == "enforce":
+        from gateway.accounting.pricing import load_price_table
+
+        if not durable:
+            raise RuntimeError(
+                "FI_GW_BUDGET_MODE=enforce requires durable accounting "
+                "storage: set FI_GW_ACCOUNTING_MODE=durable (or sqlite) "
+                "with FI_GW_LEDGER_PATH. In-process ledgers cannot "
+                "coordinate reservations across restarts."
+            )
+        prices_path = os.environ.get("FI_GW_PRICES_PATH", "").strip()
+        if not prices_path:
+            raise RuntimeError(
+                "FI_GW_BUDGET_MODE=enforce requires FI_GW_PRICES_PATH: "
+                "enforced spending needs a validated price file."
+            )
+        try:
+            prices: Any = load_price_table(prices_path)
+        except ValueError as exc:
+            raise RuntimeError(
+                "invalid price file %r: %s" % (prices_path, exc)) from exc
+        limits = _compile_spend_limits(config, ledger)
+        if not limits:
+            raise RuntimeError(
+                "FI_GW_BUDGET_MODE=enforce has no configured spend "
+                "limits: set per-client max_daily/max_monthly_spend_usd "
+                "quotas or FI_GW_GLOBAL_DAILY_SPEND_USD."
+            )
+        guard = BudgetGuard(ledger, tuple(limits))
+        service = AccountingService(
+            ledger, guard, prices, strict_unpriced=True,
+        )
+    else:
+        guard = BudgetGuard.unbounded_global(ledger)
+        prices = PriceTable(provider="*", version="empty", rates={})
+        service = AccountingService(
+            ledger, guard, prices, strict_unpriced=False,
+        )
     service.accounting_mode = mode  # type: ignore[attr-defined]
+    service.budget_mode = budget  # type: ignore[attr-defined]
     uncertain: list = []
     if fresh_open:
         uncertain = service.reconcile_unsettled()

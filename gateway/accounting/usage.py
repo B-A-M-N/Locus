@@ -37,9 +37,97 @@ __all__ = [
     "UsageObservation",
     "normalize_usage",
     "extract_usage_block",
+    "encode_usage_detail",
+    "decode_usage_detail",
+    "USAGE_DETAIL_VERSION",
     "OPENAI_USAGE_FIELDS",
     "ANTHROPIC_USAGE_FIELDS",
 ]
+
+#: Version of the persisted usage-detail schema (see
+#: :func:`encode_usage_detail`). Bump when the encoded shape changes; the
+#: decoder rejects unknown versions loudly instead of misreading them.
+USAGE_DETAIL_VERSION = 1
+
+#: Canonical token fields persisted with per-field provenance.
+TOKEN_FIELDS = (
+    "input_tokens",
+    "output_tokens",
+    "cached_input_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+)
+
+
+def encode_usage_detail(observation: Any) -> str:
+    """Serialize an observation's token detail (versioned JSON, no secrets).
+
+    Persists each canonical token field as ``{value, provenance}`` (or
+    ``None`` when unobserved) plus attempt attribution (attempt, wasted).
+    Identity fields, money, and price version live in ledger columns, not
+    here. ``raw_usage`` is deliberately EXCLUDED: it can carry arbitrary
+    provider payload (prompt echoes, request IDs) that must never be
+    persisted blindly.
+    """
+    tokens = {}
+    for name in TOKEN_FIELDS:
+        tc = getattr(observation, name, None)
+        if tc is None:
+            tokens[name] = None
+        else:
+            tokens[name] = {
+                "value": int(tc.value),
+                "provenance": str(tc.provenance.value
+                                  if hasattr(tc.provenance, "value")
+                                  else tc.provenance),
+            }
+    return json.dumps({
+        "version": USAGE_DETAIL_VERSION,
+        "tokens": tokens,
+        "attempt": int(getattr(observation, "attempt", 1)),
+        "wasted": bool(getattr(observation, "wasted", False)),
+    }, sort_keys=True)
+
+
+def decode_usage_detail(text: str) -> Dict[str, Any]:
+    """Decode :func:`encode_usage_detail` output into token fields.
+
+    Returns ``{field_name: TokenCount | None}``. Raises :class:`ValueError`
+    on unknown schema versions or malformed payloads -- a ledger row must
+    never be misread silently.
+    """
+    try:
+        payload = json.loads(text)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("unreadable usage detail: %s" % (exc,)) from exc
+    if not isinstance(payload, dict):
+        raise ValueError("unreadable usage detail: not an object")
+    if payload.get("version") != USAGE_DETAIL_VERSION:
+        raise ValueError(
+            "unsupported usage detail version: %r"
+            % (payload.get("version"),))
+    tokens = payload.get("tokens")
+    if not isinstance(tokens, dict):
+        raise ValueError("unreadable usage detail: missing tokens")
+    out: Dict[str, Any] = {}
+    for name in TOKEN_FIELDS:
+        item = tokens.get(name)
+        if item is None:
+            out[name] = None
+        elif (isinstance(item, dict)
+                and isinstance(item.get("value"), int)
+                and not isinstance(item.get("value"), bool)
+                and item.get("provenance") in ("reported", "estimated")):
+            out[name] = TokenCount(
+                value=item["value"],
+                provenance=(UsageProvenance.REPORTED
+                            if item["provenance"] == "reported"
+                            else UsageProvenance.ESTIMATED),
+            )
+        else:
+            raise ValueError(
+                "unreadable usage detail for field %r" % (name,))
+    return out
 
 
 #: Documented mapping of which canonical fields each provider shape reports.

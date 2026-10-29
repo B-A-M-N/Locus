@@ -347,9 +347,15 @@ class BudgetGuard:
         return total
 
     def _release_hold(self, hold: BudgetHold) -> None:
-        """Remove ``hold`` from the outstanding list (idempotent)."""
+        """Remove ``hold`` from the outstanding list (idempotent).
+
+        Mutates the shared list in place: guards derived via
+        :meth:`add_limit` alias the same list object, and rebinding
+        ``self._holds`` here would leave those derived guards holding a
+        stale list that still contains the released reservation.
+        """
         with self._lock:
-            self._holds = [
+            self._holds[:] = [
                 h
                 for h in self._holds
                 if h.reservation_id != hold.reservation_id

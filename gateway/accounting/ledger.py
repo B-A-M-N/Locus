@@ -175,15 +175,23 @@ class SpendLedger:
         """Append ``entry`` unless its ``attempt_id`` was already recorded.
 
         When ``entry.attempt_id`` is non-empty and an entry with that
-        attempt_id is already recorded, the existing entry is returned and
-        nothing is appended. Entries with an empty attempt_id are always
-        appended. Returns the recorded (or previously recorded) entry.
+        attempt_id is already recorded, the stored entry is compared
+        against the incoming one: equivalent content returns the
+        existing entry; differing provider/account/model/amount detail
+        raises :class:`IdempotencyConflictError` instead of silently
+        returning a mismatched record. Nothing is ever overwritten.
+        Entries with an empty attempt_id are always appended. Returns
+        the recorded (or previously recorded) entry.
         """
         with self._lock:
             if entry.attempt_id:
                 for existing in self._entries:
                     if existing.attempt_id == entry.attempt_id:
-                        return existing
+                        if (_canonical_key(existing)
+                                == _canonical_key(entry)):
+                            return existing
+                        raise IdempotencyConflictError(
+                            entry.attempt_id, existing, entry)
                 self._entries.append(entry)
                 self._mark_completed(entry.attempt_id)
             else:
@@ -270,6 +278,50 @@ def _store_ts(value: datetime) -> str:
     return value.isoformat()
 
 
+class IdempotencyConflictError(Exception):
+    """A reused attempt ID carries different accounting content.
+
+    Raised by ``record_idempotent`` when ``attempt_id`` is already stored
+    but the incoming entry disagrees on canonical identity (provider,
+    account, model, route, client, attempt, wasted) or monetary fields
+    (cost, priced flag, price version, usage detail). The existing stored
+    entry is returned as ``existing`` and the rejected one as
+    ``incoming``; nothing is overwritten. Callers must audit-log the
+    conflict -- it signals either a caller bug (ID reuse) or two
+    processes racing the same physical attempt with different data.
+    """
+
+    def __init__(self, attempt_id: str, existing, incoming) -> None:
+        super().__init__(
+            "idempotent attempt %r conflicts with stored record "
+            "(provider/account/model/amount differ); refusing to "
+            "overwrite" % (attempt_id,))
+        self.attempt_id = attempt_id
+        self.existing = existing
+        self.incoming = incoming
+
+
+def _canonical_key(entry: SpendEntry) -> tuple:
+    """Identity + monetary content compared for idempotent conflicts."""
+    from gateway.accounting.usage import encode_usage_detail
+
+    return (
+        entry.provider,
+        entry.account,
+        entry.model,
+        entry.route_id,
+        entry.client_identity,
+        entry.credential_id,
+        entry.credential_version,
+        int(entry.attempt),
+        bool(entry.wasted),
+        None if entry.cost is None else str(entry.cost),
+        bool(entry.priced),
+        entry.price_version,
+        encode_usage_detail(entry.observation),
+    )
+
+
 def _identity_observation(
     provider: str,
     account: str,
@@ -281,15 +333,24 @@ def _identity_observation(
     attempt: int,
     wasted: bool,
     timestamp: datetime,
+    usage_detail: Optional[str] = None,
 ):
-    """Rebuild an identity-only observation (no token counts, no raw_usage).
+    """Rebuild an observation, restoring token detail when available.
 
-    Only identity references are restored, mirroring ``to_json``: neither
-    ``raw_usage`` nor any credential value is ever read back from storage
-    because neither is ever written there.
+    Rows written with a ``usage_detail`` payload restore every canonical
+    token count with its provenance; older rows (NULL detail) fall back
+    to the identity-only shape. ``raw_usage`` is never restored: it is
+    never written to storage, so prompt content and credential values
+    cannot leak back out of the ledger.
     """
-    from gateway.accounting.usage import UsageObservation
+    from gateway.accounting.usage import UsageObservation, decode_usage_detail
 
+    token_fields: dict = {}
+    if usage_detail:
+        try:
+            token_fields = decode_usage_detail(usage_detail)
+        except ValueError:
+            token_fields = {}
     return UsageObservation(
         provider=provider,
         account=account,
@@ -302,6 +363,7 @@ def _identity_observation(
         wasted=wasted,
         timestamp=timestamp,
         raw_usage={},
+        **token_fields,
     )
 
 
@@ -322,6 +384,7 @@ def _row_to_entry(row) -> SpendEntry:
         priced,
         price_version,
         recorded_at_text,
+        usage_detail,
     ) = row
     recorded_at = _parse_stored_ts(recorded_at_text)
     cost = None if cost_text is None else Decimal(cost_text)
@@ -337,6 +400,7 @@ def _row_to_entry(row) -> SpendEntry:
             int(attempt),
             bool(wasted),
             recorded_at,
+            usage_detail,
         ),
         cost=cost,
         priced=bool(priced),
@@ -390,28 +454,23 @@ class SqliteSpendLedger:
         "cost TEXT, "
         "priced INTEGER NOT NULL, "
         "price_version TEXT NOT NULL, "
-        "recorded_at TEXT NOT NULL"
+        "recorded_at TEXT NOT NULL, "
+        "usage_detail TEXT"
         ")"
     )
 
     _COLUMNS = (
         "attempt_id, provider, account, model, route_id, client_identity, "
         "credential_id, credential_version, attempt, wasted, cost, priced, "
-        "price_version, recorded_at"
+        "price_version, recorded_at, usage_detail"
     )
 
     _INSERT = (
         "INSERT INTO spend_entries (attempt_id, provider, account, model, "
         "route_id, client_identity, credential_id, credential_version, "
-        "attempt, wasted, cost, priced, price_version, recorded_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    )
-
-    _INSERT_OR_IGNORE = "INSERT OR IGNORE INTO spend_entries " + (
-        "(attempt_id, provider, account, model, route_id, client_identity, "
-        "credential_id, credential_version, attempt, wasted, cost, priced, "
-        "price_version, recorded_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "attempt, wasted, cost, priced, price_version, recorded_at, "
+        "usage_detail) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
 
     _LIFECYCLE_SCHEMA = (
@@ -450,6 +509,16 @@ class SqliteSpendLedger:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute(self._SCHEMA)
             self._conn.execute(self._LIFECYCLE_SCHEMA)
+            # Migrate pre-usage-detail databases: old rows keep working
+            # (NULL detail reads back as identity-only observations).
+            columns = {
+                row[1] for row in
+                self._conn.execute("PRAGMA table_info(spend_entries)")
+            }
+            if "usage_detail" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE spend_entries "
+                    "ADD COLUMN usage_detail TEXT")
             self._conn.commit()
         self._closed = False
 
@@ -461,6 +530,8 @@ class SqliteSpendLedger:
 
     @staticmethod
     def _params(entry: SpendEntry) -> tuple:
+        from gateway.accounting.usage import encode_usage_detail
+
         return (
             entry.attempt_id if entry.attempt_id else None,
             entry.provider,
@@ -476,6 +547,7 @@ class SqliteSpendLedger:
             int(bool(entry.priced)),
             entry.price_version,
             _store_ts(entry.recorded_at),
+            encode_usage_detail(entry.observation),
         )
 
     def _fetch_by_attempt_id(self, attempt_id: str):
@@ -599,16 +671,26 @@ class SqliteSpendLedger:
     def record_idempotent(self, entry: SpendEntry) -> SpendEntry:
         """Append ``entry`` unless its ``attempt_id`` was already recorded.
 
-        Attributed attempts dedupe via INSERT OR IGNORE on the UNIQUE
-        ``attempt_id`` column (empty attempt_ids store as NULL and never
-        collide). Returns the recorded (or previously recorded) entry.
+        Attributed attempts dedupe on the UNIQUE ``attempt_id`` column
+        (empty attempt_ids store as NULL and never collide). When the ID
+        already exists, the stored row is compared against the incoming
+        entry: equivalent content returns the stored entry; differing
+        content raises :class:`IdempotencyConflictError` instead of
+        silently returning a mismatched record. Nothing is overwritten.
         """
         if not entry.attempt_id:
             return self.record(entry)
         with self._lock:
             self._ensure_open()
             assert self._conn is not None
-            self._conn.execute(self._INSERT_OR_IGNORE, self._params(entry))
+            existing_row = self._fetch_by_attempt_id(entry.attempt_id)
+            if existing_row is not None:
+                existing = _row_to_entry(existing_row)
+                if _canonical_key(existing) == _canonical_key(entry):
+                    return existing
+                raise IdempotencyConflictError(
+                    entry.attempt_id, existing, entry)
+            self._conn.execute(self._INSERT, self._params(entry))
             self._set_lifecycle_locked(entry.attempt_id, "completed")
             self._conn.commit()
             row = self._fetch_by_attempt_id(entry.attempt_id)

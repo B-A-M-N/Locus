@@ -291,6 +291,25 @@ def _bounded_budget_identity_key(identity: str) -> str:
     return identity[:BUDGET_CLIENT_KEY_PREFIX_LENGTH] + "#" + digest
 
 
+def _shared_scalar(name: str):
+    """Property backed by the shared counter cell (see ``with_policy``).
+
+    Plain instance attributes rebind on ``+=``: a policy view created
+    by copying ``__dict__`` would silently stop sharing every int/str
+    counter the moment either side incremented one. Routing the scalar
+    counters through one shared dict keeps every view on the same
+    live numbers while each keeps its own config policy.
+    """
+
+    def _get(self):
+        return self._shared_counters[name]
+
+    def _set(self, value):
+        self._shared_counters[name] = value
+
+    return property(_get, _set)
+
+
 class SharedAdmissionBudget:
     """Gateway-wide hierarchical capacity budget shared by every controller.
 
@@ -337,10 +356,49 @@ class SharedAdmissionBudget:
     reservation.
     """
 
+    # Scalar counters live in ONE shared cell so every with_policy view
+    # observes the same live numbers (properties below; never rebind
+    # the cell itself after sharing).
+    _gateway_active = _shared_scalar("gateway_active")
+    _logical_requests_total = _shared_scalar("logical_requests_total")
+    _logical_active = _shared_scalar("logical_active")
+    _physical_attempts_total = _shared_scalar("physical_attempts_total")
+    _estimated_input_tokens_total = _shared_scalar(
+        "estimated_input_tokens_total")
+    _output_token_reservations_total = _shared_scalar(
+        "output_token_reservations_total")
+    _estimated_spend_usd_total = _shared_scalar("estimated_spend_usd_total")
+    accounting_anomalies = _shared_scalar("accounting_anomalies")
+    _last_rejection_reason = _shared_scalar("last_rejection_reason")
+
+    #: Mapping attributes shared by reference across policy views.
+    _SHARED_MAPPINGS = (
+        "_active_by_provider",
+        "_account_lru",
+        "_active_by_account",
+        "_client_lru",
+        "_active_by_client",
+        "_client_rpm",
+        "_client_spend_usd",
+        "_model_lru",
+        "_active_by_model",
+    )
+
     def __init__(self, config: GatewayConfig, clock=None):
         self.config = config
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()
+        self._shared_counters = {
+            "gateway_active": 0,
+            "logical_requests_total": 0,
+            "logical_active": 0,
+            "physical_attempts_total": 0,
+            "estimated_input_tokens_total": 0,
+            "output_token_reservations_total": 0,
+            "estimated_spend_usd_total": 0.0,
+            "accounting_anomalies": 0,
+            "last_rejection_reason": "",
+        }
         # --- Gateway-wide concurrency -----------------------------------
         self._gateway_active = 0
         # --- Per-dimension tracked state (bounded, LRU-evicted) ---------
@@ -384,6 +442,30 @@ class SharedAdmissionBudget:
         controller wired to the returned instance shares one budget.
         """
         return cls(config, clock=clock)
+
+    def with_policy(self, config: GatewayConfig) -> "SharedAdmissionBudget":
+        """New budget view sharing live counters under a new policy.
+
+        Preparation (candidate generation) must never mutate the active
+        budget: ``shared_budget.config = candidate`` would retarget
+        in-flight admissions at an unpublished policy, and a later
+        validation failure could not roll that back. Instead the new
+        generation gets its own object aliasing the same lock and every
+        live counter, so capacity held by old-generation requests stays
+        visible while each generation enforces its own limits. Discarding
+        the candidate (failed validation) leaves the active budget --
+        policy and counters -- completely untouched.
+        """
+        # Sharing is by live reference, not by copy: scalar counters go
+        # through the shared cell (a copied ``__dict__`` would silently
+        # diverge on the first ``+=``), mappings are aliased, and the
+        # lock is common so check-and-reserve stays atomic across views.
+        new = SharedAdmissionBudget(config, clock=self._clock)
+        new._shared_counters = self._shared_counters
+        new._lock = self._lock
+        for attr in self._SHARED_MAPPINGS:
+            setattr(new, attr, getattr(self, attr))
+        return new
 
     # ---- key bounding -------------------------------------------------
 

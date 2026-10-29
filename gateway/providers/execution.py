@@ -27,6 +27,7 @@ from typing import Any, Iterable, Mapping, Optional, Tuple
 from gateway.providers.base import (
     AdapterCapabilitiesError,
     CanonicalRequest,
+    PreDispatchValidationError,
     ProviderCredential,
     ProviderError,
     ProviderErrorKind,
@@ -37,6 +38,14 @@ from gateway.providers.base import (
     StreamEvent,
 )
 from gateway.transport import OutcomeEvidence, classify_url_error_reason
+
+#: Finite default ceiling for one upstream response body (buffered or
+#: accumulated stream bytes). Matches the gateway's own default inbound
+#: body ceiling (``GatewayConfig.max_body_size`` default 64 MiB) so the
+#: execution boundary never grows an unbounded ``bytearray`` when the
+#: caller passes no explicit limit. Callers with their own policy pass
+#: ``max_body_bytes`` / ``max_stream_bytes`` explicitly.
+DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -66,6 +75,7 @@ def execute_attempt(
     timeout: float = 60.0,
     max_body_bytes: Optional[int] = None,
     max_stream_events: int = 65536,
+    max_stream_bytes: Optional[int] = None,
 ) -> AttemptResult:
     """Run one physical attempt through the adapter and normalize it.
 
@@ -105,8 +115,9 @@ def execute_attempt(
             ),
             evidence=evidence,
         )
-    except ValueError as exc:
-        # Local URL validation inside send(): nothing was dispatched.
+    except PreDispatchValidationError as exc:
+        # Proven pre-dispatch refusal inside send(): no socket was opened,
+        # so non-dispatch is certain.
         return AttemptResult(
             adapter_name=adapter.name,
             target=target,
@@ -116,6 +127,20 @@ def execute_attempt(
                 message="refused upstream target: %s" % (exc,),
             ),
             evidence=OutcomeEvidence.NOT_SENT,
+        )
+    except ValueError as exc:
+        # Ambiguous: an adapter may raise ValueError AFTER sending (post-
+        # dispatch validation, response handling). Without proof of non-
+        # dispatch the attempt may have executed: UNKNOWN, never NOT_SENT.
+        return AttemptResult(
+            adapter_name=adapter.name,
+            target=target,
+            request=provider_request,
+            error=ProviderError(
+                kind=ProviderErrorKind.UNKNOWN,
+                message="upstream dispatch failed: %s" % (exc,),
+            ),
+            evidence=OutcomeEvidence.UNKNOWN,
         )
     except Exception as exc:  # noqa: BLE001 - boundary must normalize
         return AttemptResult(
@@ -141,14 +166,20 @@ def execute_attempt(
             ),
             evidence=OutcomeEvidence.UNKNOWN,
         )
+    # A missing limit is not an unlimited limit: resolve None to the
+    # finite policy default so neither path can grow without a ceiling.
+    body_bound = (DEFAULT_MAX_RESPONSE_BYTES if max_body_bytes is None
+                  else max_body_bytes)
+    stream_bound = (DEFAULT_MAX_RESPONSE_BYTES if max_stream_bytes is None
+                    else max_stream_bytes)
     if not request.stream or response.stream is None:
         return _finish_buffered(
             adapter, target, provider_request, request, credential,
-            response, execution, max_body_bytes,
+            response, execution, body_bound,
         )
     return _finish_stream(
         adapter, target, provider_request, response, execution,
-        max_stream_events,
+        max_stream_events, stream_bound,
     )
 
 
@@ -157,16 +188,20 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
                      request: CanonicalRequest,
                      credential: ProviderCredential,
                      response: ProviderResponse, execution: Any,
-                     max_body_bytes: Optional[int]) -> AttemptResult:
+                     max_body_bytes: int) -> AttemptResult:
     body = bytes(response.body or b"")
     raw = getattr(response, "stream", None)
     if raw is not None and not body:
-        body = _read_bounded(raw, max_body_bytes)
+        # try/finally: a read failure must still close the handle --
+        # the old code leaked the socket when _read_bounded raised.
         try:
-            raw.close()
-        except Exception:
-            pass
-    if max_body_bytes is not None and len(body) > max_body_bytes:
+            body = _read_bounded(raw, max_body_bytes)
+        finally:
+            try:
+                raw.close()
+            except Exception:
+                pass
+    if len(body) > max_body_bytes:
         return AttemptResult(
             adapter_name=adapter.name,
             target=target,
@@ -205,9 +240,15 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
 def _finish_stream(adapter: Any, target: ProviderTarget,
                    provider_request: ProviderRequest,
                    response: ProviderResponse, execution: Any,
-                   max_events: int) -> AttemptResult:
+                   max_events: int, max_bytes: int) -> AttemptResult:
+    # NOTE: this path still accumulates the stream before interpreting
+    # it (no progressive delivery yet -- that lands with coordinator
+    # execution, which owns the downstream writer). The accumulation is
+    # now bounded in BYTES, not just chunk/event counts, so a hostile
+    # upstream cannot grow memory without limit.
     raw = response.stream
     chunks: list[bytes] = []
+    buffered_bytes = 0
     read_error: Optional[str] = None
     try:
         while True:
@@ -215,6 +256,11 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
             if not chunk:
                 break
             chunks.append(chunk)
+            buffered_bytes += len(chunk)
+            if buffered_bytes > max_bytes:
+                read_error = "stream exceeded %d buffered bytes" % (
+                    max_bytes,)
+                break
             if len(chunks) > max_events * 4:
                 read_error = "stream exceeded %d buffered chunks" % (
                     max_events * 4,)

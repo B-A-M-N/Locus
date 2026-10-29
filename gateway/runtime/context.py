@@ -41,6 +41,12 @@ class RuntimeGeneration:
     shared_budget: Any = None
     accounting_service: Any = None
     uncertain_attempts: Any = ()
+    # Active generation number this candidate was prepared against (set by
+    # Runtime.prepare_generation). install_generation rejects a candidate
+    # whose base no longer matches the active generation, so two
+    # concurrent reloads cannot silently publish a stale derivation --
+    # the loser gets GenerationConflict instead of overwriting the winner.
+    base_generation: Any = None
     adapter_terminal_detection: bool = False
     source: str = ""
 
@@ -106,12 +112,21 @@ class RequestResources:
         self.reservations: list = []
         self.tickets: list = []
         self.notes: Dict[str, Any] = {}
+        #: Release failures observed during scope cleanup. Entries are
+        #: ``(resource_kind, detail)`` strings -- never credential values
+        #: or prompt content. A non-empty list after ``close()`` means a
+        #: resource whose release could NOT be confirmed.
+        self.release_errors: list = []
 
     def __enter__(self) -> "RequestResources":
         self._stack.__enter__()
         return self
 
     def __exit__(self, exc_type, exc, tb) -> bool:
+        # No new registrations once unwinding starts: anything
+        # registered during cleanup would leak by definition.
+        with self._lock:
+            self._closed = True
         return self._stack.__exit__(exc_type, exc, tb)
 
     def close(self) -> None:
@@ -121,19 +136,43 @@ class RequestResources:
             self._closed = True
         self._stack.close()
 
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError(
+                "cannot register on closed RequestResources: the "
+                "request scope already ended; the resource would leak")
+
+    def _record_release(self, kind: str, release: Any) -> None:
+        try:
+            release()
+        except Exception as exc:
+            # Never swallow silently: record which KIND failed with a
+            # truncated, secret-free detail so operators can see an
+            # unconfirmed release. Cleanup itself continues LIFO.
+            self.release_errors.append(
+                (kind, "%s: %s" % (type(exc).__name__, str(exc)[:200])))
+
     def register(self, cm: Any) -> Any:
         """Enter any context manager; released at scope exit."""
-        return self._stack.enter_context(cm)
+        with self._lock:
+            self._check_open()
+            return self._stack.enter_context(cm)
 
     def register_callback(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
         """Register a cleanup callback run LIFO at scope exit."""
-        return self._stack.callback(fn, *args, **kwargs)
+        with self._lock:
+            self._check_open()
+            return self._stack.callback(fn, *args, **kwargs)
 
     def register_lease(self, lease: Any) -> Any:
         """Register a CredentialLease; released in scope cleanup."""
-        self.leases.append(lease)
-        self._stack.callback(_release_quietly, lease)
-        return lease
+        with self._lock:
+            self._check_open()
+            self.leases.append(lease)
+            self._stack.callback(
+                self._record_release, "credential-lease",
+                lease.release)
+            return lease
 
     def register_reservation(self, reservation: Any) -> Any:
         """Register a BudgetReservation; released in scope cleanup.
@@ -143,19 +182,14 @@ class RequestResources:
         (cancellation, disconnect, unexpected error). Release is
         idempotent, so an explicit ``settle`` beforehand is safe.
         """
-        self.reservations.append(reservation)
-        self._stack.enter_context(reservation)
-        return reservation
+        with self._lock:
+            self._check_open()
+            self.reservations.append(reservation)
+            self._stack.enter_context(reservation)
+            return reservation
 
     def new_attempt_id(self) -> str:
         return uuid.uuid4().hex[:16]
-
-
-def _release_quietly(lease: Any) -> None:
-    try:
-        lease.release()
-    except Exception:
-        pass
 
 
 def new_logical_request_id() -> str:

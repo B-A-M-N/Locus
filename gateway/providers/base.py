@@ -137,6 +137,19 @@ class ProviderError(Exception):
         return f"provider {self.kind.value}: {self.message or '(no detail)'}"
 
 
+class PreDispatchValidationError(ValueError):
+    """Local pre-dispatch validation failed; nothing was sent.
+
+    Raised by :meth:`ProviderAdapter.send` BEFORE any socket is opened
+    (bad scheme, missing hostname, credential-bearing URL, forbidden
+    plain-HTTP). It subclasses :class:`ValueError` so existing
+    ``except ValueError`` handlers keep catching it, but the execution
+    boundary only treats THIS type as proof of non-dispatch: a bare
+    ``ValueError`` escaping ``send()`` from anywhere else is ambiguous
+    (an adapter may raise after sending) and must be ``UNKNOWN``.
+    """
+
+
 class AdapterCapabilitiesError(ProviderError):
     """A request asks for a feature the adapter cannot preserve correctly.
 
@@ -631,11 +644,13 @@ class ProviderAdapter(ABC):
         execution = Execution(provider=self.name, request=request)
         parsed = urllib.request.urlsplit(request.url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise ValueError("upstream must be an HTTP(S) URL with a hostname")
+            raise PreDispatchValidationError(
+                "upstream must be an HTTP(S) URL with a hostname")
         if parsed.username is not None or parsed.password is not None:
-            raise ValueError("credential-bearing upstream URLs are not allowed")
+            raise PreDispatchValidationError(
+                "credential-bearing upstream URLs are not allowed")
         if parsed.scheme == "http" and not policy.allow_http:
-            raise ValueError(
+            raise PreDispatchValidationError(
                 f"{self.name}: plain-text HTTP upstream is not allowed by transport policy"
             )
         if not policy.follow_redirects:
