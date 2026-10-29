@@ -158,6 +158,40 @@ class RequestCoordinator:
             resources.register_lease(binding.lease)
         return binding
 
+    def decide_after_failure(self, logical: Any, attempt: Any, *,
+                             idempotent: bool = True,
+                             provider_supports_retry: bool = True,
+                             policy: str = "default",
+                             max_attempts: int = 3) -> Any:
+        """Lifecycle-authorized verdict for one failed physical attempt.
+
+        The coordinator executes only attempts the ``LogicalRequest``
+        authorizes. An UNKNOWN outcome terminates the logical request as
+        UNCERTAIN (exactly once, via the lifecycle) instead of replaying;
+        a refused decision or an exhausted budget refuses the retry. Returns
+        ``("retry", decision)``, ``("uncertain", decision)`` or
+        ``("refuse", decision)`` -- never a bare bool.
+        """
+        from gateway.lifecycle import RetryDecision
+
+        decision = logical.evaluate_retry(
+            attempt,
+            idempotent=idempotent,
+            provider_supports_retry=provider_supports_retry,
+            policy=policy,
+            max_attempts=max_attempts,
+        )
+        if decision.action == RetryDecision.UNCERTAIN_OUTCOME:
+            if logical.terminal_recorded:
+                # The terminal outcome was already recorded exactly once;
+                # a second terminal transition would raise, so refuse.
+                return ("refuse", decision)
+            logical.mark_transport_unknown(attempt, decision.reason)
+            return ("uncertain", decision)
+        if not decision.allowed:
+            return ("refuse", decision)
+        return ("retry", decision)
+
     # -- stage 4/5: execute + settle (delegated in Wave 1) ----------------
     def execute_logical_request(self, plan: RequestPlan,
                                 resources: RequestResources) -> Any:

@@ -72,6 +72,7 @@ _Effect = getattr(_guard_mod, "_Effect", None)
 
 from gateway.transport import (
     DownstreamClientDisconnected,
+    OutcomeEvidence,
     _AccountedRawShim,
     _AccountedUpstreamReader,
     _BufferedSocketReadiness,
@@ -80,6 +81,7 @@ from gateway.transport import (
     _iter_read,
     _set_transport_timeout,
     _transport_socket,
+    classify_url_error_reason,
 )
 from gateway.streaming import (
     StreamDiagnostics,
@@ -2969,10 +2971,16 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 classify_failure(exc.code, detail, normalized),
             )
         except urllib.error.URLError as exc:
-            # Connect/DNS phase: the request never reached the provider, so
-            # the execution outcome is definitively NOT_SENT (safe to retry).
-            self._forward_outcome_phase = "not_sent"
-            return 0, {}, _iter_bytes(b""), str(getattr(exc, "reason", exc))
+            # Only pre-dispatch failures (DNS, refused/unreachable network)
+            # prove NOT_SENT. A timeout, reset, broken pipe or TLS failure
+            # may strike after bytes were transmitted, so the evidence is
+            # UNKNOWN and the lifecycle must refuse to replay it.
+            reason = getattr(exc, "reason", exc)
+            if classify_url_error_reason(reason) is OutcomeEvidence.NOT_SENT:
+                self._forward_outcome_phase = "not_sent"
+            else:
+                self._forward_outcome_phase = "unknown"
+            return 0, {}, _iter_bytes(b""), str(reason)
         except Exception as exc:
             # Sent or at least dispatched into the socket layer; whether the
             # provider executed it is unobservable here. The caller (with the

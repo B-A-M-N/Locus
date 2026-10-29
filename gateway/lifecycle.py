@@ -38,7 +38,7 @@ from typing import Iterator, Optional
 
 from gateway.config import GatewayConfig
 from gateway.routing import retry_after_seconds
-from gateway.transport import _iter_bytes
+from gateway.transport import OutcomeEvidence, _iter_bytes
 
 
 def retryable_failure(status: int, category: str) -> bool:
@@ -173,14 +173,11 @@ LEGAL_TRANSITIONS: dict[RequestState, frozenset[RequestState]] = {
 RequestState.legal_transitions = LEGAL_TRANSITIONS  # type: ignore[attr-defined]
 
 
-@enum.unique
-class ExecutionOutcome(enum.Enum):
-    """What is actually KNOWN about whether upstream executed the attempt."""
-
-    NOT_SENT = "not_sent"          # the attempt never left the gateway
-    EXECUTED = "executed"          # upstream definitively executed it
-    NOT_EXECUTED = "not_executed"  # upstream definitively did NOT execute it
-    UNKNOWN = "unknown"            # sent, but the outcome was never observed
+# ``ExecutionOutcome`` is the transport's evidence vocabulary, re-exported
+# here so the lifecycle -- its sole consumer -- speaks the same language.
+# One enum, one source of truth: the layer that observes the dispatch
+# boundary (``gateway.transport``) owns the proof standard.
+ExecutionOutcome = OutcomeEvidence
 
 
 @dataclass

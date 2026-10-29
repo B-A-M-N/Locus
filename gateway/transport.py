@@ -7,8 +7,11 @@ streaming layer can build on top of it without a cycle.
 """
 from __future__ import annotations
 
+import enum
+import errno
 import http.client
 import select
+import socket
 import time
 
 from typing import Optional
@@ -450,6 +453,60 @@ class _AccountedRawShim:
         if name == "_sock":
             raise AttributeError(name)
         return getattr(self._sock, name)
+
+
+# ---------------------------------------------------------------------------
+# Outcome evidence: what the transport can PROVE about one upstream dispatch
+# ---------------------------------------------------------------------------
+
+
+@enum.unique
+class OutcomeEvidence(enum.Enum):
+    """What is actually KNOWN about whether the upstream executed an attempt.
+
+    The transport is the only layer that observes the dispatch boundary, so
+    it owns this vocabulary. ``NOT_SENT`` requires positive proof that no
+    byte could have reached the provider (DNS failure, refused connection);
+    every other failure of the dispatch itself is ``UNKNOWN``. A URL error
+    after bytes were transmitted must never masquerade as proof of
+    non-execution -- that label would authorize a duplicate inference.
+    """
+
+    NOT_SENT = "not_sent"          # positively established: never dispatched
+    NOT_EXECUTED = "not_executed"  # authoritative upstream evidence: not run
+    EXECUTED = "executed"          # authoritative evidence: it ran
+    UNKNOWN = "unknown"            # transmission/execution cannot be proven
+
+
+#: errno values that prove no TCP connection ever existed, hence no byte
+#: could have been transmitted. Everything else is conservatively UNKNOWN.
+_PRE_DISPATCH_ERRNOS = frozenset({
+    errno.ECONNREFUSED,
+    errno.EHOSTUNREACH,
+    errno.ENETUNREACH,
+    errno.EHOSTDOWN,
+    errno.ENETDOWN,
+})
+
+
+def classify_url_error_reason(reason: object) -> OutcomeEvidence:
+    """Classify a ``urllib.error.URLError`` reason into outcome evidence.
+
+    Only failures that prove the dispatch never happened return
+    ``NOT_SENT``: DNS resolution failure and a refused/unreachable network
+    path. Timeouts, resets, broken pipes, TLS failures and anything
+    unrecognized return ``UNKNOWN`` -- the request may have been transmitted
+    in whole or in part, so a retry is unsafe without further authority.
+    """
+    if isinstance(reason, socket.gaierror):
+        return OutcomeEvidence.NOT_SENT
+    if isinstance(reason, ConnectionRefusedError):
+        return OutcomeEvidence.NOT_SENT
+    if isinstance(reason, OSError):
+        if reason.errno in _PRE_DISPATCH_ERRNOS:
+            return OutcomeEvidence.NOT_SENT
+        return OutcomeEvidence.UNKNOWN
+    return OutcomeEvidence.UNKNOWN
 
 
 def _install_accounted_upstream_reader(response):
