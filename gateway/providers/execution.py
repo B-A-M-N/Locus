@@ -81,6 +81,8 @@ def execute_attempt(
     max_body_bytes: Optional[int] = None,
     max_stream_events: int = 65536,
     max_stream_bytes: Optional[int] = None,
+    on_headers: Any = None,
+    on_stream_chunk: Any = None,
 ) -> AttemptResult:
     """Run one physical attempt through the adapter and normalize it.
 
@@ -94,6 +96,19 @@ def execute_attempt(
        ``parse_usage``; interpret streams via ``interpret_stream``,
        which always ends in a TERMINAL event (``incomplete=True``
        when the stream died without the adapter's terminal marker).
+
+    Live-relay hooks (both optional, both handler-owned):
+
+    - ``on_headers(status, headers)`` runs once the upstream
+      response headers are accepted, before any body byte is
+      consumed -- the earliest point header telemetry can be
+      reported.
+    - ``on_stream_chunk(chunk)`` runs per raw stream chunk during
+      the streaming pump, in read order, before terminal
+      classification. Returning ``False`` cancels the relay (the
+      pump reports ``cancelled`` and the result is terminally
+      incomplete). Raising also cancels. Either hook being absent
+      preserves the exact previous buffered behavior.
     """
     capabilities = adapter.capabilities()
     for feature in required_features:
@@ -177,6 +192,8 @@ def execute_attempt(
                   else max_body_bytes)
     stream_bound = (DEFAULT_MAX_RESPONSE_BYTES if max_stream_bytes is None
                     else max_stream_bytes)
+    if on_headers is not None:
+        on_headers(response.status, dict(response.headers or {}))
     if not request.stream or response.stream is None:
         return _finish_buffered(
             adapter, target, provider_request, request, credential,
@@ -185,6 +202,7 @@ def execute_attempt(
     return _finish_stream(
         adapter, target, provider_request, response, execution,
         max_stream_events, stream_bound,
+        on_stream_chunk=on_stream_chunk,
     )
 
 
@@ -340,7 +358,8 @@ def pump_stream(raw: Any, *, on_chunk: Any, cancel_check: Any = None,
 def _finish_stream(adapter: Any, target: ProviderTarget,
                    provider_request: ProviderRequest,
                    response: ProviderResponse, execution: Any,
-                   max_events: int, max_bytes: int) -> AttemptResult:
+                   max_events: int, max_bytes: int,
+                   on_stream_chunk: Any = None) -> AttemptResult:
     # NOTE: this path still accumulates the stream before interpreting
     # it (no progressive delivery yet -- that lands with coordinator
     # execution, which owns the downstream writer). The accumulation is
@@ -352,8 +371,15 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
     # byte/chunk bounds and close discipline are identical.
     raw = response.stream
     chunks: list[bytes] = []
+
+    def _collect_and_relay(chunk: bytes) -> Any:
+        chunks.append(chunk)
+        if on_stream_chunk is not None:
+            return on_stream_chunk(chunk)
+        return None
+
     pumped = pump_stream(
-        raw, on_chunk=chunks.append, max_bytes=max_bytes,
+        raw, on_chunk=_collect_and_relay, max_bytes=max_bytes,
         # Legacy allowed max_events * 4 + 1 chunks before breaking;
         # keep the bound exact.
         max_chunks=max_events * 4 + 1)

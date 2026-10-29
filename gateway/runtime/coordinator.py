@@ -748,15 +748,25 @@ class RequestCoordinator:
         cancel_check: Any = None,
         execute: Any = None,
         retry_wait: Any = None,
+        deliver: Any = None,
     ) -> Any:
         """Execute the authorized plan through lifecycle-authorized attempts.
 
         The coordinator owns the attempt loop; the ADAPTER owns each
         physical attempt (via ``gateway.providers.execution``); the
-        LIFECYCLE owns every retry/terminal decision. Relay of the
-        response bytes to the downstream client stays with the streaming
-        owner (a later slice): success here records RESPONSE_STARTED then
-        COMPLETED for the attempt, but never calls ``commit_output`` --
+        LIFECYCLE owns every retry/terminal decision. The optional
+        ``deliver`` hook is the handler-owned per-attempt completion --
+        telemetry observation plus downstream relay -- called as
+        ``deliver(attempt_id=..., attempt_number=...,
+        result=...)`` after each attempt result is produced and before
+        it is categorized, recorded, and fed to the lifecycle. It
+        returns the (possibly amended) result: a relay that observed
+        truncation or delivery failure must mark the result
+        accordingly so accounting and retry decisions run on truth,
+        not on headers. ``None`` (the default) skips delivery and
+        preserves the existing record-only behavior. Even with
+        delivery, success here records RESPONSE_STARTED then COMPLETED
+        for the attempt, but never calls ``commit_output`` --
         downstream commitment is observed at the wire, not assumed.
 
         Safety rules: an UNKNOWN execution outcome terminates UNCERTAIN
@@ -868,6 +878,14 @@ class RequestCoordinator:
                         ),
                         evidence=ExecutionOutcome.UNKNOWN,
                     )
+                if deliver is not None:
+                    amended = deliver(
+                        attempt_id=attempt_id,
+                        attempt_number=physical.number,
+                        result=result,
+                    )
+                    if amended is not None:
+                        result = amended
                 last_result = result
                 evidence_name = getattr(
                     getattr(result, "evidence", None), "name",

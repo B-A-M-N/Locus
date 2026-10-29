@@ -730,6 +730,78 @@ class ExecuteAttemptTests(unittest.TestCase):
         self.assertIsNone(result.error)
         self.assertEqual(result.evidence, OutcomeEvidence.EXECUTED)
 
+    def test_hooks_observe_headers_then_chunks_in_order(self):
+        seen = []
+        result = self._attempt(
+            "sse-ok",
+            on_headers=lambda status, headers: seen.append(
+                ("headers", status)),
+            on_stream_chunk=lambda chunk: seen.append(
+                ("chunk", bytes(chunk))) or True,
+        )
+        self.assertEqual(result.status, 200)
+        self.assertFalse(result.terminal_incomplete)
+        self.assertIsNone(result.error)
+        # Headers are reported before any body byte is consumed; chunks
+        # arrive in read order; classification is unchanged by hooks.
+        self.assertEqual(seen[0], ("headers", 200))
+        kinds = [kind for kind, _ in seen]
+        self.assertEqual(kinds[0], "headers")
+        self.assertTrue(all(k == "chunk" for k in kinds[1:]))
+        self.assertGreater(len(kinds), 1)
+        rejoined = b"".join(payload for kind, payload in seen
+                            if kind == "chunk")
+        self.assertIn(b"[DONE]", rejoined)
+
+    def test_hooks_absent_preserves_buffered_behavior(self):
+        plain = self._attempt("sse-ok")
+        seen = []
+        hooked = self._attempt(
+            "sse-ok",
+            on_headers=lambda status, headers: seen.append(status),
+            on_stream_chunk=lambda chunk: True,
+        )
+        self.assertEqual(
+            (hooked.status, hooked.terminal_incomplete,
+             hooked.evidence, len(hooked.events)),
+            (plain.status, plain.terminal_incomplete,
+             plain.evidence, len(plain.events)))
+        self.assertEqual(seen, [200])
+
+    def test_chunk_cancel_aborts_as_incomplete(self):
+        seen = []
+
+        def stop_after_first(chunk):
+            seen.append(bytes(chunk))
+            return False
+
+        result = self._attempt("sse-ok", on_stream_chunk=stop_after_first)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(result.terminal_incomplete)
+        self.assertIsNotNone(result.error)
+        # A cancelled relay may have executed: UNKNOWN, never replayed
+        # as success and never claimed NOT_SENT.
+        self.assertEqual(result.evidence, OutcomeEvidence.UNKNOWN)
+
+    def test_chunk_raise_aborts_as_incomplete(self):
+        def boom(chunk):
+            raise ConnectionError("downstream went away")
+
+        result = self._attempt("sse-ok", on_stream_chunk=boom)
+        self.assertTrue(result.terminal_incomplete)
+        self.assertIsNotNone(result.error)
+        self.assertEqual(result.evidence, OutcomeEvidence.UNKNOWN)
+
+    def test_on_headers_fires_for_buffered_responses(self):
+        seen = []
+        result = self._attempt(
+            "ok",
+            on_headers=lambda status, headers: seen.append(
+                (status, dict(headers))),
+        )
+        self.assertEqual(result.status, 200)
+        self.assertEqual(seen[0][0], 200)
+
 
 if __name__ == "__main__":
     unittest.main()
