@@ -36,9 +36,23 @@ class Runtime:
             previous=self.generation,
         )
 
-    def install_generation(self, prepared: RuntimeGeneration) -> RuntimeGeneration:
-        """Atomically publish a prepared generation."""
+    def install_generation(self, prepared: RuntimeGeneration,
+                           expected: int | None = None) -> RuntimeGeneration:
+        """Atomically publish a prepared generation.
+
+        ``expected`` is the caller's precondition on the active generation:
+        a mismatch raises :class:`GenerationConflict` and installs nothing,
+        so conflicting concurrent administrative updates cannot interleave.
+        Old-generation resources are NOT closed here: in-flight requests
+        hold their own references (pinned generation) and drain naturally.
+        """
+        from gateway.config import GenerationConflict
+
         with self._lock:
+            if (expected is not None
+                    and expected != self.generation.generation):
+                raise GenerationConflict(
+                    expected, self.generation.generation)
             self.generation = prepared
             if self.manager is not None:
                 try:
@@ -46,6 +60,91 @@ class Runtime:
                 except Exception:
                     pass
         return self.generation
+
+
+#: Settings that CANNOT be hot-reloaded: they bind the listener socket or
+#: size the worker topology at startup. A reload changing any of these is
+#: rejected with a typed 400 naming them; the operator must restart.
+RESTART_REQUIRED_FIELDS = (
+    "bind",
+    "port",
+    "max_inbound_connections",
+    "request_header_timeout",
+    "log_file",
+)
+
+
+def restart_required_changes(old: Any, new: Any) -> list:
+    """Field names in RESTART_REQUIRED_FIELDS whose values differ."""
+    return [
+        name for name in RESTART_REQUIRED_FIELDS
+        if getattr(old, name, None) != getattr(new, name, None)
+    ]
+
+
+def rebuild_runtime_bindings(config: Any, *, previous: Any = None) -> dict:
+    """Build every reloadable runtime binding for ``config``.
+
+    Compilation stage: declarative configuration -> executable components
+    (environment table, admission controllers, principal resolver, provider
+    adapter bindings). Builds everything WITHOUT publishing: on any
+    failure nothing is installed and the caller keeps the previous
+    generation active. Durable services (credential store, ledger) are
+    reused from ``previous``, never recreated.
+
+    The shared admission budget (when the deployment opts into one
+    gateway-wide budget) is inherited from the previous controllers so a
+    reload never resets global concurrency accounting.
+    """
+    from gateway.config import resolve_environments
+    from gateway.runtime.composition_helpers import (
+        build_controllers_for_config,
+    )
+
+    shared_budget = None
+    prev_controllers: dict = {}
+    if previous is not None:
+        prev_controllers = (
+            getattr(previous, "controllers", None)
+            or getattr(previous, "admission_controllers", None)
+            or {}
+        )
+        for controller in prev_controllers.values():
+            candidate = getattr(controller, "shared_budget", None)
+            if candidate is not None:
+                shared_budget = candidate
+                break
+    if shared_budget is None and _shared_admission_requested():
+        from gateway.admission import SharedAdmissionBudget
+
+        shared_budget = SharedAdmissionBudget.from_config(config)
+    controllers = build_controllers_for_config(config)
+    if shared_budget is not None:
+        for name, controller in controllers.items():
+            controller.shared_budget = shared_budget
+            controller.account = controller.account or name
+
+    principal_resolver = _build_principal_resolver(config)
+
+    class _Sink:
+        pass
+
+    sink = _Sink()
+    sink.config = config  # type: ignore[attr-defined]
+    from gateway.providers.binding import bind_provider_adapters
+
+    bind_provider_adapters(sink, config)
+
+    return {
+        "environments": dict(resolve_environments(config)),
+        "controllers": controllers,
+        "admission_controller": controllers.get(config.provider_id),
+        "principal_resolver": principal_resolver,
+        "environment_adapters": getattr(sink, "environment_adapters", None),
+        "provider_adapter": getattr(sink, "provider_adapter", None),
+        "adapter_terminal_detection": bool(
+            getattr(sink, "adapter_terminal_detection", False)),
+    }
 
 
 def _snapshot_for(prepared: RuntimeGeneration) -> Any:

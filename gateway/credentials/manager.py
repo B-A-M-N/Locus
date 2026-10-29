@@ -106,20 +106,38 @@ class CredentialLease:
     The lease is idempotent on exit: closing it twice releases once. That
     makes it safe for a caller that releases in a ``finally`` AND lets the
     scope exit do it too.
+
+    ``secret()`` resolves the secret through the acquired lease, so the
+    normal managed execution path never handles an unleased secret.
     """
 
-    __slots__ = ("_manager", "_record", "_released")
+    __slots__ = ("_manager", "_record", "_released", "_secret")
 
     def __init__(self, manager: "CredentialManager",
                  record: CredentialRecord) -> None:
         self._manager = manager
         self._record = record
         self._released = False
+        self._secret: SecretValue | None = None
         # Acquiring here (rather than in a separate manager method) keeps
         # the manager's PUBLIC API surface unchanged: the lease is the only
         # new object, and the manager still exposes exactly acquire() /
         # release() for in-flight accounting.
         manager.acquire(record)
+
+    def secret(self) -> SecretValue:
+        """The secret for the leased version.
+
+        A lease created by ``lease_for_target`` carries the secret resolved
+        atomically with the lease itself; otherwise it is read from the
+        store on first use (emergency revocation or purging may raise
+        :class:`CredentialUnavailable` here, which the caller must treat
+        as a gateway-side failure, never as a fallback to another key).
+        """
+        cached = self._secret
+        if cached is not None:
+            return cached
+        return self._manager.secret_for(self._record)
 
     @property
     def record(self) -> CredentialRecord:
@@ -253,46 +271,93 @@ class CredentialManager:
         account = _require_identifier("account", account)
         now = self._now() if now is None else now
         with self._lock:
-            candidates: List[CredentialRecord] = []
-            for by_version in self._records.values():
-                for record in by_version.values():
-                    if record.provider == provider and record.account == account:
-                        candidates.append(record)
-            # Detect known expiration: an active record past its known
-            # expires_at is demoted to expired status (once) and audited.
-            newly_expired = [
-                r
-                for r in candidates
-                if r.status == STATUS_ACTIVE and r.is_expired(now)
-            ]
-            for record in newly_expired:
-                self._apply_status_locked(
-                    record, STATUS_EXPIRED,
-                    detail=f"known expiration at {record.expires_at} detected",
-                    actor="gateway:expiry",
-                    audit_action=ACTION_EXPIRED,
-                )
-            eligible = [
-                r
-                for r in candidates
-                if r.status in ASSIGNABLE_STATUSES and not r.is_expired(now)
-            ]
-            if not eligible:
+            return self._select_locked(provider, account, now)
+
+    def _select_locked(
+        self, provider: str, account: str, now: float
+    ) -> CredentialRecord | None:
+        """Newest assignable record for the EXACT identity; lock held.
+
+        Shared by :meth:`select` and :meth:`lease_for_target` so both see
+        the same selection semantics (exact identity, expiry demotion,
+        assignable-status filter, newest-wins).
+        """
+        candidates: List[CredentialRecord] = []
+        for by_version in self._records.values():
+            for record in by_version.values():
+                if record.provider == provider and record.account == account:
+                    candidates.append(record)
+        # Detect known expiration: an active record past its known
+        # expires_at is demoted to expired status (once) and audited.
+        newly_expired = [
+            r
+            for r in candidates
+            if r.status == STATUS_ACTIVE and r.is_expired(now)
+        ]
+        for record in newly_expired:
+            self._apply_status_locked(
+                record, STATUS_EXPIRED,
+                detail=f"known expiration at {record.expires_at} detected",
+                actor="gateway:expiry",
+                audit_action=ACTION_EXPIRED,
+            )
+        eligible = [
+            r
+            for r in candidates
+            if r.status in ASSIGNABLE_STATUSES and not r.is_expired(now)
+        ]
+        if not eligible:
+            return None
+        best = max(
+            eligible, key=lambda r: (r.version, r.created_at, r.credential_id)
+        )
+        self._audit.append(
+            ts=now,
+            action=ACTION_SELECTED,
+            credential_id=best.credential_id,
+            version=best.version,
+            provider=best.provider,
+            account=best.account,
+            actor="gateway:selection",
+            detail=f"selected for ({provider}, {account})",
+        )
+        return best
+
+    def lease_for_target(
+        self,
+        provider: str,
+        account: str,
+        *,
+        now: float | None = None,
+    ) -> CredentialLease | None:
+        """Atomically select, pin and open a lease for one target identity.
+
+        Selection, in-flight registration AND the secret read happen under
+        ONE lock hold, so rotation, revocation or purging cannot intervene
+        between choosing a version and acquiring it: the returned lease
+        always owns a live in-flight reference to the version whose secret
+        it carries. Returns None when no assignable version exists (the
+        caller decides between passthrough and a typed failure).
+
+        A store failure while reading the secret rolls the in-flight
+        registration back and re-raises; no lease escapes without its
+        secret, and no count leaks without a lease.
+        """
+        provider = _require_identifier("provider", provider)
+        account = _require_identifier("account", account)
+        now = self._now() if now is None else now
+        with self._lock:
+            record = self._select_locked(provider, account, now)
+            if record is None:
                 return None
-            best = max(
-                eligible, key=lambda r: (r.version, r.created_at, r.credential_id)
-            )
-            self._audit.append(
-                ts=now,
-                action=ACTION_SELECTED,
-                credential_id=best.credential_id,
-                version=best.version,
-                provider=best.provider,
-                account=best.account,
-                actor="gateway:selection",
-                detail=f"selected for ({provider}, {account})",
-            )
-            return best
+            lease = CredentialLease(self, record)
+            try:
+                secret = self._store.get_secret(record.secret_ref)
+            except Exception:
+                lease.release()
+                raise
+            lease._secret = secret
+            return lease
 
     # -- record access (Principal composition) -------------------------------
 

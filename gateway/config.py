@@ -1154,6 +1154,27 @@ class ConfigValidationError(ValueError):
         super().__init__(f"configuration validation failed: {joined}")
 
 
+class GenerationConflict(ValueError):
+    """An administrative update named a stale expected generation.
+
+    Raised when ``expected_generation`` does not match the active
+    generation: another reload won the race and the loser must rebase, so
+    two concurrent reloads can never interleave into a mixed generation.
+    Carries no secret material.
+    """
+
+    status = 409
+    code = "generation_conflict"
+
+    def __init__(self, expected: int, actual: int) -> None:
+        self.expected = expected
+        self.actual = actual
+        super().__init__(
+            f"generation conflict: expected {expected}, "
+            f"active generation is {actual}"
+        )
+
+
 class ConfigFileError(ValueError):
     """A structured configuration file could not be read or parsed.
 
@@ -1323,15 +1344,25 @@ class ConfigManager:
     def config(self) -> GatewayConfig:
         return self._snapshot.config
 
-    def install(self, candidate: GatewayConfig, source: str = "") -> int:
+    def install(self, candidate: GatewayConfig, source: str = "",
+                expected_generation: int | None = None) -> int:
         """Validate ``candidate`` completely, then install it atomically.
 
         Returns the new generation. Raises ``ConfigValidationError`` and
         leaves the previous generation active when validation fails. A
         candidate identical in content to the active config still receives a
         NEW generation: installing is a reload event.
+
+        ``expected_generation`` is the caller's precondition: when given
+        and not equal to the active generation, ``GenerationConflict`` is
+        raised and nothing is installed, so conflicting concurrent
+        administrative updates cannot interleave.
         """
         with self._lock:
+            if (expected_generation is not None
+                    and expected_generation != self._snapshot.generation):
+                raise GenerationConflict(
+                    expected_generation, self._snapshot.generation)
             reasons = _collect_validation_reasons(candidate)
             if reasons:
                 raise ConfigValidationError(reasons)

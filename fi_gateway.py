@@ -116,6 +116,8 @@ from gateway.lifecycle import (
 )
 
 from gateway.config import (
+    ConfigValidationError,
+    GenerationConflict,
     RouteProviderConfigError,
     active_generation_config,
     env_rebuild_candidate,
@@ -146,7 +148,8 @@ from gateway.admission import (
     RouteCircuit,
     SharedAdmissionBudget,
 )
-from gateway.credentials.manager import CredentialManager
+from gateway.credentials.manager import CredentialLease, CredentialManager
+from gateway.runtime.context import RequestResources
 from gateway.credentials.resolution import (
     resolve_managed_credential,
     resolve_upstream_credential,
@@ -193,6 +196,10 @@ _seed_health_providers = seed_provider_health
 from gateway.observability.views import OperationalViews
 from gateway.observability.audit import OperationalAuditLog
 from gateway.observability.logging import WatchedLogFile as _RuntimeWatchedLogFile
+from gateway.runtime.composition import (
+    rebuild_runtime_bindings,
+    restart_required_changes,
+)
 from gateway.runtime.server import (
     BoundedThreadingHTTPServer as _RuntimeBoundedServer,
 )
@@ -1066,8 +1073,15 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         action must never be answerable without the credential. The candidate
         is validated COMPLETELY by ConfigManager.install before publication:
         on failure the previous valid generation stays active and unchanged.
-        Body: {"config": {...GatewayConfig kwargs...}} (optional; absent ->
-        rebuild from the current FI_GW_* environment).
+        Body: {"config": {...GatewayConfig kwargs...}, "expected_generation":
+        N} (both optional; absent config -> rebuild from the current
+        FI_GW_* environment; absent expected_generation -> no precondition).
+        A body that changes socket binding or worker topology (bind, port,
+        max_inbound_connections, request_header_timeout, log_file) is
+        rejected: those settings require a restart. Provider bindings,
+        client permissions, routing policy and admission limits are rebuilt
+        into new runtime objects and published atomically; in-flight
+        requests keep their pinned generation and drain on the old objects.
         """
         config_manager = getattr(self, "config_manager", None)
         if config_manager is None:
@@ -1090,6 +1104,7 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
         candidate_kwargs: Dict[str, Any] = {}
+        expected_generation: Optional[int] = None
         if raw.strip():
             try:
                 parsed = json.loads(raw.decode("utf-8"))
@@ -1098,6 +1113,14 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 candidate_kwargs = parsed.get("config") or {}
                 if not isinstance(candidate_kwargs, dict):
                     raise ValueError("'config' must be a JSON object")
+                expected_raw = parsed.get("expected_generation")
+                if expected_raw is not None:
+                    if (isinstance(expected_raw, bool)
+                            or not isinstance(expected_raw, int)
+                            or expected_raw < 1):
+                        raise ValueError(
+                            "'expected_generation' must be a positive integer")
+                    expected_generation = expected_raw
             except (ValueError, UnicodeDecodeError) as exc:
                 self._send_client_error(
                     400, "invalid_reload_payload", str(exc))
@@ -1111,18 +1134,39 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 # each other).
                 candidate = replace(active_generation_config(self), **{
                     k: v for k, v in candidate_kwargs.items()
+                    if k != "generation"
                 })
                 candidate.generation = 0
-                new_generation = config_manager.install(
-                    candidate, source="admin-reload")
             else:
                 # Env rebuild. The credential that authorised THIS reload is
                 # the one active at this moment; _env_rebuild_candidate
                 # carries it over when the environment does not mention
                 # FI_GW_STATUS_API_KEY (an empty key would fail closed and
                 # lock the operator out of the control plane).
-                new_generation = config_manager.install(
-                    env_rebuild_candidate(status_secret), source="env")
+                candidate = env_rebuild_candidate(status_secret)
+            # Restart-required settings are rejected before anything is
+            # built or installed: changing them needs a new listener.
+            restart_blocked = restart_required_changes(
+                active_generation_config(self), candidate)
+            if restart_blocked:
+                self._send_client_error(
+                    400, "restart_required",
+                    "reload changes restart-required settings "
+                    f"({', '.join(sorted(restart_blocked))}); restart the "
+                    f"gateway; generation {previous_generation} remains active",
+                )
+                return
+            # Prepare the complete executable generation BEFORE publication:
+            # an invalid adapter, provider or policy binding rejects the
+            # reload here, with the previous generation fully active.
+            prepared_bindings = rebuild_runtime_bindings(
+                candidate, previous=type(self))
+            new_generation = config_manager.install(
+                candidate, source="admin-reload",
+                expected_generation=expected_generation)
+        except GenerationConflict as exc:
+            self._send_client_error(409, exc.code, str(exc))
+            return
         except Exception as exc:
             # ConfigValidationError (or any candidate-construction failure):
             # the PREVIOUS generation stays active and unchanged.
@@ -1132,6 +1176,21 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 f"remains active ({exc})",
             )
             return
+        # Publish the prepared bindings with the installed config. In-flight
+        # requests pinned the previous generation (config snapshot plus
+        # instance-level binding references) and drain on the old objects.
+        handler_cls = type(self)
+        handler_cls.environments = prepared_bindings["environments"]
+        handler_cls.admission_controllers = prepared_bindings["controllers"]
+        handler_cls.admission_controller = prepared_bindings[
+            "admission_controller"]
+        handler_cls.principal_resolver = prepared_bindings[
+            "principal_resolver"]
+        handler_cls.environment_adapters = prepared_bindings[
+            "environment_adapters"]
+        handler_cls.provider_adapter = prepared_bindings["provider_adapter"]
+        handler_cls.adapter_terminal_detection = prepared_bindings[
+            "adapter_terminal_detection"]
         audit_log = getattr(self, "operational_audit_log", None)
         if audit_log is not None:
             try:
@@ -1229,6 +1288,28 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 self.config = pinned_snapshot.config
             except Exception:
                 pass  # pinning must never block request acceptance
+        # Snapshot every mutable runtime binding onto this instance so a
+        # mid-flight reload can never mix two generations inside one
+        # logical request. Handler instances serve exactly one request, so
+        # instance shadowing IS request scoping: later class-attribute
+        # swaps (reload) are invisible here, while fresh instances keep
+        # reading the active class attributes.
+        for _binding_name in (
+            "environments",
+            "admission_controllers",
+            "admission_controller",
+            "principal_resolver",
+            "credential_manager",
+            "model_router",
+            "provider_adapter",
+            "environment_adapters",
+            "operational_views",
+            "health_service",
+        ):
+            try:
+                setattr(self, _binding_name, getattr(self, _binding_name))
+            except AttributeError:
+                pass
         route = self._select_route()
         if route is None:
             self._send_route_error()
@@ -1270,55 +1351,11 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         except PrincipalError as exc:
             self._send_client_error(exc.status, exc.code, str(exc))
             return
-        # Resolve the upstream credential once for this logical request, bound to
-        # the selected environment, and preserve it across every retry and
-        # streaming attempt. Never re-read per attempt: that would let a request
-        # whose environment is fixed at selection use a different key later.
-        # With a credential manager configured, the record for the route's
-        # EXACT (provider, account) is selected instead and its real secret
-        # forwarded; the record is bracketed with acquire()/release() below so
-        # an in-flight request keeps its assigned version across a rotation.
-        # The account family names the upstream account (e.g. "production");
-        # the registry-backed selection below uses the route's exact provider
-        # and account identities with no cross-identity fallback. ARGUMENT 2
-        # is the route's own provider (with a binding table it can differ
-        # from the global provider id, and selecting on the global id would
-        # pick another provider's key or silently fall back to pass-through).
-        # The LAST argument stays config.provider_id: it names the PRIMARY
-        # environment — the only identity allowed the FI_GW_API_KEY alias —
-        # never a route provider, so a secondary environment can never
-        # inherit the primary secret through the alias.
-        credential_manager = self.credential_manager
-        credential_record, upstream_api_key = resolve_managed_credential(
-            credential_manager,
-            route_provider,
-            _route_account_identity(route.environment),
-            route.environment,
-            self.config.provider_id,
-        )
-        # Bracket the selected credential version for this logical request.
-        # acquire() pins in-flight use so a promoted-over version keeps its
-        # secret until this request settles; release() runs EXACTLY once, in
-        # the logical-request finally. ``admitted``/``admission_event`` are
-        # defined below; the release path tolerates early exits too.
-        if credential_record is not None:
-            credential_manager.acquire(credential_record)
-        # Collect, once per logical request, every secret VALUE that could be
-        # echoed back by the upstream and cross the gateway->client boundary
-        # in a response header or body:
-        #   1. the managed upstream credential used for THIS request (the
-        #      critical one);
-        #   2. in pass-through mode (no managed key) the client's own
-        #      Authorization / X-Api-Key values, which build_outbound_headers
-        #      forwards upstream AS the upstream credential;
-        #   3. defense in depth: the gateway's own configured secrets (client
-        #      credential secrets and the status API key), which a hostile or
-        #      misbehaving upstream could learn and echo.
-        # Invariant: a value sent upstream must never reappear downstream.
-        # Redaction is DOWNSTREAM-ONLY — what is sent upstream is untouched.
-        downstream_secrets = self._collect_downstream_secrets(
-            upstream_api_key,
-        )
+        # The upstream credential is resolved and acquired AFTER validation
+        # and admission (see below): acquiring here leaked the in-flight
+        # reference on every early return (invalid body, denied model,
+        # routing failure, admission rejection) before the settling
+        # cleanup ran.
         # Bodyless requests (notably GET /v1/models) do not require or expect
         # Content-Length. Only body-bearing methods go through _read_body().
         body = b"" if method in {"GET", "HEAD", "DELETE"} else self._read_body()
@@ -1569,6 +1606,74 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 self._complete_request_log(log_entry)
             return
 
+        # Resolve and acquire the upstream credential once for this logical
+        # request, AFTER validation and admission, and preserve it across
+        # every retry and streaming attempt. Never re-read per attempt: that
+        # would let a request whose environment is fixed at selection use a
+        # different key later.
+        #
+        # With a credential manager configured, the record for the route's
+        # EXACT (provider, account) is leased atomically (select + pin +
+        # secret under one lock) and its real secret forwarded; the lease is
+        # registered with the request resource scope immediately below, so
+        # its lifetime ends in scope cleanup — the logical-request finally —
+        # never in a retry, admission or HTTP error branch. Acquiring here
+        # (after every early return) closes the previous leak where an
+        # invalid body, denied model, routing failure or admission rejection
+        # returned before the settling cleanup ran.
+        #
+        # The account family names the upstream account (e.g. "production");
+        # selection uses the route's exact provider and account identities
+        # with no cross-identity fallback. ARGUMENT 2 is the route's own
+        # provider (with a binding table it can differ from the global
+        # provider id, and selecting on the global id would pick another
+        # provider's key or silently fall back to pass-through). The LAST
+        # argument stays config.provider_id: it names the PRIMARY
+        # environment — the only identity allowed the FI_GW_API_KEY alias —
+        # never a route provider, so a secondary environment can never
+        # inherit the primary secret through the alias.
+        request_resources = RequestResources()
+        credential_manager = self.credential_manager
+        credential_lease: Optional[CredentialLease] = None
+        credential_record = None
+        upstream_api_key = ""
+        if credential_manager is None:
+            _, upstream_api_key = resolve_managed_credential(
+                None,
+                route_provider,
+                _route_account_identity(self.active_route.environment),
+                self.active_route.environment,
+                self.config.provider_id,
+            )
+        else:
+            credential_lease = credential_manager.lease_for_target(
+                route_provider,
+                _route_account_identity(self.active_route.environment),
+            )
+            if credential_lease is not None:
+                credential_record = credential_lease.record
+                upstream_api_key = credential_lease.secret().reveal()
+            # No assignable version: fall back to passthrough exactly as
+            # before (a managed-only environment fails closed through
+            # resolve_credential_binding in the runtime path).
+            if credential_lease is not None:
+                request_resources.register_lease(credential_lease)
+        # Collect, once per logical request, every secret VALUE that could be
+        # echoed back by the upstream and cross the gateway->client boundary
+        # in a response header or body:
+        #   1. the managed upstream credential used for THIS request (the
+        #      critical one);
+        #   2. in pass-through mode (no managed key) the client's own
+        #      Authorization / X-Api-Key values, which build_outbound_headers
+        #      forwards upstream AS the upstream credential;
+        #   3. defense in depth: the gateway's own configured secrets (client
+        #      credential secrets and the status API key), which a hostile or
+        #      misbehaving upstream could learn and echo.
+        # Invariant: a value sent upstream must never reappear downstream.
+        # Redaction is DOWNSTREAM-ONLY — what is sent upstream is untouched.
+        downstream_secrets = self._collect_downstream_secrets(
+            upstream_api_key,
+        )
         # One shared-guard bridge per logical request: retries share its state.
         self._new_guard_bridge(request_id)
 
@@ -2638,12 +2743,12 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                     cancelled=log_entry.cancellation_cause == "client_disconnected",
                     ticket=admission_event,
                 )
-            # The managed credential version is released exactly once per
-            # logical request, when the request settles (success, failure,
-            # cancellation or disconnect) — never per physical attempt, so
-            # retries keep the version they were assigned.
-            if credential_record is not None:
-                credential_manager.release(credential_record)
+            # Scope-owned resources (the credential lease, ...) settle
+            # exactly once with the logical request — success, failure,
+            # cancellation or disconnect — never per physical attempt, so
+            # retries keep the version they were assigned. The lease
+            # release is idempotent, so scope exit and this close agree.
+            request_resources.close()
 
     def _collect_downstream_secrets(self, upstream_api_key: str) -> Tuple[str, ...]:
         """Collect the secret VALUES that must not cross the client boundary.
@@ -2995,12 +3100,14 @@ def _reload_config_from_env():
     """Reload the active configuration generation from the FI_GW_* environment.
 
     Shared by the SIGHUP signal worker in main(). On success the
-    GatewayHandler class attribute is rebound to the newly active
-    configuration, so the control plane can never observe a stale startup
+    GatewayHandler class attributes are rebound to the newly active
+    generation, so the control plane can never observe a stale startup
     generation. An invalid environment raises ConfigValidationError and the
     previous generation stays active and unchanged (the caller logs and keeps
-    running). Returns ``(previous_generation, new_generation)``, or None when
-    no ConfigManager is configured.
+    running). Like the admin endpoint, the full executable bindings are
+    prepared before publication and in-flight requests keep their pinned
+    generation. Returns ``(previous_generation, new_generation)``, or None
+    when no ConfigManager is configured.
     """
     manager = GatewayHandler.config_manager
     if manager is None:
@@ -3009,13 +3116,36 @@ def _reload_config_from_env():
     previous_key = manager.snapshot.config.status_api_key
     # Same source as reload_from_env(), with the control credential carried
     # over when the environment does not mention FI_GW_STATUS_API_KEY.
-    new_generation = manager.install(
-        env_rebuild_candidate(previous_key), source="env")
+    candidate = env_rebuild_candidate(previous_key)
+    try:
+        prepared_bindings = rebuild_runtime_bindings(
+            candidate, previous=GatewayHandler)
+    except ConfigValidationError:
+        raise
+    except Exception as exc:
+        # A candidate whose executable bindings cannot be constructed
+        # (per-environment limits, unknown adapter) is a validation
+        # failure: nothing is installed and the previous generation stays
+        # active, exactly as with a rejected config value.
+        raise ConfigValidationError([str(exc)]) from exc
+    new_generation = manager.install(candidate, source="env")
     # Class-attribute rebind: fresh control-plane handler instances resolve
     # self.config through the class, so it must track the active generation.
     # In-flight requests pinned their generation in _proxy() as an INSTANCE
-    # attribute and are untouched by this rebinding.
+    # attribute (config snapshot plus binding references) and are untouched
+    # by this rebinding.
     GatewayHandler.config = manager.snapshot.config
+    GatewayHandler.environments = prepared_bindings["environments"]
+    GatewayHandler.admission_controllers = prepared_bindings["controllers"]
+    GatewayHandler.admission_controller = prepared_bindings[
+        "admission_controller"]
+    GatewayHandler.principal_resolver = prepared_bindings[
+        "principal_resolver"]
+    GatewayHandler.environment_adapters = prepared_bindings[
+        "environment_adapters"]
+    GatewayHandler.provider_adapter = prepared_bindings["provider_adapter"]
+    GatewayHandler.adapter_terminal_detection = prepared_bindings[
+        "adapter_terminal_detection"]
     audit_log = GatewayHandler.operational_audit_log
     if audit_log is not None:
         try:

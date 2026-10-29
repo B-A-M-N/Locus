@@ -713,10 +713,10 @@ class RotationTests(unittest.TestCase):
             public_methods,
             {
                 "acquire", "activate", "audit_log", "expire", "get_record",
-                "inflight_count", "promote", "provider_adapter", "purge",
-                "quarantine", "register", "release", "resolve_for_principal",
-                "revoke", "rotate", "secret_for", "select", "stage_candidate",
-                "status",
+                "inflight_count", "lease_for_target", "promote",
+                "provider_adapter", "purge", "quarantine", "register",
+                "release", "resolve_for_principal", "revoke", "rotate",
+                "secret_for", "select", "stage_candidate", "status",
             },
         )
 

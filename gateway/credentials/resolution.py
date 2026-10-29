@@ -18,17 +18,48 @@ A credential is NEVER resolved across those identities.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Tuple
 
 if TYPE_CHECKING:  # pragma: no cover - import only needed for type checkers
-    from gateway.credentials.manager import CredentialManager
+    from gateway.credentials.manager import CredentialLease, CredentialManager
     from gateway.credentials.store import CredentialRecord
 
 __all__ = [
+    "CredentialBinding",
+    "ManagedCredentialUnavailable",
+    "resolve_credential_binding",
     "resolve_managed_credential",
     "resolve_upstream_credential",
     "route_account_identity",
 ]
+
+
+@dataclass(frozen=True)
+class CredentialBinding:
+    """Resolved upstream credential for one logical request.
+
+    ``mode`` is ``"managed"`` (a leased store credential — the normal
+    managed path, released exactly once by scope cleanup) or
+    ``"passthrough"`` (the client's own credential is forwarded upstream;
+    no lease exists). ``secret`` is the value to send upstream; ``lease``
+    is None in passthrough mode.
+    """
+
+    mode: str
+    lease: "CredentialLease | None"
+    secret: str
+
+
+class ManagedCredentialUnavailable(Exception):
+    """No managed credential for an environment that forbids passthrough.
+
+    A managed-only environment must fail closed (never substitute another
+    identity's key, never silently downgrade to client passthrough).
+    """
+
+    status = 500
+    code = "credential_unavailable"
 
 
 def resolve_upstream_credential(environment: str, provider_id: str) -> str:
@@ -97,6 +128,50 @@ def resolve_managed_credential(
     if record is None:
         return None, ""
     return record, manager.secret_for(record).reveal()
+
+
+def resolve_credential_binding(
+    manager: "CredentialManager | None",
+    provider: str,
+    account: str,
+    environment: str,
+    provider_id: str,
+    *,
+    allow_passthrough: bool = True,
+) -> CredentialBinding:
+    """Resolve one request's upstream credential as an explicit binding.
+
+    Managed mode (``manager`` set) opens an atomic
+    :meth:`lease_for_target` — selection, in-flight pin and secret read
+    under one lock — and returns ``mode="managed"`` with the live lease.
+    The caller registers the lease with its resource scope immediately;
+    its lifetime ends in scope cleanup, never in a retry or error branch.
+
+    ``allow_passthrough=False`` marks a managed-only environment: an
+    absent managed credential raises :class:`ManagedCredentialUnavailable`
+    instead of downgrading to client passthrough. The default (True)
+    preserves the historical fallback for environments without a store.
+    """
+    if manager is None:
+        if not allow_passthrough:
+            raise ManagedCredentialUnavailable(
+                f"no managed credential configured for environment "
+                f"{environment!r} and passthrough is not permitted"
+            )
+        return CredentialBinding(
+            mode="passthrough", lease=None,
+            secret=resolve_upstream_credential(environment, provider_id),
+        )
+    lease = manager.lease_for_target(provider, account)
+    if lease is None:
+        if not allow_passthrough:
+            raise ManagedCredentialUnavailable(
+                f"no assignable credential for ({provider}, {account}) in "
+                f"environment {environment!r} and passthrough is not permitted"
+            )
+        return CredentialBinding(mode="passthrough", lease=None, secret="")
+    return CredentialBinding(
+        mode="managed", lease=lease, secret=lease.secret().reveal())
 
 
 def route_account_identity(environment: str) -> str:

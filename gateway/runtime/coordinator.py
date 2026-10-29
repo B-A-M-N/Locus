@@ -92,12 +92,36 @@ class RequestCoordinator:
 
     # -- stage 3: reserve scoped resources --------------------------------
     def reserve_resources(self, plan: RequestPlan) -> RequestResources:
-        """Create the scoped resource owner for this logical request.
-
-        Wave 1: ownership container only. Lease/ticket acquisition stays
-        in the handler until R3 wires CredentialLease into this scope.
-        """
+        """Create the scoped resource owner for this logical request."""
         return RequestResources()
+
+    def acquire_credential(self, plan: RequestPlan,
+                           resources: RequestResources) -> Any:
+        """Atomically lease the plan's executable credential into scope.
+
+        Uses ``lease_for_target`` (select + pin + secret under one lock)
+        and registers the lease with ``resources`` immediately, so its
+        lifetime ends in resource-scope cleanup — never in a retry or
+        error branch. Returns the ``CredentialBinding`` (managed, or
+        passthrough when the plan's environment permits it).
+        """
+        from gateway.credentials.resolution import resolve_credential_binding
+
+        generation = plan.generation
+        binding = resolve_credential_binding(
+            generation.credential_manager,
+            plan.route_provider or plan.target_provider,
+            plan.route.environment
+            if hasattr(plan.route, "environment") else "",
+            plan.route.environment
+            if hasattr(plan.route, "environment") else "",
+            generation.config.provider_id
+            if generation.config is not None else "",
+            allow_passthrough=True,
+        )
+        if binding.lease is not None:
+            resources.register_lease(binding.lease)
+        return binding
 
     # -- stage 4/5: execute + settle (delegated in Wave 1) ----------------
     def execute_logical_request(self, plan: RequestPlan,
