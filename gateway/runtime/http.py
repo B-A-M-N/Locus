@@ -7,6 +7,7 @@ Owns no model router, spend ledger, or admission policy.
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Dict, Optional, Tuple
 
 #: Administrative control-plane body ceiling. Deliberately far below the
@@ -23,73 +24,88 @@ class ControlBodyError(ValueError):
         self.code = code
 
 
+def _has_content_length(headers: Any) -> bool:
+    """Case-insensitive Content-Length presence check (no body read)."""
+    if headers is None:
+        return False
+    get = getattr(headers, "get", None)
+    if callable(get):
+        for key in ("Content-Length", "content-length", "CONTENT-LENGTH"):
+            try:
+                if get(key) is not None:
+                    return True
+            except Exception:
+                continue
+        try:
+            items = headers.items()
+        except Exception:
+            return False
+        for k, _v in items:
+            try:
+                if isinstance(k, str) and k.lower() == "content-length":
+                    return True
+            except Exception:
+                continue
+        return False
+    try:
+        return "Content-Length" in headers
+    except Exception:
+        return False
+
+
 def read_control_body(handler: Any, *, max_bytes: int = CONTROL_BODY_MAX_BYTES,
                       timeout: float = 10.0) -> bytes:
-    """Bounded control-plane body reader owned by the runtime HTTP layer.
+    """Bounded control-plane body reader (HTTP translation layer).
 
-    - Missing Content-Length -> b"" (no body).
-    - Invalid or negative length -> 400.
-    - Length above the administrative ceiling -> 413 without buffering it.
-    - Stalled upload -> 408 after the bounded deadline.
+    The authoritative byte discipline lives in
+    :func:`gateway.transport.read_control_body`; this wrapper only
+    adapts handler-shaped input and translates its typed failures into
+    the HTTP-layer :class:`ControlBodyError` (status + code + message)
+    the endpoints serialize. Kept here so control endpoints never
+    touch ``rfile`` directly.
+
+    - Missing Content-Length -> b"" (no body): an absent reload body
+      means "rebuild from the current environment", a long-standing
+      tolerance preserved here.
+    - Invalid or negative length -> 400; above the administrative
+      ceiling -> 413 without buffering; contradictory framing -> 400;
+      stalled/truncated upload -> 408/400 after the bounded deadline.
     """
-    raw_length = handler.headers.get("Content-Length")
-    if raw_length is None:
+    headers = getattr(handler, "headers", {}) or {}
+    if not _has_content_length(headers):
         return b""
+    from gateway.transport import (
+        ControlBodyError as _TransportBodyError,
+    )
+    from gateway.transport import read_control_body as _read_bounded
+
+    deadline = time.monotonic() + max(0.1, float(timeout))
     try:
-        length = int(raw_length)
-    except (TypeError, ValueError):
-        raise ControlBodyError(400, "invalid_content_length",
-                               "invalid Content-Length")
-    if length < 0:
-        raise ControlBodyError(400, "invalid_content_length",
-                               "invalid Content-Length")
-    if length == 0:
-        return b""
-    if length > max_bytes:
-        raise ControlBodyError(413, "control_body_too_large",
-                               "control body exceeds administrative ceiling")
-    deadline = __import__("time").monotonic() + max(0.1, float(timeout))
-    body_parts: list = []
-    remaining = length
-    connection = getattr(handler, "connection", None)
-    rfile = handler.rfile
-    try:
-        while remaining:
-            time_left = deadline - __import__("time").monotonic()
-            if time_left <= 0:
-                raise ControlBodyError(408, "control_body_timeout",
-                                       "control body read timeout")
-            if connection is not None:
-                try:
-                    connection.settimeout(time_left)
-                except Exception:
-                    pass
-            chunk = rfile.read(min(remaining, 65536))
-            if not chunk:
-                raise ControlBodyError(400, "control_body_truncated",
-                                       "control body ended before Content-Length bytes")
-            body_parts.append(chunk)
-            remaining -= len(chunk)
-    finally:
-        try:
-            if connection is not None:
-                header_timeout = getattr(
-                    getattr(handler, "config", None),
-                    "request_header_timeout", 15.0)
-                connection.settimeout(header_timeout)
-        except Exception:
-            pass
-    body = b"".join(body_parts)
-    if len(body) != length:
-        raise ControlBodyError(400, "control_body_truncated",
-                               "control body ended before Content-Length bytes")
-    return body
+        return _read_bounded(
+            handler.rfile, headers,
+            max_bytes=max_bytes, deadline=deadline)
+    except _TransportBodyError as exc:
+        status = getattr(exc, "status", 400)
+        if status == 408:
+            code = "control_body_timeout"
+        elif status == 413:
+            code = "control_body_too_large"
+        else:
+            code = "invalid_control_body"
+            status = 400
+        raise ControlBodyError(status, code, str(exc))
 
 
-def parse_reload_body(raw: bytes) -> Dict[str, Any]:
-    """Parse an admin-reload body into candidate config kwargs."""
+def parse_reload_envelope(raw: bytes) -> Tuple[Dict[str, Any], Any]:
+    """Parse an admin-reload body into (config kwargs, expected gen).
+
+    Returns ``({}, None)`` for an empty body. Raises
+    :class:`ControlBodyError` (400) for non-JSON payloads, non-object
+    envelopes, non-object ``config`` members, or a malformed
+    ``expected_generation`` -- all before any installation is attempted.
+    """
     if not raw.strip():
-        return {}
+        return {}, None
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:
@@ -101,6 +117,20 @@ def parse_reload_body(raw: bytes) -> Dict[str, Any]:
     if not isinstance(candidate_kwargs, dict):
         raise ControlBodyError(400, "invalid_reload_payload",
                                "'config' must be a JSON object")
+    expected_generation = parsed.get("expected_generation")
+    if expected_generation is not None:
+        if (isinstance(expected_generation, bool)
+                or not isinstance(expected_generation, int)
+                or expected_generation < 1):
+            raise ControlBodyError(
+                400, "invalid_reload_payload",
+                "'expected_generation' must be a positive integer")
+    return candidate_kwargs, expected_generation
+
+
+def parse_reload_body(raw: bytes) -> Dict[str, Any]:
+    """Parse an admin-reload body into candidate config kwargs."""
+    candidate_kwargs, _expected = parse_reload_envelope(raw)
     return candidate_kwargs
 
 

@@ -162,6 +162,16 @@ class AccountingService:
         self._prices = price_table
         self._strict_unpriced = strict_unpriced
 
+    @property
+    def ledger(self) -> Any:
+        """The underlying spend ledger (shared across policy reloads)."""
+        return self._ledger
+
+    @property
+    def guard(self) -> Any:
+        """The budget guard holding this service's reservations."""
+        return self._guard
+
     # -- orchestration ----------------------------------------------------
 
     def preflight(

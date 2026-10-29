@@ -196,6 +196,7 @@ class SpendLedger:
                     continue
                 meta = self._lifecycle_meta.get(attempt_id, {})
                 estimate = meta.get("estimate_usd")
+                unquantified = estimate is None
                 out.append({
                     "attempt_id": attempt_id,
                     "state": state,
@@ -207,6 +208,7 @@ class SpendLedger:
                         else Decimal(str(estimate))
                         if estimate is not None else Decimal("0")
                     ),
+                    "unquantified": unquantified,
                     "price_version": meta.get("price_version"),
                     "client_identity": meta.get("client_identity"),
                     "logical_id": meta.get("logical_id"),
@@ -861,6 +863,8 @@ class SqliteSpendLedger:
                 amount = Decimal(estimate) if estimate is not None else Decimal("0")
             except Exception:
                 amount = Decimal("0")
+                estimate = None
+            unquantified = estimate is None
             stamp = created_at or updated_at
             try:
                 at = _parse_stored_ts(stamp) if stamp else None
@@ -873,6 +877,7 @@ class SqliteSpendLedger:
                 "account": account,
                 "model": model,
                 "estimate_usd": amount,
+                "unquantified": unquantified,
                 "price_version": price_version,
                 "client_identity": client_identity,
                 "logical_id": logical_id,

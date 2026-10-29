@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
@@ -34,9 +35,8 @@ class Runtime:
             generation_number=self.generation.generation + 1,
             source=source or "reload",
             previous=self.generation,
+            base_generation=self.generation.generation,
         )
-        object.__setattr__(
-            prepared, "base_generation", self.generation.generation)
         return prepared
 
     def install_generation(self, prepared: RuntimeGeneration,
@@ -196,6 +196,7 @@ def build_generation(
     generation_number: int = 1,
     source: str = "startup",
     previous: Optional[RuntimeGeneration] = None,
+    base_generation: Any = None,
 ) -> RuntimeGeneration:
     """Construct and validate every executable binding for ``config``.
 
@@ -305,6 +306,7 @@ def build_generation(
         uncertain_attempts=tuple(uncertain_attempts),
         adapter_terminal_detection=bool(terminal_detection),
         source=source,
+        base_generation=base_generation,
     )
 
 
@@ -440,18 +442,40 @@ def _compile_spend_limits(config: Any, ledger: Any) -> list:
     limits = []
     quotas = getattr(config, "client_quotas", None) or {}
     for client, grant in quotas.items():
-        if not isinstance(grant, dict):
-            continue
-        daily = grant.get("max_daily_spend_usd")
-        if daily is not None:
+        # Frozen installed configs expose read-only mappings here, not
+        # plain dicts -- accept any Mapping. Anything else is a malformed
+        # enforced limit and must raise, never be silently skipped (a
+        # skipped client quota is a silently unenforced spending cap).
+        if not isinstance(grant, Mapping):
+            raise RuntimeError(
+                f"client quota for {client!r} must be a mapping of "
+                f"quota keys to numbers, got {type(grant).__name__}")
+        for key, period in (("max_daily_spend_usd", BudgetPeriod.DAILY),
+                            ("max_monthly_spend_usd", BudgetPeriod.MONTHLY)):
+            raw = grant.get(key)
+            if raw is None:
+                continue
+            try:
+                cap = Decimal(str(raw))
+            except Exception as exc:
+                raise RuntimeError(
+                    f"client quota {key!r} for {client!r} is not a "
+                    f"number: {raw!r}") from exc
+            if not cap.is_finite():
+                raise RuntimeError(
+                    f"client quota {key!r} for {client!r} must be "
+                    f"finite, got {raw!r}")
+            if cap < 0:
+                raise RuntimeError(
+                    f"client quota {key!r} for {client!r} must be "
+                    f"non-negative, got {raw!r}")
+            if cap == 0:
+                # Documented unlimited semantics: zero means no cap, the
+                # same as an absent key. Compiling a zero limit would
+                # flip unlimited to deny-all.
+                continue
             limits.append(_Limit(
-                BudgetScope.CLIENT, BudgetPeriod.DAILY,
-                Decimal(str(daily)), client_identity=client))
-        monthly = grant.get("max_monthly_spend_usd")
-        if monthly is not None:
-            limits.append(_Limit(
-                BudgetScope.CLIENT, BudgetPeriod.MONTHLY,
-                Decimal(str(monthly)), client_identity=client))
+                BudgetScope.CLIENT, period, cap, client_identity=client))
     raw_global = os.environ.get("FI_GW_GLOBAL_DAILY_SPEND_USD", "").strip()
     if raw_global:
         try:
@@ -489,6 +513,27 @@ def _build_model_router(config: Any) -> Any:
     return Router(ModelRegistry(specs), RoutingPolicy())
 
 
+def _accounting_policy_signature(config: Any, ledger_path: Any,
+                                   prices_path: Any, prices_digest: Any,
+                                   limits: Any) -> Any:
+    """Comparable identity of one generation's accounting policy.
+
+    Storage backend, budget mode, ledger location, price content, and
+    every compiled monetary limit. Two generations with equal
+    signatures enforce identical policy over (possibly) shared state;
+    any difference forces a rebuild so new pricing/limits apply to new
+    work while outstanding reservations migrate (see below).
+    """
+    key = []
+    for lim in limits:
+        key.append((
+            lim.scope.name, lim.period.name, str(lim.limit),
+            lim.client_identity or "", lim.provider or "",
+            lim.account or "",
+        ))
+    return (ledger_path, prices_path, prices_digest, tuple(sorted(key)))
+
+
 def _build_accounting_service(config: Any, previous: Any = None) -> Any:
     """Construct (or reuse) the generation's accounting service.
 
@@ -504,24 +549,34 @@ def _build_accounting_service(config: Any, previous: Any = None) -> Any:
 
     Budget mode:
 
-    - ``observe`` (default): unbounded guard + empty price table --
-      every attempt is accounted, nothing is denied.
+    - ``observe`` (default): unbounded guard -- every attempt is
+      accounted, nothing is denied. A valid price file
+      (``FI_GW_PRICES_PATH``), when given, prices actual recorded usage;
+      otherwise an empty price table records everything unpriced.
     - ``enforce``: strictly-priced guard compiled from real limits
       (per-client quota caps + optional global daily cap) over a
       validated price file (``FI_GW_PRICES_PATH``) on durable storage.
       Missing prices, missing limits, or non-durable storage raise at
-      startup instead of silently running observe-only.
+      startup instead of silently running observe-only. Unquantified
+      uncertain liabilities deny their scope until reconciled.
 
-    A previous generation's service is reused wholesale when storage
-    AND budget mode both match: its guard owns outstanding in-flight
-    holds, which must never be dropped by a reload. When a durable
-    ledger is freshly opened, dispatched-but-unsettled attempts left by
-    a killed process are reconciled to UNCERTAIN (returned alongside
-    the service) -- never silently released as if no spending occurred.
+    A previous generation's service is reused wholesale only when the
+    full policy signature matches (modes, ledger location, price
+    content, compiled limits). On any policy change the ledger object
+    is preserved when storage is unchanged, outstanding holds and
+    retained liabilities migrate to the rebuilt guard, and the new
+    pricing/limits govern new work -- in-flight reservations are never
+    dropped by a reload. When a durable ledger is freshly opened,
+    dispatched-but-unsettled attempts left by a killed process are
+    reconciled to UNCERTAIN (returned alongside the service) -- never
+    silently released as if no spending occurred.
 
-    Fail-closed: ``FI_GW_REQUIRE_PRICING=1`` demands a configured price
-    source before startup even in observe mode.
+    Fail-closed: ``FI_GW_REQUIRE_PRICING=1`` demands a validly
+    configured price source -- it raises only when pricing is required
+    but no usable price file exists, not whenever the flag is set.
     """
+    import hashlib
+
     from gateway.accounting.budgets import BudgetGuard
     from gateway.accounting.pricing import PriceTable
     from gateway.accounting.service import AccountingService
@@ -535,86 +590,126 @@ def _build_accounting_service(config: Any, previous: Any = None) -> Any:
             f"unknown FI_GW_BUDGET_MODE={budget!r}; expected 'observe' "
             "or 'enforce'")
 
-    prev_service = getattr(previous, "accounting_service", None)
-    if (prev_service is not None
-            and getattr(prev_service, "accounting_mode", "memory") == mode
-            and getattr(prev_service, "budget_mode", "observe") == budget):
-        return prev_service, []
-
-    if os.environ.get("FI_GW_REQUIRE_PRICING", "").strip().lower() in (
+    require_pricing = os.environ.get(
+        "FI_GW_REQUIRE_PRICING", "").strip().lower() in (
         "1", "true", "yes", "on",
-    ):
+    )
+    prices_path = os.environ.get("FI_GW_PRICES_PATH", "").strip() or None
+    prices_digest = None
+    prices: Any = None
+    if prices_path is not None:
+        from gateway.accounting.pricing import load_price_table
+
+        try:
+            with open(prices_path, "rb") as handle:
+                prices_digest = hashlib.sha256(handle.read()).hexdigest()
+        except OSError as exc:
+            raise RuntimeError(
+                "cannot read price file %r: %s" % (prices_path, exc)
+            ) from exc
+        try:
+            prices = load_price_table(prices_path)
+        except ValueError as exc:
+            raise RuntimeError(
+                "invalid price file %r: %s" % (prices_path, exc)) from exc
+    elif budget == "enforce":
+        raise RuntimeError(
+            "FI_GW_BUDGET_MODE=enforce requires FI_GW_PRICES_PATH: "
+            "enforced spending needs a validated price file."
+        )
+    elif require_pricing:
         raise RuntimeError(
             "FI_GW_REQUIRE_PRICING is set but no price source is "
-            "configured: enforced monetary budgets cannot start without "
-            "prices. Provide a PriceTable-backed accounting service "
-            "programmatically or unset FI_GW_REQUIRE_PRICING to run in "
-            "lenient (observe-only) mode."
+            "configured: set FI_GW_PRICES_PATH to a validated price "
+            "file. Pricing is required, but none is validly configured."
         )
 
-    if mode in ("durable", "sqlite"):
+    ledger_path = os.environ.get("FI_GW_LEDGER_PATH", "").strip() or None
+    if budget == "enforce" and mode not in ("durable", "sqlite"):
+        raise RuntimeError(
+            "FI_GW_BUDGET_MODE=enforce requires durable accounting "
+            "storage: set FI_GW_ACCOUNTING_MODE=durable (or sqlite) "
+            "with FI_GW_LEDGER_PATH. In-process ledgers cannot "
+            "coordinate reservations across restarts."
+        )
+    if mode in ("durable", "sqlite") and not ledger_path:
+        raise RuntimeError(
+            "durable accounting storage requires FI_GW_LEDGER_PATH"
+        )
+
+    limits = _compile_spend_limits(config, None) if budget == "enforce" else []
+    if budget == "enforce" and not limits:
+        raise RuntimeError(
+            "FI_GW_BUDGET_MODE=enforce has no configured spend "
+            "limits: set per-client max_daily/max_monthly_spend_usd "
+            "quotas or FI_GW_GLOBAL_DAILY_SPEND_USD."
+        )
+    signature = (
+        mode, budget,
+        _accounting_policy_signature(
+            config, ledger_path, prices_path, prices_digest, limits),
+    )
+
+    prev_service = getattr(previous, "accounting_service", None)
+    if (prev_service is not None
+            and getattr(prev_service, "accounting_policy", None)
+            == signature):
+        return prev_service, []
+
+    # Policy changed (or first build): rebuild guard/prices/service, but
+    # keep the ledger object whenever storage is unchanged so spend
+    # history, lifecycle markers, and the open connection survive the
+    # reload. Outstanding reservations migrate to the new guard; new
+    # pricing and limits govern new work.
+    prev_ledger = getattr(prev_service, "ledger", None)
+    prev_guard = getattr(prev_service, "guard", None)
+    prev_signature = getattr(prev_service, "accounting_policy", None)
+    # Signature shape: (mode, budget, (ledger_path, prices_path,
+    # prices_digest, limits_key)). The ledger object is reusable only
+    # when both the mode and the ledger location are unchanged.
+    reuse_ledger = (
+        prev_ledger is not None
+        and isinstance(prev_signature, tuple)
+        and len(prev_signature) == 3
+        and prev_signature[0] == mode
+        and isinstance(prev_signature[2], tuple)
+        and prev_signature[2][0] == ledger_path
+    )
+    fresh_open = False
+    if reuse_ledger:
+        ledger = prev_ledger
+    elif mode in ("durable", "sqlite"):
         from gateway.accounting.ledger import SqliteSpendLedger
 
-        ledger_path = os.environ.get("FI_GW_LEDGER_PATH", "").strip()
-        if not ledger_path:
-            raise RuntimeError(
-                "durable accounting storage requires FI_GW_LEDGER_PATH"
-            )
         ledger = SqliteSpendLedger(ledger_path)
         fresh_open = True
-        durable = True
     elif mode in ("memory", ""):
         from gateway.accounting.ledger import SpendLedger
 
         ledger = SpendLedger()
-        fresh_open = False
-        durable = False
     else:
         raise RuntimeError(
             f"unknown FI_GW_ACCOUNTING_MODE={mode!r}; expected 'disabled', "
             "'memory', 'durable', or 'sqlite'"
         )
-
     if budget == "enforce":
-        from gateway.accounting.pricing import load_price_table
-
-        if not durable:
-            raise RuntimeError(
-                "FI_GW_BUDGET_MODE=enforce requires durable accounting "
-                "storage: set FI_GW_ACCOUNTING_MODE=durable (or sqlite) "
-                "with FI_GW_LEDGER_PATH. In-process ledgers cannot "
-                "coordinate reservations across restarts."
-            )
-        prices_path = os.environ.get("FI_GW_PRICES_PATH", "").strip()
-        if not prices_path:
-            raise RuntimeError(
-                "FI_GW_BUDGET_MODE=enforce requires FI_GW_PRICES_PATH: "
-                "enforced spending needs a validated price file."
-            )
-        try:
-            prices: Any = load_price_table(prices_path)
-        except ValueError as exc:
-            raise RuntimeError(
-                "invalid price file %r: %s" % (prices_path, exc)) from exc
-        limits = _compile_spend_limits(config, ledger)
-        if not limits:
-            raise RuntimeError(
-                "FI_GW_BUDGET_MODE=enforce has no configured spend "
-                "limits: set per-client max_daily/max_monthly_spend_usd "
-                "quotas or FI_GW_GLOBAL_DAILY_SPEND_USD."
-            )
-        guard = BudgetGuard(ledger, tuple(limits))
+        guard = BudgetGuard(
+            ledger, tuple(limits), deny_unquantified=True)
         service = AccountingService(
             ledger, guard, prices, strict_unpriced=True,
         )
     else:
         guard = BudgetGuard.unbounded_global(ledger)
-        prices = PriceTable(provider="*", version="empty", rates={})
+        table = (prices if prices is not None else PriceTable(
+            provider="*", version="empty", rates={}))
         service = AccountingService(
-            ledger, guard, prices, strict_unpriced=False,
+            ledger, guard, table, strict_unpriced=False,
         )
+    if prev_guard is not None and reuse_ledger:
+        prev_guard.transfer_reservations_to(guard)
     service.accounting_mode = mode  # type: ignore[attr-defined]
     service.budget_mode = budget  # type: ignore[attr-defined]
+    service.accounting_policy = signature  # type: ignore[attr-defined]
     uncertain: list = []
     if fresh_open:
         uncertain = service.reconcile_unsettled()

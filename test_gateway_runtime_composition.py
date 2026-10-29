@@ -325,6 +325,275 @@ def test_enforce_mode_builds_strict_service_and_denies_over_budget():
         first.release()
 
 
+def test_enforce_client_only_quotas_without_global_cap():
+    # P0-05 mandatory regression: with NO global cap, frozen per-client
+    # quotas must still compile and deny pre-dispatch once spent. A
+    # global cap would conceal a skipped client quota, so none is set.
+    import tempfile
+    from decimal import Decimal
+
+    from gateway.accounting import BudgetExceededError, normalize_usage
+
+    def obs(client, prompt, completion, attempt):
+        return normalize_usage(
+            provider="openai", account="a", model="gpt-test",
+            route_id="r", client_identity=client,
+            credential_id="c", credential_version="v",
+            attempt=attempt,
+            usage_block={"prompt_tokens": prompt,
+                         "completion_tokens": completion},
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _enforce_env(
+            tmp, _one_dollar_prices(),
+            FI_GW_GLOBAL_DAILY_SPEND_USD=None,
+            FI_GW_SHARED_ADMISSION=None,
+            FI_GW_PROVIDER_ADAPTER=None)
+        try:
+            gen = build_generation(
+                _minimal_config(client_quotas={
+                    "client-1": {"max_daily_spend_usd": 0.50},
+                    "client-2": {"max_monthly_spend_usd": 0.40},
+                }),
+                generation_number=1, source="test")
+        finally:
+            _restore_env(saved)
+    service = gen.accounting_service
+    assert service is not None
+    # Two independent limits compiled from the frozen quota map: the
+    # daily cap for client-1 and the monthly cap for client-2.
+    kinds = sorted(
+        (lim.scope.name, lim.period.name, lim.client_identity)
+        for lim in service._guard._limits)
+    assert kinds == [("CLIENT", "DAILY", "client-1"),
+                     ("CLIENT", "MONTHLY", "client-2")]
+    # Client-1 spends $0.30 of a $0.50 daily cap (200*0.001+50*0.002).
+    first = service.preflight(
+        client_identity="client-1", provider="openai", account="a",
+        route_id="r", model="gpt-test", estimate=Decimal("0.30"),
+        attempt_id="c1-a1")
+    service.record_attempt(obs("client-1", 200, 50, 1), attempt_id="c1-a1")
+    service.settle(first, "completed")
+    assert service._ledger.sum_spend(
+        __import__("gateway.accounting", fromlist=["SpendQuery"]).SpendQuery()
+    ) == Decimal("0.30")
+    # Another $0.30 would exceed the cap: denied before any dispatch.
+    import pytest
+    with pytest.raises(BudgetExceededError):
+        service.preflight(
+            client_identity="client-1", provider="openai", account="a",
+            route_id="r", model="gpt-test", estimate=Decimal("0.30"),
+            attempt_id="c1-a2")
+    assert len(service._ledger) == 1
+    # Client-1's spend does not dent client-2's separate monthly cap,
+    # but client-2's own spend does: $0.30 recorded, $0.20 refused.
+    other = service.preflight(
+        client_identity="client-2", provider="openai", account="a",
+        route_id="r", model="gpt-test", estimate=Decimal("0.30"),
+        attempt_id="c2-a1")
+    service.record_attempt(obs("client-2", 200, 50, 1), attempt_id="c2-a1")
+    service.settle(other, "completed")
+    with pytest.raises(BudgetExceededError):
+        service.preflight(
+            client_identity="client-2", provider="openai", account="a",
+            route_id="r", model="gpt-test", estimate=Decimal("0.20"),
+            attempt_id="c2-a2")
+    assert len(service._ledger) == 2
+    # ...while a $0.10 estimate still fits client-2's remaining $0.10.
+    fitting = service.preflight(
+        client_identity="client-2", provider="openai", account="a",
+        route_id="r", model="gpt-test", estimate=Decimal("0.10"),
+        attempt_id="c2-a3")
+    service.settle(fitting, "completed")
+
+
+def test_enforce_rejects_malformed_client_quotas():
+    # Skipping a malformed grant would silently unenforce a spending
+    # cap; enforced mode must fail closed instead.
+    import tempfile
+    import pytest
+
+    cases = [
+        {"client-1": ["not-a-mapping"]},
+        {"client-1": {"max_daily_spend_usd": -1.0}},
+        {"client-1": {"max_daily_spend_usd": float("nan")}},
+        {"client-1": {"max_daily_spend_usd": "much"}},
+    ]
+    for quotas in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = _enforce_env(
+                tmp, _one_dollar_prices(),
+                FI_GW_GLOBAL_DAILY_SPEND_USD=None,
+                FI_GW_SHARED_ADMISSION=None,
+                FI_GW_PROVIDER_ADAPTER=None)
+            try:
+                # Malformed grants fail closed -- as an explicit
+                # rejection (RuntimeError from limit compilation or
+                # ValueError from config validation), never a skip.
+                with pytest.raises((RuntimeError, ValueError)):
+                    build_generation(
+                        _minimal_config(client_quotas=quotas),
+                        generation_number=1, source="test")
+            finally:
+                _restore_env(saved)
+
+
+def test_enforce_policy_change_rebuilds_limits_preserving_holds():
+    # P1-05: a pricing/limit change rebuilds the guard on the SAME
+    # ledger while outstanding holds migrate. New limits govern new
+    # work; in-flight reservations are never dropped by a reload.
+    import tempfile
+    from decimal import Decimal
+
+    from gateway.accounting import BudgetExceededError
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _enforce_env(tmp, _one_dollar_prices())
+        try:
+            runtime = build_runtime(
+                _minimal_config(client_quotas={
+                    "ci": {"max_daily_spend_usd": 1.00}}),
+                source="test")
+            old_service = runtime.generation.accounting_service
+            hold = old_service.preflight(
+                client_identity="ci", provider="openai", account="a",
+                route_id="r", model="gpt-test", estimate=Decimal("0.30"),
+                attempt_id="h-1")
+            old_ledger = old_service.ledger
+            prepared = runtime.prepare_generation(
+                _minimal_config(client_quotas={
+                    "ci": {"max_daily_spend_usd": 0.40}}),
+                source="tighter")
+            installed = runtime.install_generation(
+                prepared, expected=runtime.generation.generation)
+        finally:
+            _restore_env(saved)
+    new_service = installed.accounting_service
+    assert new_service is not old_service
+    assert new_service.ledger is old_ledger
+    import pytest
+    # $0.30 outstanding hold + $0.20 new estimate exceeds the NEW $0.40
+    # cap: the migrated hold constrains the rebuilt guard.
+    with pytest.raises(BudgetExceededError):
+        new_service.preflight(
+            client_identity="ci", provider="openai", account="a",
+            route_id="r", model="gpt-test", estimate=Decimal("0.20"),
+            attempt_id="h-2")
+    # The old hold still releases cleanly through the new guard.
+    hold.release()
+    fitting = new_service.preflight(
+        client_identity="ci", provider="openai", account="a",
+        route_id="r", model="gpt-test", estimate=Decimal("0.20"),
+        attempt_id="h-3")
+    new_service.settle(fitting, "completed")
+    # Unchanged policy reuses the service wholesale (same object).
+    with tempfile.TemporaryDirectory() as tmp2:
+        saved = _enforce_env(tmp2, _one_dollar_prices())
+        try:
+            runtime2 = build_runtime(
+                _minimal_config(client_quotas={
+                    "ci": {"max_daily_spend_usd": 0.40}}),
+                source="test")
+            from gateway.runtime.composition import _build_accounting_service
+            same, _ = _build_accounting_service(
+                runtime2.generation.config,
+                previous=runtime2.generation)
+            assert same is runtime2.generation.accounting_service
+        finally:
+            _restore_env(saved)
+
+
+def test_require_pricing_accepts_valid_source():
+    # P1-05: FI_GW_REQUIRE_PRICING fails only when pricing is required
+    # but not validly configured -- a valid price file satisfies it,
+    # and actuals are priced (not silently unpriced) in observe mode.
+    import tempfile
+    from decimal import Decimal
+
+    from gateway.accounting import normalize_usage
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _with_env(FI_GW_ACCOUNTING_MODE="memory",
+                          FI_GW_BUDGET_MODE="observe",
+                          FI_GW_REQUIRE_PRICING="1",
+                          FI_GW_PRICES_PATH=_write_prices_file(
+                              os.path.join(tmp, "prices.json"),
+                              _one_dollar_prices()),
+                          FI_GW_GLOBAL_DAILY_SPEND_USD=None,
+                          FI_GW_SHARED_ADMISSION=None,
+                          FI_GW_PROVIDER_ADAPTER=None)
+        try:
+            gen = build_generation(
+                _minimal_config(), generation_number=1, source="test")
+        finally:
+            _restore_env(saved)
+    service = gen.accounting_service
+    assert service is not None
+    entry = service.record_attempt(
+        normalize_usage(
+            provider="openai", account="a", model="gpt-test",
+            route_id="r", client_identity="ci",
+            credential_id="c", credential_version="v",
+            attempt=1,
+            usage_block={"prompt_tokens": 100,
+                         "completion_tokens": 10}),
+        attempt_id="priced-1")
+    assert entry.priced
+    assert entry.cost == Decimal("0.12")
+    service.settle(service.preflight(
+        client_identity="ci", provider="openai", account="a",
+        route_id="r", model="gpt-test", estimate=Decimal("0.01"),
+        attempt_id="priced-2"), "completed")
+
+
+def test_enforce_denies_unquantified_uncertain_scope():
+    # P1-05 recovery: a durable uncertain attempt with NO valid
+    # estimated amount must not silently contribute zero liability in
+    # enforced mode -- its scope denies until an operator reconciles it.
+    import tempfile
+
+    from gateway.accounting import BudgetExceededError
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _enforce_env(tmp, _one_dollar_prices())
+        try:
+            gen = build_generation(
+                _minimal_config(client_quotas={
+                    "ci": {"max_daily_spend_usd": 5.00}}),
+                generation_number=1, source="test")
+        finally:
+            _restore_env(saved)
+    service = gen.accounting_service
+    service.note_dispatch(
+        "ghost-attempt", provider="openai", client_identity="ci")
+    assert service.reconcile_unsettled() == ["ghost-attempt"]
+    import pytest
+    from decimal import Decimal
+    with pytest.raises(BudgetExceededError) as ctx:
+        service.preflight(
+            client_identity="ci", provider="openai", account="a",
+            route_id="r", model="gpt-test", estimate=Decimal("0.01"),
+            attempt_id="blocked-1")
+    assert "unreconciled" in ctx.value.decision.reason
+    # Recording the actuals completes the row and reopens the scope.
+    from gateway.accounting import normalize_usage
+    service.record_attempt(
+        normalize_usage(
+            provider="openai", account="a", model="gpt-test",
+            route_id="r", client_identity="ci",
+            credential_id="c", credential_version="v",
+            attempt=1,
+            usage_block={"prompt_tokens": 10,
+                         "completion_tokens": 1}),
+        attempt_id="ghost-attempt")
+    fitting = service.preflight(
+        client_identity="ci", provider="openai", account="a",
+        route_id="r", model="gpt-test", estimate=Decimal("0.01"),
+        attempt_id="ok-1")
+    service.settle(fitting, "completed")
+
+
 def test_enforce_mode_fails_closed_without_durable_storage():
     import tempfile
 
@@ -526,3 +795,24 @@ def test_misshapen_declaration_fails_closed():
     import pytest as _pytest
     with _pytest.raises(Exception):
         declared_model_specs(config)
+
+
+def test_installed_config_scalars_and_catalog_are_sealed():
+    # P0-04: the installed snapshot blocks scalar reassignment and
+    # nested catalog mutation; freezing never mutates the caller.
+    from gateway.config import freeze_config
+    config = _minimal_config()
+    config.declared_models = ({"id": "m", "provider": "p"},)
+    frozen = freeze_config(config)
+    import pytest
+    with pytest.raises(TypeError):
+        frozen.port = 1
+    with pytest.raises(TypeError):
+        frozen.declared_models[0]["id"] = "evil"
+    with pytest.raises(TypeError):
+        del frozen.port
+    assert config.port != 1
+    assert config.declared_models[0]["id"] == "m"
+    assert frozen == config
+    resealed = freeze_config(frozen)
+    assert resealed == config and resealed is not frozen

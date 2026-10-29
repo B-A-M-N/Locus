@@ -228,6 +228,10 @@ python3 -m build                                        # wheel + sdist
   translation; per-generation ModelRegistry+Router (None when undeclared,
   never inherited). Full gate: **1122 passed
   + 132 subtests**, `verify/run_all.py` 11/11, wheel import ok.
+Wave A corrective batch: P0-04/P0-05/P1-05/P0-03/P0-06 (bounded admin
+reader, peek non-blocking guard, Mapping limits, policy-signature
+rebuild, frozen install, no `__setattr__`). Full gate: **1140 passed
+  + 132 subtests**, `verify/run_all.py` 11/11, wheel import ok.
 * Settlement/audit batch summary: explicit `SettlementOutcome` from
   `AccountingService.settle()` (uncertainty retains liability, never silently
   zero); unified capacity function incl. liabilities; settlement
@@ -245,6 +249,33 @@ python3 -m build                                        # wheel + sdist
 
 ---
 
+## 6b. Wave A corrective batch (2026-10-29, uncommitted → committed here)
+
+P0-04 recursive freeze (`freeze_config` handles mappings/tuples/lists/sets;
+installed policy is `FrozenGatewayConfig`, write-protected; caller candidate
+never mutated, generation stamped on a frozen copy). P0-05 spend limits accept
+`Mapping` with finite/nonnegative validation, zero=unlimited preserved,
+malformed enforced limits rejected; client-only daily + multi-client/monthly
+regression proofs. P1-05 accounting policy signature
+(mode/budget/ledger-path/price-digest/limits) decides reuse vs rebuild with
+hold/liability migration on the same ledger; `FI_GW_REQUIRE_PRICING` fails
+only when required-but-missing; enforce requires durable ledger and denies
+unquantified scopes until reconciled. P0-03 publication has no
+`object.__setattr__`; `prepare_generation` takes a base-generation parameter.
+P0-06: one authoritative bounded control-body reader in
+`gateway/transport.py` (admin ceiling, deadline, framing, exact length;
+negative/malformed/excessive/contradictory/stalled → typed 400/408/413);
+`gateway/runtime/http.py` only serializes; live `_handle_reload` delegates
+(mechanical, no execution-path change). Root cause fixed mid-wave:
+`BufferedReader.peek()` issues a blocking raw read on an empty buffer, so a
+stalled sender hung past the deadline — peek is now guarded by a temporary
+non-blocking fd, and `read1` (single raw read max) replaces `read(n)`.
+`test_gateway_runtime_reload_body.py`: 9 live reload-body proofs (incl.
+stalled→408, generation unchanged). Full gate: **1140 passed + 132
+subtests**, `verify/run_all.py` 11/11, diff checks clean, wheel builds and
+imports in a clean env (includes `gateway.runtime`).
+
+---
 ## 7. Recommended next steps, in order
 
 1. **S9** — **DONE (Wave A).** `gateway/runtime/` exists with `context.py`,

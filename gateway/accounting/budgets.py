@@ -227,6 +227,7 @@ class BudgetGuard:
         limits: Tuple[_Limit, ...] = (),
         *,
         now=None,
+        deny_unquantified: bool = False,
     ) -> None:
         if not limits:
             raise ValueError("at least one limit is required")
@@ -239,6 +240,12 @@ class BudgetGuard:
         self._lock = threading.RLock()
         self._holds: List[BudgetHold] = []
         self._liabilities: List[UncertainLiability] = []
+        # Fail-closed recovery posture: when True, any applicable
+        # retained liability with NO valid estimated amount denies new
+        # reservations on that scope until an operator reconciles it.
+        # An unquantified uncertain attempt must never silently
+        # contribute zero liability in enforced operation.
+        self._deny_unquantified = bool(deny_unquantified)
 
     def add_limit(self, limit: _Limit) -> "BudgetGuard":
         """Return a new guard with one extra limit (immutable update).
@@ -255,6 +262,30 @@ class BudgetGuard:
         new._holds = self._holds
         new._liabilities = self._liabilities
         return new
+
+    def transfer_reservations_to(self, new: "BudgetGuard") -> None:
+        """Move outstanding reservations into a rebuilt guard.
+
+        Policy-reload path: the new guard (on the SAME ledger, usually
+        with new limits/prices) adopts every unreleased hold and every
+        retained liability, and live holds are repointed at it so their
+        later ``release()`` frees the new guard's capacity instead of a
+        dead list. The old guard keeps nothing outstanding afterwards.
+        Raises :class:`ValueError` when the ledgers differ -- holds are
+        ledger-bound and must never cross stores.
+        """
+        if new._ledger is not self._ledger:
+            raise ValueError(
+                "cannot transfer reservations across ledgers")
+        with self._lock:
+            live = [h for h in self._holds if not h.released]
+            for hold in live:
+                object.__setattr__(hold, "_guard", new)
+            new._holds.extend(live)
+            new._liabilities.extend(self._liabilities)
+            del self._holds[:]
+            del self._liabilities[:]
+            new._lock = self._lock
 
     def retain_liability(
         self,
@@ -486,6 +517,52 @@ class BudgetGuard:
                     total += row.get("estimate_usd", Decimal("0"))
         return total
 
+    def _has_unquantified(
+        self,
+        limit: _Limit,
+        start: datetime,
+        end: datetime,
+    ) -> bool:
+        """Whether an applicable durable liability lacks a valid amount.
+
+        Same scope matching and period overlap as :meth:`_outstanding_for`,
+        but reports the fail-closed recovery signal: an uncertain attempt
+        whose dispatch marker carried no usable estimate. Caller must
+        hold ``self._lock``.
+        """
+        query = self._query_for(limit)
+        outstanding = getattr(
+            self._ledger, "outstanding_liabilities", None
+        )
+        if not callable(outstanding):
+            return False
+        for row in outstanding():
+            if not row.get("unquantified"):
+                continue
+            if (
+                query.client_identity is not None
+                and row.get("client_identity")
+                != query.client_identity
+            ):
+                continue
+            if (
+                query.provider is not None
+                and row.get("provider") != query.provider
+            ):
+                continue
+            if (
+                query.account is not None
+                and row.get("account") != query.account
+            ):
+                continue
+            created = row.get("created_at")
+            if created is None:
+                return True
+            row_start, row_end = period_bounds(limit.period, created)
+            if row_start < end and start < row_end:
+                return True
+        return False
+
     def _release_hold(self, hold: BudgetHold) -> None:
         """Remove ``hold`` from the outstanding list (idempotent).
 
@@ -530,6 +607,24 @@ class BudgetGuard:
             for lim in self._limits_for(client_identity, provider, account):
                 query = self._query_for(lim)
                 start, end = period_bounds(lim.period, at_dt)
+                if self._deny_unquantified and self._has_unquantified(
+                    lim, start, end
+                ):
+                    return BudgetDecision(
+                        allowed=False,
+                        scope=lim.scope,
+                        period=lim.period,
+                        limit=lim.limit,
+                        spend_so_far=lim.limit,
+                        projected_spend=lim.limit + projected_amount,
+                        client_identity=client_identity,
+                        provider=provider,
+                        reason=(
+                            "unreconciled uncertain spend on this scope: "
+                            "an attempt may have executed with unknown "
+                            "cost; denied until an operator reconciles it"
+                        ),
+                    )
                 spend = self._ledger.sum_spend(query, start=start, end=end)
                 spend += self._outstanding_for(lim, start, end)
                 projected = spend + projected_amount
@@ -601,6 +696,25 @@ class BudgetGuard:
             for lim in applicable:
                 query = self._query_for(lim)
                 start, end = period_bounds(lim.period, at_dt)
+                if self._deny_unquantified and self._has_unquantified(
+                    lim, start, end
+                ):
+                    decision = BudgetDecision(
+                        allowed=False,
+                        scope=lim.scope,
+                        period=lim.period,
+                        limit=lim.limit,
+                        spend_so_far=lim.limit,
+                        projected_spend=lim.limit + amount,
+                        client_identity=client_identity,
+                        provider=provider,
+                        reason=(
+                            "unreconciled uncertain spend on this scope: "
+                            "an attempt may have executed with unknown "
+                            "cost; denied until an operator reconciles it"
+                        ),
+                    )
+                    raise BudgetExceededError(decision)
                 spend = self._ledger.sum_spend(
                     query, start=start, end=end
                 )

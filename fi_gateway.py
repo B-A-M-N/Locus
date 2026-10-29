@@ -1110,30 +1110,24 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 "a valid X-FI-Gateway-Status-Key is required for reload",
             )
             return
-        length = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(length) if length else b""
-        candidate_kwargs: Dict[str, Any] = {}
-        expected_generation: Optional[int] = None
-        if raw.strip():
-            try:
-                parsed = json.loads(raw.decode("utf-8"))
-                if not isinstance(parsed, dict):
-                    raise ValueError("reload body must be a JSON object")
-                candidate_kwargs = parsed.get("config") or {}
-                if not isinstance(candidate_kwargs, dict):
-                    raise ValueError("'config' must be a JSON object")
-                expected_raw = parsed.get("expected_generation")
-                if expected_raw is not None:
-                    if (isinstance(expected_raw, bool)
-                            or not isinstance(expected_raw, int)
-                            or expected_raw < 1):
-                        raise ValueError(
-                            "'expected_generation' must be a positive integer")
-                    expected_generation = expected_raw
-            except (ValueError, UnicodeDecodeError) as exc:
-                self._send_client_error(
-                    400, "invalid_reload_payload", str(exc))
-                return
+        # Control-plane body discipline lives in gateway/: bounded
+        # read with ceiling + deadline, then typed envelope validation.
+        # No direct rfile access here -- oversized, truncated, malformed,
+        # contradictory, or stalled bodies are rejected before any
+        # installation is attempted, leaving the active generation
+        # unchanged.
+        try:
+            raw = _runtime_http_mod.read_control_body(self)
+        except _runtime_http_mod.ControlBodyError as exc:
+            self._send_client_error(exc.status, exc.code, str(exc))
+            return
+        try:
+            candidate_kwargs, expected_generation = (
+                _runtime_http_mod.parse_reload_envelope(raw)
+            )
+        except _runtime_http_mod.ControlBodyError as exc:
+            self._send_client_error(exc.status, exc.code, str(exc))
+            return
         previous_generation = config_manager.generation
         try:
             if candidate_kwargs:

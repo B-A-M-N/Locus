@@ -544,7 +544,42 @@ class GatewayConfig:
         )
 
 
-def freeze_config(config: GatewayConfig) -> GatewayConfig:
+class FrozenGatewayConfig(GatewayConfig):
+    """Write-protected installed configuration snapshot.
+
+    Produced only by :func:`freeze_config`. Attribute assignment and
+    deletion raise :class:`TypeError`, so no holder of an installed
+    policy can rewrite limits, permissions, upstream mappings, or
+    scalar fields mid-generation. Equality is field-wise against any
+    :class:`GatewayConfig`, so a sealed snapshot still compares equal
+    to the candidate it was built from. Construction itself is allowed
+    (the dataclass ``__init__`` runs unsealed); the seal engages when
+    :func:`freeze_config` finishes. Like the mutable base, instances
+    are unhashable.
+    """
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if self.__dict__.get("_sealed", False):
+            raise TypeError(
+                f"{type(self).__name__} is immutable: cannot set {name!r} "
+                "on an installed configuration snapshot")
+        object.__setattr__(self, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        raise TypeError(
+            f"{type(self).__name__} is immutable: cannot delete {name!r} "
+            "on an installed configuration snapshot")
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, GatewayConfig):
+            return all(
+                getattr(self, item.name) == getattr(other, item.name)
+                for item in fields(self)
+            )
+        return NotImplemented
+
+
+def freeze_config(config: GatewayConfig) -> FrozenGatewayConfig:
     """Return an installed copy with every mapping deeply frozen.
 
     ``RuntimeGeneration`` wraps its binding maps in ``MappingProxyType``,
@@ -552,30 +587,34 @@ def freeze_config(config: GatewayConfig) -> GatewayConfig:
     of the object could rewrite limits, permissions, or upstream
     mappings mid-generation. The composition root installs only this
     frozen copy, so reload-sensitive policy cannot drift after
-    publication. Scalars, tuples, and domain objects (credentials) are
-    shared by reference; dicts become read-only proxies (recursively),
-    lists become tuples. The caller's original object is never mutated,
-    so a rejected candidate's source config stays usable for retry.
+    publication. Scalars and domain objects (credentials) are shared by
+    reference; mappings become read-only proxies (recursively, including
+    through tuples -- declarative catalog tuples previously kept mutable
+    dicts inside); lists become tuples of frozen items; sets become
+    frozen sets of frozen items. The caller's original object is never
+    mutated, so a rejected candidate's source config stays usable for
+    retry. Idempotent: freezing an already-frozen snapshot reseals it.
     """
     from types import MappingProxyType
 
     def _freeze(value):
-        if isinstance(value, MappingProxyType):
-            return value
-        if isinstance(value, dict):
+        if isinstance(value, Mapping):
             return MappingProxyType(
                 {key: _freeze(item) for key, item in value.items()})
-        if isinstance(value, list):
+        if isinstance(value, (list, tuple)):
+            if hasattr(value, "_fields"):
+                return value
             return tuple(_freeze(item) for item in value)
         if isinstance(value, (set, frozenset)):
-            return frozenset(value)
+            return frozenset(_freeze(item) for item in value)
         return value
 
-    return replace(
-        config,
+    sealed = FrozenGatewayConfig(
         **{item.name: _freeze(getattr(config, item.name))
-           for item in fields(config)},
+           for item in fields(config)}
     )
+    object.__setattr__(sealed, "_sealed", True)
+    return sealed
 
 
 def validate_gateway_config(config: GatewayConfig) -> str:
@@ -658,7 +697,11 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         # An unknown quota key would silently grant nothing, and a negative
         # limit would silently invert a limit the operator believed was
         # active. Both fail closed here, in EVERY identity mode.
-        for quota_key, quota_value in (config.client_quotas[quota_name] or {}).items():
+        grant = config.client_quotas[quota_name] or {}
+        if not isinstance(grant, Mapping):
+            raise ValueError(
+                f"quota grant for client {quota_name!r} must be a mapping")
+        for quota_key, quota_value in grant.items():
             if quota_key not in KNOWN_QUOTA_KEYS:
                 raise ValueError(f"unknown quota key {quota_key!r}")
             if isinstance(quota_value, bool) or not isinstance(
@@ -1425,11 +1468,14 @@ class ConfigManager:
             if reasons:
                 raise ConfigValidationError(reasons)
             self._next_generation += 1
-            # Stamp the new generation onto the candidate itself so the
-            # installed object carries the generation it was installed under.
-            candidate.generation = self._next_generation
+            # The installed object carries the generation it was installed
+            # under, but the caller's candidate is never mutated: stamp a
+            # sealed frozen copy instead, so a rejected caller's object
+            # stays reusable and no alias can rewrite installed policy.
+            installed = freeze_config(
+                replace(candidate, generation=self._next_generation))
             new_snapshot = ConfigSnapshot(
-                generation=self._next_generation, config=candidate, source=source
+                generation=self._next_generation, config=installed, source=source
             )
             # Single attribute swap: the only publication point.
             self._snapshot = new_snapshot
