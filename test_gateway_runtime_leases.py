@@ -373,3 +373,50 @@ class LivePathLeaseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CoordinatorAcquireFaultTests(unittest.TestCase):
+    def _managed(self):
+        manager = CredentialManager()
+        manager.register("openai", "main", SECRET_A, actor="op")
+        generation = SimpleNamespace(
+            credential_manager=manager,
+            config=SimpleNamespace(provider_id="production"),
+        )
+        plan = SimpleNamespace(
+            generation=generation,
+            route=SimpleNamespace(environment="main"),
+            route_provider="openai",
+            target_provider="",
+        )
+        return manager, plan, RequestCoordinator(SimpleNamespace())
+
+    def test_closed_scope_releases_lease_without_leak(self):
+        from gateway.runtime.context import RequestResources
+        manager, plan, coordinator = self._managed()
+        record = manager.select("openai", "main")
+        resources = RequestResources()
+        resources.close()
+        with self.assertRaises(RuntimeError):
+            coordinator.acquire_credential(plan, resources)
+        self.assertEqual(
+            manager.inflight_count(record.credential_id, record.version), 0)
+
+    def test_store_failure_during_lease_leaves_zero_inflight(self):
+        from gateway.credentials.store import MemoryCredentialStore
+        from gateway.runtime.context import RequestResources
+        manager, plan, coordinator = self._managed()
+
+        real_get = MemoryCredentialStore.get_secret
+        def _boom(self, ref):
+            raise RuntimeError("store unavailable")
+        MemoryCredentialStore.get_secret = _boom
+        try:
+            with self.assertRaises(RuntimeError):
+                with RequestResources() as resources:
+                    coordinator.acquire_credential(plan, resources)
+        finally:
+            MemoryCredentialStore.get_secret = real_get
+        record = manager.select("openai", "main")
+        self.assertEqual(
+            manager.inflight_count(record.credential_id, record.version), 0)

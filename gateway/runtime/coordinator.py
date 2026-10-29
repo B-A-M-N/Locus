@@ -534,7 +534,14 @@ class RequestCoordinator:
             allow_passthrough=allow_passthrough,
         )
         if binding.lease is not None:
-            resources.register_lease(binding.lease)
+            try:
+                resources.register_lease(binding.lease)
+            except Exception:
+                # The scope was already closed (or registration itself
+                # broke): the live lease must not escape unowned. Release
+                # is idempotent, so scope cleanup stays safe too.
+                binding.lease.release()
+                raise
         return binding
 
     def bind_executable_plan(self, plan: RequestPlan, body: bytes,
