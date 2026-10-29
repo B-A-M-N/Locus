@@ -134,6 +134,7 @@ class MockUpstreamHandler(BaseHTTPRequestHandler):
 
 class SSEMockUpstreamHandler(BaseHTTPRequestHandler):
     interrupt = False
+    omit_terminal = False
     event_delay = 0.02
     lower_content_type = False
 
@@ -146,7 +147,7 @@ class SSEMockUpstreamHandler(BaseHTTPRequestHandler):
         events = [b"data: first\n\n", b"data: second\n\n"]
         if type(self).interrupt:
             events.append(b"data: partial")
-        else:
+        elif not type(self).omit_terminal:
             events.append(b'event: response.completed\ndata: {"type":"response.completed"}\n\n')
         for index, event in enumerate(events):
             if index == 1:
@@ -639,6 +640,52 @@ class TestStreamingIntegrity(unittest.TestCase):
             upstream.shutdown()
             controller.close()
             SSEMockUpstreamHandler.interrupt = False
+            SSEMockUpstreamHandler.lower_content_type = False
+            SSEMockUpstreamHandler.event_delay = 0.02
+
+    def test_clean_sse_without_terminal_marker_is_not_clean_completion(self):
+        # Response-driven SSE detection: the upstream speaks SSE on a
+        # non-stream request and closes cleanly WITHOUT any terminal
+        # marker. That is a truncation, not a clean EOF completion: the
+        # gateway must append the interruption marker rather than
+        # present the body as a complete SSE stream.
+        SSEMockUpstreamHandler.interrupt = False
+        SSEMockUpstreamHandler.omit_terminal = True
+        SSEMockUpstreamHandler.lower_content_type = True
+        SSEMockUpstreamHandler.event_delay = 0.01
+        upstream = HTTPServer(("127.0.0.1", 0), SSEMockUpstreamHandler)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        config = GatewayConfig(
+            upstream=f"http://127.0.0.1:{upstream.server_port}",
+            log_enabled=False,
+            max_retries_small=0,
+        )
+        controller = AdmissionController(config)
+        GatewayHandler.admission_controller = controller
+        GatewayHandler.config = config
+        server = HTTPServer(("127.0.0.1", 0), GatewayHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            body = json.dumps({"model": "deepseek-v4-flash", "input": "x"}).encode()
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}/v1/responses",
+                data=body,
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(request, timeout=2) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.readline(), b"data: first\n")
+                remainder = response.read()
+                self.assertIn(b"event: error", remainder)
+                self.assertNotIn(b"response.completed", remainder)
+                self.assertNotIn(b"HTTP/1.1", remainder)
+        finally:
+            server.shutdown()
+            upstream.shutdown()
+            controller.close()
+            SSEMockUpstreamHandler.interrupt = False
+            SSEMockUpstreamHandler.omit_terminal = False
             SSEMockUpstreamHandler.lower_content_type = False
             SSEMockUpstreamHandler.event_delay = 0.02
 

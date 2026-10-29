@@ -43,7 +43,56 @@ _ERROR_CATEGORY_BY_KIND = {
     "upstream_outage": "transport",
     "protocol_violation": "transport",
     "edge_rejection": "edge_rejection",
+    # Downstream delivery outcome, never a provider-health signal and
+    # never a replay trigger on its own.
+    "client_disconnected": "client_disconnected",
 }
+
+
+def physical_attempt_id(logical_request_id: str, attempt_number: int) -> str:
+    """One constructor for physical-attempt identity.
+
+    The coordinator loop, the HTTP relay (headers + terminal
+    telemetry), dispatch markers, spending records and retry
+    diagnostics must all name the same attempt the same way, or
+    headers-phase and terminal observations update two different
+    records. ``attempt_number`` is 1-based (``PhysicalAttempt.number``).
+    """
+    return "%s#a%d" % (logical_request_id, attempt_number)
+
+
+def new_downstream_commit_state() -> dict:
+    """Fresh explicit downstream commit state for one response.
+
+    Four flags, all clear: ``header_committed`` (a status line went
+    out), ``bytes_committed`` (body-byte count on the wire),
+    ``write_failed`` (a downstream write raised), and
+    ``downstream_disconnected`` (the client is gone). The HTTP relay
+    owns one of these per response; the commitment reading below is
+    the only replay/commitment question the loop may ask it.
+    """
+    return {
+        "header_committed": False,
+        "bytes_committed": 0,
+        "write_failed": False,
+        "downstream_disconnected": False,
+    }
+
+
+def downstream_output_committed(state: Any) -> bool:
+    """Whether any downstream header or byte is committed.
+
+    True once a status line went out OR any body byte did. Delivery
+    failure and disconnect alone never read as committed: they
+    describe HOW delivery ended, not THAT bytes went out. Tolerant of
+    legacy relay states that lack the explicit keys (reads clear).
+    """
+    try:
+        if state.get("header_committed"):
+            return True
+        return int(state.get("bytes_committed") or 0) > 0
+    except Exception:
+        return False
 
 
 def _attempt_category(result: Any) -> str:
@@ -445,7 +494,26 @@ class RequestCoordinator:
         absent) and records it under the stable physical-attempt ID, so a
         restart replaying the same attempt never creates a duplicate
         charge. Returns the ledger entry, or None when unenforced.
+
+        Proven non-dispatch (``NOT_SENT``/``NOT_EXECUTED``) writes NO
+        spend record at all: the provider never executed, so there is
+        no actual to persist -- and writing one would mark the ledger
+        lifecycle ``completed``, after which monotonicity forbids the
+        ``confirmed_not_executed`` settle below. The dispatch marker
+        the coordinator wrote before the attempt settles straight from
+        ``dispatched`` to ``confirmed_not_executed``. Lifecycle
+        attempt state already carries the distinct non-dispatch
+        evidence (see ``LogicalRequest.complete_attempt``); only the
+        ledger books stay untouched.
         """
+        evidence = getattr(result, "evidence", None)
+        evidence_name = getattr(evidence, "name", evidence)
+        if evidence_name in ("NOT_SENT", "NOT_EXECUTED"):
+            service = self._accounting_service(plan)
+            settle_attempt = getattr(service, "settle_attempt", None)
+            if callable(settle_attempt):
+                settle_attempt(attempt_id, evidence)
+            return None
         from gateway.accounting.usage import observation_from_attempt
 
         target = getattr(plan, "target", None)
@@ -468,18 +536,9 @@ class RequestCoordinator:
         )
         recorded = self.record_attempt_usage(
             plan, observation, attempt_id=attempt_id)
-        # Proven non-dispatch must reconcile the dispatch marker the
-        # coordinator wrote before the attempt: without this, a later
-        # restart would reconcile a pre-dispatch refusal to UNCERTAIN
-        # and quarantine a scope for money that provably never moved.
-        # UNKNOWN evidence deliberately leaves the marker dispatched.
-        evidence = getattr(result, "evidence", None)
-        evidence_name = getattr(evidence, "name", evidence)
-        if evidence_name in ("NOT_SENT", "NOT_EXECUTED"):
-            service = self._accounting_service(plan)
-            settle_attempt = getattr(service, "settle_attempt", None)
-            if callable(settle_attempt):
-                settle_attempt(attempt_id, evidence)
+        # UNKNOWN evidence deliberately leaves the dispatch marker
+        # dispatched (liability retained); proven non-dispatch returned
+        # before any record above.
         return recorded
 
     @staticmethod
@@ -502,6 +561,77 @@ class RequestCoordinator:
         if not may_have_executed:
             return SettlementOutcome.CONFIRMED_NOT_EXECUTED
         return SettlementOutcome.UNCERTAIN_EXECUTION
+
+    @staticmethod
+    def _money_is_resolved(result: Any, recorded: Any) -> bool:
+        """Whether one finished attempt's money needs no retained liability.
+
+        Delegates to
+        :func:`gateway.accounting.service.cost_evidence_complete`, the
+        single money-completeness decision (C1-03): proven
+        non-dispatch, or a priced ledger actual on the books
+        (reported zero-cost resolves; missing/unpriced usage does
+        not). Never True without evidence.
+        """
+        from gateway.accounting.service import cost_evidence_complete
+
+        return cost_evidence_complete(result, recorded)
+
+    def _authorize_retry_attempt(
+        self, plan: RequestPlan, current: Any, recorded: Any,
+        result: Any, attempt_number: int) -> Any:
+        """Reconcile attempt N, then authorize attempt N+1.
+
+        Settles the hold that covered the finished attempt (release
+        with recorded actuals or proven non-execution; retain as
+        uncertain liability otherwise), then reserves fresh exposure
+        for the next attempt on top of everything recorded so far --
+        one logical budget context, cumulative enforcement. Returns
+        the fresh reservation, ``current`` unchanged when there is no
+        enforced budget to authorize against (no service, foreign
+        reservation, or no exposure basis: legacy behavior), the string
+        ``"denied"`` when the next attempt would breach a limit, or
+        ``"unreconciled"`` when the finished attempt's money could not
+        be persisted (fail-closed: the caller must not dispatch further
+        on unreconciled money).
+        """
+        from gateway.accounting import BudgetExceededError
+        from gateway.accounting.service import SettlementOutcome
+
+        service = self._accounting_service(plan)
+        if service is None or current is None:
+            return current
+        if getattr(service, "preflight", None) is None:
+            # Observation-only accounting (no enforcement capability):
+            # nothing to authorize against; preserve legacy behavior.
+            return current
+        amount = getattr(current, "amount", None)
+        if amount is None:
+            return current
+        evidence = getattr(getattr(result, "evidence", None), "name",
+                           getattr(result, "evidence", None))
+        if evidence in ("NOT_SENT", "NOT_EXECUTED"):
+            per_attempt = SettlementOutcome.CONFIRMED_NOT_EXECUTED
+        elif self._money_is_resolved(result, recorded):
+            per_attempt = SettlementOutcome.COMPLETED
+        else:
+            per_attempt = SettlementOutcome.UNCERTAIN_EXECUTION
+        try:
+            service.settle(current, per_attempt)
+        except Exception:
+            # P0-05: reconciliation persistence failed (the service is
+            # now degraded and holds the exposure). Fail closed: no
+            # further physical attempt may dispatch on unreconciled
+            # money. The loop reports uncertainty, never non-execution.
+            return "unreconciled"
+        try:
+            _status, fresh = self.check_budget(
+                plan, amount,
+                attempt_id=physical_attempt_id(
+                    plan.logical_request_id, attempt_number + 1))
+        except BudgetExceededError:
+            return "denied"
+        return fresh
 
     def settle_budget(self, plan: RequestPlan, reservation: Any,
                       outcome: str = "completed") -> None:
@@ -690,19 +820,326 @@ class RequestCoordinator:
         return ("rejected", map_admission_rejection(
             diagnostic, controller.get_status()))
 
+    # -- stage 3c: request-owned admission holder ------------------------
+    # Direct re-admit parity (row 76): the logical request holds at most
+    # ONE physical ticket at a time. The initial ticket is acquired by
+    # stage 3b; the retry loop releases it before backoff/cooldown and
+    # re-admits after; the request finally releases whatever is held.
+    # The controller itself is ticket-idempotent, so a second release of
+    # the same ticket is a counted no-op, never a double decrement.
+    class AdmissionHolder:
+        """Owns one logical request's current admission ticket.
+
+        Tracks the live ticket, the priority it was admitted with, and
+        release status. Shared by the accept path (initial attach), the
+        coordinator retry loop (release before wait, re-admit after),
+        and the request finally (release whatever is still held).
+        """
+
+        #: Retry priority: fresh requests keep preference, retries age
+        #: into P1 so they cannot starve indefinitely (legacy parity).
+        RETRY_PRIORITY = 1
+
+        def __init__(self, handler: Any, *, client: str,
+                     route_model: str, priority: int) -> None:
+            self._handler = handler
+            self.client = client
+            self.route_model = route_model
+            self.priority = priority
+            self.ticket: Any = None
+            self.released = True
+            # P1-02: unconfirmed-release diagnostics. ``release_error``
+            # keeps the most recent controller failure (None after a
+            # confirmed release); ``release_attempts`` counts every
+            # controller call so operators can tell an idempotent
+            # already-released no-op (no new attempt) from a retried
+            # failure.
+            self.release_attempts = 0
+            self.release_error: Any = None
+
+        @property
+        def held(self) -> bool:
+            return self.ticket is not None and not self.released
+
+        def controller(self) -> Any:
+            """The live admission controller (capacity is live state)."""
+            return self._handler._ctl()
+
+        def queue_wait_s(self) -> float:
+            """Configured queue-wait bound for re-admission timeouts."""
+            return self._handler._effective_queue_wait_seconds()
+
+        def attach(self, ticket: Any) -> None:
+            """Take ownership of an already-acquired ticket."""
+            self.ticket = ticket
+            self.released = False
+
+        def release(self, *, cancelled: bool = False) -> None:
+            """Release the held ticket (idempotent, fail-closed).
+
+            The holder is marked released only after the controller
+            confirms the release. A controller failure keeps the
+            ticket attached (``held`` stays True) and records the
+            error on ``release_error``, so a later cleanup retries the
+            SAME ticket: the controller's ticket-once guard turns a
+            retried-after-success into a counted no-op, never a double
+            decrement. Unknown release correctness therefore fails
+            closed (capacity stays accounted occupied) instead of
+            silently freeing capacity that may still be held.
+            """
+            if not self.held:
+                return
+            self.release_attempts += 1
+            try:
+                self._handler._ctl().release(
+                    self.client, self.priority, self.route_model,
+                    cancelled=cancelled, ticket=self.ticket)
+            except Exception as exc:
+                self.release_error = exc
+                raise
+            self.released = True
+            self.release_error = None
+
+        def reacquire(self, *, timeout_s: float,
+                      wait_for_cooldown: bool, attempt: int,
+                      log_entry: Any = None,
+                      result_diagnostic: Any = None) -> Any:
+            """Re-enter admission for a retry at the retry priority.
+
+            Returns the new ticket, or None when re-admission fails
+            (diagnostic carries the typed reason). On success the holder
+            owns the new ticket; on failure the old (released) ticket
+            stays released -- no phantom ownership.
+            """
+            if result_diagnostic is None:
+                result_diagnostic = {}
+            event = self._handler._admit_request(
+                log_entry, self.client, self.RETRY_PRIORITY,
+                self.route_model, timeout=timeout_s, attempt=attempt,
+                wait_for_cooldown=wait_for_cooldown,
+                result_diagnostic=result_diagnostic)
+            if event is not None:
+                self.ticket = event
+                self.priority = self.RETRY_PRIORITY
+                self.released = False
+            return event
+
+    # -- stage 3d: retry re-admission (row 76: direct parity) ---------
+    # Capacity reasons that mean "someone else holds the slots" (a
+    # later re-admit may succeed) versus a cooldown that outruns the
+    # retry budget (retrying is pointless). Mirrors the legacy
+    # _proxy() mapping exactly.
+    _CAPACITY_REASONS = frozenset({
+        "admission_capacity", "model_capacity", "provider_circuit_open",
+    })
+
+    # Legacy per-attempt retry_decision vocabulary for abandoned
+    # outcomes, keyed by gateway error code. Mirrors the deleted
+    # loop's send_retry_failure call sites exactly.
+    _RETRY_DECISION_FOR_ABANDON_CODE = {
+        "GATEWAY_RETRY_BLOCKED_BY_COOLDOWN": "cooldown_exceeds_budget",
+        "GATEWAY_RETRY_BUDGET_EXHAUSTED": "retry_budget_exhausted",
+        "GATEWAY_RETRY_ADMISSION_TIMEOUT": "admission_capacity_timeout",
+        "GATEWAY_RETRY_ADMISSION_REJECTED": "admission_rejected",
+    }
+
+    def _reenter_for_retry(self, *, logical: Any, physical_number: int,
+                           result: Any, retry_wait: Any,
+                           cancel_check: Any, admission: Any,
+                           retry_deadline_s: Any,
+                           log_entry: Any = None) -> Any:
+        """Release-then-wait-then-readmit for one retry.
+
+        Releases the current physical ticket BEFORE any wait (never
+        hold capacity through backoff/cooldown), then:
+
+        * HTTP 429: no sleep; re-enter admission with
+          ``wait_for_cooldown=True`` so the controller schedules the
+          retry at its authoritative cooldown deadline, bounded by the
+          remaining retry budget.
+        * other transients: cancel-aware bounded exponential backoff,
+          then re-admit (no cooldown wait).
+
+        Returns None when the next attempt may dispatch, else the
+        terminal ``(outcome, reason)``: ``"cancelled"`` on client
+        disconnect, ``"abandoned"`` with a ``GATEWAY_RETRY_*`` code
+        when re-admission fails. No new physical attempt is created on
+        any failure path. Lifecycle records the wait (QUEUED), the
+        re-admission (ADMITTED), the abandonment (REJECTED), or the
+        cancellation -- never a fabricated provider failure.
+        """
+        handler = admission._handler
+        status = int(getattr(result, "status", 0) or 0)
+        is_429 = (status == 429)
+        queue_wait = admission.queue_wait_s()
+        if retry_deadline_s is not None:
+            remaining = retry_deadline_s - time.monotonic()
+        else:
+            remaining = None
+
+        def _cancelled(reason: str) -> Any:
+            logical.cancel(reason)
+            return ("cancelled", reason)
+
+        def _abandoned(code: str, message: str,
+                       diagnostic: Any) -> Any:
+            reason = "%s: %s" % (code, message)
+            try:
+                logical.transition(RequestState.REJECTED, reason)
+            except Exception:
+                pass
+            # Legacy per-attempt vocabulary: the deleted loop named
+            # the retry decision independently of the gateway error
+            # code. An explicit diagnostic decision (admission
+            # timeout/rejection sites) wins; otherwise map the code.
+            _decision = None
+            try:
+                _decision = diagnostic.get("retry_decision")
+            except Exception:
+                _decision = None
+            if not _decision:
+                _decision = self._RETRY_DECISION_FOR_ABANDON_CODE.get(
+                    code, "admission_unavailable")
+            return ("abandoned", "%s [retry_decision=%s]"
+                    % (reason, _decision))
+
+        # 429 pre-checks mirror the legacy loop: a cooldown that
+        # outruns the budget, or no budget left at all, abandons before
+        # any wait. Non-429 failures skip straight to ticket release.
+        if is_429:
+            if cancel_check is not None and cancel_check():
+                return _cancelled("cancel requested before retry wait")
+            readiness = admission.controller().retry_readiness(
+                admission.client, admission.RETRY_PRIORITY,
+                admission.route_model, retry_deadline_s)
+            if readiness.get("cooldown_exceeds_retry_budget"):
+                return _abandoned(
+                    "GATEWAY_RETRY_BLOCKED_BY_COOLDOWN",
+                    "upstream rate limit cooldown exceeds this "
+                    "request's retry budget", readiness)
+            if remaining is not None and remaining <= 0:
+                return _abandoned(
+                    "GATEWAY_RETRY_BUDGET_EXHAUSTED",
+                    "upstream returned 429 and the retry budget is "
+                    "exhausted", readiness)
+
+        # The upstream attempt is over: release BEFORE the wait so the
+        # slot is usable by other requests during backoff/cooldown.
+        admission.release()
+        try:
+            logical.transition(
+                RequestState.QUEUED,
+                "attempt %d failed: retry admission wait"
+                % physical_number)
+        except Exception:
+            pass
+
+        if not is_429:
+            # Bounded exponential backoff (legacy _retry_delay shape),
+            # slept in slices so cancellation lands during the wait
+            # instead of after it.
+            wait_s = 0.0
+            if retry_wait is not None:
+                try:
+                    wait_s = (retry_wait(physical_number, None)
+                              if callable(retry_wait) else retry_wait)
+                except Exception:
+                    wait_s = 0.0
+            wait_s = max(0.0, float(wait_s or 0.0))
+            if remaining is not None:
+                wait_s = min(wait_s, max(0.0, remaining))
+            end = time.monotonic() + wait_s
+            while True:
+                if cancel_check is not None and cancel_check():
+                    return _cancelled(
+                        "cancel requested during retry backoff")
+                now = time.monotonic()
+                if now >= end:
+                    break
+                time.sleep(min(0.05, end - now))
+            if retry_deadline_s is not None and (
+                    time.monotonic() >= retry_deadline_s):
+                return _abandoned(
+                    "GATEWAY_RETRY_BUDGET_EXHAUSTED",
+                    "retry budget exhausted during backoff", {})
+
+        # Re-enter admission at the retry priority, bounded by both the
+        # remaining logical retry budget and the configured queue wait.
+        if remaining is not None:
+            remaining = retry_deadline_s - time.monotonic()
+            timeout_s = max(0.001, min(queue_wait, remaining))
+        else:
+            timeout_s = max(0.001, queue_wait)
+        diagnostic: Any = {}
+        event = admission.reacquire(
+            timeout_s=timeout_s,
+            wait_for_cooldown=is_429,
+            attempt=physical_number + 1,
+            log_entry=log_entry,
+            result_diagnostic=diagnostic)
+        if event is None:
+            if diagnostic.get("rejection_reason") == "client_disconnected":
+                return _cancelled(
+                    "client disconnected during retry admission wait")
+            if is_429:
+                readiness = admission.controller().retry_readiness(
+                    admission.client, admission.RETRY_PRIORITY,
+                    admission.route_model, retry_deadline_s)
+                direct = diagnostic.get("rejection_reason", "")
+                readiness["admission_attempt_rejection_reason"] = direct
+                if (readiness.get("cooldown_exceeds_retry_budget")
+                        and direct not in self._CAPACITY_REASONS):
+                    return _abandoned(
+                        "GATEWAY_RETRY_BLOCKED_BY_COOLDOWN",
+                        "upstream rate limit cooldown exceeds this "
+                        "request's retry budget", readiness)
+                timed_out = (
+                    retry_deadline_s is not None
+                    and time.monotonic() >= retry_deadline_s
+                ) or direct == "admission_timeout"
+                if timed_out:
+                    readiness["retry_decision"] = (
+                        "admission_capacity_timeout")
+                    return _abandoned(
+                        "GATEWAY_RETRY_ADMISSION_TIMEOUT",
+                        "gateway could not admit a retry within the "
+                        "available capacity", readiness)
+                readiness["retry_decision"] = "admission_rejected"
+                return _abandoned(
+                    "GATEWAY_RETRY_ADMISSION_REJECTED",
+                    "gateway could not admit a retry within the "
+                    "available capacity", readiness)
+            return _abandoned(
+                "GATEWAY_RETRY_ADMISSION_TIMEOUT",
+                "gateway retry admission timeout", diagnostic)
+        try:
+            logical.transition(
+                RequestState.ADMITTED,
+                "retry re-admitted at priority %d"
+                % admission.RETRY_PRIORITY)
+        except Exception:
+            pass
+        return None
+
     def decide_after_failure(self, logical: Any, attempt: Any, *,
                              idempotent: bool = True,
                              provider_supports_retry: bool = True,
                              policy: str = "default",
-                             max_attempts: int = 3) -> Any:
+                             max_attempts: int = 3,
+                             lifecycle_v2: bool = True) -> Any:
         """Lifecycle-authorized verdict for one failed physical attempt.
 
         The coordinator executes only attempts the ``LogicalRequest``
-        authorizes. An UNKNOWN outcome terminates the logical request as
-        UNCERTAIN (exactly once, via the lifecycle) instead of replaying;
-        a refused decision or an exhausted budget refuses the retry. Returns
-        ``("retry", decision)``, ``("uncertain", decision)`` or
-        ``("refuse", decision)`` -- never a bare bool.
+        authorizes. C2-01: non-replay of uncertain execution is the
+        DEFAULT -- an UNKNOWN outcome terminates the logical request
+        as UNCERTAIN (exactly once, via the lifecycle) instead of
+        replaying. Pass ``lifecycle_v2=False`` only behind the explicit
+        legacy compatibility policy (``FI_GW_LEGACY_UNKNOWN_RETRY``):
+        UNKNOWN then retries per the legacy transient contract, with
+        the documented double-execution risk. A refused decision or an
+        exhausted budget refuses the retry. Returns ``("retry",
+        decision)``, ``("uncertain", decision)`` or ``("refuse",
+        decision)`` -- never a bare bool.
         """
         from gateway.lifecycle import RetryDecision
 
@@ -712,6 +1149,9 @@ class RequestCoordinator:
             provider_supports_retry=provider_supports_retry,
             policy=policy,
             max_attempts=max_attempts,
+            # v2 ON (uncertain, never replay unobserved dispatches) is the
+            # default; v2 OFF is the explicit legacy replay contract.
+            retry_unknown=not lifecycle_v2,
         )
         if decision.action == RetryDecision.UNCERTAIN_OUTCOME:
             if logical.terminal_recorded:
@@ -743,12 +1183,21 @@ class RequestCoordinator:
         policy: str = "default",
         provider_supports_retry: bool = True,
         reservation: Any = None,
+        budget_ownership: Any = None,
         credential_id: str = "",
         credential_version: str = "",
         cancel_check: Any = None,
         execute: Any = None,
         retry_wait: Any = None,
         deliver: Any = None,
+        output_committed: Any = None,
+        admission: Any = None,
+        retry_total_seconds: float = 0,
+        log_entry: Any = None,
+        adapter_terminal_detection: bool = False,
+        lifecycle_v2: bool = True,
+        guard_fuse_enabled: bool = True,
+        stub_retry_budget: int = 2,
     ) -> Any:
         """Execute the authorized plan through lifecycle-authorized attempts.
 
@@ -768,18 +1217,34 @@ class RequestCoordinator:
         delivery, success here records RESPONSE_STARTED then COMPLETED
         for the attempt, but never calls ``commit_output`` --
         downstream commitment is observed at the wire, not assumed.
+        The optional ``output_committed`` probe reports exactly that
+        wire observation (a zero-argument callable returning True once
+        downstream headers or bytes have been committed); when it
+        fires, the coordinator records the commitment on the logical
+        request so no later attempt can replay committed output.
 
         Safety rules: an UNKNOWN execution outcome terminates UNCERTAIN
-        (exactly once, via the lifecycle) and is never replayed; a
-        truncated 2xx is a failure, never a completed success; the
+        (exactly once, via the lifecycle) and is never replayed; pass
+        ``lifecycle_v2=False`` only for the explicit legacy contract
+        (UNKNOWN retries per the legacy transient policy, with
+        double-execution risk); a truncated 2xx is a failure, never a
+        completed success; the
         budget reservation settles on every exit path. ``retry_wait``
         spaces redispatches (callable or seconds); None keeps legacy
         timing until the call site wires ``lifecycle.retry_delay``.
+        ``admission`` is the request-owned ``AdmissionHolder``: when
+        present, each retry releases its physical ticket before the wait
+        and re-admits after (direct re-admit parity), so at most one
+        physical ticket is held per logical request at any time. None
+        preserves the hold-ticket behavior for callers that own admission
+        elsewhere (unit tests).
         """
         from gateway.lifecycle import (
             ExecutionOutcome,
             LogicalRequest,
+            ReplayBlocked,
             RequestState,
+            TerminalAlreadyRecorded,
         )
         from gateway.providers.base import (
             AdapterCapabilitiesError,
@@ -813,6 +1278,14 @@ class RequestCoordinator:
         outcome = "failed"
         reason = "no attempts executed"
         last_result: Any = None
+        # P0-01: strikes of classified warmup stubs this logical
+        # request (fuse-only no-progress verdicts charge only the
+        # guard's own backstop, never this counter -- legacy parity).
+        stub_strikes = 0
+        # Remaining-budget anchor for re-admission waits: set on the
+        # first retry from retry_total_seconds (legacy anchors the
+        # deadline when retries begin, not at request accept).
+        retry_deadline_s: Any = None
         attempt_ids: list = []
         # Provenance for the terminal settlement: money may have moved
         # only when an attempt's evidence is not proven non-dispatch.
@@ -820,6 +1293,19 @@ class RequestCoordinator:
         # conservative direction); only NOT_SENT/NOT_EXECUTED prove
         # the provider never ran.
         may_have_executed = False
+        # P0-03: one reservation does not authorize unlimited attempts.
+        # The reservation that covered attempt N is reconciled before
+        # attempt N+1 is authorized (see the retry branch); the terminal
+        # settle below releases whatever hold is current then. The last
+        # recorded ledger entry decides whether recorded spend already
+        # accounts for the money (release) or uncertainty remains
+        # (retain). ``terminal_override`` carries a money-state the
+        # coarse outcome mapping cannot see (budget-denied retry after
+        # fully recorded spend; re-admission abandon of a hold whose
+        # attempt provably never dispatched).
+        current_reservation = reservation
+        recorded_entry: Any = None
+        terminal_override: Any = None
         try:
             while True:
                 if cancel_check is not None and cancel_check():
@@ -830,12 +1316,29 @@ class RequestCoordinator:
                     logical.cancel("cancellation requested")
                     outcome, reason = "cancelled", "cancellation requested"
                     break
-                physical = logical.begin_attempt()
-                attempt_id = "%s#a%d" % (
+                try:
+                    physical = logical.begin_attempt()
+                except ReplayBlocked:
+                    # Committed output must never replay: the last
+                    # result stands as the terminal truth. The attempt
+                    # provably executed (commitment implies dispatch),
+                    # so uncertain liability is retained, never erased.
+                    may_have_executed = True
+                    break
+                attempt_id = physical_attempt_id(
                     plan.logical_request_id, physical.number)
                 attempt_ids.append(attempt_id)
                 self.note_attempt_dispatch(
-                    plan, attempt_id=attempt_id, reservation=reservation)
+                    plan, attempt_id=attempt_id,
+                    # P0-02: the marker must cite the reservation that
+                    # actually authorized THIS attempt (reauthorized on
+                    # retry), never the original logical reservation.
+                    reservation=current_reservation)
+                if budget_ownership is not None:
+                    # P0-03: dispatch is now possible; scope cleanup
+                    # from here on retains uncertain liability instead
+                    # of proving non-execution.
+                    budget_ownership.mark_dispatched()
                 try:
                     result = run_attempt(
                         adapter=adapter,
@@ -846,6 +1349,7 @@ class RequestCoordinator:
                         timeout=timeout,
                         max_body_bytes=max_body_bytes,
                         max_stream_bytes=max_stream_bytes,
+                        adapter_terminal_detection=adapter_terminal_detection,
                     )
                 except (AdapterCapabilitiesError,
                         PreDispatchValidationError) as exc:
@@ -878,14 +1382,56 @@ class RequestCoordinator:
                         ),
                         evidence=ExecutionOutcome.UNKNOWN,
                     )
+                deliver_error = ""
                 if deliver is not None:
-                    amended = deliver(
-                        attempt_id=attempt_id,
-                        attempt_number=physical.number,
-                        result=result,
-                    )
+                    try:
+                        amended = deliver(
+                            attempt_id=attempt_id,
+                            attempt_number=physical.number,
+                            result=result,
+                        )
+                    except Exception as exc:
+                        # C1-02: a delivery/observation failure must
+                        # not rewrite the attempt's execution history.
+                        # The adapter-produced result stands (its
+                        # evidence still drives dispatch truth below);
+                        # the delivery failure is recorded in the
+                        # reason and never settles as proven
+                        # non-execution.
+                        deliver_error = "%s: %s" % (
+                            type(exc).__name__, exc)
+                        amended = None
                     if amended is not None:
                         result = amended
+                if output_committed is not None:
+                    try:
+                        committed = bool(output_committed())
+                    except Exception:
+                        # The wire observation itself failed: commitment
+                        # is UNCERTAIN, and uncertain commitment never
+                        # permits replay. Assume committed (block any
+                        # further attempt) rather than risk
+                        # double-delivering bytes the downstream may
+                        # already hold.
+                        committed = True
+                    if committed:
+                        try:
+                            logical.commit_output(
+                                "downstream output committed")
+                        except (TerminalAlreadyRecorded, ReplayBlocked):
+                            pass
+                        except Exception:
+                            # C1-02: the commitment record itself
+                            # failed -- lifecycle state is now
+                            # untrustworthy, so no further attempt may
+                            # dispatch. Terminal UNCERTAIN retains the
+                            # liability; last_result carries the
+                            # adapter truth for the outcome.
+                            last_result = result
+                            outcome = "uncertain"
+                            reason = ("output-commitment recording "
+                                      "failed; no further attempts")
+                            break
                 last_result = result
                 evidence_name = getattr(
                     getattr(result, "evidence", None), "name",
@@ -898,25 +1444,61 @@ class RequestCoordinator:
                     and 200 <= int(result.status or 0) < 300
                     and not result.terminal_incomplete
                 )
-                logical.complete_attempt(
-                    physical,
-                    status=result.status or None,
-                    outcome_category=category,
-                    execution_outcome=result.evidence,
-                )
-                self.record_attempt_result(
-                    plan,
-                    result,
-                    attempt_id=attempt_id,
-                    credential_id=credential_id,
-                    credential_version=credential_version,
-                    attempt=physical.number,
-                    # Waste is about outcome, not order: failed attempts
-                    # (including the first) are waste; the attempt that
-                    # produces the useful response is not.
-                    wasted=(not succeeded),
-                )
+                try:
+                    logical.complete_attempt(
+                        physical,
+                        status=result.status or None,
+                        outcome_category=category,
+                        execution_outcome=result.evidence,
+                    )
+                    recorded_entry = self.record_attempt_result(
+                        plan,
+                        result,
+                        attempt_id=attempt_id,
+                        credential_id=credential_id,
+                        credential_version=credential_version,
+                        attempt=physical.number,
+                        # Waste is about outcome, not order: failed
+                        # attempts (including the first) are waste; the
+                        # attempt that produces the useful response is
+                        # not.
+                        wasted=(not succeeded),
+                    )
+                except Exception as exc:
+                    # C1-02: lifecycle finalization or usage
+                    # persistence failed after a possible dispatch.
+                    # Terminal UNCERTAIN (liability retained, never
+                    # proven non-execution) on untrustworthy outcome
+                    # state -- never a retry, never non-execution.
+                    outcome = "uncertain"
+                    reason = ("attempt outcome recording failed: %s: "
+                              "%s" % (type(exc).__name__, exc))
+                    break
                 if succeeded:
+                    if deliver_error:
+                        # P1-03: upstream succeeded but downstream
+                        # delivery failed. The provider truth stands --
+                        # the attempt record, usage and spend above are
+                        # already persisted and provider-health success
+                        # was already observed -- but the logical
+                        # request did NOT complete end-to-end. Never
+                        # retry: downstream commitment is possible or
+                        # uncertain, so redispatch could double-deliver.
+                        logical.transition(
+                            RequestState.RESPONSE_STARTED,
+                            "upstream response accepted",
+                        )
+                        logical.transition(
+                            RequestState.FAILED,
+                            "downstream delivery failed: %s"
+                            % deliver_error[:200],
+                        )
+                        outcome, reason = (
+                            "failed",
+                            "delivery failed: %s (upstream %s accepted)"
+                            % (deliver_error, result.status),
+                        )
+                        break
                     logical.transition(
                         RequestState.RESPONSE_STARTED,
                         "upstream response accepted",
@@ -935,6 +1517,173 @@ class RequestCoordinator:
                         result.error.message if result.error is not None
                         else "upstream failure (status=%s)" % (result.status,)
                     )
+                if deliver_error:
+                    # C1-02: keep provider execution and downstream
+                    # delivery outcomes separate -- the upstream truth
+                    # above stands, the delivery failure is appended,
+                    # never substituted.
+                    reason = (("%s; delivery failed: %s"
+                               % (reason, deliver_error))
+                              if reason else
+                              "delivery failed: %s" % deliver_error)
+                guard_verdict = getattr(result, "guard_verdict", None)
+                if (guard_verdict is not None and bool(
+                        getattr(guard_verdict, "no_progress", False))):
+                    # P0-01: non-progressing completion (classified
+                    # warmup stub or unclassified no-progress). Never
+                    # a success even at HTTP 200. The fuse tier trips
+                    # first, then the stub budget bites; otherwise fall
+                    # through to the standard retry machinery (nothing
+                    # was committed downstream on the precommit path,
+                    # and "transport" stays retryable).
+                    try:
+                        committed_now = (
+                            bool(output_committed())
+                            if output_committed is not None else False)
+                    except Exception:
+                        # Uncertain commitment never replays.
+                        committed_now = True
+                    stub_reason = str(
+                        getattr(guard_verdict, "stub_reason", "")
+                        or "")
+                    if log_entry is not None:
+                        try:
+                            if stub_reason:
+                                log_entry.stub_reason = stub_reason
+                            log_entry.guard_disposition = str(
+                                getattr(guard_verdict, "disposition",
+                                        "") or "")
+                            log_entry.guard_detector = str(
+                                getattr(guard_verdict, "detector", "")
+                                or "")
+                            log_entry.guard_fingerprint = str(
+                                getattr(guard_verdict, "fingerprint",
+                                        "") or "")
+                            log_entry.guard_reason = str(
+                                getattr(guard_verdict, "guard_reason",
+                                        "") or "")
+                            try:
+                                attempts_rec = getattr(
+                                    log_entry, "physical_attempts",
+                                    None) or []
+                                if attempts_rec:
+                                    last_rec = attempts_rec[-1]
+                                    if (stub_reason and not last_rec.get(
+                                            "stub_reason")):
+                                        last_rec["stub_reason"] = (
+                                            stub_reason)
+                                    if not last_rec.get(
+                                            "guard_disposition"):
+                                        last_rec["guard_disposition"] = (
+                                            log_entry.guard_disposition)
+                                        last_rec["guard_detector"] = (
+                                            log_entry.guard_detector)
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
+                    if committed_now:
+                        # Committed output can never replay: terminal
+                        # failure, spend already recorded above.
+                        try:
+                            logical.transition(
+                                RequestState.FAILED,
+                                "non-progressing completion after "
+                                "downstream commitment")
+                        except Exception:
+                            pass
+                        outcome, reason = (
+                            "failed",
+                            "non-progressing completion after downstream "
+                            "commitment; not replayed",
+                        )
+                        break
+                    if (bool(getattr(guard_verdict, "tripped", False))
+                            and guard_fuse_enabled):
+                        try:
+                            logical.transition(
+                                RequestState.FAILED,
+                                "runaway fuse tripped")
+                        except Exception:
+                            pass
+                        wasted = 0
+                        try:
+                            wasted = int(getattr(
+                                guard_verdict, "wasted_tokens", 0)
+                                or 0)
+                        except Exception:
+                            wasted = 0
+                        if log_entry is not None:
+                            try:
+                                log_entry.fuse_tripped = True
+                                log_entry.fuse_wasted_tokens = wasted
+                                log_entry.retry_decision = "fuse_tripped"
+                                log_entry.failure_category = (
+                                    "provider_stub_runaway")
+                                log_entry.final_gateway_outcome = (
+                                    "suspended_runaway")
+                            except Exception:
+                                pass
+                        outcome, reason = (
+                            "failed",
+                            "GATEWAY_RUNAWAY_NO_PROGRESS: runaway "
+                            "no-progress backstop tripped",
+                        )
+                        break
+                    if stub_reason:
+                        stub_strikes += 1
+                        if stub_strikes >= max(
+                                1, int(stub_retry_budget or 0)):
+                            budget = max(
+                                1, int(stub_retry_budget or 0))
+                            try:
+                                logical.transition(
+                                    RequestState.FAILED,
+                                    "stub budget exhausted")
+                            except Exception:
+                                pass
+                            if log_entry is not None:
+                                try:
+                                    log_entry.retry_decision = (
+                                        "stub_budget_exhausted")
+                                    log_entry.failure_category = (
+                                        "provider_stub")
+                                    log_entry.upstream_outcome = (
+                                        "stub_budget_exhausted")
+                                    log_entry.final_gateway_outcome = (
+                                        "stub_budget_exhausted")
+                                    log_entry.error = (
+                                        "provider returned %s %d "
+                                        "times; refusing further "
+                                        "attempts"
+                                        % (stub_reason, budget))
+                                    try:
+                                        attempts_rec = getattr(
+                                            log_entry,
+                                            "physical_attempts",
+                                            None) or []
+                                        if attempts_rec and not (
+                                                attempts_rec[-1].get(
+                                                    "retry_decision")):
+                                            attempts_rec[-1][
+                                                "retry_decision"] = (
+                                                "stub_budget_exhausted")
+                                    except Exception:
+                                        pass
+                                except Exception:
+                                    pass
+                            outcome, reason = (
+                                "failed",
+                                "GATEWAY_PROVIDER_STUB: provider "
+                                "returned %s %d times; refusing "
+                                "further attempts"
+                                % (stub_reason, budget),
+                            )
+                            break
+                    # Strike/fuse budgets allow another attempt: the
+                    # standard lifecycle + re-admission machinery below
+                    # authorizes it (or refuses with its own typed
+                    # outcome).
                 verdict, _decision = self.decide_after_failure(
                     logical,
                     physical,
@@ -942,8 +1691,97 @@ class RequestCoordinator:
                     provider_supports_retry=provider_supports_retry,
                     policy=policy,
                     max_attempts=max_attempts,
+                    lifecycle_v2=lifecycle_v2,
                 )
                 if verdict == "retry":
+                    # P0-03: money is cumulative across physical
+                    # attempts. Reconcile attempt N (actuals are already
+                    # in the ledger; uncertain exposure is retained as
+                    # liability), then authorize attempt N+1 on top of
+                    # everything recorded so far. A denial ends the
+                    # logical request here -- no further physical attempt
+                    # may dispatch on this reservation.
+                    authorized = self._authorize_retry_attempt(
+                        plan, current_reservation, recorded_entry,
+                        last_result, physical.number)
+                    if authorized == "unreconciled":
+                        logical.transition(
+                            RequestState.FAILED,
+                            "budget reconcile failed for attempt %d; "
+                            "accounting degraded, no further attempts"
+                            % physical.number,
+                        )
+                        outcome, reason = (
+                            "uncertain",
+                            "budget reconciliation failed; accounting "
+                            "degraded, no further attempts dispatched",
+                        )
+                        break
+                    if authorized == "denied":
+                        logical.transition(
+                            RequestState.FAILED,
+                            "retry denied: budget exhausted for attempt %d"
+                            % (physical.number + 1),
+                        )
+                        outcome, reason = (
+                            "abandoned",
+                            "GATEWAY_RETRY_BUDGET_EXHAUSTED: "
+                            "recorded spend plus the next attempt's "
+                            "exposure exceeds the budget; attempt %d "
+                            "not dispatched"
+                            % (physical.number + 1),
+                        )
+                        if self._money_is_resolved(
+                                last_result, recorded_entry):
+                            # The finished attempt's spend is fully
+                            # accounted (recorded actuals or proven
+                            # non-execution): the terminal settle must
+                            # release, not retain on top of the books.
+                            from gateway.accounting.service import (
+                                SettlementOutcome,
+                            )
+                            terminal_override = (
+                                SettlementOutcome.COMPLETED)
+                        break
+                    reauthorized = (
+                        authorized is not None
+                        and authorized is not current_reservation)
+                    if reauthorized:
+                        current_reservation = authorized
+                    # Direct re-admit parity (row 76): when the call
+                    # site hands over admission ownership, the physical
+                    # ticket is released BEFORE any wait and re-admitted
+                    # after -- at most one ticket per logical request.
+                    if admission is not None:
+                        if retry_deadline_s is None and retry_total_seconds:
+                            retry_deadline_s = (
+                                time.monotonic() + retry_total_seconds)
+                        abandoned = self._reenter_for_retry(
+                            logical=logical,
+                            physical_number=physical.number,
+                            result=result,
+                            retry_wait=retry_wait,
+                            cancel_check=cancel_check,
+                            admission=admission,
+                            retry_deadline_s=retry_deadline_s,
+                            log_entry=log_entry,
+                        )
+                        if abandoned is not None:
+                            outcome, reason = abandoned
+                            if reauthorized:
+                                # The fresh hold above covered an attempt
+                                # that provably never dispatched
+                                # (re-admission failed): release it as
+                                # non-execution at terminal settle, never
+                                # retain it as uncertain liability.
+                                from gateway.accounting.service import (
+                                    SettlementOutcome,
+                                )
+                                terminal_override = (
+                                    SettlementOutcome
+                                    .CONFIRMED_NOT_EXECUTED)
+                            break
+                        continue
                     # Retry Discipline: never hammer a failing upstream
                     # with a zero-delay redispatch. The wait itself is a
                     # policy input (lifecycle.retry_delay at the call
@@ -968,9 +1806,43 @@ class RequestCoordinator:
                 outcome = "failed"
                 break
         finally:
-            self.settle_budget(
-                plan, reservation,
-                self._settlement_for(outcome, may_have_executed))
+            from gateway.accounting.service import SettlementOutcome
+            terminal = terminal_override or self._settlement_for(
+                outcome, may_have_executed)
+            if (terminal_override is None
+                    and terminal == SettlementOutcome.UNCERTAIN_EXECUTION
+                    and outcome != "uncertain"
+                    and self._money_is_resolved(
+                        last_result, recorded_entry)):
+                # The last attempt's spend is fully accounted --
+                # recorded actuals or proven non-execution -- so
+                # retaining the estimate on top of the books would
+                # double-count it. Release instead. (A lifecycle-
+                # UNKNOWN outcome keeps its retain: the transport may
+                # have moved money the books cannot see.)
+                terminal = SettlementOutcome.COMPLETED
+            if (terminal_override is None
+                    and terminal == SettlementOutcome.COMPLETED
+                    and outcome == "completed"
+                    and current_reservation is not None
+                    and not self._money_is_resolved(
+                        last_result, recorded_entry)):
+                # C1-03: a 2xx whose spend was never durably recorded
+                # (missing/unpriced usage) must not release the hold
+                # as COMPLETED. Retain the conservative exposure --
+                # successful HTTP delivery is not proven financial
+                # settlement. Observation-only requests (no
+                # reservation) keep their legacy COMPLETED path.
+                terminal = SettlementOutcome.UNCERTAIN_EXECUTION
+            try:
+                self.settle_budget(plan, current_reservation, terminal)
+            finally:
+                if budget_ownership is not None:
+                    # P0-03: the coordinator settled (release or
+                    # retained liability, both durable-or-degraded);
+                    # scope cleanup from here on is a no-op and can
+                    # never release a retained uncertain liability.
+                    budget_ownership.mark_settled()
         return LogicalOutcome(
             status=outcome,
             result=last_result,
@@ -985,6 +1857,38 @@ class RequestCoordinator:
             resources.close()
         except Exception:
             pass
+
+    def settle_delegation(self, holder: Any, resources: Any,
+                          log_entry: Any) -> None:
+        """Common cleanup for the delegated (coordinator-executed) path.
+
+        Releases the currently held admission ticket (initial or
+        re-admitted), closes the request scope (credential lease and any
+        remaining registrations; the budget hold was already settled with
+        typed semantics inside ``execute_logical_request``, and scope
+        close only frees the idempotent hold -- never uncertain
+        liability), then finalizes the request log exactly once
+        (``_complete_request_log`` is idempotent, so the legacy loop's
+        own finally stays safe on the fallback path, which never calls
+        this). Every step runs: a ticket-release failure still closes
+        resources and completes the log.
+        """
+        handler = self.handler
+        cancelled = (
+            getattr(log_entry, "cancellation_cause", "") ==
+            "client_disconnected")
+        try:
+            if holder is not None:
+                holder.release(cancelled=cancelled)
+        finally:
+            try:
+                if resources is not None:
+                    resources.close()
+            finally:
+                complete = getattr(
+                    handler, "_complete_request_log", None)
+                if complete is not None:
+                    complete(log_entry)
 
     # -- internals ---------------------------------------------------------
     def _legacy_generation(self) -> RuntimeGeneration:

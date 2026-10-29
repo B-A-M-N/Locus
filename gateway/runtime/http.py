@@ -7,12 +7,24 @@ Owns no model router, spend ledger, or admission policy.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 
 #: Administrative control-plane body ceiling. Deliberately far below the
 #: (potentially large) inference body limit.
 CONTROL_BODY_MAX_BYTES = 64 * 1024
+
+#: Precommit stall grace: a held SSE prefix that sees no further
+#: upstream chunk within this long is released live. Fast-complete
+#: bodies (stubs included) classify in milliseconds, so this only
+#: affects genuinely stalled slow-start streams, which would
+#: otherwise deadlock: the client waits for headers the gate will
+#: not send until more bytes arrive that the stalled upstream will
+#: not produce until the client reads. A stub dripped slower than
+#: this grace leaks as a live 200 (documented residual); the fuse,
+#: guard telemetry, and spend-uncertainty accounting still apply.
+PRECOMMIT_HOLD_GRACE_S = 1.0
 
 
 class ControlBodyError(ValueError):
@@ -153,6 +165,1967 @@ def readiness_payload(health_service: Any) -> Tuple[int, bytes]:
 
 
 def error_payload(status: int, code: str, message: str) -> bytes:
+    """Build a gateway JSON error body."""
     return json.dumps(
         {"error": {"code": code, "message": message, "status": status}}
     ).encode("utf-8")
+
+
+# -- coordinator-executed proxy path (FI_GW_COORDINATOR_EXECUTE) --------
+
+#: Upstream 429 error bodies relayed downstream are capped, mirroring the
+#: legacy loop's 64 KiB diagnostic cap on retryable-429 bodies.
+_ERROR_BODY_RELAY_CAP = 65 * 536
+
+#: Raw SSE error event appended to an already-committed downstream stream
+#: whose upstream ended without its terminal event. Byte-identical
+#: payload to the legacy relay's interruption marker (which sent it
+#: chunk-framed; the coordinator relay writes raw bytes, so the frame
+#: goes out unframed).
+UPSTREAM_STREAM_INTERRUPTED_EVENT = (
+    b"event: error\ndata: "
+    b'{"error":{"message":"upstream_stream_interrupted",'
+    b'"type":"server_error","code":"upstream_stream_interrupted"}}\n\n'
+)
+
+
+def downstream_may_emit_status(state: Any) -> bool:
+    """Whether a fresh downstream status line may still be emitted.
+
+    The negation of the coordinator's commitment reading: once any
+    header or byte is committed, a second status line can never go
+    out -- the error path closes the connection instead. Every emit
+    site consults this, never the legacy ``headers_sent`` shadow
+    alone.
+    """
+    from gateway.runtime.coordinator import downstream_output_committed
+    return not downstream_output_committed(state)
+
+
+def _observe(report: Any, *args: Any, **kwargs: Any) -> None:
+    """Emit one telemetry observation, best-effort.
+
+    An observation failure (a views/health sink raising) must never
+    fail the request it observes: telemetry is lossy by design,
+    delivery is not.
+    """
+    try:
+        report(*args, **kwargs)
+    except Exception:
+        pass
+
+
+def _output_cap_with_provenance(
+    payload: Any,
+    *,
+    model_max: Any = None,
+    default_max: Any = None,
+) -> Any:
+    """Output-token ceiling plus where the bound is enforced.
+
+    Returns ``(cap, source)`` where source is one of ``"declared"``
+    (the client's own in-payload cap, provider-enforced on forward),
+    ``"model"`` (the adapter-declared model/provider maximum,
+    provider-enforced by nature), ``"default"`` (the operator's
+    assumption, enforced NOWHERE unless the caller propagates it), or
+    ``(None, None)`` for unbounded exposure. Resolution order matches
+    ``_output_exposure_tokens``: largest valid declaration first, then
+    the model maximum, then the operator default. P1-04: a caller that
+    prices an operator-default cap without propagating it into the
+    provider request is under-reserved -- the provider can generate
+    past it -- so the provenance tells the caller whether the priced
+    number is a real bound or must still be made real.
+    """
+    declared = None
+    if isinstance(payload, dict):
+        for key in ("max_tokens", "max_completion_tokens",
+                    "max_output_tokens"):
+            raw = payload.get(key)
+            if (isinstance(raw, int) and not isinstance(raw, bool)
+                    and raw > 0
+                    and (declared is None or raw > declared)):
+                declared = raw
+    if declared is not None:
+        return declared, "declared"
+    for candidate, source in ((model_max, "model"),
+                              (default_max, "default")):
+        if (isinstance(candidate, int) and not isinstance(candidate, bool)
+                and candidate > 0):
+            return candidate, source
+    return None, None
+
+
+def _output_exposure_tokens(
+    payload: Any,
+    *,
+    model_max: Any = None,
+    default_max: Any = None,
+) -> Any:
+    """Conservative output-token ceiling for budget preflight, or None.
+
+    C1-04: the spend estimate must cover a BOUNDED output exposure --
+    the input estimate is not a conservative upper bound for generated
+    output. Resolution order: the final routed request's declared cap
+    (``max_tokens`` / ``max_completion_tokens`` /
+    ``max_output_tokens``) is authoritative -- the largest valid
+    declaration wins, so conflicting aliases reserve conservatively;
+    then the adapter-declared model/provider maximum; then the
+    operator-configured default maximum. All three absent means the
+    exposure is UNBOUNDED (None): under enforced spending the caller
+    denies before dispatch; in observation-only mode the caller keeps
+    its legacy input-estimate fallback. Malformed declarations
+    (non-int, bool, non-positive) are ignored -- a bad field must
+    neither shrink the reservation nor invent a ceiling.
+    """
+    cap, _source = _output_cap_with_provenance(
+        payload, model_max=model_max, default_max=default_max)
+    return cap
+
+
+def execute_coordinator_request(
+    handler: Any,
+    coordinator: Any,
+    plan: Any,
+    resources: Any,
+    binding: Any,
+    *,
+    method: str,
+    body: bytes,
+    route_model: str,
+    route_model_resolved: str,
+    downstream_secrets: Any,
+    log_entry: Any,
+    request_id: str,
+    client: str,
+    est_tokens: int,
+    size_bucket: str,
+    admission_holder: Any = None,
+) -> Any:
+    """Run one logical request through the coordinator (HTTP effects here).
+
+    Owns the coordinator-driven attempt loop's HTTP side: adapter-bound
+    attempt construction, budget preflight/denial, per-attempt telemetry
+    (headers phase at header time, exactly one terminal report after
+    the body is consumed), incremental redacted relay, controller
+    reports, terminal error serialization, and request-log fields.
+
+    Returns ``True`` when the request was fully handled. Requests
+    outside the adapter-owned endpoint set (unmapped path, empty
+    body, unparseable payload, no bound adapter) run verbatim
+    through the passthrough adapter -- never forced through an
+    adapter that cannot preserve them, and never declined. P0-08:
+    the verbatim selection preserves the route's TLS/destination
+    policy anyway -- the destination is join-validated, the isolated
+    transport enforces the adapter policy plus the
+    credential-plaintext opt-in, and serialization checks origin and
+    credential binding -- so the fallback cannot weaken them.
+
+    Relay rule: only 2xx bodies relay during the loop (incrementally
+    for streams); a relayed 2xx is always terminal-success in the
+    coordinator, so no second status can follow. Non-2xx bodies relay
+    post-loop from the terminal result; when downstream headers were
+    already committed (truncated 2xx) the connection closes instead.
+    The coordinator owns attempts/decisions/settlement; this function
+    never implements routing, credential, pricing, or retry policy.
+
+    Passthrough (P0-4): every non-translatable shape runs verbatim
+    through :class:`gateway.providers.passthrough.PassthroughAdapter`
+    instead of falling back to the legacy loop:
+
+    1. unmapped endpoint/method (``intent_for`` is None, e.g. POST
+       ``/v1/embeddings``).
+    2. empty body (GET ``/v1/models``, bodiless POST).
+    3. unparsable payload (bad JSON/encoding).
+    4. non-dict JSON payload (a bare array).
+    5. no bound adapter for the environment/target.
+
+    P0-08: this selection preserves TLS/destination policy -- the
+    URL is join-validated, ``send`` enforces the transport policy
+    plus the credential-plaintext opt-in, and ``build_request``
+    checks origin and credential binding -- so an unavailable
+    adapter never weakens them even though the shape stays
+    verbatim.
+
+    URL construction, header hygiene, credential selection, retry,
+    admission re-entry, telemetry, accounting and the request log are
+    identical to translated traffic; only serialization is verbatim.
+    One deliberate transport difference: the shared isolated opener
+    never inherits proxy handling from the process environment (the
+    legacy opener did).
+    """
+    import datetime
+
+    from gateway.accounting import BudgetExceededError
+    from gateway.accounting.usage import UsageObservation
+    from gateway.providers import (
+        CanonicalRequest,
+        ProviderCredential,
+        ProviderTarget,
+        TokenCount,
+        UsageProvenance,
+    )
+    from gateway.providers.execution import (
+        execute_attempt,
+        intent_for,
+        response_is_sse,
+    )
+    from gateway.providers.passthrough import (
+        PassthroughAdapter,
+        passthrough_request,
+    )
+    from gateway.retries import max_retries_for_size
+    from gateway.routing import join_upstream_url, safe_rate_limit_metadata
+    from gateway.router.execution import request_requirements
+    from gateway.runtime.coordinator import (
+        _attempt_category, downstream_output_committed,
+        physical_attempt_id)
+    from gateway.security.secrets import (
+        StreamingRedactor,
+        redact_bytes,
+        redact_header_values,
+    )
+    from gateway.transport import _iter_bytes
+
+    H = handler
+    generation = plan.generation
+    route = getattr(plan, "route", None)
+    env = getattr(route, "environment", "") or ""
+    target = getattr(plan, "target", None)
+
+    effective_path = (
+        (getattr(target, "forwarded_path", "") or "")
+        or getattr(route, "forwarded_path", "")
+        or H.path
+    )
+    intent = intent_for(method, effective_path)
+    try:
+        payload = json.loads(body.decode("utf-8")) if body else None
+    except (ValueError, UnicodeDecodeError):
+        payload = None
+    if not isinstance(payload, dict):
+        payload = None
+
+    provider_adapters = (
+        getattr(generation, "provider_adapters", None) or {})
+    environment_adapters = (
+        getattr(generation, "environment_adapters", None) or {})
+    adapter = None
+    target_provider = getattr(target, "provider", "") or ""
+    if target_provider and target_provider in provider_adapters:
+        adapter = provider_adapters[target_provider]
+    elif env in environment_adapters:
+        adapter = environment_adapters[env]
+    if adapter is None:
+        # Same precedence as the legacy outbound scheme: per-environment
+        # table first, then the single global FI_GW_PROVIDER_ADAPTER
+        # binding.
+        adapter = getattr(generation, "provider_adapter", None)
+
+    upstream_root = (
+        (getattr(target, "upstream_root", "") or "")
+        or getattr(route, "upstream_root", ""))
+    # The target carries the upstream ROOT only: translating adapters
+    # append their own endpoint path from the canonical intent (their
+    # contract documents base_url as the root). Joining the effective
+    # path here would make every translating adapter send
+    # <path><adapter-path> (a doubled upstream path).
+    base_url = upstream_root
+    model = route_model_resolved or route_model
+    # Same stream detection the legacy path uses: only an explicit
+    # `"stream": true` member selects SSE; anything else is buffered.
+    wants_stream = (payload or {}).get("stream") is True
+    # P1-04: verbatim requests cannot carry a propagated output cap
+    # (their bytes go out untouched), so only provider-enforced bounds
+    # may price them; translated generation requests get the priced
+    # ceiling injected below so the provider enforces it.
+    verbatim = False
+    if intent is None or adapter is None or payload is None:
+        # P0-4: every non-translatable shape -- unmapped endpoint,
+        # missing adapter, empty body, unparsable or non-dict payload
+        # -- runs verbatim through the passthrough adapter on the
+        # shared isolated transport (previously `"fallback"` to the
+        # legacy loop). Same URL, same header hygiene, same credential
+        # rule, same retry/accounting/telemetry pipeline as translated
+        # traffic; only the serialization step is verbatim.
+        verbatim = True
+        adapter = PassthroughAdapter()
+        canonical = passthrough_request(
+            method=method,
+            url=join_upstream_url(upstream_root, effective_path),
+            client_headers=dict(H.headers.items()),
+            body=body,
+            stream=wants_stream,
+        )
+    else:
+        canonical = CanonicalRequest(
+            endpoint=intent,
+            model=model,
+            stream=wants_stream,
+            payload=payload,
+            client_headers=dict(H.headers.items()),
+        )
+    # P0-08: the credential is bound to the validated executable
+    # identity so serialization refuses a secret selected for another
+    # provider/account. An empty secret stays unbound pass-through.
+    credential = ProviderCredential(
+        secret=binding.secret,
+        provider=target_provider,
+        account=getattr(target, "account", "") or "",
+    )
+    lease = getattr(binding, "lease", None)
+    record = getattr(lease, "record", None) if lease is not None else None
+    if record is not None:
+        credential_id = getattr(record, "credential_id", "")
+        credential_version = str(getattr(record, "version", ""))
+    else:
+        credential_id = getattr(
+            getattr(plan, "principal", None), "credential_id", "")
+        credential_version = ""
+    try:
+        req_features, _ = request_requirements(body)
+    except Exception:
+        req_features = ()
+
+    timeout = min(
+        H.config.connect_timeout,
+        H.config.response_header_timeout,
+        H.config.upstream_timeout,
+    )
+    max_attempts = max(
+        1, max_retries_for_size(size_bucket, H.config) + 1)
+
+    # Budget preflight before any dispatch: a denial here produces a
+    # gateway 429 with zero upstream contact. The legacy loop never
+    # enforced spend; this is the intended P0-4 behavior change (deny
+    # before dispatch, never silently).
+    service = getattr(generation, "accounting_service", None)
+    reservation = None
+    if service is not None:
+        # C1-04: bound the output exposure before pricing it. The
+        # adapter-declared model/provider maximum (capabilities
+        # extras) outranks the operator default; the request's own
+        # declared cap outranks both. Unbounded (None) prices to an
+        # unpriced estimate, which strict enforcement denies before
+        # dispatch with zero upstream contact.
+        model_max = None
+        if adapter is not None:
+            try:
+                capabilities = adapter.capabilities()
+            except Exception:
+                capabilities = None
+            if capabilities is not None:
+                model_max = (
+                    getattr(capabilities, "extras", None) or {}).get(
+                        "max_output_tokens")
+        output_cap, cap_source = _output_cap_with_provenance(
+            payload,
+            model_max=model_max,
+            default_max=getattr(
+                H.config, "default_max_output_tokens", 0) or None,
+        )
+        if (
+            not verbatim
+            and cap_source in ("model", "default")
+            and isinstance(payload, dict)
+        ):
+            # P1-04: the priced ceiling is not yet provider-enforced
+            # (no client declaration). Propagate it into the canonical
+            # payload under the intent's protocol field so execution
+            # cannot exceed what accounting reserved. Translators
+            # forward the payload, so the provider enforces the same
+            # number that priced the reservation. Non-generation
+            # intents have no cap field and are left untouched.
+            from gateway.providers.execution import (
+                output_cap_field_for_intent,
+            )
+            cap_field = output_cap_field_for_intent(intent)
+            if cap_field is not None and cap_field not in payload:
+                # ``canonical.payload`` IS this dict (same reference),
+                # so the injected ceiling is what the adapter
+                # serializes. A present client declaration always wins:
+                # never overwrite it with a larger priced number.
+                payload[cap_field] = output_cap
+        elif verbatim and cap_source == "default":
+            # P1-04: verbatim bytes cannot carry a propagated cap, so
+            # an operator-default assumption is not a bound -- the
+            # provider may generate past it. Price the real exposure:
+            # unbounded. Strict enforcement denies before dispatch;
+            # observation-only keeps its legacy fallback. Declared and
+            # model-maximum caps stay: both are provider-enforced
+            # (verbatim forward, provider's own maximum).
+            output_cap, cap_source = None, None
+        now = datetime.datetime.now(datetime.timezone.utc)
+        estimate = service.estimate_for(UsageObservation(
+            provider=target_provider,
+            account=getattr(target, "account", "") or "",
+            model=model,
+            route_id=env,
+            client_identity=client,
+            credential_id=credential_id,
+            credential_version=credential_version,
+            attempt=0,
+            wasted=False,
+            timestamp=now,
+            input_tokens=TokenCount(
+                value=est_tokens, provenance=UsageProvenance.ESTIMATED),
+            output_tokens=(TokenCount(
+                value=output_cap, provenance=UsageProvenance.ESTIMATED)
+                if output_cap is not None else None),
+        ))
+        try:
+            _checked, reservation = coordinator.check_budget(
+                plan, estimate, attempt_id=request_id)
+        except BudgetExceededError as exc:
+            message = str(exc) or "budget exceeded"
+            log_entry.http_status = 429
+            log_entry.downstream_status = 429
+            log_entry.logical_status = 429
+            log_entry.gateway_error_code = "GATEWAY_BUDGET_EXCEEDED"
+            log_entry.error = message
+            log_entry.failure_category = "gateway_capacity"
+            log_entry.final_gateway_outcome = "budget_exceeded"
+            H._send_client_error(
+                429, "GATEWAY_BUDGET_EXCEEDED", message)
+            return True
+
+    # P0-03: the preflight hold is owned from the moment it exists.
+    # Anything that raises before the coordinator takes over
+    # (redactor, callbacks, handoff) settles through the ownership
+    # handle at scope exit instead of leaking the hold; the
+    # coordinator drives it to DISPATCH_POSSIBLE/SETTLED below.
+    budget_ownership = None
+    if reservation is not None:
+        budget_ownership = resources.register_budget_ownership(
+            reservation, service)
+
+    views = getattr(H, "operational_views", None)
+    state = {
+        "headers_sent": False,
+        "headers_status": 0,
+        "headers": {},
+        "bytes_relayed": 0,
+        "upstream_bytes": 0,
+        # Per-attempt upstream consumption, reset at each attempt's
+        # headers: streamed chunks accumulate here as they arrive;
+        # _deliver fills in the buffered body when no chunk hook
+        # fired, so every attempt reports its own byte count and the
+        # cumulative counter covers both relay styles.
+        "attempt_upstream_bytes": 0,
+        "stream_view_id": "",
+        "attempt_no": 0,
+        "retry_after": None,
+        # P0-01 bounded precommit inspection window: 2xx SSE bytes
+        # are held (never relayed, headers never committed) until a
+        # terminal event is fully buffered and classified, progress
+        # evidence releases the stream, or the window fills (genuine
+        # long streams release and relay live). A withheld stub sets
+        # "withheld_guard_verdict" and cancels the pump; delivery
+        # then amends the result so the coordinator can retry.
+        "upstream_is_sse": False,
+        "precommit_held": bytearray(),
+        "precommit_released": False,
+        "precommit_window": 65536,
+        "withheld_guard_verdict": None,
+        # P0-01 stall watchdog: one-shot timer releasing a held
+        # prefix when the upstream stalls. All gate transitions
+        # (sync or watchdog) run under gate_lock and are idempotent
+        # via precommit_released; precommit_disarmed pins the gate
+        # once delivery starts settling. Post-release live writes
+        # need no lock: whoever set released did all its writes
+        # inside its locked section, and the one-shot watchdog can
+        # never write after released.
+        "gate_lock": threading.Lock(),
+        "precommit_timer": None,
+        "precommit_disarmed": False,
+        # P1-01a explicit commit state: header_committed flips with
+        # the status line, bytes_committed counts body bytes on the
+        # wire, write_failed marks a raised downstream write, and
+        # downstream_disconnected marks a client observed gone. The
+        # legacy headers_sent/bytes_relayed keys stay as synced
+        # shadows until their readers migrate.
+        "header_committed": False,
+        "bytes_committed": 0,
+        "write_failed": False,
+        "downstream_disconnected": False,
+    }
+    redactor = StreamingRedactor(downstream_secrets)
+
+    def _report_headers(status: int, headers: Any) -> None:
+        state["headers_status"] = status
+        state["headers"] = dict(headers or {})
+        # A new physical attempt starts its own byte count here, ahead
+        # of any body byte (buffered bodies are filled in at _deliver).
+        state["attempt_upstream_bytes"] = 0
+        # A new physical attempt re-arms the precommit window: held
+        # bytes from a previous attempt must never leak into this
+        # one's gate (and a previous verdict stays on its own
+        # attempt record, never on this one).
+        state["upstream_is_sse"] = any(
+            str(key).lower() == "content-type"
+            and "text/event-stream" in str(value).lower()
+            for key, value in state["headers"].items())
+        state["precommit_held"] = bytearray()
+        # A stale watchdog from a prior attempt must never commit
+        # headers for this one's fresh window: cancel it under the
+        # gate lock (a fire already past the check either fully
+        # precedes this reset or no-ops on the emptied window).
+        try:
+            with state["gate_lock"]:
+                old_timer = state.get("precommit_timer")
+                state["precommit_timer"] = None
+                state["precommit_disarmed"] = False
+                state["precommit_released"] = False
+                state["withheld_guard_verdict"] = None
+            if old_timer is not None:
+                try:
+                    old_timer.cancel()
+                except Exception:
+                    pass
+        except Exception:
+            state["precommit_released"] = False
+            state["withheld_guard_verdict"] = None
+        if views is not None:
+            ok = 200 <= status < 300
+            _observe(
+                views.record_provider_result,
+                env,
+                ok=ok,
+                error=(None if ok else "upstream_error"),
+                attempt_id=physical_attempt_id(
+                    request_id, state["attempt_no"] + 1),
+                phase="headers",
+            )
+
+    def _send_downstream_headers(status: int) -> None:
+        if not downstream_may_emit_status(state):
+            # Committed output already owns the wire: a second status
+            # line can never be emitted.
+            return
+        filtered = {
+            key: value for key, value in state["headers"].items()
+            if key.lower() not in (
+                "set-cookie", "set-cookie2", "content-length",
+                "transfer-encoding", "connection")
+        }
+        filtered.update(H._gateway_response_headers(
+            route_model, state["attempt_no"]))
+        redacted_headers = redact_header_values(
+            filtered, downstream_secrets)
+        H.send_response(status)
+        for key, value in redacted_headers.items():
+            H.send_header(key, str(value))
+        H.end_headers()
+        state["headers_sent"] = True
+        state["header_committed"] = True
+        if views is not None:
+            state["stream_view_id"] = "%s-s%d" % (
+                request_id, state["attempt_no"])
+            _observe(
+                views.record_stream_opened,
+                state["stream_view_id"], client, env)
+
+    def _classify_terminal_event(event: bytes,
+                                   input_tokens: Any) -> Any:
+        # Coordinator-path terminal classifier (P0-01): the shared
+        # runaway-guard bridge when present, else the legacy inline
+        # fallback. Never raises; None means genuine progress.
+        try:
+            from gateway.streaming import classify_terminal_guard
+            return classify_terminal_guard(
+                event, endpoint=(intent or ""),
+                config=getattr(H, "config", None),
+                input_tokens=input_tokens,
+                bridge=getattr(H, "guard_bridge", None))
+        except Exception:
+            return None
+
+    def _gate_input_tokens() -> Any:
+        # Prompt size for the guard: the request body's own estimate.
+        # (Response usage is not parsed yet mid-stream.)
+        try:
+            from gateway.usage import estimate_tokens
+            return int(estimate_tokens(bytes(body or b"")) or 0)
+        except Exception:
+            return 0
+
+    def _gate_endpoint() -> str:
+        # Legacy endpoint family for terminal rules (mirrors the
+        # execution intake mapping): adapter-family markers
+        # ([DONE] / finish_reason / message_stop) only count on
+        # their own families. The generic "completed" rule fires
+        # on any endpoint.
+        if (intent or "") == "messages":
+            return "/v1/messages"
+        if (intent or "") in ("chat", "completion"):
+            return "/v1/chat/completions"
+        return ""
+
+    def _flush_precommit_held() -> None:
+        held = bytes(state["precommit_held"] or b"")
+        state["precommit_held"] = bytearray()
+        if not held:
+            return
+        try:
+            out = redactor.feed(held)
+        except Exception:
+            return
+        if out:
+            try:
+                H.wfile.write(out)
+            except (BrokenPipeError, ConnectionResetError,
+                    ConnectionAbortedError):
+                state["write_failed"] = True
+                state["downstream_disconnected"] = True
+                return
+            state["bytes_relayed"] += len(out)
+            state["bytes_committed"] += len(out)
+            state["streamed_raw"] = True
+            try:
+                # The held window relays at terminal time, so a
+                # mid-stream cancel only becomes visible here: the
+                # bytes just landed in wfile, which is exactly what
+                # disconnect probes observe. Record it so terminal
+                # telemetry treats the cancel as downstream, never
+                # as provider failure. Probing mid-request is
+                # timing-correct (the client is still waiting);
+                # settle-time probing is not.
+                if H._client_is_disconnected():
+                    state["downstream_disconnected"] = True
+            except Exception:
+                pass
+
+    def _release_precommit_live() -> bool:
+        # Idempotent locked release: commit headers + held bytes
+        # exactly once, from any sync gate path. Runs under
+        # gate_lock so the stall watchdog can never interleave a
+        # second commit. Post-release live writes need no lock:
+        # the one-shot watchdog no-ops once released. Returns True
+        # when this call performed the commit.
+        with state["gate_lock"]:
+            if state["precommit_released"]:
+                return False
+            state["precommit_released"] = True
+            try:
+                if not state["headers_sent"]:
+                    _send_downstream_headers(state["headers_status"])
+                _flush_precommit_held()
+            except Exception:
+                pass
+            return True
+
+    def _precommit_watchdog_fire() -> None:
+        # One-shot stall watchdog (daemon timer thread): release a
+        # still-held prefix so a stalled slow-start stream cannot
+        # deadlock the client. Requires a non-empty held window so
+        # a stale timer from a prior attempt can never commit
+        # headers for a request that has nothing withheld.
+        # Never writes once released or disarmed.
+        try:
+            with state["gate_lock"]:
+                if (state["precommit_released"]
+                        or state["precommit_disarmed"]
+                        or not bytes(
+                            state["precommit_held"] or b"")):
+                    return
+                state["precommit_released"] = True
+                try:
+                    if not state["headers_sent"]:
+                        _send_downstream_headers(
+                            state["headers_status"])
+                    _flush_precommit_held()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _arm_precommit_watchdog() -> None:
+        # Arm the stall watchdog once per hold episode. The deadline
+        # runs from the first held chunk: a stream that keeps
+        # flowing keeps classifying/releasing through the normal
+        # paths, while a truly stalled prefix is bounded by the
+        # grace no matter how slowly later bytes dribble in.
+        try:
+            if state.get("precommit_timer") is not None:
+                return
+            timer = threading.Timer(
+                PRECOMMIT_HOLD_GRACE_S, _precommit_watchdog_fire)
+            timer.daemon = True
+            state["precommit_timer"] = timer
+            timer.start()
+        except Exception:
+            pass
+
+    def _disarm_precommit_watchdog() -> None:
+        # Pin the gate once delivery starts settling: a racing fire
+        # either fully precedes (released: settle sees committed
+        # bytes) or fully follows (disarmed: the fire is a no-op).
+        try:
+            with state["gate_lock"]:
+                state["precommit_disarmed"] = True
+                timer = state.get("precommit_timer")
+                state["precommit_timer"] = None
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _on_chunk(chunk: bytes) -> Any:
+        state["upstream_bytes"] += len(chunk)
+        state["attempt_upstream_bytes"] += len(chunk)
+        if not 200 <= state["headers_status"] < 300:
+            # Non-2xx stream bytes are classified, never relayed here;
+            # the terminal error relays (or synthesizes) post-loop.
+            return True
+        if (not state["precommit_released"]
+                and state["upstream_is_sse"]):
+            # Bounded precommit window (P0-01): hold 2xx SSE bytes
+            # until a terminal event is fully buffered (classify it
+            # before any commitment), progress releases the stream,
+            # or the window fills (long streams relay live).
+            gate_endpoint = _gate_endpoint()
+            try:
+                if H._client_is_disconnected():
+                    state["downstream_disconnected"] = True
+                    return False
+                # The current chunk joins the held window first, so
+                # every path below (hold, flush+return, or the
+                # release fallback) accounts for it exactly once:
+                # flushed bytes already include it, held bytes keep
+                # it, and the normal relay below never re-sends it
+                # after a flush (each flush path returns here).
+                held = state["precommit_held"]
+                held.extend(chunk)
+                if len(held) > int(state["precommit_window"]):
+                    _release_precommit_live()
+                    return True
+                from gateway.streaming import (
+                    scan_precommit_window,
+                )
+                terminal_event, progress, frame_count = (
+                    scan_precommit_window(
+                        bytes(held), endpoint=gate_endpoint))
+                if terminal_event is not None:
+                    verdict = _classify_terminal_event(
+                        terminal_event, _gate_input_tokens())
+                    if (verdict is not None and bool(
+                            getattr(verdict, "no_progress",
+                                    False))):
+                        # Withhold the stub: nothing committed, so
+                        # the coordinator may retry. Delivery
+                        # amends the cancelled result with this
+                        # verdict (evidence EXECUTED: headers
+                        # arrived, the upstream provably ran).
+                        with state["gate_lock"]:
+                            state["withheld_guard_verdict"] = verdict
+                            gate_open = bool(
+                                state["precommit_released"])
+                        if not gate_open:
+                            return False
+                        # The stall watchdog already committed the
+                        # prefix live: withholding is moot. Relay
+                        # this chunk and let delivery record the
+                        # verdict as telemetry; a post-commit 503
+                        # is impossible.
+                    _release_precommit_live()
+                    return True
+                if progress or frame_count >= 2:
+                    # A flowing multi-event stream is real work in
+                    # flight (single-terminal placeholders are
+                    # classified above): release and relay live.
+                    _release_precommit_live()
+                    return True
+                # Hold: headers uncommitted, nothing relayed; the
+                # pump still yields this chunk to the interpreter.
+                # Arm the stall watchdog so a quiet upstream cannot
+                # deadlock the client waiting for these headers.
+                _arm_precommit_watchdog()
+                return True
+            except Exception:
+                # The gate must never break the relay: flush what is
+                # held (it already includes this chunk) and yield
+                # without the second copy below.
+                try:
+                    _release_precommit_live()
+                except Exception:
+                    pass
+                return True
+        if not state["headers_sent"]:
+            _send_downstream_headers(state["headers_status"])
+        try:
+            out = redactor.feed(chunk)
+            if out:
+                H.wfile.write(out)
+                state["bytes_relayed"] += len(out)
+                state["bytes_committed"] += len(out)
+                # Raw incremental relay: no Content-Length or chunk
+                # framing goes out, so only connection close can
+                # delimit this response (legacy closed streamed
+                # responses too). Record that termination needs close.
+                state["streamed_raw"] = True
+        except (BrokenPipeError, ConnectionResetError,
+                ConnectionAbortedError):
+            state["write_failed"] = True
+            state["downstream_disconnected"] = True
+            return False
+        if H._client_is_disconnected():
+            state["downstream_disconnected"] = True
+            return False
+        return True
+
+    def _observe_upstream_completion(
+            attempt_id: str, result: Any) -> bool:
+        """Record the UPSTREAM completion observation for one attempt.
+
+        Distinct from downstream delivery completion below: a failed
+        upstream attempt delivers nothing, so its terminal telemetry
+        is final the moment the result exists. A successful upstream
+        attempt claims NOTHING here -- success is reported only after
+        the bytes actually land (see
+        ``_observe_delivery_completion``), so a failed write or a
+        mid-relay disconnect can never present as a healthy completed
+        operation. Best-effort: an observation failure must never fail
+        the request it observes. Returns True on upstream success.
+        """
+        status = int(result.status or 0)
+        upstream_ok = (result.error is None and 200 <= status < 300
+                       and not result.terminal_incomplete)
+        kind = getattr(getattr(result, "error", None), "kind", None)
+        kind_name = getattr(kind, "value", "") or ""
+        if kind_name == "client_disconnected":
+            # Downstream delivery outcome, not provider health: the
+            # headers-phase report already stands as accepted, and no
+            # terminal failure may touch the provider counters.
+            _observe(H._report_provider_health, env, status)
+            return False
+        if not upstream_ok:
+            if views is not None:
+                # Legacy parity: completed-phase provider health reflects
+                # the wire outcome (status), not the adapter's 2xx
+                # body-shape verdict. A 2xx with a fully consumed body is
+                # a success even when the body matches no known protocol
+                # family (the mock/plain-200 forward path); only a
+                # non-2xx status or a truncated body is a failure here.
+                # The adapter's normalized error still drives retry,
+                # delivery, and log taxonomy via result/upstream_ok.
+                completed_ok = (200 <= status < 300
+                                and not result.terminal_incomplete)
+                _observe(
+                    views.record_provider_result,
+                    env,
+                    ok=completed_ok,
+                    error=(None if completed_ok
+                           else (kind.name if kind is not None
+                                 else "upstream_error")),
+                    attempt_id=attempt_id,
+                    phase="completed",
+                )
+            _observe(H._report_provider_health, env, status)
+        return upstream_ok
+
+    def _observe_delivery_completion(
+            attempt_id: str, result: Any) -> None:
+        """Record the DOWNSTREAM delivery completion observation.
+
+        Runs only after actual delivery (the buffered relay below, or
+        the incremental stream relay above): success requires BOTH a
+        completed upstream result AND bytes actually landed
+        downstream. A failed write or an observed disconnect is a
+        downstream outcome, not provider health: the headers-phase
+        accepted report already stands, and no terminal failure may
+        touch the provider counters -- the downstream cancel never
+        becomes a completed provider failure. The terminal request
+        log still records the delivery outcome separately.
+        Best-effort, like every observation.
+        """
+        # A downstream disconnect is a downstream outcome, not
+        # provider health: the headers-phase accepted report already
+        # stands, and the downstream cancel never becomes a
+        # completed provider report. A failed write is different:
+        # the delivery failure is observed as terminal failure
+        # (never success, never a provider-healthy flip for bytes
+        # the client never got).
+        write_failed = bool(state["write_failed"])
+        downstream_gone = bool(state["downstream_disconnected"])
+        status = int(result.status or 0)
+        if not write_failed and downstream_gone:
+            return
+        if views is not None:
+            _observe(
+                views.record_provider_result,
+                env,
+                ok=(not write_failed),
+                error=(None if not write_failed
+                       else "downstream_delivery_failed"),
+                attempt_id=attempt_id,
+                phase="completed",
+            )
+        if not write_failed:
+            _observe(H._report_provider_health, env, status)
+
+    def _propagate_upstream_identity(result: Any) -> None:
+        """Copy upstream identity headers onto the request log.
+
+        Legacy parity: the deleted loop recorded the upstream request
+        ID, the served-backend identity (``x-fi-served-*``,
+        sanitized), and the rate-limit scope taxonomy from every
+        upstream response. The coordinator path dropped all of them.
+        Restored per attempt (last attempt wins, exactly like the
+        legacy loop's overwrite). Never raises: identity propagation
+        must not fail the request it observes. Returns the
+        rate-limit/identity metadata for the per-attempt record.
+        """
+        try:
+            from gateway.routing import (
+                _safe_provider_identifier,
+                safe_rate_limit_metadata,
+            )
+            headers = dict(getattr(result, "headers", None) or {})
+            lowered = {
+                str(key).lower(): value
+                for key, value in headers.items()
+            }
+            request_id = lowered.get("x-request-id", "")
+            if request_id:
+                log_entry.upstream_request_id = (
+                    _safe_provider_identifier(request_id, 160))
+            for field, header in (
+                    ("served_model", "x-fi-served-model"),
+                    ("served_endpoint_id", "x-fi-served-endpoint"),
+                    ("served_provider", "x-fi-served-provider")):
+                value = lowered.get(header, "")
+                if value:
+                    setattr(log_entry, field,
+                            _safe_provider_identifier(value, 160))
+            metadata = safe_rate_limit_metadata(
+                headers, bytes(getattr(result, "body", None) or b""))
+            log_entry.rate_limit_scope = str(
+                metadata.get("rate_limit_scope", "unknown"))
+            log_entry.rate_limit_scope_source = str(
+                metadata.get("rate_limit_scope_source", "unknown"))
+            return metadata
+        except Exception:
+            pass
+        return {}
+
+    def _controller_reports(result: Any) -> None:
+        status = int(result.status or 0)
+        headers = dict(result.headers or {})
+        if status == 429:
+            try:
+                metadata = safe_rate_limit_metadata(
+                    headers, bytes(result.body or b""))
+            except Exception:
+                metadata = {}
+            from gateway.routing import retry_after_from_headers
+            H._ctl().report_429(
+                retry_after=retry_after_from_headers(headers),
+                model=route_model,
+                scope=metadata.get("rate_limit_scope", "unknown"),
+                scope_source=metadata.get(
+                    "rate_limit_scope_source", "unknown"),
+            )
+        elif status in (500, 502, 503, 504):
+            # Legacy rule: report 5xx whenever classify_failure maps
+            # the status/detail to "upstream_5xx" (a bare 500 always
+            # does). The adapter's normalized kind is NOT consulted
+            # here -- legacy derived this from status + detail text.
+            from gateway.routing import classify_failure
+            detail = (result.error.message if result is not None
+                      and result.error is not None else "")
+            if classify_failure(status, detail) == "upstream_5xx":
+                H._ctl().report_5xx(status=status, model=route_model)
+        elif status == 0:
+            H._ctl().report_transport_error(
+                (result.error.message if result.error is not None
+                 else "transport"),
+                model=route_model)
+        elif 200 <= status < 300 and (
+                getattr(result, "terminal_incomplete", False)
+                or getattr(result, "error", None) is not None):
+            # Legacy parity: the upstream accepted the request (2xx
+            # headers) but the body never arrived whole -- a truncated
+            # stream or a mid-relay transport failure. That is a
+            # provider-side transport error for admission health, not a
+            # client disconnect (the downstream-caused case is excluded
+            # below, exactly like the legacy loop). Without this, a
+            # truncated first attempt that retries cleanly leaves zero
+            # transport-error evidence.
+            if not state.get("downstream_disconnected"):
+                try:
+                    client_gone = bool(H._client_is_disconnected())
+                except Exception:
+                    client_gone = False
+                if not client_gone:
+                    H._ctl().report_transport_error(
+                        (result.error.message
+                         if result.error is not None
+                         else "truncated response body"),
+                        model=route_model)
+
+    def _relay_buffered(status: int, raw: bytes) -> None:
+        if not downstream_may_emit_status(state):
+            # Committed output already owns the wire: a second status
+            # line can never be emitted, so close instead.
+            H.close_connection = True
+            return
+        redacted = redact_bytes(raw, downstream_secrets)
+        filtered = {
+            key: value for key, value in state["headers"].items()
+            if key.lower() not in (
+                "set-cookie", "set-cookie2", "content-length",
+                "transfer-encoding", "connection")
+        }
+        filtered.update(H._gateway_response_headers(
+            route_model, state["attempt_no"]))
+        redacted_headers = redact_header_values(
+            filtered, downstream_secrets)
+        metrics, stream_error, _client_gone = H._send_stream_response(
+            status, redacted_headers, _iter_bytes(redacted))
+        if stream_error is not None and not metrics.get(
+                "headers_committed"):
+            # Nothing committed downstream: surface so the outer guard
+            # synthesizes a single 502 instead of reporting success
+            # with zero bytes on the wire.
+            raise stream_error
+        # The writer returns (metrics, stream_error, disconnected);
+        # terminal classification already came from the adapter result,
+        # but the disconnect observation belongs on the request log:
+        # a downstream RST mid-relay must record client_disconnected
+        # exactly like the legacy relay did.
+        if stream_error is not None:
+            state["write_failed"] = True
+        state["bytes_relayed"] += int(
+            metrics.get("bytes_sent", 0) or 0)
+        state["bytes_committed"] += int(
+            metrics.get("bytes_sent", 0) or 0)
+        if _client_gone or metrics.get("cancellation_cause") == (
+                "client_disconnected"):
+            log_entry.cancellation_cause = "client_disconnected"
+            log_entry.downstream_outcome = "disconnected"
+            state["downstream_disconnected"] = True
+        state["headers_sent"] = bool(
+            metrics.get("headers_committed", False))
+        if state["headers_sent"]:
+            state["header_committed"] = True
+        if views is not None:
+            if not state["stream_view_id"]:
+                state["stream_view_id"] = "%s-s%d" % (
+                    request_id, state["attempt_no"])
+                _observe(
+                    views.record_stream_opened,
+                    state["stream_view_id"], client, env)
+            _observe(
+                views.record_stream_closed, state["stream_view_id"])
+
+    def _usage_provenance_fields(result: Any) -> Dict[str, Any]:
+        # Per-attempt usage numbers with their provenance (reported vs
+        # estimated). Values and provenance strings only: never the raw
+        # provider usage block, never headers, never bodies, never
+        # secrets.
+        fields: Dict[str, Any] = {}
+        usage = getattr(result, "usage", None)
+        if usage is None:
+            return fields
+        for name in ("input_tokens", "output_tokens",
+                     "cached_input_tokens", "cache_write_tokens"):
+            token = getattr(usage, name, None)
+            value = getattr(token, "value", None)
+            if value is None:
+                continue
+            fields[name] = value
+            provenance = getattr(
+                getattr(token, "provenance", None), "value", "") or ""
+            if provenance:
+                fields[name + "_provenance"] = provenance
+        return fields
+
+    def _apply_usage_to_log_entry(result: Any) -> None:
+        # Logical-request actual/cache fields from a REPORTED usage
+        # observation. Estimated counts never masquerade as actuals;
+        # an attempt that measured nothing leaves the unavailable
+        # defaults (-1 / -1.0) untouched, so a later retry's real
+        # observation is never clobbered by an earlier empty one (and
+        # the final attempt wins because attempts settle in order).
+        from gateway.providers.base import UsageProvenance
+        from gateway.usage import (
+            _cache_evidence,
+            _cache_ratio,
+            _cache_usage_anomaly,
+        )
+        usage = getattr(result, "usage", None)
+        if usage is None:
+            return
+
+        def _reported(name: str) -> Any:
+            token = getattr(usage, name, None)
+            if (getattr(token, "provenance", None)
+                    is UsageProvenance.REPORTED):
+                value = getattr(token, "value", None)
+                if (isinstance(value, int)
+                        and not isinstance(value, bool) and value >= 0):
+                    return value
+            return None
+
+        input_count = _reported("input_tokens")
+        if input_count is not None:
+            log_entry.actual_input_tokens = input_count
+        output_count = _reported("output_tokens")
+        if output_count is not None:
+            log_entry.actual_output_tokens = output_count
+        raw = getattr(usage, "raw", None)
+        block = dict(raw) if isinstance(raw, dict) else {}
+        evidence = _cache_evidence(block)
+        if evidence.anomaly:
+            log_entry.cache_usage_anomaly = evidence.anomaly
+        if not evidence.reported and evidence.raw is None:
+            return
+        if (evidence.raw is not None
+                and evidence.raw != evidence.authoritative):
+            log_entry.raw_cached_input_tokens = evidence.raw
+        if evidence.authoritative is not None:
+            log_entry.cached_input_tokens = evidence.authoritative
+        total = (input_count if input_count is not None else -1)
+        log_entry.cache_ratio = _cache_ratio(
+            (evidence.authoritative
+             if evidence.authoritative is not None else -1),
+            total,
+        )
+        if evidence.authoritative is not None:
+            anomaly = _cache_usage_anomaly(
+                evidence.authoritative, total)
+            if anomaly:
+                log_entry.cache_usage_anomaly = anomaly
+
+    def _record_request_views() -> None:
+        # OPT-IN operational views: one per-request usage record and one
+        # route-capacity observation per logical request. Legacy parity:
+        # the deleted loop recorded both at settle from the admission
+        # controller status. Never raises: view recording must not fail
+        # the request it observes.
+        # Every terminal branch sets log_entry.downstream_status before
+        # calling here, so this is also where the final attempt record
+        # learns the downstream outcome (retried attempts keep None,
+        # exactly like the legacy loop's per-attempt logs).
+        try:
+            attempts = getattr(log_entry, "physical_attempts", None) or []
+            if attempts:
+                last = attempts[-1]
+                if last.get("downstream_status") is None:
+                    last["downstream_status"] = (
+                        log_entry.downstream_status)
+                if not last.get("gateway_error_code"):
+                    code = log_entry.gateway_error_code or ""
+                    if code:
+                        last["gateway_error_code"] = code
+                if last.get("downstream_bytes") is None:
+                    last["downstream_bytes"] = (
+                        log_entry.downstream_bytes)
+        except Exception:
+            pass
+        if views is None:
+            return
+        try:
+            views.record_client_request(
+                client,
+                tokens=max(0, int(log_entry.actual_output_tokens or 0)),
+            )
+        except Exception:
+            pass
+        try:
+            status_snapshot = H._ctl().get_status()
+            views.set_route_capacity(
+                env,
+                int(status_snapshot.get("active_upstream", 0)),
+                int(status_snapshot.get("active_upstream", 0)),
+                int(status_snapshot.get("max_concurrent_global", 0)),
+            )
+        except Exception:
+            pass
+
+    def _deliver(*, attempt_id: str, attempt_number: int,
+                 result: Any) -> Any:
+        state["attempt_no"] = attempt_number
+        # The pump is done: pin the gate before settling. A racing
+        # watchdog fire either fully precedes (settle sees committed
+        # bytes) or fully follows (disarmed: the fire is a no-op).
+        _disarm_precommit_watchdog()
+        try:
+            from gateway.routing import retry_after_from_headers
+            state["retry_after"] = retry_after_from_headers(
+                dict(getattr(result, "headers", None) or {}))
+        except Exception:
+            state["retry_after"] = None
+        # P0-01: the precommit gate withholds stub bodies (nothing
+        # committed downstream). Attach the withheld verdict -- and,
+        # when the gate's scan missed a terminal the adapter found,
+        # classify the complete held body now, still pre-commit --
+        # so the coordinator retries instead of delivering a
+        # placeholder as success. Evidence is EXECUTED (headers
+        # arrived: the upstream provably ran, spend stays uncertain
+        # liability, never proven non-execution).
+        try:
+            verdict = state.get("withheld_guard_verdict")
+            held = bytes(state.get("precommit_held") or b"")
+            if verdict is None and held and (
+                    getattr(result, "error", None) is None
+                    and 200 <= int(result.status or 0) < 300
+                    and not bool(getattr(
+                        result, "terminal_incomplete", False))):
+                from gateway.streaming import scan_precommit_window
+                terminal_event, _progress = scan_precommit_window(
+                    held, endpoint=(intent or ""))
+                if terminal_event is not None:
+                    input_tokens = _gate_input_tokens()
+                    try:
+                        usage_now = getattr(result, "usage", None)
+                        token = getattr(usage_now, "input_tokens",
+                                        None)
+                        value = getattr(token, "value", None)
+                        if (isinstance(value, int)
+                                and not isinstance(value, bool)
+                                and value >= 0):
+                            input_tokens = value
+                    except Exception:
+                        pass
+                    verdict = _classify_terminal_event(
+                        terminal_event, input_tokens)
+            if verdict is not None and bool(
+                    getattr(verdict, "no_progress", False)):
+                # AttemptResult is frozen: amend by copy. The
+                # coordinator consumes the returned object.
+                try:
+                    import dataclasses as _dataclasses
+                    from gateway.providers.base import (
+                        ProviderError, ProviderErrorKind,
+                    )
+                    from gateway.transport import OutcomeEvidence
+                    result = _dataclasses.replace(
+                        result,
+                        guard_verdict=verdict,
+                        error=ProviderError(
+                            kind=ProviderErrorKind.UPSTREAM_OUTAGE,
+                            message=(
+                                "upstream returned non-progressing "
+                                "completion (%s)" % (
+                                    getattr(verdict, "stub_reason",
+                                            "")
+                                    or "no_progress")),
+                            status=int(result.status or 0),
+                        ),
+                        evidence=OutcomeEvidence.EXECUTED,
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        # P0-01 EOF-held flush: the gate never released (no terminal,
+        # no multi-event progress) and the pump drained cleanly. With
+        # nothing committed downstream, the fully withheld bytes are
+        # the legacy observable of a complete response -- commit them
+        # once here instead of stranding an empty body. A clean
+        # marker error (exact literal, read-error free by
+        # construction) is amended to success: the bytes are complete
+        # and undamaged, only the terminal vocabulary went
+        # unrecognized. Anything else (read error, truncation,
+        # no-progress verdict, or a gate withhold) keeps its failure
+        # and falls through to the terminal error branch.
+        try:
+            withheld_now = state.get("withheld_guard_verdict")
+            held_now = bytes(state.get("precommit_held") or b"")
+            err_now = getattr(result, "error", None)
+            err_message = getattr(err_now, "message", None)
+            if err_message is None:
+                err_message = str(err_now or "")
+            uncommitted = held_now and not state["headers_sent"]
+            two_xx = (result.status is not None
+                      and 200 <= int(result.status or 0) < 300)
+            clean_marker = (
+                uncommitted and two_xx and withheld_now is None
+                and bool(getattr(
+                    result, "terminal_incomplete", False))
+                and str(err_message or "") == (
+                    "stream ended without the provider "
+                    "terminal marker"))
+            terminated_marker = False
+            if clean_marker:
+                # Terminated-with-marker vs unterminated: the pump
+                # cannot tell a complete-but-unrecognized stream
+                # (clean server close after a proper terminal frame)
+                # from a truncation (connection died mid-stream with
+                # no terminal) -- both drain cleanly with no terminal
+                # the adapter credits. Scan the withheld bytes under
+                # every recognized family: a proper terminal marker
+                # means the provider finished the stream even though
+                # the serving adapter has no vocabulary for it
+                # (cross-family serving), so relaying it as the
+                # complete response is faithful. No marker anywhere
+                # means genuinely unterminated: still emit the
+                # legacy 200-with-prefix wire observable below, but
+                # keep the failure so telemetry, accounting, and
+                # retry policy see an incomplete stream, never a
+                # recorded success.
+                try:
+                    from gateway.streaming import (
+                        scan_precommit_window as _scan_held,
+                    )
+                    for _ep in ("/v1/messages",
+                                "/v1/chat/completions", ""):
+                        _term, _, _ = _scan_held(
+                            held, endpoint=_ep)
+                        if _term is not None:
+                            terminated_marker = True
+                            break
+                except Exception:
+                    terminated_marker = False
+            legitimate = (
+                uncommitted and two_xx and withheld_now is None
+                and err_now is None
+                and not bool(getattr(
+                    result, "terminal_incomplete", False)))
+            if clean_marker or legitimate:
+                import dataclasses as _dataclasses_flush
+                if _release_precommit_live():
+                    # result.body already carries these bytes:
+                    # blank it so the relay branch below cannot
+                    # send them twice.
+                    result = _dataclasses_flush.replace(
+                        result, body=b"")
+                    if clean_marker and terminated_marker:
+                        result = _dataclasses_flush.replace(
+                            result, error=None,
+                            terminal_incomplete=False)
+        except Exception:
+            pass
+        # Upstream completion is observed first: a failed attempt
+        # delivers nothing, so its terminal telemetry is final now. A
+        # successful attempt claims nothing yet -- the delivery
+        # observation below runs only after the bytes actually land.
+        upstream_ok = _observe_upstream_completion(attempt_id, result)
+        _controller_reports(result)
+        identity_metadata = _propagate_upstream_identity(result)
+        status = int(result.status or 0)
+        # One record per physical attempt under the stable physical
+        # attempt ID shared by headers-phase and terminal telemetry
+        # (no secrets, no headers, no bodies -- only statuses, the
+        # error summary, and usage numbers with provenance). The final
+        # downstream outcome is filled in at settle, when the terminal
+        # branch reports its views.
+        try:
+            # Buffered responses never fire the chunk hook, so their
+            # body would otherwise count zero upstream bytes. A stream
+            # already accumulated its chunks above; only fill the gap
+            # when the hooks saw nothing, never double-counting.
+            attempt_bytes = state["attempt_upstream_bytes"]
+            if attempt_bytes == 0:
+                attempt_bytes = len(bytes(result.body or b""))
+                state["upstream_bytes"] += attempt_bytes
+            record: Dict[str, Any] = {
+                "attempt": attempt_number,
+                "request_id": attempt_id,
+                "upstream_status": status,
+                "upstream_bytes": attempt_bytes,
+                "downstream_status": None,
+                "downstream_bytes": None,
+                "error": (result.error.message
+                          if result is not None
+                          and result.error is not None else ""),
+                "gateway_error_code": "",
+                "retry_decision": "",
+                "upstream_request_id": str(
+                    identity_metadata.get(
+                        "upstream_request_id", "")),
+            }
+            record.update(_usage_provenance_fields(result))
+            try:
+                guard_verdict = getattr(result, "guard_verdict", None)
+                if guard_verdict is not None:
+                    record["stub_reason"] = str(
+                        getattr(guard_verdict, "stub_reason", "")
+                        or "")
+                    record["guard_disposition"] = str(
+                        getattr(guard_verdict, "disposition", "")
+                        or "")
+                    record["guard_detector"] = str(
+                        getattr(guard_verdict, "detector", "") or "")
+                    record["guard_fingerprint"] = str(
+                        getattr(guard_verdict, "fingerprint", "")
+                        or "")
+            except Exception:
+                pass
+            _apply_usage_to_log_entry(result)
+            log_entry.physical_attempts.append(record)
+            log_entry.physical_attempt_count = len(
+                log_entry.physical_attempts)
+        except Exception:
+            pass
+        # Relay only terminal-certain 2xx bodies here: the coordinator
+        # always completes on success, so no second status can follow.
+        # (Streams already relayed incrementally via _on_chunk.) A 2xx
+        # carrying an error or a terminal-incomplete flag (truncated
+        # body) must never commit downstream as success -- it falls
+        # through to the terminal error branch below.
+        if (200 <= status < 300 and not state["headers_sent"]
+                and not wants_stream
+                and getattr(result, "error", None) is None
+                and not getattr(result, "terminal_incomplete", False)):
+            _relay_buffered(status, bytes(result.body or b""))
+        if views is not None and state["stream_view_id"]:
+            _observe(
+                views.record_stream_closed, state["stream_view_id"])
+            state["stream_view_id"] = ""
+        tail = redactor.flush()
+        if tail and state["headers_sent"]:
+            try:
+                H.wfile.write(tail)
+                state["bytes_relayed"] += len(tail)
+                state["bytes_committed"] += len(tail)
+            except (BrokenPipeError, ConnectionResetError,
+                    ConnectionAbortedError):
+                state["write_failed"] = True
+                state["downstream_disconnected"] = True
+                pass
+        if upstream_ok:
+            _observe_delivery_completion(attempt_id, result)
+        return result
+
+    import functools
+
+    bound_execute = functools.partial(
+        execute_attempt,
+        on_headers=_report_headers,
+        on_stream_chunk=_on_chunk,
+        max_body_bytes=H.config.max_body_size,
+        # P0-01: buffered 2xx SSE bodies are classified pre-commit
+        # (streamed bodies go through the _on_chunk precommit gate
+        # above); a non-progressing verdict fails the attempt with
+        # the typed verdict attached for the coordinator.
+        terminal_classifier=_classify_terminal_event,
+    )
+    outcome = None
+    try:
+        outcome = coordinator.execute_logical_request(
+            plan,
+            resources,
+            request=canonical,
+            credential=credential,
+            adapter=adapter,
+            target=ProviderTarget(
+                base_url=base_url,
+                provider=target_provider,
+                account=getattr(target, "account", "") or "",
+            ),
+            reservation=reservation,
+            budget_ownership=budget_ownership,
+            max_attempts=max_attempts,
+            # The attempt socket timeout: connect/header/upstream
+            # bound computed above. Without this the coordinator
+            # default (60s) governs and an idle upstream outlasts
+            # the downstream client instead of failing closed fast.
+            timeout=timeout,
+            cancel_check=H._client_is_disconnected,
+            policy="default",
+            idempotent=True,
+            provider_supports_retry=True,
+            execute=bound_execute,
+            # Legacy passes the 0-based attempt index and the failed
+            # attempt's own Retry-After; physical.number is 1-based.
+            retry_wait=lambda number, _decision: H._retry_delay(
+                max(0, number - 1), state.get("retry_after")),
+            deliver=_deliver,
+            # The wire owns commitment truth: header_committed flips
+            # only in _send_downstream_headers after the status line
+            # goes out (bytes_committed counts body bytes), so a later
+            # attempt can never replay committed bytes.
+            output_committed=lambda: downstream_output_committed(
+                state),
+            admission=admission_holder,
+            retry_total_seconds=float(
+                getattr(H.config, "retry_total_seconds", 0) or 0),
+            log_entry=log_entry,
+            adapter_terminal_detection=bool(
+                getattr(H, "adapter_terminal_detection", False)),
+            lifecycle_v2=bool(getattr(H, "lifecycle_v2", True)),
+            guard_fuse_enabled=bool(
+                getattr(H.config, "fuse_enabled", True)),
+            stub_retry_budget=max(
+                0, int(getattr(
+                    H.config, "stub_retry_budget", 2) or 0)),
+        )
+    except Exception:
+        # Mirror the legacy guard: only synthesize a 502 when nothing
+        # was committed downstream; otherwise just close.
+        if downstream_may_emit_status(state):
+            H.send_error(502)
+            started = True
+        log_entry.http_status = (
+            502 if downstream_may_emit_status(state) else (
+                state["headers_status"] or 502))
+        log_entry.downstream_status = log_entry.http_status
+        log_entry.logical_status = log_entry.http_status
+        log_entry.upstream_status = state["headers_status"]
+        log_entry.error = "coordinator failure"
+        log_entry.failure_category = "gateway_error"
+        log_entry.downstream_bytes = state["bytes_relayed"]
+        log_entry.upstream_bytes = state["upstream_bytes"]
+        log_entry.final_gateway_outcome = "gateway_error"
+        raise
+
+    result = outcome.result if outcome is not None else None
+    status = int(getattr(result, "status", 0) or 0)
+    category = _attempt_category(result) if result is not None else (
+        "gateway_error")
+
+    if outcome is not None and outcome.status == "abandoned":
+        # Retry abandoned (re-admission failed): typed gateway error,
+        # never the stale attempt's body. The reason carries
+        # "CODE: message [retry_decision=...]"; the wire status follows
+        # the legacy send_retry_failure mapping (429 only for
+        # cooldown/budget exhaustion on the 429 path, else 503).
+        reason_text = outcome.reason or ""
+        code = reason_text.split(":", 1)[0].strip()
+        message = reason_text.split(":", 1)[1].strip() if ":" in (
+            reason_text) else reason_text
+        # The coordinator reason carries an internal
+        # "[retry_decision=...]" marker; it is parsed below and must
+        # never reach the client-facing message.
+        marker = "[retry_decision="
+        if marker in message:
+            message = message.split(marker, 1)[0].strip()
+        wire_status = 429 if code in (
+            "GATEWAY_RETRY_BLOCKED_BY_COOLDOWN",
+            "GATEWAY_RETRY_BUDGET_EXHAUSTED",
+        ) else 503
+        # Legacy parity: a synthesized 429 names the rate-limit scope
+        # taxonomy ("unknown" when the upstream sent nothing usable),
+        # exactly like the deleted loop's send_retry_failure payload.
+        # The scope comes from the refused attempt's own response, so
+        # cooldown/budget refusals stay attributable after the retry
+        # state that produced them is gone.
+        try:
+            from gateway.routing import safe_rate_limit_metadata
+            scope_metadata = safe_rate_limit_metadata(
+                dict(getattr(result, "headers", None) or {}),
+                bytes(getattr(result, "body", None) or b""))
+        except Exception:
+            scope_metadata = {}
+        log_entry.rate_limit_scope = str(
+            scope_metadata.get("rate_limit_scope", "unknown"))
+        log_entry.rate_limit_scope_source = str(
+            scope_metadata.get("rate_limit_scope_source", "unknown"))
+        # Legacy parity: the synthesized body carries the refused
+        # attempt's own allowlisted provider error identity, exactly
+        # like the deleted loop's send_retry_failure payload.
+        provider_error_code = str(
+            scope_metadata.get("provider_error_code", ""))
+        provider_error_type = str(
+            scope_metadata.get("provider_error_type", ""))
+        upstream_request_id = str(
+            scope_metadata.get("upstream_request_id", ""))
+        # The coordinator reason carries "[retry_decision=...]"; the
+        # per-attempt record and the logical log mirror the deleted
+        # loop's own retry_decision fields.
+        retry_decision = ""
+        if marker in reason_text:
+            retry_decision = reason_text.split(marker, 1)[1].split(
+                "]", 1)[0].strip()
+        # Legacy parity: the synthesized 429 carries the upstream
+        # Retry-After under its canonical name. The adapter
+        # lowercases upstream header names, so re-canonicalize here
+        # (and drop the lowercase alias to avoid a doubled header).
+        try:
+            retry_after_raw = state.get("retry_after")
+            retry_after_seconds = max(
+                1, int(float(retry_after_raw or 0) + 0.999))
+        except (TypeError, ValueError):
+            retry_after_seconds = 1
+        state["headers"] = {
+            key: value for key, value in dict(
+                state.get("headers") or {}).items()
+            if key.lower() != "retry-after"
+        }
+        state["headers"]["Retry-After"] = str(retry_after_seconds)
+        error_body = json.dumps({
+            "error": message,
+            "error_code": code,
+            "gateway_error_code": code,
+            "upstream_status": status,
+            "downstream_status": wire_status,
+            "upstream_failure_category": (
+                "rate_limited" if wire_status == 429
+                else "gateway_capacity"),
+            "rate_limit_scope": log_entry.rate_limit_scope,
+            "rate_limit_scope_source": (
+                log_entry.rate_limit_scope_source),
+            "provider_error_code": provider_error_code,
+            "provider_error_type": provider_error_type,
+            "upstream_request_id": upstream_request_id,
+            "retry_after_seconds": retry_after_seconds,
+            "model": route_model,
+            "physical_attempt_count": (
+                int(outcome.attempts) if outcome is not None else 0),
+        }).encode("utf-8")
+        _relay_buffered(wire_status, error_body)
+        try:
+            attempts = getattr(log_entry, "physical_attempts", None) or []
+            if attempts and retry_decision:
+                last = attempts[-1]
+                if not last.get("retry_decision"):
+                    last["retry_decision"] = retry_decision
+                if not last.get("upstream_request_id"):
+                    last["upstream_request_id"] = upstream_request_id
+        except Exception:
+            pass
+        log_entry.retry_decision = retry_decision
+        log_entry.http_status = wire_status
+        log_entry.downstream_status = wire_status
+        log_entry.logical_status = wire_status
+        log_entry.upstream_status = status
+        log_entry.error = message
+        log_entry.gateway_error_code = code
+        log_entry.failure_category = (
+            "rate_limited" if wire_status == 429 else "gateway_capacity")
+        log_entry.physical_attempt_count = (
+            int(outcome.attempts) if outcome is not None else 0)
+        log_entry.final_gateway_outcome = code.lower()
+        _record_request_views()
+        return True
+    try:
+        terminal_reason = str(
+            getattr(outcome, "reason", "") or "")
+    except Exception:
+        terminal_reason = ""
+    if (outcome is not None
+            and getattr(outcome, "status", "") == "failed"
+            and (terminal_reason.startswith("GATEWAY_PROVIDER_STUB:")
+                 or terminal_reason.startswith(
+                     "GATEWAY_RUNAWAY_NO_PROGRESS:"))
+            and downstream_may_emit_status(state)):
+        # P0-01: the coordinator contained a non-progressing
+        # completion (stub budget exhausted or runaway fuse
+        # tripped). Nothing was committed downstream on the
+        # precommit path, so synthesize the legacy 503 loudly
+        # instead of the generic 502 below.
+        stub_code = terminal_reason.split(":", 1)[0].strip()
+        stub_message = terminal_reason.split(":", 1)[1].strip() if (
+            ":" in terminal_reason) else terminal_reason
+        wire_status = 503
+        if stub_code == "GATEWAY_RUNAWAY_NO_PROGRESS":
+            wasted_tokens = 0
+            try:
+                wasted_tokens = int(
+                    getattr(log_entry, "fuse_wasted_tokens", 0) or 0)
+            except Exception:
+                wasted_tokens = 0
+            error_body = json.dumps({
+                "error": stub_message,
+                "error_code": stub_code,
+                "gateway_error_code": stub_code,
+                "model": route_model,
+                "upstream_status": status,
+                "downstream_status": wire_status,
+                "wasted_input_tokens": wasted_tokens,
+            }).encode("utf-8")
+        else:
+            stub_reason_value = ""
+            try:
+                stub_reason_value = str(
+                    getattr(log_entry, "stub_reason", "") or "")
+            except Exception:
+                stub_reason_value = ""
+            error_body = json.dumps({
+                "error": stub_message,
+                "error_code": stub_code,
+                "gateway_error_code": stub_code,
+                "model": route_model,
+                "upstream_status": status,
+                "downstream_status": wire_status,
+                "stub_reason": stub_reason_value,
+            }).encode("utf-8")
+        _relay_buffered(wire_status, error_body)
+        log_entry.http_status = wire_status
+        log_entry.downstream_status = wire_status
+        log_entry.logical_status = wire_status
+        log_entry.gateway_error_code = stub_code
+        if not log_entry.error:
+            log_entry.error = stub_message
+        _record_request_views()
+        return True
+    log_entry.http_status = 0
+    log_entry.upstream_status = status
+    log_entry.upstream_bytes = state["upstream_bytes"]
+    log_entry.error = (
+        result.error.message if result is not None
+        and result.error is not None else "")
+    log_entry.failure_category = category
+    log_entry.physical_attempt_count = (
+        int(outcome.attempts) if outcome is not None else 0)
+
+    # P1-03: upstream success and downstream delivery are separate
+    # facts. A 200 the client never received is not end-to-end
+    # success. This holds both when the coordinator saw the delivery
+    # callback raise (outcome "failed" on an upstream-OK result) and
+    # when the wire itself recorded a failed write or disconnect under
+    # a coordinator "completed" (partial relay swallows BrokenPipe
+    # internally instead of raising). Provider truth is untouched:
+    # usage/spend were already persisted and provider-health observed
+    # exactly once upstream, so nothing here re-reports the provider.
+    upstream_ok_result = (
+        result is not None and result.error is None
+        and 200 <= int(result.status or 0) < 300
+        and not getattr(result, "terminal_incomplete", False))
+    delivery_failed = (
+        outcome is not None and upstream_ok_result and (
+            outcome.status == "failed" or (
+                outcome.status == "completed" and (
+                    state["write_failed"]
+                    or state["downstream_disconnected"]))))
+    if delivery_failed:
+        log_entry.upstream_outcome = "success"
+        log_entry.error = (
+            outcome.reason or "downstream delivery failed")
+        log_entry.failure_category = "delivery"
+        if state["downstream_disconnected"] or H._client_is_disconnected():
+            # The client is gone: the disconnect branch below owns the
+            # wire (499/close contract); keep the delivery markers so
+            # the log still shows upstream success versus downstream
+            # loss.
+            log_entry.downstream_outcome = "disconnected"
+        elif not downstream_may_emit_status(state):
+            # Committed output owns the wire: no second status, close.
+            log_entry.downstream_outcome = "delivery_failed"
+            log_entry.final_gateway_outcome = "delivery_failed"
+            H.close_connection = True
+            _record_request_views()
+            return True
+        else:
+            # Nothing committed: fall through so the generic relay
+            # below gets one delivery chance; the final outcome is
+            # left for the relay truth, not preset here.
+            log_entry.downstream_outcome = "delivery_failed"
+
+    def _append_sse_truncation_marker() -> bool:
+        """Append the legacy interruption marker to truncated SSE.
+
+        Shared by the uncertain-outcome branch and the committed-close
+        path: when the wire already carries a truncated SSE body, the
+        stream must never present as a clean completion. SSE-ness
+        follows the upstream response (legacy parity), not the
+        request's stream flag. Returns True when the marker went out.
+        """
+        truncated = (
+            result is not None
+            and (getattr(result, "terminal_incomplete", False)
+                 or getattr(result, "error", None) is not None)
+            and not any(
+                getattr(event, "error", None) is not None
+                for event in (
+                    getattr(result, "events", None) or ())))
+        if not ((wants_stream
+                 or (result is not None
+                     and response_is_sse(result)))
+                and truncated):
+            return False
+        try:
+            H.wfile.write(UPSTREAM_STREAM_INTERRUPTED_EVENT)
+            H.wfile.flush()
+            state["bytes_relayed"] += len(
+                UPSTREAM_STREAM_INTERRUPTED_EVENT)
+            state["bytes_committed"] += len(
+                UPSTREAM_STREAM_INTERRUPTED_EVENT)
+            return True
+        except (BrokenPipeError, ConnectionResetError,
+                ConnectionAbortedError):
+            state["write_failed"] = True
+            state["downstream_disconnected"] = True
+            return False
+
+    if outcome is not None and outcome.status == "uncertain":
+        # The dispatch may have executed but its outcome was never
+        # observed: never replay, answer 504 with the legacy
+        # UPSTREAM_OUTCOME_UNCERTAIN contract (mirrors the deleted
+        # loop's _lifecycle_finalize_uncertain log fields + body).
+        wire_status = 504
+        error_body = json.dumps({
+            "error": (
+                "the upstream connection failed after the request was "
+                "sent; whether the provider executed it is unknown, so "
+                "the gateway will not replay it automatically"
+            ),
+            "error_code": "UPSTREAM_OUTCOME_UNCERTAIN",
+            "model": route_model,
+            "upstream_status": 0,
+            "downstream_status": wire_status,
+        }).encode("utf-8")
+        if not downstream_may_emit_status(state):
+            # Committed wire, truncated SSE upstream: the 504 body
+            # below cannot go out (no second status), but the stream
+            # must still not present as a clean completion -- append
+            # the interruption marker first.
+            _append_sse_truncation_marker()
+        _relay_buffered(wire_status, error_body)
+        log_entry.http_status = wire_status
+        log_entry.downstream_status = wire_status
+        log_entry.logical_status = wire_status
+        log_entry.upstream_status = 0
+        log_entry.gateway_error_code = "UPSTREAM_OUTCOME_UNCERTAIN"
+        log_entry.error = (
+            result.error.message if result is not None
+            and result.error is not None else "upstream outcome uncertain")
+        log_entry.retry_decision = "uncertain_outcome"
+        log_entry.failure_category = "transport"
+        log_entry.upstream_outcome = "unknown"
+        log_entry.final_gateway_outcome = "uncertain_outcome"
+        log_entry.downstream_bytes = state["bytes_relayed"]
+        if state["downstream_disconnected"]:
+            # The attempt went uncertain because the relay observed
+            # the client go away mid-stream (not because the upstream
+            # stalled on a connected client): record the observed
+            # cause instead of leaving it blank.
+            log_entry.cancellation_cause = "client_disconnected"
+            log_entry.downstream_outcome = "disconnected"
+        _record_request_views()
+        return True
+
+    if (outcome is not None and outcome.status == "completed"
+            and not delivery_failed):
+        # 2xx bodies were already relayed by _deliver/_on_chunk.
+        # The gate above diverted every completed outcome whose wire
+        # recorded a failed write or disconnect, so reaching here
+        # means the bytes actually landed.
+        log_entry.http_status = status
+        log_entry.downstream_status = status
+        log_entry.logical_status = status
+        log_entry.downstream_bytes = state["bytes_relayed"]
+        log_entry.final_gateway_outcome = "success"
+        if not log_entry.cancellation_cause and H._client_is_disconnected():
+            # The downstream RST after a full relay: writes succeeded
+            # into a dying socket, so no write failed, but the client
+            # is gone. Record it exactly like the legacy relay did.
+            state["downstream_disconnected"] = True
+            log_entry.cancellation_cause = "client_disconnected"
+            log_entry.downstream_outcome = "disconnected"
+            log_entry.final_gateway_outcome = "client_disconnected"
+        # Legacy parity: report_success takes the model identity plus
+        # optional latency/token observations. The executor has no
+        # per-attempt service clock, so it reports the model outcome
+        # only -- never a fabricated latency. A mismatched keyword
+        # here 502s every coordinator success against a real
+        # controller (FakeCtl-based tests masked it by accepting
+        # **kwargs).
+        H._ctl().report_success(model=route_model)
+        if state.get("streamed_raw"):
+            # Incrementally relayed SSE has no length framing: delimit
+            # the completed response by closing, exactly like the
+            # truncated-stream path below.
+            H.close_connection = True
+        _record_request_views()
+        return True
+
+    if H._client_is_disconnected():
+        # Client gone (cancelled): never write a second response.
+        # The socket is unusable either way; close it.
+        state["downstream_disconnected"] = True
+        H.close_connection = True
+        log_entry.http_status = status or 499
+        log_entry.downstream_status = 0
+        log_entry.logical_status = status or 499
+        log_entry.final_gateway_outcome = "client_disconnected"
+        log_entry.cancellation_cause = "client_disconnected"
+        log_entry.downstream_outcome = "disconnected"
+        log_entry.downstream_bytes = state["bytes_relayed"]
+        _record_request_views()
+        return True
+
+    if not downstream_may_emit_status(state):
+        # A truncated 2xx already committed: close without a second
+        # status, exactly like the legacy stream-error path. When the
+        # downstream is SSE and the stream never saw its terminal
+        # event, the shared helper appends the legacy interruption
+        # marker first.
+        _append_sse_truncation_marker()
+        log_entry.http_status = status
+        log_entry.downstream_status = 0
+        log_entry.logical_status = status
+        log_entry.downstream_bytes = state["bytes_relayed"]
+        if state["downstream_disconnected"]:
+            # The relay observed the client go away (write failure or
+            # disconnect probe), even though _client_is_disconnected()
+            # reads clean at settle: record it like every other
+            # disconnect branch instead of leaving the cause blank.
+            log_entry.cancellation_cause = "client_disconnected"
+            log_entry.downstream_outcome = "disconnected"
+            log_entry.final_gateway_outcome = "client_disconnected"
+        else:
+            log_entry.final_gateway_outcome = "upstream_incomplete"
+        H.close_connection = True
+        _record_request_views()
+        return True
+
+    # A known-incomplete 2xx (truncated body) is a gateway 502, never
+    # a relay of the fragment as success: the body bytes on the result
+    # are a prefix the upstream never finished.
+    if result is not None and result.error is not None and (
+            status <= 0 or 300 <= status < 400
+            or (200 <= status < 300 and getattr(
+                result, "terminal_incomplete", False))):
+        if 300 <= status < 400:
+            error_body = json.dumps({
+                "error": {
+                    "type": "upstream_error",
+                    "code": "upstream_redirect_rejected",
+                    "message": "Upstream redirect rejected by gateway.",
+                },
+                "error_code": "upstream_redirect_rejected",
+                "gateway_error_code": "upstream_redirect_rejected",
+                "upstream_status": status,
+                "downstream_status": 502,
+                "upstream_failure_category": (
+                    "upstream_redirect_rejected"),
+            }).encode("utf-8")
+            wire_status = 502
+            log_entry.gateway_error_code = "upstream_redirect_rejected"
+            log_entry.upstream_failure_category = (
+                "upstream_redirect_rejected")
+            log_entry.final_gateway_outcome = (
+                "upstream_redirect_rejected")
+        else:
+            error_body = json.dumps({
+                "error": {
+                    "type": "upstream_error",
+                    "code": "upstream_transport_error",
+                    "message": (
+                        "Gateway could not obtain an upstream response."),
+                },
+                "error_code": "UPSTREAM_TRANSPORT_ERROR",
+                "upstream_status": 0,
+                "downstream_status": 502,
+                "upstream_failure_category": category,
+            }).encode("utf-8")
+            wire_status = 502
+            log_entry.gateway_error_code = "UPSTREAM_TRANSPORT_ERROR"
+            log_entry.final_gateway_outcome = "upstream_transport_error"
+        _relay_buffered(wire_status, error_body)
+        wire = wire_status
+    elif result is not None and result.body:
+        wire = status if status > 0 else 502
+        relay_body = bytes(result.body or b"")
+        if status == 429:
+            relay_body = relay_body[:_ERROR_BODY_RELAY_CAP]
+        _relay_buffered(wire, relay_body)
+    else:
+        wire = status if status > 0 else 502
+        _relay_buffered(wire, b"")
+    status = wire
+    log_entry.http_status = status
+    log_entry.downstream_status = status
+    log_entry.logical_status = status
+    log_entry.downstream_bytes = state["bytes_relayed"]
+    if log_entry.final_gateway_outcome in ("", None):
+        log_entry.final_gateway_outcome = (
+            "upstream_error" if status >= 500
+            else "client_error" if status >= 400 else "success")
+    _record_request_views()
+    return True

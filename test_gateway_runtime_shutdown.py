@@ -1,12 +1,16 @@
 """Shutdown transaction: stop accepting, bounded drain, close ledger."""
 
+import os
+import sqlite3
+import tempfile
 import threading
 import time
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 
-from gateway.accounting.ledger import SqliteSpendLedger
+from gateway.accounting.ledger import SpendLedger, SqliteSpendLedger
 from gateway.runtime.server import (
     BoundedThreadingHTTPServer,
     shutdown_runtime,
@@ -115,6 +119,219 @@ class ShutdownTests(unittest.TestCase):
     def test_shutdown_without_ledger(self):
         server = self._server()
         self.assertTrue(shutdown_runtime(server, timeout=2.0))
+
+
+class _RecordingController:
+    """Minimal admission-controller stand-in recording close order."""
+
+    def __init__(self):
+        self.closed = False
+        self.close_count = 0
+
+    def close(self):
+        self.closed = True
+        self.close_count += 1
+
+
+class ShutdownAccountingOwnershipTests(unittest.TestCase):
+    """P1-05: shutdown preserves accounting ownership.
+
+    (1) new admission stops first; (2) remaining work is asked to
+    cancel; (3) uncertain outstanding dispatches are durably marked;
+    (4) exclusive ledger ownership is never relinquished while
+    uncontrolled workers can still execute; (5) the return value
+    stays honest when the drain fails.
+    """
+
+    def setUp(self):
+        _SlowHandler.hold = threading.Event()
+        _SlowHandler.started = threading.Event()
+
+    def _server(self):
+        server = BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0), _SlowHandler, max_workers=2,
+            header_timeout=5.0)
+        _serve(server)
+        return server
+
+    def test_shutdown_stops_admission_first_and_requests_cancel(self):
+        server = self._server()
+        controller = _RecordingController()
+        cancel = threading.Event()
+        self.assertTrue(shutdown_runtime(
+            server, timeout=2.0, controllers=[controller],
+            cancel_event=cancel))
+        self.assertTrue(controller.closed)
+        self.assertEqual(controller.close_count, 1)
+        self.assertTrue(cancel.is_set())
+
+    def test_shutdown_during_provider_execution_marks_dispatch_uncertain(
+            self):
+        # A dispatch whose provider call never settled (crash/shutdown
+        # between dispatch and settlement) must be durably UNCERTAIN,
+        # never silently released as unspent -- and the False return
+        # must say the drain failed.
+        tmp = tempfile.TemporaryDirectory(prefix="fi-shutdown-exec-")
+        try:
+            path = str(Path(tmp.name) / "ledger.db")
+            ledger = SqliteSpendLedger(path)
+            ledger.note_dispatch(
+                "req#a1", provider="openai", account="acct-1",
+                model="gpt-test")
+            server = self._server()
+            port = server.server_address[1]
+            worker = threading.Thread(
+                target=_get, args=(port,), daemon=True)
+            worker.start()
+            self.assertTrue(_SlowHandler.started.wait(5.0))
+            try:
+                self.assertFalse(
+                    shutdown_runtime(server, timeout=0.3, ledger=ledger))
+            finally:
+                _SlowHandler.hold.set()
+                worker.join(5.0)
+            # Non-exclusive handle closed on timeout (legacy behavior):
+            # durability is proven by reopening the file.
+            ledger.close()
+            reopened = SqliteSpendLedger(path)
+            try:
+                self.assertEqual(
+                    reopened.attempt_state("req#a1"), "uncertain")
+                self.assertEqual(
+                    reopened.reconcile_unsettled(), [])
+            finally:
+                reopened.close()
+        finally:
+            tmp.cleanup()
+
+    def test_shutdown_cancels_retry_cooldown_wait(self):
+        # A worker parked in cancel-aware retry backoff (the shape the
+        # coordinator's _reenter_for_retry uses: sliced sleep polling a
+        # cancel flag) must observe shutdown's cancellation promptly
+        # instead of sleeping out the whole cooldown.
+        server = self._server()
+        cancel = threading.Event()
+        observed = {}
+
+        def retry_waiter():
+            end = time.monotonic() + 30.0
+            while True:
+                if cancel.is_set():
+                    observed["cancelled"] = True
+                    return
+                if time.monotonic() >= end:
+                    observed["cancelled"] = False
+                    return
+                time.sleep(0.02)
+
+        worker = threading.Thread(target=retry_waiter, daemon=True)
+        worker.start()
+        started = time.monotonic()
+        self.assertTrue(shutdown_runtime(
+            server, timeout=5.0, cancel_event=cancel))
+        worker.join(5.0)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(observed.get("cancelled"))
+        self.assertLess(time.monotonic() - started, 30.0)
+        self.assertTrue(cancel.is_set())
+
+    def test_shutdown_waits_for_committed_downstream_response(self):
+        # Once downstream headers are committed the connection must not
+        # be torn: the drain lets the admitted request finish, the
+        # client sees the whole body, and its settlement lands.
+        from gateway.accounting import normalize_usage
+        from decimal import Decimal
+
+        server = self._server()
+        port = server.server_address[1]
+        ledger = SpendLedger()
+        ledger.note_dispatch("downstream#a1")
+        outcome = {}
+
+        def client():
+            try:
+                outcome["result"] = _get(port)
+            except Exception as exc:  # noqa: BLE001 -- recorded, asserted
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=client, daemon=True)
+        worker.start()
+        self.assertTrue(_SlowHandler.started.wait(5.0))
+        releaser = threading.Timer(0.3, _SlowHandler.hold.set)
+        releaser.start()
+        try:
+            self.assertTrue(
+                shutdown_runtime(server, timeout=10.0, ledger=ledger))
+        finally:
+            releaser.cancel()
+        worker.join(5.0)
+        self.assertEqual(outcome.get("result"), (200, b"ok"))
+        obs = normalize_usage(
+            provider="openai", account="acct-1", model="gpt-test",
+            route_id="route-a", client_identity="client-1",
+            credential_id="cred-1", credential_version="v7",
+            attempt=1,
+            usage_block={"prompt_tokens": 100,
+                         "completion_tokens": 10},
+        )
+        ledger.record_observation(obs, Decimal("0.12"), "2026-03")
+        ledger.settle_attempt_lifecycle("downstream#a1", "uncertain")
+        self.assertEqual(
+            ledger.attempt_state("downstream#a1"), "uncertain")
+        self.assertEqual(len(ledger), 1)
+
+    def test_shutdown_retains_exclusive_ownership_when_drain_fails(self):
+        # SQLite settlement with an exclusive owner: an undrained
+        # worker may still execute, so shutdown must NOT close (and
+        # thereby release) the exclusive claim. Ownership is retained;
+        # the process fence (daemon workers die with the process) plus
+        # a later takeover + reconcile is the defined policy.
+        tmp = tempfile.TemporaryDirectory(prefix="fi-shutdown-xcl-")
+        try:
+            path = str(Path(tmp.name) / "ledger.db")
+            ledger = SqliteSpendLedger(path, exclusive=True)
+            ledger.note_dispatch(
+                "live#a1", provider="openai", account="acct-1",
+                model="gpt-test")
+            server = self._server()
+            port = server.server_address[1]
+            worker = threading.Thread(
+                target=_get, args=(port,), daemon=True)
+            worker.start()
+            self.assertTrue(_SlowHandler.started.wait(5.0))
+            cancel = threading.Event()
+            try:
+                self.assertFalse(shutdown_runtime(
+                    server, timeout=0.3, ledger=ledger,
+                    cancel_event=cancel))
+            finally:
+                _SlowHandler.hold.set()
+                worker.join(5.0)
+            self.assertTrue(cancel.is_set())
+            # Ownership retained: the handle is still open, the marker
+            # was durably flipped, and the claim row still names us.
+            self.assertEqual(
+                ledger.attempt_state("live#a1"), "uncertain")
+            conn = sqlite3.connect(path)
+            try:
+                row = conn.execute(
+                    "SELECT pid FROM gateway_process_lock WHERE id = 1"
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertIsNotNone(row)
+            self.assertEqual(int(row[0]), os.getpid())
+            ledger.close()
+            # After the last close the claim releases and the uncertain
+            # marker survives for the next owner's reconcile path.
+            reopened = SqliteSpendLedger(path)
+            try:
+                self.assertEqual(
+                    reopened.attempt_state("live#a1"), "uncertain")
+            finally:
+                reopened.close()
+        finally:
+            tmp.cleanup()
 
 
 if __name__ == "__main__":

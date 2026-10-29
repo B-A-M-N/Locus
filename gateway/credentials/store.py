@@ -41,7 +41,7 @@ import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from gateway.security.secrets import REDACTED, credential_fingerprint
 
@@ -88,6 +88,16 @@ class CredentialImmutableError(CredentialError):
     """An attempt was made to mutate an immutable credential field
     (identity, provider, account, version, lineage, creation time or
     fingerprint). IDs and versions are immutable by contract."""
+
+
+class ConflictingOperationError(CredentialError):
+    """An operation id was reused with a different destination or payload.
+
+    The recorded operation (provider, account, credential fingerprint) does
+    not match the incoming request. This is never resolved by overwriting:
+    the caller must use a fresh operation id for a different rotation.
+    The message carries only the operation id and slot identity, never
+    secret material."""
 
 
 # ===========================================================================
@@ -784,6 +794,20 @@ class MetadataStore:
     ) -> CredentialRecord | None:
         raise NotImplementedError
 
+    def put_operation(self, operation: Dict[str, Any]) -> None:
+        """Persist a credential-install operation record (idempotent log).
+
+        The record maps ``operation_id`` to its target provider/account,
+        credential fingerprint, status and result. It never carries secret
+        material. The default implementation raises; durable backends
+        override this.
+        """
+        raise NotImplementedError
+
+    def get_operation(self, operation_id: str) -> Dict[str, Any] | None:
+        """Return the recorded operation for ``operation_id``, if any."""
+        raise NotImplementedError
+
     def list_records(self) -> List[CredentialRecord]:
         raise NotImplementedError
 
@@ -799,6 +823,7 @@ class MemoryMetadataStore(MetadataStore):
 
     def __init__(self) -> None:
         self._records: Dict[Tuple[str, int], CredentialRecord] = {}
+        self._operations: Dict[str, Dict[str, Any]] = {}
         self._audit: List[dict] = []
         self._lock = threading.Lock()
 
@@ -819,6 +844,15 @@ class MemoryMetadataStore(MetadataStore):
     def list_records(self) -> List[CredentialRecord]:
         with self._lock:
             return list(self._records.values())
+
+    def put_operation(self, operation: Dict[str, Any]) -> None:
+        with self._lock:
+            self._operations[str(operation["operation_id"])] = dict(operation)
+
+    def get_operation(self, operation_id: str) -> Dict[str, Any] | None:
+        with self._lock:
+            found = self._operations.get(operation_id)
+            return dict(found) if found is not None else None
 
     def append_audit(self, event: dict) -> None:
         with self._lock:
@@ -876,7 +910,69 @@ class SqliteMetadataStore(MetadataStore):
                 )
                 """
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS credential_operations (
+                    operation_id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    credential_id TEXT NOT NULL DEFAULT '',
+                    version INTEGER,
+                    actor TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
             self._conn.commit()
+
+    def put_operation(self, operation: Dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO credential_operations
+                    (operation_id, provider, account, fingerprint, status,
+                     created_at, credential_id, version, actor)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    operation["operation_id"],
+                    operation.get("provider", ""),
+                    operation.get("account", ""),
+                    operation.get("fingerprint", ""),
+                    operation.get("status", ""),
+                    operation.get("created_at", 0.0),
+                    operation.get("credential_id", ""),
+                    operation.get("version"),
+                    operation.get("actor", ""),
+                ),
+            )
+            self._conn.commit()
+
+    def get_operation(self, operation_id: str) -> Dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT operation_id, provider, account, fingerprint, status,
+                       created_at, credential_id, version, actor
+                FROM credential_operations WHERE operation_id=?
+                """,
+                (operation_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "operation_id": row[0],
+            "provider": row[1],
+            "account": row[2],
+            "fingerprint": row[3],
+            "status": row[4],
+            "created_at": row[5],
+            "credential_id": row[6],
+            "version": row[7],
+            "actor": row[8],
+        }
 
     def close(self) -> None:
         with self._lock:
@@ -1019,6 +1115,12 @@ class CredentialStore:
     ) -> CredentialRecord | None:
         raise NotImplementedError
 
+    def put_operation(self, operation: Dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    def get_operation(self, operation_id: str) -> Dict[str, Any] | None:
+        raise NotImplementedError
+
     def list_records(self) -> List[CredentialRecord]:
         raise NotImplementedError
 
@@ -1055,6 +1157,12 @@ class CompositeCredentialStore(CredentialStore):
     def get_record(self, credential_id: str, version: int) -> CredentialRecord | None:
         return self.metadata.get_record(credential_id, version)
 
+    def put_operation(self, operation: Dict[str, Any]) -> None:
+        self.metadata.put_operation(operation)
+
+    def get_operation(self, operation_id: str) -> Dict[str, Any] | None:
+        return self.metadata.get_operation(operation_id)
+
     def list_records(self) -> List[CredentialRecord]:
         return self.metadata.list_records()
 
@@ -1069,6 +1177,13 @@ class CompositeCredentialStore(CredentialStore):
             "secret_backend": getattr(self.secrets, "name", "unknown"),
             "metadata_backend": type(self.metadata).__name__,
         }
+
+    def close(self) -> None:
+        """Close underlying durable handles when a backend owns any."""
+        for backend in (self.metadata, self.secrets):
+            close = getattr(backend, "close", None)
+            if callable(close):
+                close()
 
 
 class MemoryCredentialStore(CompositeCredentialStore):

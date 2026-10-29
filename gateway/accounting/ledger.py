@@ -685,20 +685,57 @@ class SqliteSpendLedger:
         audit_log: Any = None,
         exclusive: bool = False,
     ) -> "SqliteSpendLedger":
-        if exclusive and not (
+        if not (exclusive and not (
             in_memory or path is None or str(path) == ":memory:"
-        ):
-            key = os.path.realpath(os.fspath(path))
-            with _EXCLUSIVE_HOLDERS_LOCK:
-                ref = _EXCLUSIVE_HOLDERS.get(key)
-                inst = ref() if ref is not None else None
-                if inst is not None and not inst._closed:
-                    inst._shared_refcount += 1
-                    inst._shared_reused = True
-                    return inst
-                if ref is not None:
-                    del _EXCLUSIVE_HOLDERS[key]
-        return super().__new__(cls)
+        )):
+            return super().__new__(cls)
+        key = os.path.realpath(os.fspath(path))
+        with _EXCLUSIVE_HOLDERS_LOCK:
+            ref = _EXCLUSIVE_HOLDERS.get(key)
+            inst = ref() if ref is not None else None
+            if inst is not None:
+                try:
+                    inst_lock = inst._lock
+                except AttributeError:
+                    if _EXCLUSIVE_HOLDERS.get(key) is ref:
+                        del _EXCLUSIVE_HOLDERS[key]
+                else:
+                    # Registry-then-instance order: registry lock is
+                    # held here, instance lock nested inside it.
+                    with inst_lock:
+                        if (not getattr(inst, "_closed", True)
+                                and getattr(inst, "_conn", None)
+                                is not None
+                                and getattr(inst, "_creator_pid", None)
+                                == os.getpid()):
+                            inst._shared_refcount += 1
+                            inst._shared_reused = True
+                            return inst
+                    # Stale (closed, dead conn, or fork-stale creator
+                    # pid): drop the entry so a fresh holder is built
+                    # below. The fresh claim fails closed against a
+                    # live foreign owner's claim row.
+                    if _EXCLUSIVE_HOLDERS.get(key) is ref:
+                        del _EXCLUSIVE_HOLDERS[key]
+            elif ref is not None:
+                del _EXCLUSIVE_HOLDERS[key]
+            # No live holder: run full construction while still
+            # holding the registry lock, so concurrent exclusive
+            # opens serialize here instead of racing a split
+            # __new__/__init__ claim.
+            fresh = super().__new__(cls)
+            try:
+                fresh._run_open(
+                    path, audit_log=audit_log, exclusive=True)
+            except Exception:
+                try:
+                    cur = _EXCLUSIVE_HOLDERS.get(key)
+                    if cur is not None and cur() is fresh:
+                        del _EXCLUSIVE_HOLDERS[key]
+                except Exception:
+                    pass
+                raise
+            return fresh
 
     @staticmethod
     def _proc_start_time(pid: Any) -> Optional[str]:
@@ -756,6 +793,40 @@ class SqliteSpendLedger:
             # __init__ must not touch the shared connection.
             self._shared_reused = False
             return
+        if getattr(self, "_constructed", False):
+            # __new__ already ran full exclusive construction.
+            return
+        if exclusive and not (
+            in_memory or path is None or str(path) == ":memory:"
+        ):
+            # Unreachable via normal construction (__new__ builds
+            # file-exclusive holders atomically). Serialize here as
+            # well so a manually split __new__/__init__ cannot race
+            # a live holder's claim.
+            with _EXCLUSIVE_HOLDERS_LOCK:
+                self._run_open(
+                    path, in_memory=in_memory, audit_log=audit_log,
+                    exclusive=exclusive)
+            return
+        self._run_open(
+            path, in_memory=in_memory, audit_log=audit_log,
+            exclusive=exclusive)
+
+    def _run_open(
+        self,
+        path: Union[str, Path, None] = None,
+        *,
+        in_memory: bool = False,
+        audit_log: Any = None,
+        exclusive: bool = False,
+    ) -> None:
+        """Run full construction: open, WAL, schema/migrations, claim.
+
+        File-exclusive callers must hold ``_EXCLUSIVE_HOLDERS_LOCK``;
+        the registry insert below assumes it (no nested acquire).
+        The connection is private and unpublished until the insert,
+        so no instance lock is held during the claim section.
+        """
         self._shared_reused = False
         self._shared_refcount = 1
         self._audit_log = audit_log
@@ -763,6 +834,10 @@ class SqliteSpendLedger:
         self._exclusive_path: Optional[str] = None
         self._exclusive_key: Optional[str] = None
         self._claim_token: Optional[str] = None
+        self._conn: Optional[sqlite3.Connection] = None
+        self._closed = True
+        self._constructed = False
+        self._creator_pid = os.getpid()
         if in_memory or path is None or str(path) == ":memory:":
             name = ":memory:"
         else:
@@ -771,47 +846,45 @@ class SqliteSpendLedger:
             if str(parent) not in ("", "."):
                 parent.mkdir(parents=True, exist_ok=True)
             name = str(target)
-        self._conn: Optional[sqlite3.Connection] = sqlite3.connect(
-            name, check_same_thread=False
-        )
-        with self._lock:
-            assert self._conn is not None
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute(self._SCHEMA)
-            self._conn.execute(self._LIFECYCLE_SCHEMA)
+        conn = sqlite3.connect(name, check_same_thread=False)
+        self._conn = conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(self._SCHEMA)
+            conn.execute(self._LIFECYCLE_SCHEMA)
             # Migrate pre-usage-detail databases: old rows keep working
             # (NULL detail reads back as identity-only observations).
             columns = {
                 row[1] for row in
-                self._conn.execute("PRAGMA table_info(spend_entries)")
+                conn.execute("PRAGMA table_info(spend_entries)")
             }
             if "usage_detail" not in columns:
-                self._conn.execute(
+                conn.execute(
                     "ALTER TABLE spend_entries "
                     "ADD COLUMN usage_detail TEXT")
             lifecycle_columns = {
                 row[1] for row in
-                self._conn.execute("PRAGMA table_info(attempt_lifecycle)")
+                conn.execute("PRAGMA table_info(attempt_lifecycle)")
             }
             for meta_col in self._LIFECYCLE_META_COLUMNS:
                 if meta_col not in lifecycle_columns:
-                    self._conn.execute(
+                    conn.execute(
                         "ALTER TABLE attempt_lifecycle "
                         f"ADD COLUMN {meta_col} TEXT")
-            self._conn.commit()
+            conn.commit()
             if exclusive and name != ":memory:":
-                try:
-                    self._claim_exclusive_locked(name)
-                except Exception:
-                    # A refused claim must not leak the connection the
-                    # failed constructor opened.
-                    try:
-                        self._conn.close()
-                    except Exception:
-                        pass
-                    self._conn = None
-                    raise
+                self._claim_exclusive_locked(name)
+        except Exception:
+            # A refused claim must not leak the connection the
+            # failed constructor opened.
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._conn = None
+            raise
         self._closed = False
+        self._constructed = True
 
     @staticmethod
     def _process_alive(pid: Any) -> bool:
@@ -835,13 +908,16 @@ class SqliteSpendLedger:
     def _claim_exclusive_locked(self, name: str) -> None:
         """Claim single-process ownership of this ledger file.
 
-        Caller holds ``self._lock`` during ``__init__``. The claim
+        Caller holds ``_EXCLUSIVE_HOLDERS_LOCK`` (from ``__new__``
+        or the ``__init__`` fallback) and holds no instance lock:
+        the connection is still private and unpublished. The claim
         runs as one ``BEGIN IMMEDIATE`` transaction: concurrent
         claimants serialize on the database lock instead of racing a
         read-then-write. Ownership carries a unique claim token plus
         process-start evidence, so PID reuse can never be mistaken
         for a live holder, and ``close()`` only releases the row
-        carrying our own token.
+        carrying our own token. The registry insert assumes the
+        registry lock is held (no nested acquire).
         """
         assert self._conn is not None
         self._conn.execute(self._PROCESS_LOCK_SCHEMA)
@@ -890,8 +966,10 @@ class SqliteSpendLedger:
         self._exclusive_path = name
         self._exclusive_key = os.path.realpath(name)
         self._claim_token = my_claim
-        with _EXCLUSIVE_HOLDERS_LOCK:
-            _EXCLUSIVE_HOLDERS[self._exclusive_key] = weakref.ref(self)
+        # Caller holds _EXCLUSIVE_HOLDERS_LOCK: direct insert, no
+        # nested acquire (registry-then-instance order preserved).
+        assert self._exclusive_key is not None
+        _EXCLUSIVE_HOLDERS[self._exclusive_key] = weakref.ref(self)
 
     def _holder_is_live(
         self,
@@ -906,7 +984,9 @@ class SqliteSpendLedger:
         start differs from the named PID's current start is a dead
         holder even when the PID itself is alive again. Rows without
         start evidence (pre-token databases) fall back to signal-based
-        liveness. Our own PID is always live — same-process reopens
+        liveness, as does unreadable /proc evidence for a recorded
+        start (ambiguous liveness refuses takeover). Our own PID is
+        always live — same-process reopens
         share the holder through the registry instead of racing here.
         """
         try:
@@ -924,7 +1004,10 @@ class SqliteSpendLedger:
         if holder_start is not None:
             current_start = self._proc_start_time(holder_int)
             if current_start is None:
-                return False
+                # Unreadable /proc: liveness is ambiguous, so fall back to
+                # signal-based liveness — alive-or-denied means live
+                # (refuse takeover), ESRCH-dead means takeover is allowed.
+                return self._process_alive(holder_int)
             if str(current_start) != str(holder_start):
                 return False
             return self._process_alive(holder_int)
@@ -933,6 +1016,13 @@ class SqliteSpendLedger:
     # -- internal -----------------------------------------------------------
 
     def _ensure_open(self) -> None:
+        if (getattr(self, "_creator_pid", None) is not None
+                and self._creator_pid != os.getpid()):
+            raise RuntimeError(
+                "SqliteSpendLedger handle was inherited across fork "
+                "(created in process %s, now in process %s); handles "
+                "cannot be shared across fork"
+                % (self._creator_pid, os.getpid()))
         if self._closed or self._conn is None:
             raise RuntimeError("SqliteSpendLedger is closed")
 
@@ -1319,37 +1409,65 @@ class SqliteSpendLedger:
         same-process handle only releases the database when the last
         handle closes. The ownership row is deleted only when it still
         carries our claim token — a takeover row from a newer owner is
-        never removed by a stale closer.
+        never removed by a stale closer. A handle inherited across fork
+        only detaches locally (marked closed, connection dropped) and
+        never touches the database, the claim row, or the registry.
         """
+        if (getattr(self, "_creator_pid", None) is not None
+                and self._creator_pid != os.getpid()):
+            self._conn = None
+            self._closed = True
+            return
+        # Decide under the instance lock; registry removal happens
+        # after releasing it (never nested reverse). Lock order is
+        # registry-then-instance only.
         with self._lock:
             if self._closed or self._conn is None:
                 self._conn = None
                 self._closed = True
                 return
             if (self._exclusive_key is not None
-                    and self._shared_refcount > 1):
+                    and getattr(self, "_shared_refcount", 1) > 1):
                 self._shared_refcount -= 1
                 return
+            conn = self._conn
+            key = self._exclusive_key
+            token = self._claim_token
+            has_lock_table = (
+                self._exclusive_path is not None
+                and token is not None)
+            self._conn = None
+            self._exclusive_key = None
+            self._claim_token = None
+            self._closed = True
+        if conn is not None:
             try:
-                if (self._exclusive_path is not None
-                        and self._claim_token is not None):
-                    self._conn.execute(
-                        "DELETE FROM gateway_process_lock "
-                        "WHERE id = 1 AND claim = ?",
-                        (self._claim_token,),
-                    )
-                self._conn.commit()
+                if has_lock_table:
+                    try:
+                        conn.execute(
+                            "DELETE FROM gateway_process_lock "
+                            "WHERE id = 1 AND claim = ?",
+                            (token,),
+                        )
+                    except Exception:
+                        pass
+                try:
+                    conn.commit()
+                except Exception:
+                    pass
             finally:
-                key = self._exclusive_key
-                if key is not None:
-                    with _EXCLUSIVE_HOLDERS_LOCK:
-                        if (_EXCLUSIVE_HOLDERS.get(key) or (lambda: None))() is self:
-                            del _EXCLUSIVE_HOLDERS[key]
-                self._conn.close()
-                self._conn = None
-                self._exclusive_key = None
-                self._claim_token = None
-                self._closed = True
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if key is not None:
+            with _EXCLUSIVE_HOLDERS_LOCK:
+                try:
+                    ref = _EXCLUSIVE_HOLDERS.get(key)
+                except Exception:
+                    ref = None
+                if ref is not None and ref() is self:
+                    del _EXCLUSIVE_HOLDERS[key]
 
     def __enter__(self) -> "SqliteSpendLedger":
         return self

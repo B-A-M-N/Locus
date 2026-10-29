@@ -332,8 +332,22 @@ def retry_after_from_headers(headers: Dict[str, str]) -> Optional[str]:
         return None
     return str(max(0.0, delay))
 def join_upstream_url(base: str, path: str) -> str:
-    """Join a configured base and request path without duplicating /anthropic."""
-    base = base.rstrip("/")
+    """Join a configured base and request path without duplicating /anthropic.
+
+    P0-08: the executable destination is validated at construction --
+    non-HTTP(S) schemes, credential-bearing bases, and absolute-URL
+    paths (a URL-substitution attempt) raise instead of concatenating.
+    """
+    base = (base or "").rstrip("/")
+    if not base:
+        raise ValueError("upstream base URL must not be empty")
+    parsed_base = urlsplit(base)
+    if parsed_base.scheme not in {"http", "https"} or not parsed_base.hostname:
+        raise ValueError("upstream base URL must be an HTTP(S) URL with a hostname")
+    if parsed_base.username is not None or parsed_base.password is not None:
+        raise ValueError("credential-bearing upstream URLs are not allowed")
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", path or ""):
+        raise ValueError("upstream path must not be an absolute URL")
     if base.endswith("/anthropic") and path.startswith("/anthropic/"):
         path = path[len("/anthropic"):]
     return base + path

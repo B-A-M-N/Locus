@@ -66,6 +66,11 @@ All settings via environment variables (prefix `FI_GW_`):
 | `FI_GW_PROVIDER_ID` | freeinference | Non-secret provider identity |
 | `FI_GW_API_KEY` | (unset) | Primary upstream API key; when set, replaces client auth on forwarded requests |
 | `FI_GW_STAGING_API_KEY` | (unset) | Staging upstream API key; when set, replaces client auth on `/staging/...` requests |
+| `FI_GW_CREDENTIAL_MANAGER` | 0 | Enable durable provider/account credential selection and the local SeqPass recipient |
+| `FI_GW_CREDENTIAL_STORE_DIR` | `~/.local/state/fi-gateway/credentials` | Private durable credential metadata and encrypted-file store directory |
+| `FI_GW_CREDENTIAL_SECRET_BACKEND` | auto | `auto`, `keyring`, or `encrypted-file`; plaintext and memory backends are refused by the live runtime |
+| `FI_GW_CREDENTIAL_SOCKET` | (unset) | Optional recipient-only Unix socket for SeqPass credential handoffs |
+| `FI_GW_CREDENTIAL_UIDS` | (unset) | Comma-separated kernel-authenticated UIDs allowed to submit local credential handoffs |
 | `FI_GW_MAX_INBOUND_CONNECTIONS` | 128 | Maximum concurrent inbound request workers, including pre-admission uploads |
 | `FI_GW_REQUEST_HEADER_TIMEOUT` | 15 | Aggregate request-line and header deadline in seconds |
 | `FI_GW_REQUEST_BODY_TIMEOUT` | 120 | Aggregate upload deadline in seconds |
@@ -79,6 +84,7 @@ All settings via environment variables (prefix `FI_GW_`):
 | `FI_GW_PRIORITY_CLIENTS` | (empty) | Authenticated client names allowed to assert request priority |
 | `FI_GW_STATUS_API_KEY` | (unset) | Separate credential required by status endpoint when any environment uses authenticated identity |
 | `FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH` | 0 | Explicitly permit sending an upstream key to a remote HTTP endpoint |
+| `FI_GW_ALLOW_LOOPBACK_HTTP` | 0 | Explicitly permit cleartext HTTP to loopback upstreams through strict HTTPS-only adapters (local test/sidecar fixtures) |
 | `FI_GW_MAX_CONCURRENT` | 8 | Max global concurrent requests |
 | `FI_GW_MAX_PER_CLIENT` | 4 | Max concurrent per client |
 | `FI_GW_MAX_PER_MODEL` | 1 | Initial concurrent requests per model |
@@ -504,6 +510,100 @@ events. It never holds plaintext provider keys.
 > identity when the manager holds no record. The selected record is acquired
 > for the logical request and released in a finally path, so an in-flight
 > stream stays pinned to its credential version across a rotation.
+
+### SeqPass recipient
+
+The gateway can receive API-key handoffs through a local Unix-domain socket.
+This uses the same live `CredentialManager` as request routing, so a handoff
+is active immediately and survives gateway restarts. No HTTP endpoint accepts
+provider credentials.
+
+Enable the durable credential manager and recipient socket under the gateway
+service identity:
+
+```bash
+export FI_GW_CREDENTIAL_MANAGER=1
+export FI_GW_CREDENTIAL_STORE_DIR=/var/lib/fi-gateway/credentials
+export FI_GW_CREDENTIAL_SECRET_BACKEND=keyring
+export FI_GW_CREDENTIAL_SOCKET=/run/fi-gateway/credentials.sock
+export FI_GW_CREDENTIAL_UIDS=3002
+```
+
+The store directory is private (mode `0700`); SQLite metadata and encrypted
+files are owner-only. `auto` prefers the OS keyring and then the existing
+encrypted-file backend. Plaintext storage is refused. The socket is mode
+`0600`; run the SeqPass recipient (ticket redemption or capsule import) as a
+gateway service UID listed in `FI_GW_CREDENTIAL_UIDS`. The peer UID is checked
+using kernel-provided Unix socket credentials before any request body is read.
+Create the socket parent directory first and keep it writable only by the
+gateway service.
+
+For recipient-pull delivery, the gateway service also needs access to the
+SeqPass recipient-only socket. Use a dedicated group, keep agent UIDs out of
+it, and pass that group to the SeqPass broker (`--recipient-group`):
+
+```bash
+groupadd --system seqpass-recipients
+usermod -aG seqpass-recipients fi-gateway
+# Configure the broker with:
+# --recipient-socket /run/seqpass/recipient/broker.sock
+# --recipient-uid 3002 --recipient-group seqpass-recipients
+```
+
+Restart the gateway service after changing group membership. The gateway UID
+must be pinned in SeqPass as the destination's `--expect-uid`, be the only UID
+used by the recipient command, and appear in `FI_GW_CREDENTIAL_UIDS`.
+
+Register the SeqPass destination with the exact gateway provider and route
+account. Provider is the configured upstream adapter ID; account is the
+gateway environment name (`freeinference`, `staging`, and so on):
+
+```text
+--app fi-gateway --app-provider openrouter --account staging --slot api_key \
+--update-method fi-gateway-credential-manager-v1
+```
+
+The recipient-local `seqpass recipient capsule register` command also pins
+`--fi-gateway-socket /run/fi-gateway/credentials.sock`. The gateway rotates
+the active version for the exact provider/account pair, retains in-flight
+version leases, and returns only secret-free metadata. Re-import of the
+currently active key is idempotent; reconciliation compares the active value
+inside the gateway without returning it.
+
+For a reachable local gateway, use recipient-pull tickets so the courier only
+handles a one-use locator:
+
+```bash
+# On the SeqPass admin socket, register the exact gateway account and source.
+seqpass admin add-dest --name gateway-staging \
+  --type recipient-socket --endpoint /run/seqpass/recipient/broker.sock \
+  --handoff-mode recipient-pull --expect-uid 3002 \
+  --app fi-gateway --app-provider openrouter --account staging --slot api_key \
+  --update-method fi-gateway-credential-manager-v1 \
+  --source-ref openrouter/main --source-revision 1
+
+# After the normal transfer request is approved, the courier receives only
+# the ticket ID and nonce, then forwards them to the gateway service identity.
+seqpass agent handoff issue --op-id <approved-operation-id>
+sudo -u fi-gateway seqpass recipient handoff \
+  --ticket <ticket-id> --nonce <ticket-nonce> \
+  --journal /var/lib/fi-gateway/seqpass-journal \
+  --broker-socket /run/seqpass/recipient/broker.sock \
+  --fi-gateway-socket /run/fi-gateway/credentials.sock
+```
+
+The broker's recipient socket must allow UID `3002` (`--recipient-uid 3002`),
+and the gateway socket must allow the same UID (`FI_GW_CREDENTIAL_UIDS=3002`).
+The gateway service account needs access to the SeqPass recipient socket but
+not the agent or admin socket. The journal directory must be private to that
+recipient identity. Ticket redemption rechecks current authorization before
+releasing the source credential; the gateway applies it to the registered
+provider/account and SeqPass records completion after gateway readback.
+
+The cross-repository wire test can be run from this checkout with
+`SEQPASS_REPO=/path/to/seqpass python3 -m pytest -q test_gateway_credentials_recipient.py -k actual_seqpass`.
+It uses a synthetic key and verifies that SeqPass's Go adapter applies and
+reconciles against this gateway's Python recipient.
 
 ## Provider adapters
 

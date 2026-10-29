@@ -35,6 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from verify._harness import (
     http_request,
     pin_loopback_env,
+    pinned_env,
     running_upstream,
 )
 
@@ -44,6 +45,7 @@ from gateway.credentials.manager import CredentialManager
 from gateway.credentials.store import MemoryCredentialStore
 from gateway.models.registry import ModelRegistry, ModelSpec
 from gateway.providers.anthropic import AnthropicAdapter
+from gateway.providers.freeinference import FreeInferenceAdapter
 from gateway.providers.base import AuthScheme
 from gateway.providers.registry import capabilities_for
 from gateway.router import Router, RoutingPolicy
@@ -280,6 +282,14 @@ class Phase25IntegrationTestCase(unittest.TestCase):
         env = pin_loopback_env()
         env.__enter__()
         self.addCleanup(lambda: env.__exit__(None, None, None))
+        # P1-04 item 3: B1/B2 adapter tests drive strict HTTPS-only
+        # adapters against loopback mock upstreams over cleartext HTTP.
+        # Permitted here only by an explicit per-test pin of the
+        # loopback-plaintext policy.
+        explicit_loopback = pinned_env({"FI_GW_ALLOW_LOOPBACK_HTTP": "1"})
+        explicit_loopback.__enter__()
+        self.addCleanup(
+            lambda: explicit_loopback.__exit__(None, None, None))
         self.states = {}
         self.origins = {}
         self.gateways = []
@@ -367,22 +377,19 @@ class Phase25IntegrationTestCase(unittest.TestCase):
                                      manager=manager)
         body = b'{"model":"code-fast","messages":[]}'
         # Production has NO registered credential for (freeinference, freeinference):
-        # the request must NOT silently carry staging's secret. With no managed
-        # secret the gateway falls back to pass-through, so the client's own
-        # Authorization survives — never another identity's key.
+        # the request must NOT silently carry staging's secret -- or any
+        # credential at all (C1-05 managed-only fail-closed).
         status, _h, _b = gateway.post(
             "/v1/chat/completions", body,
             headers={"Authorization": "Bearer client-passthrough"},
         )
-        self.assertEqual(status, 200)
+        # C1-05 managed-only fail-closed: typed local failure, zero
+        # upstream contact -- never another identity's key, and nothing
+        # forwarded at all.
+        self.assertEqual(status, 500)
+        self.assertIn(b"credential_unavailable", _b)
         prod_hits = self.states["production"].snapshot()
-        self.assertEqual(len(prod_hits), 1)
-        self.assertNotIn(
-            "stag-secret-B2", json.dumps(prod_hits[0]["headers"]),
-        )
-        self.assertEqual(
-            prod_hits[0]["headers"].get("authorization"), "Bearer client-passthrough"
-        )
+        self.assertEqual(prod_hits, [])
         # Selection itself is identity-exact.
         self.assertIsNone(manager.select("freeinference", "freeinference"))
 
@@ -555,17 +562,20 @@ class Phase25IntegrationTestCase(unittest.TestCase):
         self.assertEqual(
             hits[0]["headers"].get("authorization"), "Bearer doomed-secret-11")
         manager.revoke(record.credential_id)
+        # C1-05: with the only key revoked there is no assignable managed
+        # credential, so the request fails closed -- typed local failure,
+        # zero additional upstream contact. The revoked secret is NEVER
+        # forwarded again (nothing is forwarded at all).
         status, _h, _b = gateway.post(
             "/v1/chat/completions", body,
-            headers={"Authorization": "Bearer client-passthrough"},
+            headers={"Authorization": "Bearer [REDACTED]"},
         )
-        self.assertEqual(status, 200)
+        self.assertEqual(status, 500)
+        self.assertIn(b"credential_unavailable", _b)
         hits = self.states["production"].snapshot()
-        self.assertEqual(len(hits), 2)
-        # The revoked secret must NEVER be forwarded again.
-        self.assertNotEqual(
-            hits[1]["headers"].get("authorization"), "Bearer doomed-secret-11")
-        self.assertNotIn("doomed-secret-11", json.dumps(hits[1]["headers"]))
+        self.assertEqual(len(hits), 1)
+        # Exactly one upstream contact exists: the pre-revocation request.
+        # The revoked secret was never forwarded AGAIN -- fail-closed.
 
     # -- backward compatibility ---------------------------------------------
 
@@ -857,6 +867,19 @@ class Phase25IntegrationTestCase(unittest.TestCase):
             adapter.capabilities().auth_scheme, AuthScheme.X_API_KEY)
         return adapter
 
+    def _fi_stream_adapter(self):
+        """Adapter carrying the FI stream terminal vocabulary.
+
+        The B2 opt-in specs pin FI semantics: a finish_reason-only frame
+        is NOT terminal, while an explicit ``data: [DONE]`` sentinel IS
+        (FreeInferenceAdapter documents exactly this contract). The
+        x-api-key stand-in above carries Anthropic stream vocabulary and
+        cannot express that pair, so the opt-in tests use the adapter
+        whose vocabulary the spec was written against. No auth behavior
+        is asserted here; the mock upstream ignores credentials.
+        """
+        return FreeInferenceAdapter()
+
     def test_b1_no_adapter_keeps_bearer_byte_for_byte(self):
         # OPT-IN NEGATIVE: no adapter configured -> Authorization: Bearer,
         # exactly the historical behaviour, including pass-through.
@@ -954,11 +977,23 @@ class Phase25IntegrationTestCase(unittest.TestCase):
 
         with running_upstream(responder) as upstream:
             config = _base_config(upstream.url, **_AUTH)
+            # P0-02 strict auth: native adapters require a managed
+            # credential; the B2 tests pin terminal detection, not auth.
+            manager = CredentialManager(store=MemoryCredentialStore())
+            manager.register(
+                "freeinference", "freeinference", "managed-key-b2")
+            # NOTE: the FI adapter (OpenAI SSE vocabulary) is used
+            # deliberately: the x-api-key stand-in speaks Anthropic
+            # vocabulary and its strict parser rejects a bare
+            # finish_reason frame before legacy terminal handling is
+            # reached. The variable under test is the detection switch
+            # (OFF here), not the auth scheme (covered by the B1 tests).
             gateway = self.start_gateway(
                 config,
                 controllers=_controllers_for(
                     config, {"freeinference": upstream.url}),
-                adapter=self._x_api_key_adapter(),  # adapter set, switch OFF
+                manager=manager,
+                adapter=self._fi_stream_adapter(),  # adapter set, switch OFF
             )
             status, _h, body = self._read_stream(gateway, done)
             self.assertEqual(status, 200)
@@ -1007,11 +1042,15 @@ class Phase25IntegrationTestCase(unittest.TestCase):
 
         with running_upstream(responder) as upstream:
             config = _base_config(upstream.url, **_AUTH)
+            manager = CredentialManager(store=MemoryCredentialStore())
+            manager.register(
+                "freeinference", "freeinference", "managed-key-b2")
             gateway = self.start_gateway(
                 config,
                 controllers=_controllers_for(
                     config, {"freeinference": upstream.url}),
-                adapter=self._x_api_key_adapter(),
+                manager=manager,
+                adapter=self._fi_stream_adapter(),
             )
             gateway_handler_adapter = gateway.adapter
             # Turn the opt-in on for this fixture's handler class.
@@ -1045,11 +1084,15 @@ class Phase25IntegrationTestCase(unittest.TestCase):
 
         with running_upstream(responder) as upstream:
             config = _base_config(upstream.url, **_AUTH)
+            manager = CredentialManager(store=MemoryCredentialStore())
+            manager.register(
+                "freeinference", "freeinference", "managed-key-b2")
             gateway = self.start_gateway(
                 config,
                 controllers=_controllers_for(
                     config, {"freeinference": upstream.url}),
-                adapter=self._x_api_key_adapter(),
+                manager=manager,
+                adapter=self._fi_stream_adapter(),
             )
             GatewayHandler.adapter_terminal_detection = True
             self.addCleanup(setattr, GatewayHandler,

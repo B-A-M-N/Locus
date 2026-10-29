@@ -47,6 +47,7 @@ from gateway.providers.base import (
     decode_json_body,
     extract_retry_after,
     join_upstream_url,
+    resolve_outbound_credential_headers,
     sanitize_client_headers,
     serialize_json,
     usage_block_from,
@@ -131,7 +132,9 @@ class OpenAICompatibleAdapter(FramedStreamAdapter):
         payload = dict(request.payload)
         if request.endpoint == "models":
             url = join_upstream_url(target.base_url, "/v1/models")
-            headers = self._headers(target, credential, body=b"")
+            headers = self._headers(
+                target, credential, body=b"", client_headers=request.client_headers
+            )
             return ProviderRequest("GET", url, headers, b"")
         if request.endpoint not in {"chat", "completion"}:
             raise AdapterCapabilitiesError(
@@ -153,7 +156,9 @@ class OpenAICompatibleAdapter(FramedStreamAdapter):
         if request.response_format and "response_format" not in payload:
             payload["response_format"] = dict(request.response_format)
         body = serialize_json(payload)
-        headers = self._headers(target, credential, body=body)
+        headers = self._headers(
+            target, credential, body=body, client_headers=request.client_headers
+        )
         return ProviderRequest("POST", url, headers, body)
 
     def _headers(
@@ -161,13 +166,26 @@ class OpenAICompatibleAdapter(FramedStreamAdapter):
         target: ProviderTarget,
         credential: ProviderCredential,
         body: bytes = b"",
+        client_headers: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, str]:
-        headers = sanitize_client_headers(target.extra_headers)
-        headers.update(self.auth_headers(credential))
+        if self.config.auth_scheme is AuthScheme.NONE:
+            # Local engines: no auth header at all; client headers stay
+            # stripped, exactly as before.
+            headers = sanitize_client_headers(target.extra_headers)
+        else:
+            # Managed secret wins over client credentials; absent a
+            # managed secret the client credential rides along verbatim
+            # (pass-through execution). Target extras win over client.
+            headers = resolve_outbound_credential_headers(
+                scheme=self.config.auth_scheme.value,
+                client_headers=client_headers,
+                credential_secret=credential.secret,
+                body_length=len(body),
+                extra_headers=sanitize_client_headers(target.extra_headers),
+                adapter_name=self.name,
+            )
         headers["Content-Type"] = "application/json"
         headers["Accept"] = "text/event-stream" if self.config.supports_streaming else "application/json"
-        if body:
-            headers["Content-Length"] = str(len(body))
         return headers
 
     # -- errors ---------------------------------------------------------------

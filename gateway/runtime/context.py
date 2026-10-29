@@ -223,8 +223,165 @@ class RequestResources:
             self._stack.enter_context(reservation)
             return reservation
 
-    def new_attempt_id(self) -> str:
-        return uuid.uuid4().hex[:16]
+    def register_budget_ownership(
+        self, reservation: Any, service: Any
+    ) -> "BudgetOwnership":
+        """Own one preflight reservation with dispatch-aware cleanup.
+
+        Returns a handle the coordinator drives (``mark_dispatched`` /
+        ``mark_settled``). Scope exit settles through the accounting
+        service instead of blindly releasing the hold:
+
+        - never dispatched: ``CONFIRMED_NOT_EXECUTED`` (nothing moved);
+        - dispatched but unsettled (crash between dispatch and
+          settlement): ``UNCERTAIN_EXECUTION`` (conservative liability,
+          fail-closed);
+        - settled by the coordinator: no-op (idempotent; a retained
+          uncertain liability is never released here).
+
+        Cleanup failures are recorded via ``_record_release`` and never
+        raised, so one bad settlement cannot mask the request outcome.
+        """
+        ownership = BudgetOwnership(reservation, service)
+        with self._lock:
+            self._check_open()
+            self.reservations.append(reservation)
+            self._stack.callback(
+                self._record_release, "budget-ownership",
+                ownership.cleanup)
+            return ownership
+
+
+class BudgetOwnership:
+    """Explicit owner for one preflight monetary reservation.
+
+    State model (P0-03):
+
+    - ``PRE_DISPATCH``: the hold exists but no physical attempt could
+      have dispatched. Scope cleanup proves non-execution.
+    - ``DISPATCH_POSSIBLE``: at least one physical attempt dispatched
+      (or may have). Scope cleanup retains uncertain liability.
+    - ``SETTLED``: the coordinator settled through the accounting
+      service (release or retained liability, both durable). Scope
+      cleanup is a no-op.
+
+    All transitions are idempotent and thread-safe; repeated cleanup
+    can never release a retained uncertain liability.
+    """
+
+    PRE_DISPATCH = "pre_dispatch"
+    DISPATCH_POSSIBLE = "dispatch_possible"
+    SETTLED = "settled"
+
+    def __init__(self, reservation: Any, service: Any) -> None:
+        self._reservation = reservation
+        self._service = service
+        self._lock = threading.Lock()
+        self._dispatched = False
+        self._settled = False
+
+    @property
+    def state(self) -> str:
+        """Current ownership state (one of the class constants)."""
+        with self._lock:
+            if self._settled:
+                return self.SETTLED
+            if self._dispatched:
+                return self.DISPATCH_POSSIBLE
+            return self.PRE_DISPATCH
+
+    @property
+    def reservation(self) -> Any:
+        """The owned preflight reservation."""
+        return self._reservation
+
+    def mark_dispatched(self) -> None:
+        """Record that dispatch became possible (idempotent)."""
+        with self._lock:
+            self._dispatched = True
+
+    def mark_settled(self) -> None:
+        """Record coordinator settlement (idempotent)."""
+        with self._lock:
+            self._settled = True
+
+    def cleanup(self) -> None:
+        """Scope-exit settlement. Never releases blindly.
+
+        Never dispatched: prove non-execution. Dispatched but
+        unsettled: retain uncertain liability (fail-closed). Already
+        settled: no-op. Idempotent: a second call after settlement is
+        a no-op even when the first cleanup settled.
+        """
+        with self._lock:
+            if self._settled:
+                return
+            self._settled = True
+            dispatched = self._dispatched
+        if dispatched:
+            self._service.settle(
+                self._reservation, "uncertain_execution")
+        else:
+            self._service.settle(
+                self._reservation, "confirmed_not_executed")
+
+def _close_quietly(handle: Any) -> None:
+    """Best-effort handle release that never masks the original error."""
+    close = getattr(handle, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def discard_candidate_handles(
+    credential_manager: Any = None,
+    accounting_service: Any = None,
+    *,
+    active: Any = None,
+) -> None:
+    """Roll back handles acquired for an unpublished candidate.
+
+    Closes ONLY objects the candidate owns solely: a credential
+    manager (or accounting ledger) that ``is`` the active
+    generation's object is reused infrastructure and is never
+    touched. Everything else -- fresh credential stores, freshly
+    opened ledgers -- is closed best-effort so a rejected reload
+    leaks no connection or ownership claim. Guards, budgets, and
+    reservations are shared live state, never closed here.
+    """
+    active_credential_manager = getattr(active, "credential_manager", None)
+    if (credential_manager is not None
+            and credential_manager is not active_credential_manager):
+        _close_quietly(credential_manager)
+    active_service = getattr(active, "accounting_service", None)
+    active_ledger = getattr(active_service, "ledger", None)
+    if (accounting_service is not None
+            and accounting_service is not active_service):
+        ledger = getattr(accounting_service, "ledger", None)
+        if ledger is not None and ledger is not active_ledger:
+            _close_quietly(ledger)
+
+
+def discard_generation(candidate: Any, active: Any = None) -> None:
+    """Dispose a prepared generation that will never be published.
+
+    Stale-conflict losers and manager-rejected candidates die here:
+    their solely-owned handles close (see
+    :func:`discard_candidate_handles`) while the installed generation
+    keeps everything it owned. Published generations are NEVER
+    retired here -- requests pin their own generation reference and
+    drain naturally, so ``install_generation`` must not close the
+    superseded generation's resources underneath live work.
+    """
+    if candidate is None or candidate is active:
+        return
+    discard_candidate_handles(
+        getattr(candidate, "credential_manager", None),
+        getattr(candidate, "accounting_service", None),
+        active=active,
+    )
 
 
 def new_logical_request_id() -> str:

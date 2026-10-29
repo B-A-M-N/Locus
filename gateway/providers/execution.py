@@ -37,6 +37,8 @@ from gateway.providers.base import (
     ProviderTarget,
     ProviderUsage,
     StreamEvent,
+    StreamEventKind,
+    StreamFrameTooLarge,
 )
 from gateway.transport import (
     OutcomeEvidence,
@@ -51,6 +53,27 @@ from gateway.transport import (
 #: caller passes no explicit limit. Callers with their own policy pass
 #: ``max_body_bytes`` / ``max_stream_bytes`` explicitly.
 DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+
+#: Bounded diagnostic window retained from a failed or truncated stream
+#: for the terminal error response. Never the whole bounded stream:
+#: error relay carries a prefix, not a second copy of the body budget.
+MAX_RETAINED_STREAM_BYTES = 64 * 1024
+
+
+def _close_response_stream(response: Any, execution: Any = None) -> None:
+    """Best-effort close of an upstream response and its execution.
+
+    Never raises: cleanup must not mask the original failure. Closing
+    the raw stream releases the socket; closing the execution handle
+    (when it exposes one) releases adapter-level resources.
+    """
+    for handle in (getattr(response, "stream", None), execution):
+        close = getattr(handle, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
 
 
 @dataclass(frozen=True)
@@ -68,6 +91,14 @@ class AttemptResult:
     error: Optional[ProviderError] = None
     usage: Optional[ProviderUsage] = None
     evidence: OutcomeEvidence = OutcomeEvidence.UNKNOWN
+    # Typed terminal guard verdict (gateway.streaming.
+    # TerminalGuardVerdict) when a completed 2xx body was classified
+    # as a non-progressing completion (warmup stub or unclassified
+    # no-progress). Set even though ``error`` is also set: the
+    # coordinator consumes the verdict for stub-budget/fuse/retry
+    # decisions. None for genuine progress or when no classifier was
+    # provided.
+    guard_verdict: Optional[Any] = None
 
 
 def execute_attempt(
@@ -83,6 +114,8 @@ def execute_attempt(
     max_stream_bytes: Optional[int] = None,
     on_headers: Any = None,
     on_stream_chunk: Any = None,
+    adapter_terminal_detection: bool = False,
+    terminal_classifier: Any = None,
 ) -> AttemptResult:
     """Run one physical attempt through the adapter and normalize it.
 
@@ -96,6 +129,11 @@ def execute_attempt(
        ``parse_usage``; interpret streams via ``interpret_stream``,
        which always ends in a TERMINAL event (``incomplete=True``
        when the stream died without the adapter's terminal marker).
+       Terminal AUTHORITY depends on ``adapter_terminal_detection``:
+       opted-in requests let the adapter vocabulary decide; otherwise
+       the legacy gateway terminal rule (``[DONE]`` / finish_reason /
+       message_stop per endpoint family) decides, exactly as the
+       pre-cutover relay did.
 
     Live-relay hooks (both optional, both handler-owned):
 
@@ -109,6 +147,13 @@ def execute_attempt(
       pump reports ``cancelled`` and the result is terminally
       incomplete). Raising also cancels. Either hook being absent
       preserves the exact previous buffered behavior.
+
+    - ``terminal_classifier(event, input_tokens)`` classifies one
+      terminal SSE event of a complete buffered 2xx body (see
+      ``gateway.streaming.classify_terminal_guard``). A
+      non-progressing verdict turns the attempt into an unsuccessful
+      one (error set, evidence stays EXECUTED) carrying the typed
+      verdict for the coordinator's stub-budget/fuse logic.
     """
     capabilities = adapter.capabilities()
     for feature in required_features:
@@ -193,16 +238,72 @@ def execute_attempt(
     stream_bound = (DEFAULT_MAX_RESPONSE_BYTES if max_stream_bytes is None
                     else max_stream_bytes)
     if on_headers is not None:
-        on_headers(response.status, dict(response.headers or {}))
-    if not request.stream or response.stream is None:
+        try:
+            on_headers(response.status, dict(response.headers or {}))
+        except Exception:
+            # The hook runs before any body byte is consumed: close the
+            # upstream handle first so a telemetry fault cannot leak
+            # the socket, then let the fault propagate loudly.
+            _close_response_stream(response, execution)
+            raise
+    if response.stream is None:
         return _finish_buffered(
             adapter, target, provider_request, request, credential,
             response, execution, body_bound,
+            terminal_classifier=terminal_classifier,
         )
+    # SSE terminal semantics follow the RESPONSE, not the request
+    # flag: an SSE-speaking upstream on a non-stream request still
+    # needs terminal detection (legacy `_forward` parity), or its
+    # truncation presents as a clean EOF completion.
+    expect_terminal = bool(request.stream) or response_is_sse(response)
+    if not request.stream:
+        # Legacy parity: a non-streaming request buffers only when the
+        # upstream declares a finite length that fits the bound. An
+        # unknown-length (chunked / close-delimited) response relays
+        # incrementally exactly like a stream, so a downstream
+        # disconnect is observed mid-stall instead of after a
+        # fully-buffered (and now useless) read. EOF is the terminal
+        # signal for non-SSE bodies; SSE bodies (detected above from
+        # the response content-type) still require their terminal
+        # marker below.
+        try:
+            known_length = int(
+                (dict(response.headers or {}).get("content-length") or "")
+                .strip() or -1)
+        except (TypeError, ValueError):
+            known_length = -1
+        if 0 <= known_length <= body_bound:
+            return _finish_buffered(
+                adapter, target, provider_request, request, credential,
+                response, execution, body_bound,
+                terminal_classifier=terminal_classifier,
+            )
+        if known_length > body_bound:
+            # Declared finite length over the body bound: receive
+            # (bounded) then refuse with the oversize verdict. The
+            # stream path below enforces stream_bound, not the body
+            # policy, so without this a declared-oversize body would
+            # stream past its policy ceiling without a verdict.
+            return _finish_buffered(
+                adapter, target, provider_request, request, credential,
+                response, execution, body_bound,
+                terminal_classifier=terminal_classifier,
+            )
+    endpoint = str(getattr(request, "endpoint", "") or "")
+    if endpoint == "messages":
+        legacy_endpoint = "/v1/messages"
+    elif endpoint in ("chat", "completion"):
+        legacy_endpoint = "/v1/chat/completions"
+    else:
+        legacy_endpoint = ""
     return _finish_stream(
         adapter, target, provider_request, response, execution,
         max_stream_events, stream_bound,
         on_stream_chunk=on_stream_chunk,
+        adapter_terminal_detection=adapter_terminal_detection,
+        legacy_endpoint=legacy_endpoint,
+        expect_terminal=expect_terminal,
     )
 
 
@@ -211,7 +312,8 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
                      request: CanonicalRequest,
                      credential: ProviderCredential,
                      response: ProviderResponse, execution: Any,
-                     max_body_bytes: int) -> AttemptResult:
+                     max_body_bytes: int,
+                     terminal_classifier: Any = None) -> AttemptResult:
     body = bytes(response.body or b"")
     raw = getattr(response, "stream", None)
     if raw is not None and not body:
@@ -239,6 +341,34 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
             ),
             evidence=OutcomeEvidence.EXECUTED,
         )
+    # Content-Length completeness: a response that declares a finite
+    # length but delivers fewer (or more) bytes truncated mid-body --
+    # a clean EOF or RST after a short read is still a truncation, not
+    # a success. The fragment is dropped (never relayed as a complete
+    # body) and the attempt fails; execution evidence stays EXECUTED
+    # (headers arrived, so the upstream provably ran).
+    try:
+        declared_length = int(
+            (dict(response.headers or {}).get("content-length") or "")
+            .strip() or -1)
+    except (TypeError, ValueError):
+        declared_length = -1
+    if declared_length >= 0 and len(body) != declared_length:
+        return AttemptResult(
+            adapter_name=adapter.name,
+            target=target,
+            request=provider_request,
+            status=response.status,
+            headers=dict(response.headers or {}),
+            error=ProviderError(
+                kind=ProviderErrorKind.UPSTREAM_OUTAGE,
+                message="upstream body truncated: got %d of %d bytes"
+                % (len(body), declared_length),
+                status=response.status,
+            ),
+            terminal_incomplete=True,
+            evidence=OutcomeEvidence.EXECUTED,
+        )
     buffered = ProviderResponse(
         status=response.status,
         headers=dict(response.headers or {}),
@@ -247,6 +377,53 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
     error = adapter.classify_error(buffered)
     usage = adapter.parse_usage(
         buffered, request=request, request_body=provider_request.body)
+    guard_verdict: Any = None
+    if (error is None and terminal_classifier is not None
+            and 200 <= response.status < 300
+            and response_is_sse(buffered)):
+        # A complete SSE body is classified BEFORE any downstream
+        # commitment (nothing has been relayed on the buffered path):
+        # a warmup stub or other non-progressing completion is an
+        # unsuccessful attempt even at HTTP 200. The last SSE event
+        # carries the terminal marker; earlier events are progress
+        # evidence the classifier already accounts for.
+        try:
+            from gateway.streaming import _iter_sse_events
+            terminal_event: Optional[bytes] = None
+            for event_frame in _iter_sse_events([body]):
+                terminal_event = bytes(event_frame)
+            if terminal_event is not None:
+                input_tokens: Optional[int] = None
+                try:
+                    reported = getattr(usage, "input_tokens", None)
+                    value = getattr(reported, "value", None)
+                    if (isinstance(value, int)
+                            and not isinstance(value, bool)
+                            and value >= 0):
+                        input_tokens = value
+                except Exception:
+                    input_tokens = None
+                if input_tokens is None:
+                    try:
+                        from gateway.usage import estimate_tokens
+                        input_tokens = int(estimate_tokens(
+                            bytes(provider_request.body or b"")) or 0)
+                    except Exception:
+                        input_tokens = 0
+                guard_verdict = terminal_classifier(
+                    terminal_event, input_tokens)
+        except Exception:
+            guard_verdict = None
+        if guard_verdict is not None and bool(
+                getattr(guard_verdict, "no_progress", False)):
+            error = ProviderError(
+                kind=ProviderErrorKind.UPSTREAM_OUTAGE,
+                message=("upstream returned non-progressing completion"
+                         " (%s)" % (
+                             getattr(guard_verdict, "stub_reason", "")
+                             or "no_progress",)),
+                status=response.status,
+            )
     return AttemptResult(
         adapter_name=adapter.name,
         target=target,
@@ -257,6 +434,7 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
         error=error,
         usage=usage,
         evidence=OutcomeEvidence.EXECUTED,
+        guard_verdict=guard_verdict,
     )
 
 
@@ -277,10 +455,112 @@ class StreamPumpResult:
     error: Optional[str] = None
 
 
+class _PumpBox:
+    """Mutable outcome of one pump run (generators cannot return by ref)."""
+
+    __slots__ = ("outcome", "error", "bytes_read", "chunks")
+
+    def __init__(self) -> None:
+        self.outcome = "completed"
+        self.error: Optional[str] = None
+        self.bytes_read = 0
+        self.chunks = 0
+
+
+def _pump_chunks(raw: Any, box: _PumpBox, *, on_chunk: Any,
+                 cancel_check: Any = None,
+                 byte_budget: Any = None, budget_timeout: Any = None,
+                 max_bytes: int, chunk_size: int = 16384,
+                 max_chunks: Any = None,
+                 initial_quantum: int = 1,
+                 initial_quantum_bytes: int = 0) -> Any:
+    """Lazily yield upstream chunks as the consumer pulls.
+
+    This is the pump_stream read loop as a generator: bounds, budget
+    leases (released per chunk), cancel discipline and close-on-every-
+    exit are identical, but bytes flow only as fast as the downstream
+    iterator consumes them. The outcome lands in ``box`` when the
+    generator exhausts or is closed; the upstream handle is closed in
+    every case, including early consumer abandonment.
+    """
+    prefix_remaining = max(0, int(initial_quantum_bytes or 0))
+    try:
+        while True:
+            if cancel_check is not None and cancel_check():
+                box.outcome, box.error = "cancelled", \
+                    "cancelled by downstream"
+                return
+            in_prefix = prefix_remaining > 0
+            read_size = initial_quantum if in_prefix else chunk_size
+            try:
+                chunk = raw.read(read_size)
+            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                box.outcome, box.error = "read_error", \
+                    "stream read failed: %s" % (exc,)
+                return
+            except Exception as exc:  # noqa: BLE - boundary normalizes
+                box.outcome, box.error = "read_error", \
+                    "stream read failed: %s" % (exc,)
+                return
+            if not chunk:
+                return
+            if len(chunk) + box.bytes_read > max_bytes:
+                box.outcome, box.error = "over_budget", \
+                    "stream exceeded %d buffered bytes" % (max_bytes,)
+                return
+            # Prefix reads are exempt from max_chunks enforcement: a
+            # small read quantum necessarily produces many reads, and
+            # the prefix is already bounded by initial_quantum_bytes.
+            if (max_chunks is not None and not in_prefix
+                    and box.chunks >= max_chunks):
+                box.outcome, box.error = "over_budget", \
+                    "stream exceeded %d buffered chunks" % (max_chunks,)
+                return
+            lease = None
+            if byte_budget is not None:
+                try:
+                    lease = byte_budget.acquire(
+                        len(chunk), timeout=budget_timeout)
+                except (TimeoutError, ValueError) as exc:
+                    box.outcome, box.error = "over_budget", "%s" % (exc,)
+                    return
+            box.bytes_read += len(chunk)
+            box.chunks += 1
+            if in_prefix:
+                prefix_remaining = max(0, prefix_remaining - len(chunk))
+            try:
+                keep_going = on_chunk(chunk)
+            except Exception as exc:  # noqa: BLE - consumer fault
+                box.outcome, box.error = "cancelled", \
+                    "downstream consumer failed: %s" % (exc,)
+                return
+            finally:
+                # The chunk is consumed: release its lease now instead
+                # of holding every lease to EOF (a break above still
+                # runs this finally before leaving the loop).
+                if lease is not None:
+                    try:
+                        lease.release()
+                    except Exception:
+                        pass
+            if keep_going is False:
+                box.outcome, box.error = "cancelled", \
+                    "cancelled by downstream"
+                return
+            yield chunk
+    finally:
+        try:
+            raw.close()
+        except Exception:
+            pass
+
+
 def pump_stream(raw: Any, *, on_chunk: Any, cancel_check: Any = None,
                 byte_budget: Any = None, budget_timeout: Any = None,
                 max_bytes: int, chunk_size: int = 16384,
-                max_chunks: Any = None) -> StreamPumpResult:
+                max_chunks: Any = None,
+                initial_quantum: int = 1,
+                initial_quantum_bytes: int = 0) -> StreamPumpResult:
     """Relay an upstream byte stream incrementally.
 
     Reads ``raw`` chunk by chunk, acquiring each chunk from
@@ -289,106 +569,313 @@ def pump_stream(raw: Any, *, on_chunk: Any, cancel_check: Any = None,
     first byte without waiting for the last, and returning ``False``
     (or ``cancel_check()`` going true) stops the relay. Ordering and
     boundaries are preserved: chunks pass through untouched, in read
-    order. ``max_bytes``/``max_chunks`` bound per-request accumulation;
+    order. Each budget lease is released as its chunk is consumed, so
+    the held budget never exceeds one chunk instead of accumulating to
+    EOF. ``max_bytes``/``max_chunks`` bound per-request accumulation;
     exceeding them, a read failure, or cancellation all close the
     handle, release the budget, and report a terminal outcome.
+
+    ``initial_quantum_bytes`` enables a prompt-delivery prefix: the
+    first that many bytes are read with ``initial_quantum``-sized
+    reads (default 1) so the consumer observes early bytes -- and
+    early downstream disconnects -- before the upstream finishes.
+    Prefix reads are bounded by ``initial_quantum_bytes`` (so they
+    cannot loop forever) and exempt from ``max_chunks`` enforcement
+    (they count toward it but cannot trip it), because a small read
+    quantum necessarily produces many reads. Defaults (0) preserve
+    plain read-granularity passthrough.
+
+    The loop lives in :func:`_pump_chunks`; this wrapper only drains
+    it so every exit path (and its tests) keeps identical semantics.
     """
-    leases: list = []
-    bytes_read = 0
-    chunks = 0
-    outcome = "completed"
-    error: Optional[str] = None
-    try:
-        while True:
-            if cancel_check is not None and cancel_check():
-                outcome, error = "cancelled", "cancelled by downstream"
-                break
-            try:
-                chunk = raw.read(chunk_size)
-            except (urllib.error.URLError, OSError, TimeoutError) as exc:
-                outcome, error = "read_error", \
-                    "stream read failed: %s" % (exc,)
-                break
-            except Exception as exc:  # noqa: BLE001 - boundary normalizes
-                outcome, error = "read_error", \
-                    "stream read failed: %s" % (exc,)
-                break
-            if not chunk:
-                break
-            if len(chunk) + bytes_read > max_bytes:
-                outcome, error = "over_budget", \
-                    "stream exceeded %d buffered bytes" % (max_bytes,)
-                break
-            if max_chunks is not None and chunks >= max_chunks:
-                outcome, error = "over_budget", \
-                    "stream exceeded %d buffered chunks" % (max_chunks,)
-                break
-            if byte_budget is not None:
-                try:
-                    leases.append(byte_budget.acquire(
-                        len(chunk), timeout=budget_timeout))
-                except (TimeoutError, ValueError) as exc:
-                    outcome, error = "over_budget", "%s" % (exc,)
-                    break
-            bytes_read += len(chunk)
-            chunks += 1
-            try:
-                keep_going = on_chunk(chunk)
-            except Exception as exc:  # noqa: BLE001 - consumer fault
-                outcome, error = "cancelled", \
-                    "downstream consumer failed: %s" % (exc,)
-                break
-            if keep_going is False:
-                outcome, error = "cancelled", "cancelled by downstream"
-                break
-    finally:
+    box = _PumpBox()
+    for _chunk in _pump_chunks(
+            raw, box, on_chunk=on_chunk, cancel_check=cancel_check,
+            byte_budget=byte_budget, budget_timeout=budget_timeout,
+            max_bytes=max_bytes, chunk_size=chunk_size,
+            max_chunks=max_chunks, initial_quantum=initial_quantum,
+            initial_quantum_bytes=initial_quantum_bytes):
+        pass
+    return StreamPumpResult(outcome=box.outcome, bytes_read=box.bytes_read,
+                            chunks=box.chunks, error=box.error)
+
+
+class _IncrementalLegacyVerdict:
+    """Frame-by-frame legacy SSE terminal verdict with O(frame) memory.
+
+    Applies the same ``_sse_terminal_result`` rule the whole-byte
+    ``_legacy_stream_verdict`` applies, but consumes pumped chunks as
+    they arrive instead of retaining the stream: memory stays at one
+    incomplete frame plus two flags, however long the stream grows. A
+    randomized split-parity test pins equivalence with the whole-byte
+    replay over every chunking. Oversized frames and framing faults
+    resolve exactly like the whole-byte path: the verdict so far
+    stands, never a crash, never silent success.
+    """
+
+    def __init__(self, endpoint_path: str, max_event_size: int) -> None:
+        from gateway.streaming import _sse_terminal_result
+
+        self._terminal_result = _sse_terminal_result
+        self._endpoint = endpoint_path
+        self._max_event_size = max_event_size
+        self._pending = bytearray()
+        self._dead = False
+        self.done = False
+        self.bad = False
+
+    def feed(self, chunk: bytes) -> None:
+        """Absorb one pumped chunk; never raises (mirrors the whole-byte
+        outer catch: on any framing fault the verdict so far stands)."""
+        if self._dead:
+            return
         try:
-            raw.close()
+            self._pending.extend(chunk or b"")
+            while True:
+                boundary = self._pending.find(b"\n\n")
+                crlf = self._pending.find(b"\r\n\r\n")
+                if crlf >= 0 and (boundary < 0 or crlf < boundary):
+                    boundary, separator = crlf, 4
+                elif boundary >= 0:
+                    separator = 2
+                else:
+                    if len(self._pending) > self._max_event_size:
+                        raise StreamFrameTooLarge(
+                            "upstream SSE event exceeded %d bytes"
+                            % (self._max_event_size,))
+                    return
+                if boundary + separator > self._max_event_size:
+                    raise StreamFrameTooLarge(
+                        "upstream SSE event exceeded %d bytes"
+                        % (self._max_event_size,))
+                event = bytes(self._pending[:boundary + separator])
+                del self._pending[:boundary + separator]
+                if not event:
+                    continue
+                try:
+                    done, bad = self._terminal_result(
+                        event, self._endpoint)
+                except Exception:
+                    continue
+                if done:
+                    self.done = True
+                if bad:
+                    self.bad = True
         except Exception:
-            pass
-        for lease in leases:
+            # Whole-byte parity: a transport framing failure here never
+            # fails the attempt by itself; the verdict so far stands and
+            # the adapter verdict below still applies.
+            self._dead = True
+
+
+def _legacy_stream_verdict(chunks: Iterable[bytes], endpoint_path: str,
+                           max_event_size: int) -> Tuple[bool, bool]:
+    """Legacy terminal verdict over collected stream bytes.
+
+    Replays the pre-cutover relay rule (``streaming._sse_terminal_result``)
+    per SSE event: returns ``(completed, failed)``. A transport framing
+    failure here never fails the attempt by itself; the adapter verdict
+    below still applies.
+    """
+    from gateway.providers.base import iter_sse_events
+    from gateway.streaming import _sse_terminal_result
+
+    completed = False
+    failed = False
+    try:
+        for event in iter_sse_events(iter(chunks), max_event_size):
             try:
-                lease.release()
+                done, bad = _sse_terminal_result(event, endpoint_path)
             except Exception:
-                pass
-    return StreamPumpResult(outcome=outcome, bytes_read=bytes_read,
-                            chunks=chunks, error=error)
+                continue
+            if done:
+                completed = True
+            if bad:
+                failed = True
+    except Exception:
+        pass
+    return completed, failed
 
 
 def _finish_stream(adapter: Any, target: ProviderTarget,
                    provider_request: ProviderRequest,
                    response: ProviderResponse, execution: Any,
                    max_events: int, max_bytes: int,
-                   on_stream_chunk: Any = None) -> AttemptResult:
-    # NOTE: this path still accumulates the stream before interpreting
-    # it (no progressive delivery yet -- that lands with coordinator
-    # execution, which owns the downstream writer). The accumulation is
-    # now bounded in BYTES, not just chunk/event counts, so a hostile
-    # upstream cannot grow memory without limit.
-    # Progressive delivery lives here now: chunks flow through the pump
-    # one at a time (a future relay passes a downstream writer as
-    # on_chunk); this buffered path just collects them, so the
-    # byte/chunk bounds and close discipline are identical.
+                   on_stream_chunk: Any = None,
+                   adapter_terminal_detection: bool = False,
+                   legacy_endpoint: str = "",
+                   expect_terminal: bool = True) -> AttemptResult:
+    # Two intake modes share the terminal verdict below. Whole-byte
+    # mode accumulates the (bounded) stream, then interprets: it serves
+    # non-2xx error-body relay, which replays the whole bounded body.
+    # Incremental mode chains the pump directly into the adapter
+    # interpreter for every 2xx stream, so bytes are never materialized
+    # as a full list: memory stays at one chunk plus bounded parser
+    # state, and capped interpretation stops pulling early instead of
+    # draining the socket first. The legacy SSE terminal rule scans
+    # frames incrementally as they are pumped (one incomplete frame of
+    # parser state, never the whole stream); the early terminal break
+    # only fires when the adapter itself already recognized the end
+    # marker.
     raw = response.stream
-    chunks: list[bytes] = []
-
-    def _collect_and_relay(chunk: bytes) -> Any:
-        chunks.append(chunk)
-        if on_stream_chunk is not None:
-            return on_stream_chunk(chunk)
-        return None
-
-    pumped = pump_stream(
-        raw, on_chunk=_collect_and_relay, max_bytes=max_bytes,
-        # Legacy allowed max_events * 4 + 1 chunks before breaking;
-        # keep the bound exact.
-        max_chunks=max_events * 4 + 1)
+    stream_2xx = 200 <= response.status < 300
+    lazy_pull = stream_2xx
+    # The legacy verdict replays raw SSE frames, so it needs the whole
+    # byte sequence whenever it may run (terminal expected but adapter
+    # vocabulary not authoritative).
+    keep_whole_bytes = expect_terminal and not adapter_terminal_detection
+    events: list = []
     read_error: Optional[str] = None
-    if pumped.outcome != "completed":
-        read_error = pumped.error or "stream %s" % (pumped.outcome,)
-    events = list(adapter.interpret_stream(iter(chunks)))
-    if len(events) > max_events:
-        events = events[:max_events]
+    pump_outcome = "completed"
+    event_cap_hit = False
+    legacy_verdict = None
+    if lazy_pull:
+        box = _PumpBox()
+        retained_window = bytearray()
+        # C2-02: the legacy terminal verdict scans frames incrementally
+        # as they are pumped (O(frame) parser state) instead of
+        # retaining the whole stream for a post-hoc replay.
+        if keep_whole_bytes:
+            legacy_verdict = _IncrementalLegacyVerdict(
+                legacy_endpoint, max_bytes)
+
+        def _relay(chunk: bytes) -> Any:
+            # Tap a bounded diagnostic prefix while relaying: error
+            # responses carry a window, never a second full copy.
+            if len(retained_window) < MAX_RETAINED_STREAM_BYTES:
+                retained_window.extend(
+                    chunk[:MAX_RETAINED_STREAM_BYTES - len(retained_window)])
+            if legacy_verdict is not None:
+                legacy_verdict.feed(chunk)
+            if on_stream_chunk is not None:
+                return on_stream_chunk(chunk)
+            return None
+
+        chunk_iter = _pump_chunks(
+            raw, box, on_chunk=_relay, max_bytes=max_bytes,
+            # Legacy allowed max_events * 4 + 1 chunks before
+            # breaking; keep the bound exact.
+            max_chunks=max_events * 4 + 1,
+            # Prompt-delivery prefix, same as the buffered path.
+            initial_quantum=1, initial_quantum_bytes=1024)
+        event_stream = adapter.interpret_stream(chunk_iter)
+        try:
+            event_iter = iter(event_stream)
+            for event in event_iter:
+                events.append(event)
+                if event.kind.name == "TERMINAL":
+                    # The terminal marker ends interpretation: stop
+                    # pulling instead of draining the socket to a bound.
+                    # Checked before the cap so a terminal arriving
+                    # exactly at the limit still counts as complete.
+                    break
+                if len(events) >= max_events:
+                    # P1-01: the cap stopped the pull. Prove whether
+                    # the stream could continue with exactly one more
+                    # probe: an exhausted source ending precisely at
+                    # the cap is a clean EOF, anything else is an
+                    # explicit unfinished verdict, never a clean EOF.
+                    # A non-terminal probe event is dropped (never
+                    # retained past the cap); a TERMINAL probe is kept
+                    # so an end marker at cap+1 still completes. The
+                    # finally below closes the upstream immediately
+                    # either way.
+                    try:
+                        extra = next(event_iter)
+                    except StopIteration:
+                        break
+                    if extra.kind.name != "TERMINAL":
+                        event_cap_hit = True
+                        break
+                    events.append(extra)
+                    break
+        except StreamFrameTooLarge as exc:
+            events.append(
+                StreamEvent(
+                    kind=StreamEventKind.ERROR,
+                    error=ProviderError(
+                        kind=ProviderErrorKind.PROTOCOL_VIOLATION,
+                        message=str(exc),
+                    ),
+                )
+            )
+        finally:
+            for gen in (event_stream, chunk_iter):
+                close_gen = getattr(gen, "close", None)
+                if callable(close_gen):
+                    try:
+                        close_gen()
+                    except Exception:
+                        pass
+        pump_outcome = box.outcome
+        if box.outcome != "completed":
+            read_error = box.error or "stream %s" % (box.outcome,)
+    else:
+        chunks: list[bytes] = []
+
+        def _collect_and_relay(chunk: bytes) -> Any:
+            chunks.append(chunk)
+            if on_stream_chunk is not None:
+                return on_stream_chunk(chunk)
+            return None
+
+        pumped = pump_stream(
+            raw, on_chunk=_collect_and_relay, max_bytes=max_bytes,
+            # Legacy allowed max_events * 4 + 1 chunks before breaking;
+            # keep the bound exact.
+            max_chunks=max_events * 4 + 1,
+            # Prompt-delivery prefix: the first kilobyte relays one byte
+            # at a time so early upstream bytes -- and early downstream
+            # disconnects -- are observed before the upstream finishes
+            # sending. Bounded (1024 reads max) and byte-bound as usual.
+            initial_quantum=1, initial_quantum_bytes=1024)
+        pump_outcome = pumped.outcome
+        if pumped.outcome != "completed":
+            read_error = pumped.error or "stream %s" % (pumped.outcome,)
+        # Incremental with an explicit cap: never materialize the
+        # unbounded event generator before applying the limit, so a very
+        # long stream costs at most max_events events of memory. A single
+        # frame over the bound is a rejection, not a crash: it lands as
+        # one bounded ERROR event in the adapter's own vocabulary.
+        event_stream = adapter.interpret_stream(iter(chunks))
+        try:
+            event_iter = iter(event_stream)
+            for event in event_iter:
+                events.append(event)
+                if event.kind.name == "TERMINAL":
+                    break
+                if len(events) >= max_events:
+                    # P1-01: one probe distinguishes a source ending
+                    # exactly at the cap (clean) from a still-longer
+                    # stream (unfinished, never a clean EOF). A
+                    # non-terminal probe is dropped, never retained
+                    # past the cap.
+                    try:
+                        extra = next(event_iter)
+                    except StopIteration:
+                        break
+                    if extra.kind.name != "TERMINAL":
+                        event_cap_hit = True
+                        break
+                    events.append(extra)
+                    break
+        except StreamFrameTooLarge as exc:
+            events.append(
+                StreamEvent(
+                    kind=StreamEventKind.ERROR,
+                    error=ProviderError(
+                        kind=ProviderErrorKind.PROTOCOL_VIOLATION,
+                        message=str(exc),
+                    ),
+                )
+            )
+        finally:
+            close_events = getattr(event_stream, "close", None)
+            if callable(close_events):
+                try:
+                    close_events()
+                except Exception:
+                    pass
     terminal_incomplete = True
     usage: Optional[ProviderUsage] = None
     error: Optional[ProviderError] = None
@@ -399,30 +886,110 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
             error = event.error
     if events and events[-1].kind.name == "TERMINAL":
         terminal_incomplete = bool(events[-1].incomplete)
-    if read_error is not None:
+    if event_cap_hit:
+        # P1-01: interpretation stopped at the event cap while the
+        # stream could continue (no TERMINAL seen): unfinished, never
+        # a clean EOF -- even for expect_terminal=False bodies, where
+        # dropped tail events would otherwise pass as success. The
+        # upstream is already closed by the finally above; report a
+        # typed incomplete result with the bounded diagnostic window.
         terminal_incomplete = True
         if error is None:
             error = ProviderError(
-                kind=ProviderErrorKind.UPSTREAM_OUTAGE,
+                kind=ProviderErrorKind.PROTOCOL_VIOLATION,
+                message=("event limit exceeded "
+                         "(max_events=%d)") % (max_events,),
+                status=response.status,
+            )
+    if read_error is not None:
+        terminal_incomplete = True
+        if error is None:
+            # A downstream cancel is a delivery outcome, not a provider
+            # failure: kind it distinctly so health attribution (and only
+            # it) can tell the two apart. Adapter-reported event errors
+            # above keep their own kinds.
+            kind = (ProviderErrorKind.CLIENT_DISCONNECTED
+                    if pump_outcome == "cancelled"
+                    else ProviderErrorKind.UPSTREAM_OUTAGE)
+            error = ProviderError(
+                kind=kind,
                 message=read_error,
                 status=response.status,
             )
     elif terminal_incomplete and error is None:
-        error = ProviderError(
-            kind=ProviderErrorKind.PROTOCOL_VIOLATION,
-            message="stream ended without the provider terminal marker",
-            status=response.status,
-        )
+        if not expect_terminal:
+            # Non-streaming body over unknown length: EOF is the
+            # terminal signal. A clean pump to EOF is complete even
+            # though no SSE terminal marker exists (there is no SSE
+            # vocabulary for plain bodies); adapter ERROR events above
+            # still fail the attempt.
+            terminal_incomplete = False
+        elif (not adapter_terminal_detection
+                and 200 <= response.status < 300):
+            # Legacy authority: the pre-cutover relay decided terminal
+            # per SSE frame ([DONE] / finish_reason / message_stop by
+            # endpoint family), not per adapter vocabulary. Reproduce
+            # that verdict so an opted-out stream that legacy called
+            # clean stays clean (success telemetry, no spurious error).
+            # C2-02: the incremental scan already ran while pumping, so
+            # no whole-byte replay is needed here; the whole-byte
+            # implementation above stays as the parity-test oracle.
+            if legacy_verdict is not None:
+                legacy_done, legacy_bad = (
+                    legacy_verdict.done, legacy_verdict.bad)
+            else:
+                legacy_done, legacy_bad = _legacy_stream_verdict(
+                    chunks, legacy_endpoint, max_bytes)
+            if legacy_bad:
+                error = ProviderError(
+                    kind=ProviderErrorKind.PROTOCOL_VIOLATION,
+                    message="upstream stream reported failure",
+                    status=response.status,
+                )
+            elif legacy_done:
+                terminal_incomplete = False
+            else:
+                error = ProviderError(
+                    kind=ProviderErrorKind.PROTOCOL_VIOLATION,
+                    message="stream ended without the provider terminal marker",
+                    status=response.status,
+                )
+        else:
+            error = ProviderError(
+                kind=ProviderErrorKind.PROTOCOL_VIOLATION,
+                message="stream ended without the provider terminal marker",
+                status=response.status,
+            )
     # Headers were accepted from the upstream, so the attempt reached the
     # provider even when the body later truncated: UNKNOWN (never NOT_SENT)
     # unless the failure itself proves non-dispatch, which a post-header
     # read failure cannot.
+    #
+    # Non-success stream bytes are retained (bounded by the stream byte
+    # bound above) so the terminal error response relays the actual
+    # upstream body with its status, exactly like the buffered path.
+    # Clean 2xx streams keep no copy: their bytes were already relayed
+    # incrementally during the pump and retaining them would double the
+    # per-request footprint.
+    retained = b""
+    # Clean 2xx streams keep no copy: their bytes already flowed
+    # downstream through the relay. Failed or truncated 2xx streams
+    # relay the bounded diagnostic window tapped during the pull;
+    # whole-byte mode relays the bounded body for error responses
+    # exactly like the buffered path.
+    if (response.status < 200 or response.status >= 300
+            or terminal_incomplete or error is not None):
+        if lazy_pull:
+            retained = bytes(retained_window)
+        else:
+            retained = b"".join(chunks)
     return AttemptResult(
         adapter_name=adapter.name,
         target=target,
         request=provider_request,
         status=response.status,
         headers=dict(response.headers or {}),
+        body=retained,
         events=tuple(events),
         terminal_incomplete=terminal_incomplete,
         error=error,
@@ -458,6 +1025,61 @@ _ADAPTER_INTENT_BY_SUFFIX = (
 )
 
 
+#: Generation intents whose upstream protocol expresses an output cap
+#: under a known request field. The runtime may propagate a priced
+#: ceiling into the canonical payload under this field so the provider
+#: -- not just the reservation -- enforces it. Intents absent here
+#: (``models``, unmapped paths) carry no generatable output to bound.
+_OUTPUT_CAP_FIELD_BY_INTENT = {
+    "chat": "max_tokens",
+    "completion": "max_tokens",
+    "messages": "max_tokens",
+    "responses": "max_output_tokens",
+}
+
+
+def output_cap_field_for_intent(intent: Any) -> Optional[str]:
+    """Request field enforcing an output cap for one intent, if known."""
+    return _OUTPUT_CAP_FIELD_BY_INTENT.get(intent)
+
+
+def response_is_sse(response: Any) -> bool:
+    """Whether an upstream response declares an SSE body.
+
+    Legacy parity: ``_forward`` keyed SSE terminal handling off the
+    response content-type, not the request's ``stream`` flag. An
+    SSE-speaking upstream on a non-stream request still needs terminal
+    detection -- otherwise a truncation (or a clean EOF with no
+    terminal marker) presents as a clean completion. Case-insensitive
+    on both the header name and value.
+    """
+    try:
+        headers = dict(getattr(response, "headers", None) or {})
+    except Exception:
+        return False
+    for key, value in headers.items():
+        if str(key).lower() == "content-type":
+            return "text/event-stream" in str(value).lower()
+    return False
+
+
+def intent_for(method: str, raw_path: str) -> Optional[str]:
+    """Adapter endpoint intent for an HTTP method + path, if mappable.
+
+    Returns ``None`` when the path/method is outside the adapter's
+    canonical endpoint set: those requests stay on the legacy
+    forwarding path, which preserves arbitrary-path passthrough until
+    an adapter owns the endpoint. The cutover branch uses this to
+    decide per request, so unmapped traffic is never forced through
+    an adapter that cannot preserve it.
+    """
+    path = raw_path.split("?", 1)[0]
+    for suffix, want_method, name in _ADAPTER_INTENT_BY_SUFFIX:
+        if method == want_method and path.endswith(suffix):
+            return name
+    return None
+
+
 def forward_via_adapter(*, adapter: Any, base_url: str, raw_path: str,
                         method: str, body: bytes, model: str = "",
                         stream_requested: bool = False,
@@ -482,12 +1104,12 @@ def forward_via_adapter(*, adapter: Any, base_url: str, raw_path: str,
     from gateway.streaming import normalize_upstream_open
 
     if adapter is None:
-        return None
-    intent = None
-    for suffix, want_method, name in _ADAPTER_INTENT_BY_SUFFIX:
-        if method == want_method and raw_path.endswith(suffix):
-            intent = name
-            break
+        # P0-08: a missing adapter is a refusal (not_sent), never a
+        # silent fallback to the legacy construction without any
+        # adapter-owned transport policy.
+        return (0, {"content-type": "application/json"},
+                _iter_bytes(b""), "adapter_refused", "not_sent", None)
+    intent = intent_for(method, raw_path)
     if intent is None:
         return None
     try:
@@ -505,7 +1127,11 @@ def forward_via_adapter(*, adapter: Any, base_url: str, raw_path: str,
         except Exception:
             allow_http = False
         if not allow_http:
-            return None
+            # P0-08: plaintext to an HTTPS-required route refuses
+            # (not_sent) instead of re-entering the legacy path, which
+            # could emit the request and its credential as cleartext.
+            return (0, {"content-type": "application/json"},
+                    _iter_bytes(b""), "adapter_refused", "not_sent", None)
     try:
         provider_request = adapter.build_request(
             CanonicalRequest(

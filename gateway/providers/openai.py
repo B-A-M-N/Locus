@@ -47,6 +47,7 @@ from gateway.providers.base import (
     decode_json_body,
     extract_retry_after,
     join_upstream_url,
+    resolve_outbound_credential_headers,
     serialize_json,
     usage_block_from,
 )
@@ -138,14 +139,13 @@ class OpenAIAdapter(FramedStreamAdapter):
         credential: ProviderCredential,
     ) -> ProviderRequest:
         check_feature_request(self.capabilities(), request)
-        if not credential.secret:
-            raise AdapterCapabilitiesError(
-                "openai: provider requires a credential but none was supplied"
-            )
         if request.endpoint == "models":
             url = join_upstream_url(target.base_url, MODELS_PATH)
             return ProviderRequest(
-                "GET", url, self._headers(target, credential), b""
+                "GET",
+                url,
+                self._headers(target, credential, client_headers=request.client_headers),
+                b"",
             )
         if self._chat is not None:
             return self._chat.build_request(request, target, credential)
@@ -168,7 +168,12 @@ class OpenAIAdapter(FramedStreamAdapter):
         if request.response_format:
             self._apply_response_format(payload, request.response_format)
         body = serialize_json(payload)
-        return ProviderRequest("POST", url, self._headers(target, credential, body), body)
+        return ProviderRequest(
+            "POST",
+            url,
+            self._headers(target, credential, body, client_headers=request.client_headers),
+            body,
+        )
 
     @staticmethod
     def _apply_response_format(payload: Dict[str, Any], response_format: Mapping[str, Any]) -> None:
@@ -183,11 +188,16 @@ class OpenAIAdapter(FramedStreamAdapter):
         target: ProviderTarget,
         credential: ProviderCredential,
         body: bytes = b"",
+        client_headers: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, str]:
-        headers: Dict[str, str] = {"Authorization": f"Bearer {credential.secret}"}
+        headers = resolve_outbound_credential_headers(
+            scheme="bearer",
+            client_headers=client_headers,
+            credential_secret=credential.secret,
+            body_length=len(body),
+            adapter_name="openai",
+        )
         headers["Content-Type"] = "application/json"
-        if body:
-            headers["Content-Length"] = str(len(body))
         return headers
 
     # -- errors ---------------------------------------------------------------

@@ -430,6 +430,197 @@ class ServiceOrchestrationTests(unittest.TestCase):
         self.assertEqual(self.guard._holds, [])
 
 
+class SettlementFailureTests(unittest.TestCase):
+    """P0-05: persistence failure fails closed, never silently releases."""
+
+    def _service(self):
+        ledger = SpendLedger()
+        guard = BudgetGuard(
+            ledger,
+            (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                     Decimal("10.00")),),
+            now=lambda: AT,
+        )
+        return AccountingService(ledger, guard, make_table()), ledger, guard
+
+    def _reservation(self, service, attempt_id="settle-fail-1"):
+        return service.preflight(
+            client_identity="client-1", provider="openai", account="acct-1",
+            route_id="route-a", model="gpt-test",
+            estimate=Decimal("0.40"), attempt_id=attempt_id,
+        )
+
+    def test_marker_failure_retains_hold_and_degrades(self):
+        # Fault before the dispatch marker is durably created: settle
+        # must raise, keep the hold, and refuse new spend.
+        service, ledger, guard = self._service()
+        reservation = self._reservation(service)
+        real_note = ledger.note_dispatch
+
+        def fail_note(*args, **kwargs):
+            raise IOError("disk is gone")
+
+        ledger.note_dispatch = fail_note
+        try:
+            with self.assertRaises(IOError):
+                service.settle(reservation, "uncertain_execution")
+        finally:
+            ledger.note_dispatch = real_note
+        # Fail closed: the hold is still counted, not silently freed.
+        self.assertEqual(len(guard._holds), 1)
+        self.assertTrue(service.degraded)
+        # New billable dispatches are refused while degraded.
+        from gateway.accounting import AccountingDegradedError
+        with self.assertRaises(AccountingDegradedError):
+            service.preflight(
+                client_identity="client-1", provider="openai",
+                account="acct-1", route_id="route-a", model="gpt-test",
+                estimate=Decimal("0.10"), attempt_id="settle-fail-2",
+            )
+
+    def test_recover_completes_settle_without_duplicate_liability(self):
+        # After the fault clears, recover() finishes the interrupted
+        # settlement exactly once: one liability, no hold, clean books.
+        service, ledger, guard = self._service()
+        reservation = self._reservation(service)
+        real_note = ledger.note_dispatch
+        ledger.note_dispatch = lambda *a, **k: (_ for _ in ()).throw(
+            IOError("disk is gone"))
+        try:
+            with self.assertRaises(IOError):
+                service.settle(reservation, "uncertain_execution")
+        finally:
+            ledger.note_dispatch = real_note
+        # Nothing durable was recorded at all -- which is exactly why
+        # the in-memory hold must stay counted until recover() lands it.
+        self.assertIsNone(ledger.attempt_state("settle-fail-1"))
+        recovered = service.recover()
+        self.assertEqual(recovered, [])
+        self.assertFalse(service.degraded)
+        self.assertEqual(guard._holds, [])
+        self.assertEqual(len(guard._liabilities), 1)
+        self.assertEqual(
+            guard._liabilities[0].attempt_id, "settle-fail-1")
+        self.assertEqual(
+            ledger.attempt_state("settle-fail-1"), "uncertain")
+        # Settling again is a monotonic no-op, never a second charge.
+        service.settle(reservation, "uncertain_execution")
+        self.assertEqual(len(guard._liabilities), 1)
+        self.assertEqual(
+            ledger.attempt_state("settle-fail-1"), "uncertain")
+
+    def test_flip_failure_mid_transition_recovers_cleanly(self):
+        # Fault after the marker row exists but before the flip lands:
+        # recovery must land the flip without duplicating anything.
+        service, ledger, guard = self._service()
+        reservation = self._reservation(service)
+        real_settle = getattr(ledger, "settle_attempt_lifecycle", None)
+        self.assertTrue(callable(real_settle))
+
+        def fail_flip(*args, **kwargs):
+            raise IOError("disk is gone mid-flip")
+
+        ledger.settle_attempt_lifecycle = fail_flip
+        try:
+            with self.assertRaises(IOError):
+                service.settle(reservation, "uncertain_execution")
+        finally:
+            ledger.settle_attempt_lifecycle = real_settle
+        self.assertEqual(ledger.attempt_state("settle-fail-1"),
+                         "dispatched")
+        # The in-memory hold is still counted while durable state is
+        # unconfirmed; new spend is refused.
+        self.assertEqual(len(guard._holds), 1)
+        self.assertTrue(service.degraded)
+        recovered = service.recover()
+        self.assertEqual(recovered, [])
+        self.assertFalse(service.degraded)
+        self.assertEqual(ledger.attempt_state("settle-fail-1"),
+                         "uncertain")
+        self.assertEqual(len(guard._liabilities), 1)
+        self.assertEqual(guard._holds, [])
+
+    def test_sqlite_flip_failure_recovers_without_duplicate(self):
+        # Same fail-closed contract against the durable ledger: fault
+        # the final marker flip, recover, and prove one liability and
+        # one durable marker -- then prove a restart reconciles the
+        # dirty state without duplicating charges.
+        import tempfile
+        from pathlib import Path
+
+        from gateway.accounting import SqliteSpendLedger
+        tmp = tempfile.TemporaryDirectory(prefix="fi-acct-fail-")
+        try:
+            ledger = SqliteSpendLedger(str(Path(tmp.name) / "ledger.db"))
+            guard = BudgetGuard(
+                ledger,
+                (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                         Decimal("10.00")),),
+                now=lambda: AT,
+            )
+            service = AccountingService(ledger, guard, make_table())
+            reservation = service.preflight(
+                client_identity="client-1", provider="openai",
+                account="acct-1", route_id="route-a", model="gpt-test",
+                estimate=Decimal("0.40"), attempt_id="sqlite-fail-1",
+            )
+            real_flip = ledger.settle_attempt_lifecycle
+            ledger.settle_attempt_lifecycle = lambda *a, **k: (
+                (_ for _ in ()).throw(IOError("sqlite commit failed")))
+            try:
+                with self.assertRaises(IOError):
+                    service.settle(reservation, "uncertain_execution")
+            finally:
+                ledger.settle_attempt_lifecycle = real_flip
+            self.assertTrue(service.degraded)
+            self.assertEqual(service.recover(), [])
+            self.assertFalse(service.degraded)
+            self.assertEqual(guard._holds, [])
+            self.assertEqual(len(guard._liabilities), 1)
+            self.assertEqual(
+                ledger.attempt_state("sqlite-fail-1"), "uncertain")
+            # Restart: the durable marker carries the liability; the
+            # fresh service sees settled books, not a reopenable gap.
+            ledger.close()
+            reopened = SqliteSpendLedger(str(Path(tmp.name) / "ledger.db"))
+            try:
+                self.assertEqual(
+                    reopened.attempt_state("sqlite-fail-1"), "uncertain")
+                self.assertEqual(reopened.reconcile_unsettled(), [])
+            finally:
+                reopened.close()
+        finally:
+            tmp.cleanup()
+
+    def test_liability_recording_failure_recovers_cleanly(self):
+        # Fault during in-memory liability recording (phase 1): nothing
+        # durable was written, the hold stays, and recovery completes
+        # the full transition exactly once.
+        service, ledger, guard = self._service()
+        reservation = self._reservation(service)
+        real_retain = guard.retain_liability
+
+        def fail_retain(*args, **kwargs):
+            raise IOError("cannot record liability")
+
+        guard.retain_liability = fail_retain
+        try:
+            with self.assertRaises(IOError):
+                service.settle(reservation, "uncertain_execution")
+        finally:
+            guard.retain_liability = real_retain
+        self.assertEqual(len(guard._holds), 1)
+        self.assertEqual(len(guard._liabilities), 0)
+        self.assertTrue(service.degraded)
+        recovered = service.recover()
+        self.assertEqual(recovered, [])
+        self.assertFalse(service.degraded)
+        self.assertEqual(guard._holds, [])
+        self.assertEqual(len(guard._liabilities), 1)
+        self.assertEqual(ledger.attempt_state("settle-fail-1"),
+                         "uncertain")
+
+
 class CoordinatorBudgetTests(unittest.TestCase):
     """The coordinator coordinates: no policy of its own."""
 
@@ -1593,3 +1784,938 @@ class ExclusiveLedgerTests(unittest.TestCase):
             self.assertEqual(len(ledger), 0)
         finally:
             ledger.close()
+
+    def test_unreadable_proc_liveness_is_conflict_not_takeover(self):
+        """Ambiguous liveness must refuse, never silently take over.
+
+        The holder row carries start evidence but /proc cannot confirm
+        the holder's current start (permission denial): the holder may
+        still be alive, so exclusive open fails closed.
+        """
+        import sqlite3
+        init = SqliteSpendLedger(self.path)
+        init.close()
+        conn = sqlite3.connect(self.path)
+        try:
+            conn.execute(SqliteSpendLedger._PROCESS_LOCK_SCHEMA)
+            conn.execute(
+                "INSERT OR REPLACE INTO gateway_process_lock "
+                "(id, pid, started_at, claim, proc_start) VALUES "
+                "(1, 1, '2026-01-01T00:00:00', 'foreign-claim', '12345')")
+            conn.commit()
+        finally:
+            conn.close()
+        from unittest.mock import patch
+        with patch.object(
+            SqliteSpendLedger,
+            "_proc_start_time",
+            staticmethod(lambda pid: None),
+        ):
+            with self.assertRaises(RuntimeError):
+                SqliteSpendLedger(self.path, exclusive=True)
+
+    def test_dead_holder_with_recorded_start_is_taken_over(self):
+        """Positive death evidence still permits crash takeover."""
+        import sqlite3
+        init = SqliteSpendLedger(self.path)
+        init.close()
+        conn = sqlite3.connect(self.path)
+        try:
+            conn.execute(SqliteSpendLedger._PROCESS_LOCK_SCHEMA)
+            conn.execute(
+                "INSERT OR REPLACE INTO gateway_process_lock "
+                "(id, pid, started_at, claim, proc_start) VALUES "
+                "(1, 2147483647, '2026-01-01T00:00:00', "
+                "'dead-claim', '99999')")
+            conn.commit()
+        finally:
+            conn.close()
+        ledger = SqliteSpendLedger(self.path, exclusive=True)
+        try:
+            self.assertEqual(len(ledger), 0)
+        finally:
+            ledger.close()
+
+    def test_split_construction_adopts_live_holder(self):
+        """A __new__/__init__ interleave shares instead of failing.
+
+        Thread A runs __new__ (no holder yet), thread B fully opens
+        (claims + registers), then A runs __init__: the late __init__
+        must adopt the live same-process holder, never raise a
+        spurious 'already owned' conflict.
+        """
+        partial = SqliteSpendLedger.__new__(
+            SqliteSpendLedger, self.path, exclusive=True)
+        second = SqliteSpendLedger(self.path, exclusive=True)
+        try:
+            partial.__init__(self.path, exclusive=True)
+            self.assertEqual(len(partial), 0)
+        finally:
+            second.close()
+
+    def test_concurrent_opens_and_closes_share_one_holder(self):
+        import threading
+        barrier = threading.Barrier(9)
+        opened = []
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait(timeout=30)
+                ledger = SqliteSpendLedger(self.path, exclusive=True)
+                opened.append(ledger)
+                barrier.wait(timeout=30)
+                ledger.close()
+            except Exception as exc:  # noqa: BLE001 - collected, asserted
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        try:
+            barrier.wait(timeout=30)
+            first = SqliteSpendLedger(self.path, exclusive=True)
+            try:
+                opened.append(first)
+            finally:
+                pass
+            barrier.wait(timeout=30)
+            first.close()
+        finally:
+            for thread in threads:
+                thread.join(timeout=30)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(opened), 9)
+        anchor = opened[0]
+        for handle in opened[1:]:
+            self.assertIs(handle, anchor)
+        anchor.close()
+        import sqlite3
+        conn = sqlite3.connect(self.path)
+        try:
+            row = conn.execute(
+                "SELECT pid FROM gateway_process_lock WHERE id = 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNone(row)
+
+    def test_forked_child_cannot_use_inherited_handle(self):
+        import sys
+        if not hasattr(os, "fork"):
+            self.skipTest("fork is unavailable on this platform")
+        ledger = SqliteSpendLedger(self.path, exclusive=True)
+        try:
+            pid = os.fork()
+        except OSError as exc:
+            ledger.close()
+            self.skipTest(f"fork failed: {exc}")
+        if pid == 0:
+            try:
+                len(ledger)
+            except RuntimeError:
+                pass  # expected: inherited handles fail closed
+            else:
+                os._exit(11)
+            try:
+                ledger.close()
+            except Exception:
+                os._exit(13)
+            os._exit(10)
+        _, status = os.waitpid(pid, 0)
+        code = os.waitstatus_to_exitcode(status)
+        self.assertEqual(code, 10)
+        # The parent's handle and claim row are undisturbed.
+        self.assertEqual(len(ledger), 0)
+        import sqlite3
+        conn = sqlite3.connect(self.path)
+        try:
+            row = conn.execute(
+                "SELECT claim FROM gateway_process_lock WHERE id = 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row[0], ledger._claim_token)
+        ledger.close()
+
+    def test_two_processes_race_simultaneously_for_claim(self):
+        import subprocess
+        import sys
+        racer_lines = [
+            "import sys, time, os",
+            "sys.path.insert(0, %r)" % os.path.abspath("."),
+            "from gateway.accounting.ledger import SqliteSpendLedger",
+            "open(sys.argv[2], 'w').write('x')",
+            "deadline = time.time() + 20",
+            "while time.time() < deadline and not ("
+            "os.path.exists(sys.argv[3]) and "
+            "os.path.exists(sys.argv[4])):",
+            "    time.sleep(0.01)",
+            "try:",
+            "    SqliteSpendLedger(sys.argv[1], exclusive=True)",
+            "except RuntimeError:",
+            "    print('REFUSED', flush=True)",
+            "else:",
+            "    print('HELD', flush=True)",
+            "    time.sleep(5)",
+        ]
+        racer_script = "\n".join(racer_lines)
+        ready = [str(Path(self.tmp.name) / ("r%d.rdy" % i)) for i in range(2)]
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", racer_script, self.path,
+                 ready[i], ready[0], ready[1]],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True,
+            )
+            for i in range(2)
+        ]
+        try:
+            outputs = [proc.stdout.readline().strip() for proc in procs]
+            self.assertEqual(sorted(outputs), ["HELD", "REFUSED"])
+        finally:
+            for proc in procs:
+                proc.kill()
+                proc.wait(timeout=30)
+
+
+class UnquantifiedQuarantineTests(unittest.TestCase):
+    """P1-05 recovery: a durable uncertain attempt with no valid
+    estimated amount must not silently contribute zero liability in
+    enforced mode. The scope is quarantined -- every new estimate is
+    denied -- until an operator reconciles the attempt by booking its
+    actuals. A quantified uncertain attempt only counts its estimate
+    against capacity; a guard without the deny flag never quarantines.
+    """
+
+    def _enforced_service(self, deny_unquantified=True):
+        ledger = SpendLedger()
+        guard = BudgetGuard(
+            ledger,
+            (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                     Decimal("1.00")),),
+            # Real clock: quarantine overlap compares the liability row's
+            # dispatch timestamp against the check window, so a pinned
+            # test clock would never overlap a real dispatch.
+            deny_unquantified=deny_unquantified,
+        )
+        service = AccountingService(
+            ledger, guard, make_table(), strict_unpriced=False)
+        return service, ledger
+
+    def _preflight(self, service, estimate, attempt_id):
+        return service.preflight(
+            client_identity="c1", provider="openai", account="a",
+            route_id="r", model="gpt-test", estimate=estimate,
+            attempt_id=attempt_id)
+
+    def _reconcile_with_actuals(self, service, attempt_id):
+        return service.record_attempt(
+            normalize_usage(
+                provider="openai", account="a", model="gpt-test",
+                route_id="r", client_identity="c1", credential_id="c",
+                credential_version="v", attempt=1,
+                usage_block={"prompt_tokens": 100,
+                             "completion_tokens": 10}),
+            attempt_id=attempt_id)
+
+    def test_unquantified_uncertain_denies_scope_until_reconciled(self):
+        service, ledger = self._enforced_service()
+        # Baseline: empty books allow a small estimate.
+        first = self._preflight(service, Decimal("0.10"), "q#a0")
+        service.settle(first, "completed")
+        # Dispatch carried NO usable estimate (price missing at dispatch),
+        # then the process died before settlement: recovery marks it
+        # UNCERTAIN with nothing quantified.
+        service.note_dispatch(
+            "q#a1", provider="openai", account="a", model="gpt-test",
+            estimate=None, client_identity="c1")
+        self.assertEqual(service.reconcile_unsettled(), ["q#a1"])
+        self.assertEqual(ledger.attempt_state("q#a1"), "uncertain")
+        # The scope is quarantined: even a tiny new estimate is denied,
+        # and the reason names the unreconciled spend -- it is never a
+        # silent zero-liability allow.
+        with self.assertRaises(BudgetExceededError) as raised:
+            self._preflight(service, Decimal("0.01"), "q#a2")
+        self.assertFalse(raised.exception.decision.allowed)
+        self.assertIn("unreconciled",
+                      raised.exception.decision.reason)
+        # Operator reconciles by booking the actuals: the marker flips to
+        # completed, the quarantine lifts, and new work is allowed again.
+        self._reconcile_with_actuals(service, "q#a1")
+        self.assertEqual(ledger.attempt_state("q#a1"), "completed")
+        second = self._preflight(service, Decimal("0.01"), "q#a2")
+        service.settle(second, "completed")
+
+    def test_quantified_uncertain_counts_without_quarantine(self):
+        service, _ledger = self._enforced_service()
+        # A quantified uncertain attempt counts its estimate against
+        # capacity but does not quarantine the scope: fitting new work
+        # is still allowed, over-budget work fails on the cap.
+        service.note_dispatch(
+            "q#b1", provider="openai", account="a", model="gpt-test",
+            estimate=Decimal("0.60"), client_identity="c1")
+        self.assertEqual(service.reconcile_unsettled(), ["q#b1"])
+        fitting = self._preflight(service, Decimal("0.30"), "q#b2")
+        service.settle(fitting, "completed")
+        with self.assertRaises(BudgetExceededError) as raised:
+            self._preflight(service, Decimal("0.50"), "q#b3")
+        self.assertNotIn("unreconciled",
+                         raised.exception.decision.reason)
+
+    def test_no_deny_flag_never_quarantines(self):
+        service, _ledger = self._enforced_service(
+            deny_unquantified=False)
+        service.note_dispatch(
+            "q#c1", provider="openai", account="a", model="gpt-test",
+            estimate=None, client_identity="c1")
+        self.assertEqual(service.reconcile_unsettled(), ["q#c1"])
+        allowed = self._preflight(service, Decimal("0.10"), "q#c2")
+        service.settle(allowed, "completed")
+
+
+class OutputExposureTests(unittest.TestCase):
+    """P0-03/C1-04: spend estimates cover a BOUNDED output exposure."""
+
+    def test_declared_max_output_is_authoritative(self):
+        from gateway.runtime.http import _output_exposure_tokens
+        self.assertEqual(
+            _output_exposure_tokens({"max_tokens": 4000}), 4000)
+        self.assertEqual(
+            _output_exposure_tokens({"max_completion_tokens": 500}),
+            500)
+        self.assertEqual(
+            _output_exposure_tokens({"max_output_tokens": 250}),
+            250)
+
+    def test_declared_cap_wins_over_larger_fallbacks(self):
+        # C1-04: the routed request's own cap is authoritative -- a
+        # small declaration is honored, not bumped to the input
+        # estimate; conflicting aliases reserve the largest
+        # declaration (conservative direction).
+        from gateway.runtime.http import _output_exposure_tokens
+        self.assertEqual(
+            _output_exposure_tokens({"max_tokens": 10}), 10)
+        self.assertEqual(
+            _output_exposure_tokens(
+                {"max_tokens": 10, "max_completion_tokens": 500},
+            ),
+            500)
+
+    def test_missing_cap_falls_back_to_model_then_default(self):
+        from gateway.runtime.http import _output_exposure_tokens
+        self.assertEqual(
+            _output_exposure_tokens({}, model_max=2000,
+                                    default_max=1000), 2000)
+        self.assertEqual(
+            _output_exposure_tokens(None, default_max=1000), 1000)
+
+    def test_unbounded_without_any_ceiling_is_none(self):
+        # C1-04: no declared cap, no model max, no operator default
+        # means UNBOUNDED -- the enforced path denies before dispatch
+        # instead of reserving the input estimate as the output bound.
+        from gateway.runtime.http import _output_exposure_tokens
+        self.assertIsNone(_output_exposure_tokens({}))
+        self.assertIsNone(_output_exposure_tokens(None))
+        self.assertIsNone(
+            _output_exposure_tokens({}, model_max=None, default_max=0))
+
+    def test_malformed_declarations_ignored(self):
+        from gateway.runtime.http import _output_exposure_tokens
+        for bad in (True, False, "4000", 4000.0, -5, 0, None, [4000]):
+            self.assertIsNone(
+                _output_exposure_tokens({"max_tokens": bad}))
+            self.assertEqual(
+                _output_exposure_tokens({"max_tokens": bad},
+                                        default_max=1000), 1000)
+
+
+class OutputCapProvenanceTests(unittest.TestCase):
+    """P1-04: every priced ceiling names where it is enforced."""
+
+    def test_provenance_names_the_enforcing_bound(self):
+        from gateway.runtime.http import _output_cap_with_provenance
+        self.assertEqual(
+            _output_cap_with_provenance({"max_tokens": 4000}),
+            (4000, "declared"))
+        self.assertEqual(
+            _output_cap_with_provenance({}, model_max=2000,
+                                        default_max=1000),
+            (2000, "model"))
+        self.assertEqual(
+            _output_cap_with_provenance(None, default_max=1000),
+            (1000, "default"))
+        self.assertEqual(
+            _output_cap_with_provenance({}), (None, None))
+
+    def test_estimator_value_matches_provenance_cap(self):
+        # The value contract is unchanged: provenance only explains
+        # it. Every estimator case above must agree with its source.
+        from gateway.runtime.http import (
+            _output_cap_with_provenance,
+            _output_exposure_tokens,
+        )
+        cases = [
+            ({"max_tokens": 10}, {}, {}),
+            ({"max_tokens": 10, "max_completion_tokens": 500},
+             {}, {}),
+            ({}, {"model_max": 2000}, {}),
+            ({}, {}, {"default_max": 1000}),
+            ({}, {}, {}),
+        ]
+        for payload, model_kw, default_kw in cases:
+            cap, _source = _output_cap_with_provenance(
+                payload, **model_kw, **default_kw)
+            self.assertEqual(
+                cap,
+                _output_exposure_tokens(
+                    payload, **model_kw, **default_kw))
+
+    def test_intent_field_map_covers_generation_intents(self):
+        from gateway.providers.execution import (
+            output_cap_field_for_intent,
+        )
+        self.assertEqual(
+            output_cap_field_for_intent("chat"), "max_tokens")
+        self.assertEqual(
+            output_cap_field_for_intent("completion"), "max_tokens")
+        self.assertEqual(
+            output_cap_field_for_intent("messages"), "max_tokens")
+        self.assertEqual(
+            output_cap_field_for_intent("responses"),
+            "max_output_tokens")
+        self.assertIsNone(output_cap_field_for_intent("models"))
+        self.assertIsNone(output_cap_field_for_intent(None))
+        self.assertIsNone(output_cap_field_for_intent("embeddings"))
+
+
+class RecoveryConcurrencyTests(unittest.TestCase):
+    """P0-04: degraded state and recovery under concurrency."""
+
+    def _service(self):
+        ledger = SpendLedger()
+        guard = BudgetGuard(
+            ledger,
+            (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                     Decimal("10.00")),),
+            now=lambda: AT,
+        )
+        return AccountingService(ledger, guard, make_table()), ledger, guard
+
+    def _reservation(self, service, attempt_id):
+        return service.preflight(
+            client_identity="client-1", provider="openai", account="acct-1",
+            route_id="route-a", model="gpt-test",
+            estimate=Decimal("0.40"), attempt_id=attempt_id,
+        )
+
+    def _break_ledger(self, ledger):
+        real_note = ledger.note_dispatch
+        ledger.note_dispatch = lambda *a, **k: (_ for _ in ()).throw(
+            IOError("disk is gone"))
+        return real_note
+
+    def test_concurrent_failed_settlements_all_recorded(self):
+        # Two threads failing at once: neither failure may be lost and
+        # new spend stays refused afterwards.
+        service, ledger, guard = self._service()
+        real_note = self._break_ledger(ledger)
+        # Both reservations are acquired before anything fails: the
+        # first failure must not refuse the second thread's *settle*.
+        reservations = [self._reservation(service, "c-%d" % i)
+                        for i in range(2)]
+        errors = []
+        try:
+            def fail(reservation):
+                try:
+                    service.settle(reservation, "uncertain_execution")
+                except IOError as exc:
+                    errors.append(exc)
+            threads = [threading.Thread(target=fail, args=(reservation,))
+                       for reservation in reservations]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+        finally:
+            ledger.note_dispatch = real_note
+        self.assertEqual(len(errors), 2)
+        self.assertEqual(len(service._pending_settles), 2)
+        self.assertEqual(len(service._degraded), 2)
+        self.assertTrue(service.degraded)
+        from gateway.accounting import AccountingDegradedError
+        with self.assertRaises(AccountingDegradedError):
+            self._reservation(service, "c-refused")
+
+    def test_recovery_racing_new_failure_preserves_it(self):
+        # A failure published while recover() replays ledger I/O must
+        # merge into the pending set, never be overwritten by it.
+        service, ledger, guard = self._service()
+        real_note = self._break_ledger(ledger)
+        # Both reservations predate the degradation: the second
+        # settle is a genuine new failure, not a refused preflight.
+        reservation1 = self._reservation(service, "race-1")
+        reservation2 = self._reservation(service, "race-2")
+        try:
+            with self.assertRaises(IOError):
+                service.settle(reservation1, "uncertain_execution")
+        finally:
+            pass
+        started = threading.Event()
+        allow = threading.Event()
+        real_retain = service._settle_retained
+
+        def gated(reservation, outcome):
+            if reservation.reservation_id == reservation1.reservation_id:
+                started.set()
+                self.assertTrue(allow.wait(timeout=30))
+            return real_retain(reservation, outcome)
+
+        service._settle_retained = gated
+        outcome = {}
+
+        def run_recover():
+            outcome["result"] = service.recover()
+
+        worker = threading.Thread(target=run_recover)
+        try:
+            worker.start()
+            self.assertTrue(started.wait(timeout=30))
+            # New failure lands while the first recovery is mid-replay.
+            with self.assertRaises(IOError):
+                service.settle(reservation2, "uncertain_execution")
+            # The disk comes back before the gated replay proceeds, so
+            # the first failure lands clean while the racy second one
+            # merges into the pending set instead of being overwritten.
+            ledger.note_dispatch = real_note
+            allow.set()
+            worker.join(timeout=30)
+        finally:
+            ledger.note_dispatch = real_note
+            service._settle_retained = real_retain
+        outstanding = outcome["result"]
+        self.assertEqual(
+            [record["attempt_id"] for record in outstanding], ["race-2"])
+        pending_ids = {record["reservation"].reservation_id
+                       for record in service._pending_settles}
+        self.assertEqual(pending_ids, {reservation2.reservation_id})
+        self.assertTrue(service.degraded)
+        self.assertEqual(service.recover(), [])
+        self.assertFalse(service.degraded)
+
+    def test_simultaneous_recoveries_are_idempotent(self):
+        # Two recoveries at once: the liability lands once, the hold
+        # releases once, both callers see the same clean state.
+        service, ledger, guard = self._service()
+        reservation = self._reservation(service, "sim-1")
+        real_note = self._break_ledger(ledger)
+        try:
+            with self.assertRaises(IOError):
+                service.settle(reservation, "uncertain_execution")
+        finally:
+            ledger.note_dispatch = real_note
+        results = []
+        workers = [threading.Thread(
+            target=lambda: results.append(service.recover()))
+            for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+        self.assertEqual(results, [[], []])
+        self.assertFalse(service.degraded)
+        self.assertEqual(len(guard._liabilities), 1)
+        self.assertEqual(guard._holds, [])
+
+    def test_preflight_refused_while_recovery_in_flight(self):
+        # Degraded admission holds for the whole recovery window, not
+        # just before and after it.
+        from gateway.accounting import AccountingDegradedError
+        service, ledger, guard = self._service()
+        reservation = self._reservation(service, "flight-1")
+        real_note = self._break_ledger(ledger)
+        try:
+            with self.assertRaises(IOError):
+                service.settle(reservation, "uncertain_execution")
+        finally:
+            ledger.note_dispatch = real_note
+        started = threading.Event()
+        allow = threading.Event()
+        real_retain = service._settle_retained
+
+        def gated(reservation_arg, outcome):
+            started.set()
+            self.assertTrue(allow.wait(timeout=30))
+            return real_retain(reservation_arg, outcome)
+
+        service._settle_retained = gated
+        worker = threading.Thread(target=service.recover)
+        try:
+            worker.start()
+            self.assertTrue(started.wait(timeout=30))
+            with self.assertRaises(AccountingDegradedError):
+                self._reservation(service, "flight-2")
+            allow.set()
+            worker.join(timeout=30)
+        finally:
+            service._settle_retained = real_retain
+        self.assertFalse(service.degraded)
+
+    def test_concurrent_recovery_cannot_clear_inflight_fence(self):
+        # Mandated P0-04 repro: A blocks in ledger I/O; B must queue
+        # behind it (never observe an empty pending list and clear
+        # the fence); a third thread's preflight is denied until A
+        # finishes and every obligation is reconciled. A reload that
+        # shares state mid-flight is fenced and queued too.
+        from gateway.accounting import AccountingDegradedError
+        service, ledger, guard = self._service()
+        reservation = self._reservation(service, "fence-1")
+        real_note = self._break_ledger(ledger)
+        try:
+            with self.assertRaises(IOError):
+                service.settle(reservation, "uncertain_execution")
+        finally:
+            ledger.note_dispatch = real_note
+        self.assertTrue(service.degraded)
+        started = threading.Event()
+        allow = threading.Event()
+        real_retain = service._settle_retained
+
+        def gated(reservation_arg, outcome):
+            started.set()
+            self.assertTrue(allow.wait(timeout=30))
+            return real_retain(reservation_arg, outcome)
+
+        service._settle_retained = gated
+        results_a, results_b, results_new = [], [], []
+        worker_a = threading.Thread(
+            target=lambda: results_a.append(service.recover()))
+        worker_b = threading.Thread(
+            target=lambda: results_b.append(service.recover()))
+        # Reloaded generation sharing the same books and fence.
+        sibling = AccountingService(
+            ledger,
+            BudgetGuard(
+                ledger,
+                (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                         Decimal("10.00")),),
+                now=lambda: AT,
+            ),
+            make_table(),
+        )
+        self.assertTrue(sibling.share_recovery_state_with(service))
+        worker_new = threading.Thread(
+            target=lambda: results_new.append(sibling.recover()))
+        try:
+            worker_a.start()
+            self.assertTrue(started.wait(timeout=30))
+            worker_b.start()
+            worker_new.start()
+            # B and the reloaded generation are queued inside ledger
+            # I/O, not done: the fence is still up for everyone.
+            import time as _time
+            _time.sleep(0.5)
+            self.assertTrue(worker_b.is_alive())
+            self.assertTrue(worker_new.is_alive())
+            with self.assertRaises(AccountingDegradedError):
+                self._reservation(service, "fence-2")
+            with self.assertRaises(AccountingDegradedError):
+                sibling.preflight(
+                    client_identity="client-1", provider="openai",
+                    account="acct-1", route_id="route-a",
+                    model="gpt-test", estimate=Decimal("0.10"),
+                    attempt_id="fence-3")
+            allow.set()
+            worker_a.join(timeout=30)
+            worker_b.join(timeout=30)
+            worker_new.join(timeout=30)
+        finally:
+            service._settle_retained = real_retain
+        # A reconciled the obligation; B and the sibling found
+        # nothing left and changed nothing.
+        self.assertEqual(results_a, [[]])
+        self.assertEqual(results_b, [[]])
+        self.assertEqual(results_new, [[]])
+        self.assertFalse(service.degraded)
+        self.assertFalse(sibling.degraded)
+        allowed = self._reservation(service, "fence-4")
+        service.settle(allowed, "confirmed_not_executed")
+
+    def test_concurrent_recovery_with_failing_first_keeps_fence(self):
+        # Same interleave, but A's replay keeps failing: B must
+        # still find the obligation (never an empty pending list
+        # that clears the fence), and preflight stays denied until
+        # a later recovery genuinely succeeds.
+        from gateway.accounting import AccountingDegradedError
+        service, ledger, guard = self._service()
+        reservation = self._reservation(service, "fail-1")
+        real_note = self._break_ledger(ledger)
+        try:
+            with self.assertRaises(IOError):
+                service.settle(reservation, "uncertain_execution")
+        finally:
+            ledger.note_dispatch = real_note
+        started = threading.Event()
+        allow = threading.Event()
+        real_retain = service._settle_retained
+        calls = []
+
+        def gated(reservation_arg, outcome):
+            calls.append(reservation_arg.reservation_id)
+            started.set()
+            self.assertTrue(allow.wait(timeout=30))
+            raise IOError("disk is gone again")
+
+        service._settle_retained = gated
+        results_a, results_b = [], []
+        worker_a = threading.Thread(
+            target=lambda: results_a.append(service.recover()))
+        worker_b = threading.Thread(
+            target=lambda: results_b.append(service.recover()))
+        try:
+            worker_a.start()
+            self.assertTrue(started.wait(timeout=30))
+            worker_b.start()
+            import time as _time
+            _time.sleep(0.5)
+            # B queued behind A's in-flight replay.
+            self.assertTrue(worker_b.is_alive())
+            with self.assertRaises(AccountingDegradedError):
+                self._reservation(service, "fail-2")
+            allow.set()
+            worker_a.join(timeout=30)
+            worker_b.join(timeout=30)
+        finally:
+            service._settle_retained = real_retain
+        # Both recoveries saw the same obligation; neither cleared
+        # it; the fence never lifted.
+        self.assertEqual(len(results_a), 1)
+        self.assertEqual(len(results_b), 1)
+        self.assertTrue(service.degraded)
+        self.assertEqual(len(service._pending_settles), 1)
+        with self.assertRaises(AccountingDegradedError):
+            self._reservation(service, "fail-3")
+        # Genuine recovery cleans it.
+        self.assertEqual(service.recover(), [])
+        self.assertFalse(service.degraded)
+
+    def test_generations_share_recovery_state_on_same_ledger(self):
+        # A rebuilt service on the same ledger inherits unresolved
+        # degraded/pending state; a different ledger shares nothing.
+        service, ledger, guard = self._service()
+        reservation = self._reservation(service, "share-1")
+        real_note = self._break_ledger(ledger)
+        try:
+            with self.assertRaises(IOError):
+                service.settle(reservation, "uncertain_execution")
+        finally:
+            ledger.note_dispatch = real_note
+        other_guard = BudgetGuard(
+            ledger,
+            (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                     Decimal("10.00")),),
+            now=lambda: AT,
+        )
+        sibling = AccountingService(ledger, other_guard, make_table())
+        self.assertTrue(sibling.share_recovery_state_with(service))
+        self.assertTrue(sibling.degraded)
+        from gateway.accounting import AccountingDegradedError
+        with self.assertRaises(AccountingDegradedError):
+            sibling.preflight(
+                client_identity="client-1", provider="openai",
+                account="acct-1", route_id="route-a", model="gpt-test",
+                estimate=Decimal("0.10"), attempt_id="share-2")
+        # Recovery through either generation cleans both (shared).
+        self.assertEqual(sibling.recover(), [])
+        self.assertFalse(sibling.degraded)
+        self.assertFalse(service.degraded)
+        stranger = AccountingService(
+            SpendLedger(), other_guard, make_table())
+        self.assertFalse(stranger.share_recovery_state_with(service))
+        self.assertFalse(stranger.degraded)
+
+
+class EstimatedVersusAuthoritativeSettlementTests(unittest.TestCase):
+    """P0-03: priceability is not proof of actual usage.
+
+    A 200 without provider usage (or with partial usage) records an
+    estimated, unpriced observation -- never a priced actual -- so
+    settlement retains the conservative liability instead of
+    releasing it as confirmed spend. Reported complete usage
+    (including valid zeros) still resolves and releases.
+    """
+
+    def _service(self, tmp, limit="1.00"):
+        from datetime import datetime as _dt
+        from datetime import timezone as _tz
+        path = str(Path(tmp) / "p003.db")
+        ledger = SqliteSpendLedger(path)
+        now = _dt.now(_tz.utc)
+        guard = BudgetGuard(
+            ledger,
+            (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                     Decimal(limit)),),
+            now=lambda: now,
+        )
+        service = AccountingService(ledger, guard, make_table())
+        return service, ledger, guard
+
+    def _preflight(self, service, amount, attempt):
+        return service.preflight(
+            client_identity="client-1", provider="openai",
+            account="acct-1", route_id="route-a", model="gpt-test",
+            estimate=Decimal(amount), attempt_id=attempt,
+        )
+
+    def test_absent_provider_usage_records_unpriced(self):
+        # The 200-without-usage shape: no usage block at all, only the
+        # request body to estimate from. Input is ESTIMATED, output is
+        # absent, and the record must be unpriced -- never a $0 actual.
+        from gateway.accounting import normalize_usage as _normalize
+        obs = _normalize(
+            provider="openai", account="acct-1", model="gpt-test",
+            route_id="route-a", client_identity="client-1",
+            credential_id="c", credential_version="v", attempt=1,
+            usage_block=None,
+            request_body=b'{"model": "gpt-test"}' * 50,
+            now=lambda: AT,
+        )
+        self.assertEqual(
+            obs.input_tokens.provenance.name, "ESTIMATED")
+        self.assertIsNone(obs.output_tokens)
+        with tempfile.TemporaryDirectory() as tmp:
+            service, _, _ = self._service(tmp)
+            entry = service.record_attempt(obs, attempt_id="p003-a1")
+            self.assertFalse(entry.priced)
+            self.assertIsNone(entry.cost)
+
+    def test_estimated_zero_output_is_not_a_measured_zero(self):
+        # The exact adapter production shape for absent usage:
+        # estimated input plus estimated-zero output. Provenance must
+        # stay ESTIMATED on both fields, and the record must stay
+        # unpriced -- a zero estimate is not a measured zero.
+        import dataclasses as _dataclasses
+        from gateway.providers.base import (
+            TokenCount as _TokenCount,
+            UsageProvenance as _Provenance,
+        )
+        obs = _dataclasses.replace(
+            make_obs(),
+            input_tokens=_TokenCount(
+                value=500, provenance=_Provenance.ESTIMATED),
+            output_tokens=_TokenCount(
+                value=0, provenance=_Provenance.ESTIMATED),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            service, _, _ = self._service(tmp)
+            entry = service.record_attempt(obs, attempt_id="p003-a2")
+            self.assertFalse(entry.priced)
+            self.assertIsNone(entry.cost)
+            # ... while a reported zero on both fields resolves.
+            reported = _dataclasses.replace(
+                make_obs(),
+                input_tokens=_TokenCount(
+                    value=0, provenance=_Provenance.REPORTED),
+                output_tokens=_TokenCount(
+                    value=0, provenance=_Provenance.REPORTED),
+            )
+            entry = service.record_attempt(
+                reported, attempt_id="p003-a3")
+            self.assertTrue(entry.priced)
+            self.assertEqual(entry.cost, Decimal("0"))
+
+    def test_adapter_absent_usage_keeps_estimate_provenance(self):
+        # OpenAI adapter with no usage block: estimates with ESTIMATED
+        # provenance, never REPORTED zeros. (Pins the adapter side of
+        # the contract without changing its fill behavior.)
+        from gateway.providers.base import ProviderResponse
+        from gateway.providers.openai import OpenAIAdapter
+        usage = OpenAIAdapter().parse_usage(
+            ProviderResponse(status=200, headers={}, body=b"{}"),
+            request_body=b'{"model": "gpt-test"}' * 50,
+        )
+        self.assertEqual(
+            usage.input_tokens.provenance.name, "ESTIMATED")
+        self.assertEqual(
+            usage.output_tokens.provenance.name, "ESTIMATED")
+        # A 500 without usage fills the same way: estimates, never
+        # reported measurements.
+        failed = OpenAIAdapter().parse_usage(
+            ProviderResponse(status=500, headers={}, body=b"{}"),
+            request_body=b'{"model": "gpt-test"}' * 50,
+        )
+        self.assertEqual(
+            failed.input_tokens.provenance.name, "ESTIMATED")
+        self.assertEqual(
+            failed.output_tokens.provenance.name, "ESTIMATED")
+
+    def test_second_unreserved_exposure_is_denied(self):
+        # The mandated $1/$0.75 scenario: one $0.75 attempt with
+        # unknown actuals retains its liability, so a second $0.75 of
+        # unreserved exposure is denied -- and the provisional number
+        # is not counted on top of the retained hold (no double
+        # count: ledger spend stays $0).
+        import dataclasses as _dataclasses
+        from gateway.providers.base import (
+            TokenCount as _TokenCount,
+            UsageProvenance as _Provenance,
+        )
+        from gateway.accounting import SpendQuery
+        with tempfile.TemporaryDirectory() as tmp:
+            service, ledger, guard = self._service(tmp)
+            first = self._preflight(service, "0.75", "p003-r1")
+            obs = _dataclasses.replace(
+                make_obs(),
+                input_tokens=_TokenCount(
+                    value=500, provenance=_Provenance.ESTIMATED),
+                output_tokens=_TokenCount(
+                    value=0, provenance=_Provenance.ESTIMATED),
+            )
+            recorded = service.record_attempt(obs, attempt_id="p003-r1-a1")
+            self.assertFalse(recorded.priced)
+            service.settle(first, "uncertain_execution")
+            self.assertEqual(
+                ledger.sum_spend(SpendQuery()), Decimal("0"))
+            with self.assertRaises(BudgetExceededError):
+                self._preflight(service, "0.75", "p003-r2")
+            # A smaller exposure still fits inside the single count
+            # (one $0.75 liability, not liability + provisional).
+            small = self._preflight(service, "0.20", "p003-r3")
+            service.settle(small, "confirmed_not_executed")
+            # Operator reconciliation drops the in-memory hold ...
+            self.assertEqual(guard.resolve_liability("p003-r1"), 1)
+            # ... but the durable uncertain marker still fences the
+            # scope until actuals are recorded against it (the record
+            # path that reconciles durable markers belongs to the
+            # recovery workstream; memory-only resolve must never
+            # silently drop crash-safe uncertainty).
+            with self.assertRaises(BudgetExceededError):
+                self._preflight(service, "0.75", "p003-r4")
+
+    def test_retained_liability_survives_restart(self):
+        # Crash after an uncertain settlement: the durable marker
+        # fences the scope until an operator reconciles it.
+        with tempfile.TemporaryDirectory() as tmp:
+            service, ledger, _ = self._service(tmp)
+            first = self._preflight(service, "0.75", "p003-c1")
+            service.settle(first, "uncertain_execution")
+            ledger.close()
+            path = str(Path(tmp) / "p003.db")
+            reopened = SqliteSpendLedger(path)
+            from datetime import datetime as _dt2
+            from datetime import timezone as _tz2
+            now2 = _dt2.now(_tz2.utc)
+            guard2 = BudgetGuard(
+                reopened,
+                (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                         Decimal("1.00")),),
+                now=lambda: now2,
+            )
+            service2 = AccountingService(reopened, guard2, make_table())
+            with self.assertRaises(BudgetExceededError):
+                service2.preflight(
+                    client_identity="client-1", provider="openai",
+                    account="acct-1", route_id="route-a",
+                    model="gpt-test", estimate=Decimal("0.75"),
+                    attempt_id="p003-c2")
+            reopened.close()

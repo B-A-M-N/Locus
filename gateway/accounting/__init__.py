@@ -1,5 +1,6 @@
 """Normalized usage observations with per-field provenance (work package H)."""
 from gateway.accounting.budgets import (
+    AccountingDegradedError,
     BudgetDecision,
     BudgetExceededError,
     BudgetGuard,
@@ -34,6 +35,7 @@ from gateway.accounting.usage import (
 
 __all__ = [
     "AccountingService",
+    "AccountingDegradedError",
     "BudgetDecision",
     "BudgetExceededError",
     "BudgetGuard",

@@ -1,20 +1,40 @@
 """gateway.runtime.server — bounded HTTP server and composed shutdown.
 
 Owner of socket binding and worker topology (restart-required settings),
-plus the shutdown transaction the cutover calls: stop accepting, give
-active requests a bounded drain opportunity, then close sockets and the
-durable ledger. Closing the ledger only after the drain means an
-old-generation request still holding a reference never loses its
-storage mid-flight; after the bounded wait the close proceeds even
-undrained so a stuck request cannot leak the database handle -- it
-fails loudly on its next ledger access instead of hanging.
+plus the shutdown transaction the cutover calls: stop admission, ask
+remaining work to cancel, give active requests a bounded drain
+opportunity, durably mark outstanding dispatches uncertain, then close
+sockets and the durable ledger.
+
+Ordering matters. New admission stops first (admission controllers are
+closed before the listening socket), then cancellation is requested so
+work parked in cancel-aware retry backoff or cooldown waits wakes
+promptly instead of sleeping out its budget. The bounded drain follows:
+closing the ledger only after the drain means an old-generation request
+still holding a reference never loses its storage mid-flight.
+
+Exclusive-ownership policy (P1-05): an exclusive SQLite ledger claim is
+released only when the drain succeeded. When the bounded wait expires
+with workers still active, those uncontrolled workers may still
+execute upstream calls, so the claim row is RETAINED -- the handle
+stays open and shutdown returns False. Otherwise a second process
+could take over the claim and two coordinators would enforce budgets
+from split in-process state. The fence is the owning process itself:
+server workers are daemon threads, so process exit terminates them;
+the next owner takes over the stale claim and reconciles the leftover
+``dispatched`` markers to ``uncertain`` through the normal recovery
+path. Non-exclusive handles keep the legacy behavior (close even when
+undrained) because they carry no ownership to relinquish -- a stuck
+request then fails loudly on its next ledger access instead of
+hanging. Either way the boolean stays honest: True only when every
+admitted request finished within the budget.
 """
 
 from __future__ import annotations
 
 import time
 from http.server import ThreadingHTTPServer
-from typing import Any
+from typing import Any, Iterable, Optional
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -62,25 +82,161 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self._worker_slots.release()
 
 
+def _iter_controllers(controllers: Any) -> list:
+    """Normalize the ``controllers`` argument to a list."""
+    if controllers is None:
+        return []
+    if isinstance(controllers, dict):
+        return list(controllers.values())
+    if isinstance(controllers, (list, tuple, set, frozenset)):
+        return list(controllers)
+    return [controllers]
+
+
+def _close_admission_first(controllers: Any) -> None:
+    """Stop new admission before the socket stops accepting.
+
+    Each controller's ``close()`` wakes queued waiters with a shutdown
+    rejection (never a fake admission), so work queued behind the
+    drain point fails fast instead of leaking in mid-shutdown. Close
+    errors never mask the shutdown itself: a controller that is
+    already closed (or whose close raises) is skipped.
+    """
+    for controller in _iter_controllers(controllers):
+        close = getattr(controller, "close", None)
+        if not callable(close):
+            continue
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _request_cancellation(cancel_event: Any) -> None:
+    """Ask remaining work to cancel (retry backoff / cooldown waits).
+
+    The coordinator's retry path polls a cancel flag in slices, so
+    setting the event here lets parked retries abort promptly instead
+    of sleeping out their whole budget. Best-effort: an event without
+    ``set()`` (or one whose set raises) is ignored.
+    """
+    if cancel_event is None:
+        return
+    setter = getattr(cancel_event, "set", None)
+    if not callable(setter):
+        return
+    try:
+        setter()
+    except Exception:
+        pass
+
+
+def _reconcile_outstanding(service: Any, ledger: Any) -> list:
+    """Durably mark outstanding dispatches uncertain; return them.
+
+    Prefers the accounting service (its reconcile delegates to the
+    ledger) and falls back to the raw ledger. Objects without
+    lifecycle tracking contribute nothing. Errors propagate -- a
+    shutdown that cannot persist cleanly must be loud, like a
+    ledger-close failure.
+    """
+    marked: list = []
+    seen: list = []
+    targets = []
+    if service is not None:
+        targets.append(service)
+        underlying = getattr(service, "ledger", None)
+        if underlying is not None:
+            seen.append(underlying)
+    if ledger is not None and not any(ledger is obj for obj in seen):
+        targets.append(ledger)
+    for target in targets:
+        reconcile = getattr(target, "reconcile_unsettled", None)
+        if callable(reconcile):
+            marked.extend(reconcile() or [])
+    return marked
+
+
+def _is_live_exclusive_holder(ledger: Any) -> bool:
+    """True when ``ledger`` holds a live exclusive file claim.
+
+    Such a handle owns single-process enforcement for its database
+    file: closing it deletes the claim row and lets another process
+    take over while this process's workers may still execute.
+    """
+    try:
+        if getattr(ledger, "_closed", True):
+            return False
+        if getattr(ledger, "_conn", None) is None:
+            return False
+        if getattr(ledger, "_exclusive_key", None) is None:
+            return False
+        if getattr(ledger, "_claim_token", None) is None:
+            return False
+    except Exception:
+        return False
+    return True
+
+
 def shutdown_runtime(
     server: ThreadingHTTPServer,
     *,
     timeout: float = 30.0,
     ledger: Any = None,
     poll_interval: float = 0.02,
+    controllers: Any = (),
+    cancel_event: Any = None,
+    accounting_service: Any = None,
+    runtime: Any = None,
 ) -> bool:
-    """Stop accepting, bounded-drain active requests, close the ledger.
+    """Stop accepting, bounded-drain active requests, settle accounting.
 
     Must be called from a thread other than the one running
     ``serve_forever`` (that call blocks until the loop observes the
-    shutdown flag). Returns True when every admitted request finished
-    within ``timeout`` seconds, False on timeout. Either way the
-    listening socket is closed and ``ledger.close()`` runs when the
-    ledger exposes it, so shutdown never leaks the database handle; a
-    still-running request fails loudly on its next ledger access
-    instead of hanging on a half-closed store. Ledger-close errors
-    propagate -- a shutdown that cannot persist cleanly must be loud.
+    shutdown flag). Steps, in order:
+
+    1. Close ``controllers`` (and, via ``runtime``, the active
+       generation's admission controllers): no new work is admitted.
+    2. Set ``cancel_event`` when given: parked retry backoff and
+       cooldown waits abort promptly.
+    3. ``server.shutdown()`` + ``server_close()``: the socket stops
+       accepting; already-admitted requests keep their worker slots.
+    4. Bounded drain on ``server.active_requests``.
+    5. ``reconcile_unsettled()`` on the accounting service (or the
+       raw ledger): every still-``dispatched`` attempt becomes
+       ``uncertain`` durably -- explicitly flagged for operator
+       review, never silently released as if no spending occurred.
+       A worker that later finishes still settles normally: recording
+       its spend entry resolves ``uncertain`` to ``completed``.
+    6. Close the ledger -- EXCEPT a live exclusive holder when the
+       drain failed (step 4 timed out): the claim is retained so no
+       second process can split enforcement while uncontrolled
+       workers may still execute. The handle stays open; the owning
+       process (whose workers are daemon threads) must exit to fence
+       them, and the next owner takes over the stale claim.
+
+    Returns True when every admitted request finished within
+    ``timeout`` seconds, False on timeout (or when exclusive
+    ownership was retained). Either way the listening socket is
+    closed. Ledger-close and reconcile errors propagate -- a shutdown
+    that cannot persist cleanly must be loud. ``runtime`` (a
+    :class:`gateway.runtime.composition.Runtime`) supplies the
+    generation's controllers and accounting service when the caller
+    does not pass them explicitly; explicit arguments always win.
     """
+    if runtime is not None:
+        generation = getattr(runtime, "generation", None)
+        if not controllers and generation is not None:
+            derived = getattr(generation, "controllers", None)
+            if derived:
+                controllers = derived
+        if accounting_service is None and generation is not None:
+            accounting_service = getattr(
+                generation, "accounting_service", None)
+        if ledger is None and accounting_service is not None:
+            ledger = getattr(accounting_service, "ledger", None)
+    _close_admission_first(controllers)
+    _request_cancellation(cancel_event)
     deadline = time.monotonic() + max(0.0, float(timeout))
     try:
         server.shutdown()
@@ -97,7 +253,26 @@ def shutdown_runtime(
             break
         time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
         active = getattr(server, "active_requests", 0) or 0
-    close = getattr(ledger, "close", None)
-    if callable(close):
-        close()
+    marked = _reconcile_outstanding(accounting_service, ledger)
+    _ = marked
+    underlying = None
+    if accounting_service is not None:
+        underlying = getattr(accounting_service, "ledger", None)
+    ledgers: list = []
+    for candidate in (ledger, underlying):
+        if candidate is None:
+            continue
+        if any(candidate is seen for seen in ledgers):
+            continue
+        ledgers.append(candidate)
+    for candidate in ledgers:
+        if not drained and _is_live_exclusive_holder(candidate):
+            # Undrained exclusive owner: retain the claim (see policy
+            # in the module docstring). The marker flip above already
+            # landed durably; closing now would hand a second process
+            # an enforceable claim while our workers still run.
+            continue
+        close = getattr(candidate, "close", None)
+        if callable(close):
+            close()
     return drained

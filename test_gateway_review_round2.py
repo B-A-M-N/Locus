@@ -690,6 +690,14 @@ class ProviderAdapterOptInTestCase(unittest.TestCase):
         env = pin_loopback_env()
         env.__enter__()
         self.addCleanup(lambda: env.__exit__(None, None, None))
+        # P1-04 item 3: the end-to-end adapter test drives a strict
+        # HTTPS-only adapter against a loopback mock upstream over
+        # cleartext HTTP. Permitted here only by an explicit per-test
+        # pin of the loopback-plaintext policy.
+        explicit_loopback = pinned_env({"FI_GW_ALLOW_LOOPBACK_HTTP": "1"})
+        explicit_loopback.__enter__()
+        self.addCleanup(
+            lambda: explicit_loopback.__exit__(None, None, None))
         self._saved_adapter = GatewayHandler.provider_adapter
         self._saved_terminal = GatewayHandler.adapter_terminal_detection
         self.addCleanup(self._restore)

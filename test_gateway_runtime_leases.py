@@ -331,12 +331,52 @@ class LivePathLeaseTests(unittest.TestCase):
             for record in records.values()
         )
 
+    def _await_inflight_zero(self, timeout=15.0):
+        # The threaded server sends the response body before its
+        # handler thread runs request-scope cleanup. Asserting the
+        # lease count the instant the body is read races that
+        # finally block, so poll to a deadline: a genuine leak never
+        # returns to zero and still fails, while scheduling jitter
+        # no longer flakes the gate.
+        import time as _time
+        deadline = _time.monotonic() + timeout
+        total = self._inflight_total()
+        while total != 0 and _time.monotonic() < deadline:
+            _time.sleep(0.02)
+            total = self._inflight_total()
+        self.assertEqual(total, 0)
+
     def test_tolerated_body_still_settles_with_no_lease_held(self):
         # A garbage body is tolerated end-to-end (empty model id); the
         # request runs the full path and must still release exactly once.
         status, _ = self._post(b"not json{{{")
         self.assertEqual(status, 200)
-        self.assertEqual(self._inflight_total(), 0)
+        self._await_inflight_zero()
+
+    def test_failed_admission_release_still_frees_credential(self):
+        # P0-05: a failed admission-release attempt must not prevent
+        # credential cleanup or request-log completion. Capacity stays
+        # accounted occupied (fail-closed), never silently freed.
+        import json as _json
+        from unittest.mock import patch as _patch
+        body = _json.dumps({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "ping"}],
+        }).encode()
+        controller = GatewayHandler.admission_controllers["freeinference"]
+        before = getattr(controller, "_active_count", 0)
+        # The release mock must stay installed until the server-side
+        # settle runs: the handler thread's finally can execute after
+        # the client's read completes. If the mock is removed first,
+        # the real release runs and capacity reads freed (0 != 1).
+        with _patch.object(
+                controller, "release",
+                side_effect=RuntimeError("release blew up")):
+            status, _ = self._post(body)
+            self.assertEqual(status, 200)
+            self._await_inflight_zero()
+            self.assertEqual(
+                getattr(controller, "_active_count", 0), before + 1)
 
     def test_router_denial_holds_no_lease_and_no_upstream_call(self):
         # Model routing failure returns before admission (and therefore
@@ -358,7 +398,7 @@ class LivePathLeaseTests(unittest.TestCase):
             self.assertEqual(status, 404)
         finally:
             GatewayHandler.model_router = None
-        self.assertEqual(self._inflight_total(), 0)
+        self._await_inflight_zero()
         self.assertEqual(MockUpstreamHandler.request_count, 0)
 
     def test_successful_request_releases_exactly_once(self):
@@ -368,7 +408,73 @@ class LivePathLeaseTests(unittest.TestCase):
         }).encode()
         status, _ = self._post(body)
         self.assertEqual(status, 200)
-        self.assertEqual(self._inflight_total(), 0)
+        self._await_inflight_zero()
+
+    def test_setup_boundary_faults_return_all_capacity(self):
+        # C1-01: every acquisition/setup boundary after admission sits
+        # inside the single cleanup scope. An injected failure at any
+        # of them must leave admission count, credential in-flight
+        # count and upstream contact at baseline -- and a follow-up
+        # good request must still succeed (no leaked ticket).
+        from unittest.mock import patch
+
+        from gateway.runtime import http as runtime_http
+        from gateway.runtime.coordinator import RequestCoordinator
+
+        from fi_gateway import GatewayHandler
+
+        body = json.dumps({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "ping"}],
+        }).encode()
+        from test_fi_gateway_integration import MockUpstreamHandler
+
+        def baseline():
+            active = 0
+            for controller in (
+                    GatewayHandler.admission_controllers.values()):
+                active += getattr(controller, "_active_count", 0)
+            return active, self._inflight_total()
+
+        faults = {
+            "reserve_resources": patch.object(
+                RequestCoordinator, "reserve_resources",
+                side_effect=RuntimeError("reserve blew up")),
+            "acquire_credential": patch.object(
+                RequestCoordinator, "acquire_credential",
+                side_effect=RuntimeError("acquire blew up")),
+            "downstream_secrets": patch.object(
+                GatewayHandler, "_collect_downstream_secrets",
+                side_effect=RuntimeError("secrets blew up")),
+            "guard_bridge": patch.object(
+                GatewayHandler, "_new_guard_bridge",
+                side_effect=RuntimeError("guard blew up")),
+            "executor_entry": patch.object(
+                runtime_http, "execute_coordinator_request",
+                side_effect=RuntimeError("executor blew up")),
+        }
+        for name, fault in faults.items():
+            with self.subTest(boundary=name):
+                base_active, base_inflight = baseline()
+                base_upstream = MockUpstreamHandler.request_count
+                with fault:
+                    try:
+                        status, _ = self._post(body)
+                    except Exception:
+                        # An unhandled setup failure drops the
+                        # connection without a response (urllib sees
+                        # RemoteDisconnected, not URLError); capacity
+                        # restoration is what this pins.
+                        status = None
+                self.assertNotEqual(status, 200)
+                self.assertEqual(
+                    MockUpstreamHandler.request_count, base_upstream)
+                active, inflight = baseline()
+                self.assertEqual(active, base_active)
+                self.assertEqual(inflight, base_inflight)
+        status, _ = self._post(body)
+        self.assertEqual(status, 200)
+        self._await_inflight_zero()
 
 
 if __name__ == "__main__":

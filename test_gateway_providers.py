@@ -43,6 +43,20 @@ from gateway.providers import (
 from gateway.providers.freeinference import FreeInferenceAdapter
 from gateway.providers.registry import DEFAULT_PROVIDER
 
+def _header_ci(headers, name):
+    """Case-insensitive header lookup.
+
+    The shared outbound builder emits legacy ``_forward`` header casing
+    (``X-Api-Key``); header names are case-insensitive on the wire, so
+    assertions must not pin dict-key case.
+    """
+    wanted = name.lower()
+    for key, value in headers.items():
+        if key.lower() == wanted:
+            return value
+    raise KeyError(name)
+
+
 TARGET = ProviderTarget(base_url="https://upstream.example")
 CREDENTIAL = ProviderCredential(secret="sk-test-secret")
 NO_AUTH = ProviderCredential(secret="")
@@ -101,7 +115,7 @@ class TestRequestBuilding(unittest.TestCase):
         adapter = OpenAICompatibleAdapter()
         adapter.config = type(adapter.config)(auth_scheme=AuthScheme.X_API_KEY)
         req = adapter.build_request(chat_request(), TARGET, CREDENTIAL)
-        self.assertEqual(req.headers["x-api-key"], "sk-test-secret")
+        self.assertEqual(_header_ci(req.headers, "x-api-key"), "sk-test-secret")
         self.assertNotIn("Authorization", req.headers)
 
     def test_openai_native_bearer_and_responses_path(self):
@@ -134,14 +148,41 @@ class TestRequestBuilding(unittest.TestCase):
         )
         self.assertEqual(req.method, "POST")
         self.assertEqual(req.url, "https://upstream.example/v1/messages")
-        self.assertEqual(req.headers["x-api-key"], "sk-test-secret")
+        self.assertEqual(_header_ci(req.headers, "x-api-key"), "sk-test-secret")
         self.assertEqual(req.headers["anthropic-version"], "2023-06-01")
         self.assertNotIn("Authorization", req.headers)
 
-    def test_anthropic_requires_credential(self):
+    def test_anthropic_missing_secret_raises_for_x_api_key(self):
+        # Restored strict contract (P0-02): a secret-requiring
+        # scheme refuses pre-dispatch when no managed secret exists
+        # and the caller supplied no credential of its own. The
+        # adapter must never invent a credential, and an empty
+        # managed secret never satisfies the requirement -- so the
+        # request is refused with zero upstream contact instead of
+        # being dispatched anonymously for the upstream to 401.
         adapter = AnthropicAdapter()
         with self.assertRaises(AdapterCapabilitiesError):
-            adapter.build_request(chat_request(endpoint="messages"), TARGET, NO_AUTH)
+            adapter.build_request(
+                chat_request(endpoint="messages"), TARGET, NO_AUTH
+            )
+
+    def test_anthropic_forwards_client_credential_without_managed_secret(
+        self,
+    ):
+        # Explicit passthrough still works: with no managed secret,
+        # a caller-supplied credential IS the upstream identity and
+        # is forwarded verbatim under the scheme header.
+        adapter = AnthropicAdapter()
+        req = adapter.build_request(
+            chat_request(
+                endpoint="messages",
+                client_headers={"x-api-key": "client-key-001"},
+            ),
+            TARGET,
+            NO_AUTH,
+        )
+        self.assertEqual(_header_ci(req.headers, "x-api-key"),
+                         "client-key-001")
 
     def test_ollama_no_auth_header(self):
         adapter = OllamaAdapter()
@@ -218,7 +259,7 @@ class TestOutboundHygiene(unittest.TestCase):
     FORBIDDEN = {
         "x-fi-gateway-status-key", "x-fi-request-intent", "x-fi-gateway-request-id",
         "cookie", "proxy-authorization", "authorization", "x-api-key",
-        "transfer-encoding", "connection",
+        "transfer-encoding",
     }
 
     def assert_clean(self, headers, adapter=None, credential=None):
@@ -231,6 +272,14 @@ class TestOutboundHygiene(unittest.TestCase):
         sent = {name.lower() for name in headers}
         leaked = sent & self.FORBIDDEN - {"authorization", "x-api-key"}
         self.assertEqual(leaked, set(), f"forbidden headers leaked upstream: {leaked}")
+        # The shared builder always emits the gateway-managed
+        # `Connection: close` (legacy _forward bytes). A dirty client or
+        # target-configured value must never survive.
+        for name, value in headers.items():
+            if name.lower() == "connection":
+                self.assertEqual(
+                    value, "close",
+                    f"attacker-controlled Connection reached upstream: {value!r}")
         name = adapter.name if adapter else ""
         if name in ("openai_compatible", "openai", "freeinference"):
             # Bearer-scheme providers: own credential in, dirty key out.
@@ -242,8 +291,8 @@ class TestOutboundHygiene(unittest.TestCase):
         elif name == "anthropic":
             self.assertNotIn("authorization", sent)
             self.assertIn("x-api-key", sent)
-            self.assertEqual(headers["x-api-key"], credential.secret)
-            self.assertNotEqual(headers["x-api-key"], "client-key")
+            self.assertEqual(_header_ci(headers, "x-api-key"), credential.secret)
+            self.assertNotEqual(_header_ci(headers, "x-api-key"), "client-key")
         else:
             # no-auth local engines: neither credential header at all
             self.assertNotIn("authorization", sent)
@@ -268,7 +317,7 @@ class TestOutboundHygiene(unittest.TestCase):
         dirty_target = ProviderTarget(base_url="https://upstream.example", extra_headers=self.DIRTY_HEADERS)
         adapter = AnthropicAdapter()
         req = adapter.build_request(chat_request(endpoint="messages"), dirty_target, CREDENTIAL)
-        self.assertEqual(req.headers["x-api-key"], "sk-test-secret")
+        self.assertEqual(_header_ci(req.headers, "x-api-key"), "sk-test-secret")
         self.assertNotIn("Authorization", req.headers)
         self.assertNotIn("cookie", {k.lower() for k in req.headers})
         self.assertNotIn("proxy-authorization", {k.lower() for k in req.headers})

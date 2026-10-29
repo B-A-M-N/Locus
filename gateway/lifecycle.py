@@ -153,6 +153,15 @@ LEGAL_TRANSITIONS: dict[RequestState, frozenset[RequestState]] = {
             RequestState.FAILED,
             RequestState.CANCELLED,
             RequestState.UNCERTAIN,
+            # Direct re-admit parity: after a retryable failure the
+            # coordinator releases the physical ticket and re-enters
+            # admission before the next dispatch. QUEUED here is the
+            # observable admission-wait event; abandonment leaves via
+            # QUEUED -> REJECTED (already legal), or straight from
+            # DISPATCHED when the retry budget is already exhausted
+            # before any wait begins.
+            RequestState.QUEUED,
+            RequestState.REJECTED,
         }
     ),
     RequestState.RESPONSE_STARTED: frozenset(
@@ -536,6 +545,7 @@ class LogicalRequest:
         provider_supports_retry: bool = True,
         policy: str = "default",
         max_attempts: int = 3,
+        retry_unknown: bool = False,
     ) -> RetryDecision:
         """Provider-aware retry-safety decision for one failed attempt.
 
@@ -544,6 +554,12 @@ class LogicalRequest:
         request lifecycle state, operation semantics (idempotency + request
         policy), provider support, the attempt budget, and finally the existing
         transient-failure classification (``retryable_failure``).
+
+        ``retry_unknown`` reproduces the pre-v2 gateway behavior for
+        UNKNOWN outcomes (retry per the normal transient policy instead
+        of terminating UNCERTAIN). It exists only for the legacy
+        execution contract; new callers must leave it False so an
+        unobserved dispatch is never replayed.
         """
         status = attempt.status if status is None else status
         category = attempt.outcome_category if category is None else category
@@ -553,7 +569,7 @@ class LogicalRequest:
             committed = self._output_committed
             attempts_so_far = len(self._attempts)
 
-        if outcome is ExecutionOutcome.UNKNOWN:
+        if outcome is ExecutionOutcome.UNKNOWN and not retry_unknown:
             return RetryDecision(
                 RetryDecision.UNCERTAIN_OUTCOME,
                 "execution outcome unknown: must not be treated as unexecuted; "

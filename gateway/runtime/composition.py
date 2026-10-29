@@ -12,7 +12,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
-from gateway.runtime.context import RuntimeGeneration
+from gateway.runtime.context import (
+    RuntimeGeneration,
+    discard_candidate_handles,
+    discard_generation,
+)
 
 
 @dataclass
@@ -50,8 +54,12 @@ class Runtime:
         active generation: a mismatch raises :class:`GenerationConflict`
         and installs nothing. The authoritative generation number comes
         from the manager transaction; the prepared bindings are re-stamped
-        with it before publication. Old-generation resources are NOT
-        closed here: in-flight requests hold their own references (pinned
+        with it before publication. Every rejection path (precondition or
+        stale-base conflict, manager validation failure) disposes the
+        unpublished candidate's solely-owned handles and leaves the
+        installed generation -- including its accounting policy --
+        unchanged. Old-generation resources are NOT closed here:
+        in-flight requests hold their own references (pinned
         generation) and drain naturally.
         """
         from dataclasses import replace as _replace
@@ -61,6 +69,10 @@ class Runtime:
         with self._lock:
             if (expected is not None
                     and expected != self.generation.generation):
+                # Stale precondition: the unpublished candidate is
+                # disposed (its solely-owned handles roll back) and
+                # nothing is installed.
+                discard_generation(prepared, self.generation)
                 raise GenerationConflict(
                     expected, self.generation.generation)
             base = getattr(prepared, "base_generation", None)
@@ -68,16 +80,25 @@ class Runtime:
                 # Prepared against an older active generation (concurrent
                 # reload won the race): reject rather than publish stale
                 # derived bindings. Generations built without a recorded
-                # base (initial startup, tests) skip this check.
+                # base (initial startup, tests) skip this check. The
+                # loser is disposed; the winner keeps everything.
+                discard_generation(prepared, self.generation)
                 raise GenerationConflict(base, self.generation.generation)
             if self.manager is not None:
                 # Supported manager transaction (owns its lock, counter,
                 # and validation): never assign manager internals directly.
-                installed_number = self.manager.install(
-                    prepared.config,
-                    source=prepared.source or "reload",
-                    expected_generation=expected,
-                )
+                try:
+                    installed_number = self.manager.install(
+                        prepared.config,
+                        source=prepared.source or "reload",
+                        expected_generation=expected,
+                    )
+                except Exception:
+                    # Validation/conflict: the candidate is rejected, so
+                    # dispose its solely-owned handles; the installed
+                    # generation and its accounting policy are unchanged.
+                    discard_generation(prepared, self.generation)
+                    raise
                 # The manager seals its own stamped copy on install. Adopt
                 # that object (not the unstamped prepared copy) so the
                 # generation, the manager snapshot, and every handler
@@ -228,18 +249,30 @@ def build_generation(
     controllers = build_controllers_for_config(config)
 
     principal_resolver = _build_principal_resolver(config)
-    # Lifecycle v2 (UNCERTAIN-instead-of-replay) is an execution
-    # constraint of the generation: requests pinned to this generation
+    # C2-01: non-replay of uncertain execution (UNCERTAIN-instead-of-replay)
+    # is the generation default: requests pinned to this generation
     # evaluate retries under the same rule even if the flag flips later.
-    lifecycle_v2 = os.environ.get(
-        "FI_GW_LIFECYCLE_V2", "").strip().lower() in (
+    # The legacy UNKNOWN-retry contract is available ONLY through the
+    # explicit compatibility switch FI_GW_LEGACY_UNKNOWN_RETRY=1
+    # (documented risk: a replayed request may execute twice). An
+    # explicit FI_GW_LIFECYCLE_V2=false value also selects the legacy
+    # policy as a deliberate operator choice; =1 (or unset) keeps v2.
+    _legacy_v2 = os.environ.get(
+        "FI_GW_LIFECYCLE_V2", "").strip().lower()
+    _legacy_replay = os.environ.get(
+        "FI_GW_LEGACY_UNKNOWN_RETRY", "").strip().lower() in (
         "1", "true", "yes", "on")
-    # OPT-IN coordinator-executed transport (one adapter-owned attempt per
-    # try; loop/relay/settlement stay legacy). Generation-pinned like
-    # lifecycle_v2 so a mid-flight flag flip cannot mix transports.
-    coordinator_execute = os.environ.get(
-        "FI_GW_COORDINATOR_EXECUTE", "").strip().lower() in (
-        "1", "true", "yes", "on")
+    if _legacy_v2 in ("1", "true", "yes", "on"):
+        lifecycle_v2 = True
+    elif _legacy_v2 in ("0", "false", "no", "off"):
+        lifecycle_v2 = False
+    else:
+        lifecycle_v2 = not _legacy_replay
+    # The coordinator owns every request's attempt loop (adapter-owned
+    # attempts plus verbatim passthrough); there is no legacy transport
+    # left to opt into. The field stays on the generation for
+    # compatibility; the FI_GW_COORDINATOR_EXECUTE switch is retired.
+    coordinator_execute = True
     # Previous generation supplies ONLY intentionally stateful objects
     # (credential handles, views, health). Declarative decisions --
     # adapter bindings, controller set, budget attachment, AND the model
@@ -248,77 +281,92 @@ def build_generation(
     # configuration change leave stale executable routing state.
     from gateway.credentials.runtime_store import credential_manager_from_env
 
-    credential_manager = credential_manager_from_env(
-        getattr(previous, "credential_manager", None)
-    )
-    model_router = _build_model_router(config)
-    # Declared-catalog references are validated here, not at first use:
-    # a dangling provider/account/environment must reject the candidate
-    # instead of routing half-configured. Provider adapters install onto
-    # the generation fresh every build (never inherited).
-    _validate_declared_spec_references(config, environments)
-    provider_bindings = _compile_declared_provider_bindings(config)
-
-    shared_budget = getattr(previous, "shared_budget", None)
-    if _shared_admission_requested():
-        if shared_budget is None:
-            from gateway.admission import SharedAdmissionBudget
-
-            shared_budget = SharedAdmissionBudget.from_config(config)
-        else:
-            # Retained budget keeps in-flight reservations; the new
-            # generation gets a policy view sharing those live counters.
-            # The ACTIVE budget object is never mutated during
-            # preparation, so a rejected candidate leaves old limits and
-            # reservations exactly as they were.
-            shared_budget = shared_budget.with_policy(config)
-        for name, controller in controllers.items():
-            controller.shared_budget = shared_budget
-            controller.account = controller.account or name
-
-    operational_views = getattr(previous, "operational_views", None)
-    health_service = getattr(previous, "health_service", None)
-    if _operational_views_requested():
-        if operational_views is None:
-            from gateway.observability.views import OperationalViews
-
-            operational_views = OperationalViews()
-        if health_service is None:
-            from gateway.observability.health import HealthService, seed_provider_health
-
-            health_service = HealthService()
-            seed_provider_health(health_service, environments, config.provider_id)
-
-    # Accounting is a durable deployment-level service: reuse the previous
-    # generation's service (guard holds + ledger state) when the mode is
-    # unchanged, never rebuild it per reload. Raises loudly when a
-    # required mode cannot be satisfied.
-    accounting_service, uncertain_attempts = _build_accounting_service(
-        config, previous)
-
-    # Bind provider adapters without mutating shared class state here; the
-    # caller installs the returned mapping atomically with the generation.
-    # Rebuilt from the candidate every time: no inheritance from the
-    # previous generation, so an explicitly removed binding disappears
-    # instead of surviving as a stale adapter.
-    provider_adapter = None
-    environment_adapters = {}
-    terminal_detection = False
+    prev_credential_manager = getattr(previous, "credential_manager", None)
+    credential_manager = credential_manager_from_env(prev_credential_manager)
+    # P1-04: every handle acquired below is tracked. A later binding
+    # failure rolls back ONLY newly acquired handles (a fresh
+    # credential store, a freshly opened ledger, disposable build
+    # products); objects reused from the active generation are never
+    # closed, and the installed generation is untouched.
+    accounting_service: Any = None
+    uncertain_attempts: Any = ()
     try:
-        env_adapters, global_adapter, bound_terminal = _bind_adapters(
-            config)
-        environment_adapters = dict(env_adapters or {})
-        provider_adapter = global_adapter
-        terminal_detection = bool(bound_terminal)
-    except Exception as exc:
-        # Unknown configured adapter names fail startup loudly; unregistered
-        # per-environment providers fall back to legacy behavior inside the
-        # binder itself.
-        from gateway.providers import UnknownProviderError
+        model_router = _build_model_router(config)
+        # Declared-catalog references are validated here, not at first use:
+        # a dangling provider/account/environment must reject the candidate
+        # instead of routing half-configured. Provider adapters install onto
+        # the generation fresh every build (never inherited).
+        _validate_declared_spec_references(config, environments)
+        provider_bindings = _compile_declared_provider_bindings(config)
 
-        if isinstance(exc, UnknownProviderError):
+        shared_budget = getattr(previous, "shared_budget", None)
+        if _shared_admission_requested():
+            if shared_budget is None:
+                from gateway.admission import SharedAdmissionBudget
+
+                shared_budget = SharedAdmissionBudget.from_config(config)
+            else:
+                # Retained budget keeps in-flight reservations; the new
+                # generation gets a policy view sharing those live counters.
+                # The ACTIVE budget object is never mutated during
+                # preparation, so a rejected candidate leaves old limits and
+                # reservations exactly as they were.
+                shared_budget = shared_budget.with_policy(config)
+            for name, controller in controllers.items():
+                controller.shared_budget = shared_budget
+                controller.account = controller.account or name
+
+        operational_views = getattr(previous, "operational_views", None)
+        health_service = getattr(previous, "health_service", None)
+        if _operational_views_requested():
+            if operational_views is None:
+                from gateway.observability.views import OperationalViews
+
+                operational_views = OperationalViews()
+            if health_service is None:
+                from gateway.observability.health import HealthService, seed_provider_health
+
+                health_service = HealthService()
+                seed_provider_health(health_service, environments, config.provider_id)
+
+        # Accounting is a durable deployment-level service: reuse the previous
+        # generation's service (guard holds + ledger state) when the mode is
+        # unchanged, never rebuild it per reload. Raises loudly when a
+        # required mode cannot be satisfied.
+        accounting_service, uncertain_attempts = _build_accounting_service(
+            config, previous)
+
+        # Bind provider adapters without mutating shared class state here; the
+        # caller installs the returned mapping atomically with the generation.
+        # Rebuilt from the candidate every time: no inheritance from the
+        # previous generation, so an explicitly removed binding disappears
+        # instead of surviving as a stale adapter.
+        provider_adapter = None
+        environment_adapters = {}
+        terminal_detection = False
+        try:
+            env_adapters, global_adapter, bound_terminal = _bind_adapters(
+                config)
+            environment_adapters = dict(env_adapters or {})
+            provider_adapter = global_adapter
+            terminal_detection = bool(bound_terminal)
+        except Exception as exc:
+            # Unknown configured adapter names fail startup loudly; unregistered
+            # per-environment providers fall back to legacy behavior inside the
+            # binder itself.
+            from gateway.providers import UnknownProviderError
+
+            if isinstance(exc, UnknownProviderError):
+                raise
+            # Any other binder failure must not partially install.
             raise
-        # Any other binder failure must not partially install.
+    except Exception:
+        # Preparation failed: roll back the candidate's own handles.
+        # ``previous`` (the still-active generation) keeps everything
+        # it owned -- reused credential handles, ledgers, guards, and
+        # reservations are never closed or repointed here.
+        discard_candidate_handles(
+            credential_manager, accounting_service, active=previous)
         raise
 
     return RuntimeGeneration(
@@ -888,6 +936,15 @@ def _build_accounting_service(config: Any, previous: Any = None) -> Any:
     service.accounting_mode = mode  # type: ignore[attr-defined]
     service.budget_mode = budget  # type: ignore[attr-defined]
     service.accounting_policy = signature  # type: ignore[attr-defined]
+    # P0-04: a rebuilt service on the same ledger inherits the
+    # previous generation's unresolved degraded/pending state, so a
+    # policy reload can neither silently clear degraded admission nor
+    # drop an interrupted settlement. Different ledgers share
+    # nothing (different books).
+    try:
+        service.share_recovery_state_with(prev_service)
+    except Exception:
+        pass
     return service, uncertain
 
 
@@ -905,3 +962,61 @@ def _bind_adapters(config: Any) -> Any:
         getattr(sink, "provider_adapter", None),
         bool(getattr(sink, "adapter_terminal_detection", False)),
     )
+
+
+def build_reload_candidate(previous_key: str, source: Any = None) -> Any:
+    """Rebuild the reload candidate from the startup source (C2-03).
+
+    ``source`` is the startup record ``{"kind": "toml"|"env", "path",
+    "cli": {...}}`` (see ``record_startup_source`` below); ``None``
+    means an environment-started process. Precedence mirrors startup
+    exactly: the TOML file when the process started with ``--config``
+    (re-read, so file edits apply), the FI_GW_* environment below it,
+    and the saved startup CLI flags on top. The control credential
+    active at reload time carries over when the rebuild does not name
+    one. A vanished or unparsable startup TOML rejects the reload
+    instead of silently switching the gateway to pure-environment
+    policy.
+    """
+    from dataclasses import replace
+
+    from gateway.config import (
+        ConfigFileError,
+        ConfigValidationError,
+        build_config_from_file,
+        env_rebuild_candidate,
+    )
+
+    source = dict(source or {})
+    if source.get("kind") == "toml":
+        path = source.get("path") or ""
+        try:
+            candidate = build_config_from_file(path)
+        except ConfigFileError as exc:
+            raise ConfigValidationError(
+                [f"startup configuration file {path!r} unavailable: "
+                 f"{exc}"]) from exc
+        for field_name, value in (source.get("cli") or {}).items():
+            if value is not None:
+                setattr(candidate, field_name, value)
+    else:
+        return env_rebuild_candidate(previous_key)
+    if previous_key and not candidate.status_api_key:
+        candidate = replace(candidate, status_api_key=previous_key)
+    return candidate
+
+
+def record_startup_source(*, kind: str, path: Any = None,
+                          cli: Any = None) -> Dict[str, Any]:
+    """Remember how the process was configured (C2-03).
+
+    Stored by the launcher at startup and handed back to
+    :func:`build_reload_candidate` on SIGHUP, so a reload rebuilds
+    from the same source instead of silently switching a
+    TOML-started gateway to pure-environment policy.
+    """
+    return {
+        "kind": kind,
+        "path": path,
+        "cli": dict(cli or {}),
+    }

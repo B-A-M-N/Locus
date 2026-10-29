@@ -57,6 +57,7 @@ from gateway.providers.base import (
     decode_json_body,
     extract_retry_after,
     join_upstream_url,
+    resolve_outbound_credential_headers,
     sanitize_client_headers,
     serialize_json,
     usage_block_from,
@@ -170,10 +171,6 @@ class FreeInferenceAdapter(FramedStreamAdapter):
         credential: ProviderCredential,
     ) -> ProviderRequest:
         check_feature_request(self.capabilities(), request)
-        if not credential.secret:
-            raise AdapterCapabilitiesError(
-                "freeinference: provider requires a credential but none was supplied"
-            )
         if request.endpoint == "models":
             url = join_upstream_url(target.base_url, MODELS_PATH)
             return ProviderRequest(
@@ -230,17 +227,17 @@ class FreeInferenceAdapter(FramedStreamAdapter):
         body_length: int = 0,
         client_headers: Mapping[str, str] = {},
     ) -> Dict[str, str]:
-        # Allowlisted inbound headers ride along (sanitized here, so a raw
-        # caller can never smuggle control/credential headers through);
-        # target extras win over client headers, managed auth wins over all.
-        headers = sanitize_client_headers(client_headers)
-        headers.update(sanitize_client_headers(target.extra_headers))
-        # FI accepts Bearer on both protocol families.
-        headers["Authorization"] = f"Bearer {credential.secret}"
+        # Managed secret wins over client credentials; absent a managed
+        # secret the client credential rides along verbatim (pass-through).
+        # Target extras win over client headers per the shared builder.
+        headers = resolve_outbound_credential_headers(
+            scheme="bearer", client_headers=client_headers,
+            credential_secret=credential.secret, body_length=body_length,
+            extra_headers=sanitize_client_headers(target.extra_headers),
+            adapter_name="freeinference",
+        )
         headers["Content-Type"] = "application/json"
         headers["Accept-Encoding"] = "identity"
-        if body_length:
-            headers["Content-Length"] = str(body_length)
         for name, value in self.config.extra_default_headers.items():
             headers.setdefault(name, value)
         return headers

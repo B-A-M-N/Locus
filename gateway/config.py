@@ -341,6 +341,20 @@ class GatewayConfig:
 
     # --- Request limits ---
     max_body_size: int = 64 * 1024 * 1024  # 64 MiB
+    #: Operator-configured default ceiling for output-token exposure used
+    #: in enforced-spending preflight when the request declares no output
+    #: cap and the adapter declares no model maximum (C1-04). Zero (the
+    #: default) means unset: unbounded output exposure is then denied
+    #: before dispatch under enforced spending, and keeps the legacy
+    #: input-estimate fallback in observation-only mode.
+    default_max_output_tokens: int = 0
+    #: Explicit opt-in to the legacy client-credential passthrough when a
+    #: credential manager is configured but holds no assignable key for
+    #: the executable target (C1-05). False (the default) is managed-only:
+    #: the request fails closed with a typed local failure and zero
+    #: upstream calls. True reproduces the historical silent downgrade
+    #: and must be a deliberate operator decision.
+    allow_legacy_credential_passthrough: bool = False
     request_header_timeout: float = 15.0
     request_body_timeout: float = 120.0
     max_inbound_connections: int = 128
@@ -511,6 +525,11 @@ class GatewayConfig:
             retry_jitter=float(os.environ.get("FI_GW_RETRY_JITTER", "0.1")),
             retry_total_seconds=float(os.environ.get("FI_GW_RETRY_TOTAL", "60")),
             max_body_size=int(os.environ.get("FI_GW_MAX_BODY", str(64 * 1024 * 1024))),
+            default_max_output_tokens=int(
+                os.environ.get("FI_GW_DEFAULT_MAX_OUTPUT_TOKENS", "0")),
+            allow_legacy_credential_passthrough=(
+                os.environ.get(
+                    "FI_GW_ALLOW_LEGACY_CREDENTIAL_PASSTHROUGH", "0") == "1"),
             request_header_timeout=float(os.environ.get("FI_GW_REQUEST_HEADER_TIMEOUT", "15")),
             request_body_timeout=float(os.environ.get("FI_GW_REQUEST_BODY_TIMEOUT", "120")),
             max_inbound_connections=int(os.environ.get("FI_GW_MAX_INBOUND_CONNECTIONS", "128")),
@@ -731,6 +750,9 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         raise ValueError("maximum queue size must not be negative")
     if config.max_body_size <= 0:
         raise ValueError("maximum request body size must be positive")
+    if config.default_max_output_tokens < 0:
+        raise ValueError(
+            "default maximum output tokens must not be negative")
     if config.circuit_breaker_threshold <= 0:
         raise ValueError("circuit breaker threshold must be positive")
     if config.circuit_breaker_window_seconds <= 0:

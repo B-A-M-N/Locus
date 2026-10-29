@@ -990,3 +990,330 @@ def test_enforce_sqlite_claims_exclusive_ledger():
             assert gen2.accounting_service is not None
         finally:
             _restore_env(saved)
+
+
+# P1-04 (generation-preparation rollback): a candidate that fails AFTER
+# opening a fresh SQLite ledger must roll the new handle back; the
+# active generation stays installed and usable.
+def test_p104_binding_failure_after_sqlite_open_rolls_back(monkeypatch):
+    import tempfile
+
+    from gateway.accounting.ledger import SqliteSpendLedger
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _with_env(FI_GW_ACCOUNTING_MODE="sqlite",
+                          FI_GW_LEDGER_PATH=os.path.join(tmp, "active.db"),
+                          FI_GW_BUDGET_MODE="observe",
+                          FI_GW_PRICES_PATH=None,
+                          FI_GW_REQUIRE_PRICING=None,
+                          FI_GW_SHARED_ADMISSION=None,
+                          FI_GW_PROVIDER_ADAPTER=None)
+        try:
+            runtime = build_runtime(_minimal_config(), source="test")
+        finally:
+            _restore_env(saved)
+        before = runtime.generation
+        active_ledger = before.accounting_service.ledger
+        closed = []
+        orig_close = SqliteSpendLedger.close
+
+        def _recording_close(self):
+            closed.append(self)
+            return orig_close(self)
+
+        monkeypatch.setattr(SqliteSpendLedger, "close", _recording_close)
+        saved2 = _with_env(
+            FI_GW_ACCOUNTING_MODE="sqlite",
+            FI_GW_LEDGER_PATH=os.path.join(tmp, "candidate.db"),
+            FI_GW_BUDGET_MODE="observe",
+            FI_GW_PRICES_PATH=None,
+            FI_GW_REQUIRE_PRICING=None,
+            FI_GW_SHARED_ADMISSION=None,
+            FI_GW_PROVIDER_ADAPTER="definitely-not-a-provider-xyz")
+        try:
+            import pytest
+
+            with pytest.raises(Exception):
+                runtime.prepare_generation(
+                    _minimal_config(), source="bad-adapter")
+        finally:
+            _restore_env(saved2)
+        assert runtime.generation is before
+        assert active_ledger not in closed
+        assert getattr(active_ledger, "_closed", False) is False
+        assert len(closed) == 1 and closed[0] is not active_ledger
+        assert getattr(closed[0], "_closed", False) is True
+
+
+# P1-04: a candidate the manager refuses to install is disposed --
+# its fresh handles close, the installed generation is untouched.
+def test_p104_failed_manager_install_discards_candidate(monkeypatch):
+    import tempfile
+
+    from gateway.accounting.ledger import SqliteSpendLedger
+    from gateway.config import ClientCredential
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _with_env(
+            FI_GW_CONFIG_RELOAD="1",
+            FI_GW_ACCOUNTING_MODE="sqlite",
+            FI_GW_LEDGER_PATH=os.path.join(tmp, "active.db"),
+            FI_GW_BUDGET_MODE="observe",
+            FI_GW_PRICES_PATH=None,
+            FI_GW_REQUIRE_PRICING=None,
+            FI_GW_SHARED_ADMISSION=None,
+            FI_GW_PROVIDER_ADAPTER=None)
+        try:
+            runtime = build_runtime(_minimal_config(), source="test")
+            assert runtime.manager is not None
+            before = runtime.generation
+            active_ledger = before.accounting_service.ledger
+            closed = []
+            orig_close = SqliteSpendLedger.close
+
+            def _recording_close(self):
+                closed.append(self)
+                return orig_close(self)
+
+            monkeypatch.setattr(SqliteSpendLedger, "close",
+                                _recording_close)
+            os.environ["FI_GW_LEDGER_PATH"] = os.path.join(
+                tmp, "candidate.db")
+            # Duplicate credential ownership: builds fine, but the
+            # manager validation rejects it at install.
+            dup = _minimal_config(client_credentials=(
+                ClientCredential("ci", "same-secret"),
+                ClientCredential("cj", "same-secret"),
+            ))
+            prepared = runtime.prepare_generation(dup, source="dup-secret")
+            import pytest
+
+            with pytest.raises(Exception):
+                runtime.install_generation(
+                    prepared, expected=before.generation)
+        finally:
+            _restore_env(saved)
+        assert runtime.generation is before
+        assert (runtime.manager.snapshot.generation
+                == before.generation)
+        assert active_ledger not in closed
+        assert getattr(active_ledger, "_closed", False) is False
+        assert len(closed) == 1 and closed[0] is not active_ledger
+        assert getattr(closed[0], "_closed", False) is True
+
+
+# P1-04: of two competing reloads, the loser is disposed after the
+# conflict -- its fresh ledger closes, the winner stays published.
+def test_p104_competing_reload_loser_is_disposed(monkeypatch):
+    import tempfile
+
+    from gateway.accounting.ledger import SqliteSpendLedger
+    from gateway.config import GenerationConflict
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _with_env(FI_GW_ACCOUNTING_MODE="sqlite",
+                          FI_GW_LEDGER_PATH=os.path.join(tmp, "active.db"),
+                          FI_GW_BUDGET_MODE="observe",
+                          FI_GW_PRICES_PATH=None,
+                          FI_GW_REQUIRE_PRICING=None,
+                          FI_GW_SHARED_ADMISSION=None,
+                          FI_GW_PROVIDER_ADAPTER=None)
+        try:
+            runtime = build_runtime(_minimal_config(), source="test")
+        finally:
+            _restore_env(saved)
+        base = runtime.generation.generation
+        superseded_ledger = runtime.generation.accounting_service.ledger
+        closed = []
+        orig_close = SqliteSpendLedger.close
+
+        def _recording_close(self):
+            closed.append(self)
+            return orig_close(self)
+
+        monkeypatch.setattr(SqliteSpendLedger, "close", _recording_close)
+        saved1 = _with_env(FI_GW_ACCOUNTING_MODE="sqlite",
+                           FI_GW_LEDGER_PATH=os.path.join(tmp, "first.db"),
+                           FI_GW_BUDGET_MODE="observe",
+                           FI_GW_PRICES_PATH=None,
+                           FI_GW_REQUIRE_PRICING=None,
+                           FI_GW_PROVIDER_ADAPTER=None)
+        try:
+            first = runtime.prepare_generation(
+                _minimal_config(), source="first")
+        finally:
+            _restore_env(saved1)
+        saved2 = _with_env(FI_GW_ACCOUNTING_MODE="sqlite",
+                           FI_GW_LEDGER_PATH=os.path.join(tmp, "second.db"),
+                           FI_GW_BUDGET_MODE="observe",
+                           FI_GW_PRICES_PATH=None,
+                           FI_GW_REQUIRE_PRICING=None,
+                           FI_GW_PROVIDER_ADAPTER=None)
+        try:
+            second = runtime.prepare_generation(
+                _minimal_config(), source="second")
+        finally:
+            _restore_env(saved2)
+        first_ledger = first.accounting_service.ledger
+        second_ledger = second.accounting_service.ledger
+        installed = runtime.install_generation(first, expected=base)
+        assert runtime.generation is installed
+        assert installed.accounting_service.ledger is first_ledger
+        import pytest
+
+        with pytest.raises(GenerationConflict):
+            runtime.install_generation(second, expected=base)
+        assert second_ledger in closed
+        assert getattr(second_ledger, "_closed", False) is True
+        assert first_ledger not in closed
+        assert getattr(first_ledger, "_closed", False) is False
+        # Publication never retires the superseded generation's
+        # resources: outstanding requests drain naturally.
+        assert getattr(superseded_ledger, "_closed", False) is False
+
+
+# P1-04: a rejected price catalog leaves the installed generation and
+# its active accounting policy exactly as they were.
+def test_p104_rejected_price_catalog_keeps_active_policy():
+    import tempfile
+    from decimal import Decimal
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _enforce_env(tmp, _one_dollar_prices(),
+                             FI_GW_GLOBAL_DAILY_SPEND_USD="1.00")
+        try:
+            runtime = build_runtime(
+                _minimal_config(client_quotas={
+                    "ci": {"max_daily_spend_usd": 5.0}}),
+                source="test")
+            before = runtime.generation
+            svc = before.accounting_service
+            assert svc is not None
+            hold = svc.preflight(
+                client_identity="ci", provider="openai", account="a",
+                route_id="r", model="gpt-test", estimate=Decimal("0.60"),
+                attempt_id="p104-catalog-hold")
+            old_policy = svc.accounting_policy
+            old_limits = svc._guard._limits
+            old_ledger = svc._ledger
+            bad_path = os.path.join(tmp, "bad-prices.json")
+            with open(bad_path, "w", encoding="utf-8") as handle:
+                handle.write("{not valid json")
+            os.environ["FI_GW_PRICES_PATH"] = bad_path
+            import pytest
+
+            with pytest.raises(RuntimeError):
+                runtime.prepare_generation(
+                    _minimal_config(client_quotas={
+                        "ci": {"max_daily_spend_usd": 5.0}}),
+                    source="bad-catalog")
+            try:
+                assert runtime.generation is before
+                assert before.accounting_service is svc
+                assert svc.accounting_policy == old_policy
+                assert svc._guard._limits == old_limits
+                assert svc._ledger is old_ledger
+                assert getattr(old_ledger, "_closed", True) is False
+            finally:
+                hold.release()
+        finally:
+            _restore_env(saved)
+
+
+# P1-04: requests pinned to the old generation settle through their
+# own references after a new generation is published.
+def test_p104_old_generation_requests_settle_after_publication():
+    import tempfile
+    from decimal import Decimal
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _with_env(FI_GW_ACCOUNTING_MODE="sqlite",
+                          FI_GW_LEDGER_PATH=os.path.join(tmp, "active.db"),
+                          FI_GW_BUDGET_MODE="observe",
+                          FI_GW_PRICES_PATH=None,
+                          FI_GW_REQUIRE_PRICING=None,
+                          FI_GW_SHARED_ADMISSION=None,
+                          FI_GW_PROVIDER_ADAPTER=None)
+        try:
+            runtime = build_runtime(_minimal_config(), source="test")
+            old_service_generation = runtime.generation.generation
+            old_service = runtime.generation.accounting_service
+            old_ledger = old_service.ledger
+            hold = old_service.preflight(
+                client_identity="ci", provider="test", account="",
+                route_id="", model="m", estimate=Decimal("0.10"),
+                attempt_id="p104-old-gen-hold")
+            prepared = runtime.prepare_generation(
+                _minimal_config(), source="next")
+            installed = runtime.install_generation(
+                prepared, expected=runtime.generation.generation)
+        finally:
+            _restore_env(saved)
+        assert runtime.generation is installed
+        assert installed.generation == old_service_generation + 1
+        # The superseded generation is not retired underneath live
+        # work: the old hold settles and the old ledger stays open.
+        hold.release()
+        assert getattr(old_ledger, "_closed", False) is False
+        assert len(old_service._ledger) >= 0
+        new_service = installed.accounting_service
+        assert new_service is not None
+        follow = new_service.preflight(
+            client_identity="ci", provider="test", account="",
+            route_id="", model="m", estimate=Decimal("0.10"),
+            attempt_id="p104-new-gen-hold")
+        follow.release()
+
+
+def test_reload_shares_unresolved_recovery_state():
+    # P0-04: a policy reload that rebuilds the accounting service on
+    # the same ledger must inherit unresolved degraded/pending state
+    # instead of silently clearing degraded admission.
+    import tempfile
+    from decimal import Decimal
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saved = _enforce_env(
+            tmp, _one_dollar_prices(),
+            FI_GW_GLOBAL_DAILY_SPEND_USD="10.00")
+        try:
+            gen1 = build_generation(
+                _minimal_config(
+                    client_quotas={"ci": {"max_daily_spend_usd": 5.0}}),
+                generation_number=1, source="test")
+            svc1 = gen1.accounting_service
+            assert svc1 is not None
+            reservation = svc1.preflight(
+                client_identity="ci", provider="openai", account="a",
+                route_id="r", model="gpt-test", estimate=Decimal("0.40"),
+                attempt_id="share-gen-1")
+            real_note = svc1._ledger.note_dispatch
+            svc1._ledger.note_dispatch = lambda *a, **k: (_ for _ in (
+            )).throw(IOError("disk is gone"))
+            try:
+                try:
+                    svc1.settle(reservation, "uncertain_execution")
+                except IOError:
+                    pass
+                else:
+                    raise AssertionError("expected persistence failure")
+            finally:
+                svc1._ledger.note_dispatch = real_note
+            assert svc1.degraded
+            gen2 = build_generation(
+                _minimal_config(
+                    client_quotas={"ci": {"max_daily_spend_usd": 6.0}}),
+                generation_number=2, source="test", previous=gen1)
+            svc2 = gen2.accounting_service
+            assert svc2 is not svc1
+            # Same ledger: degraded admission carries over, and the
+            # pending settle is still due.
+            assert svc2.degraded
+            assert {record["reservation"].reservation_id
+                    for record in svc2._pending_settles} == \
+                {reservation.reservation_id}
+            assert svc2.recover() == []
+            assert not svc2.degraded
+            assert not svc1.degraded
+        finally:
+            _restore_env(saved)

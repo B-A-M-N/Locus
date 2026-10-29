@@ -23,6 +23,7 @@ gateway scheduling, admission, or transport authority.
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
@@ -75,6 +76,10 @@ class ProviderErrorKind(str, Enum):
     OVERLOAD = "overload"
     INVALID_REQUEST = "invalid_request"
     UPSTREAM_OUTAGE = "upstream_outage"
+    #: Raised by the GATEWAY (not the provider) when the downstream client
+    #: goes away mid-relay. Never a provider-health signal: the upstream
+    #: may have been perfectly healthy.
+    CLIENT_DISCONNECTED = "client_disconnected"
     PROTOCOL_VIOLATION = "protocol_violation"
     UNKNOWN = "unknown"
     #: Raised by the GATEWAY (not the provider) when a request asks for a
@@ -252,17 +257,35 @@ class ProviderResponse:
 
 @dataclass(frozen=True)
 class ProviderTarget:
-    """Where a request goes: the selected upstream root and its extras."""
+    """Where a request goes: the selected upstream root and its extras.
+
+    ``provider``/``account`` name the validated executable identity for
+    this target. They ride along so accounting, logging, and credential
+    selection read ONE target instead of reassembling the identity from
+    plan fields; transport uses only ``base_url``/``extra_headers``.
+    """
 
     base_url: str
     extra_headers: Mapping[str, str] = field(default_factory=dict)
+    provider: str = ""
+    account: str = ""
 
 
 @dataclass(frozen=True)
 class ProviderCredential:
-    """The credential material an adapter turns into its auth header."""
+    """The credential material an adapter turns into its auth header.
+
+    ``provider``/``account`` name the validated executable identity this
+    secret was selected for. Empty means unbound (pass-through mode: the
+    client's own credential IS the upstream identity). A non-empty secret
+    bound to one identity must never serialize for another: adapters
+    refuse the mismatch pre-dispatch instead of leaking the secret
+    across a provider/account boundary.
+    """
 
     secret: str = ""
+    provider: str = ""
+    account: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -497,16 +520,91 @@ MANAGED_OUTBOUND_HEADERS = frozenset({
 })
 
 
+def resolve_outbound_credential_headers(
+    *,
+    scheme: str,
+    client_headers: Optional[Mapping[str, str]],
+    credential_secret: str,
+    body_length: int,
+    extra_headers: Optional[Mapping[str, str]] = None,
+    adapter_name: str = "adapter",
+) -> Dict[str, str]:
+    """Shared managed-vs-passthrough credential rule (legacy parity).
+
+    Managed secret present -> client credentials are stripped and the
+    managed secret is injected under the scheme header. No managed
+    secret -> the client credential (if any) is forwarded verbatim
+    (pass-through execution; the client credential IS the upstream
+    identity, as legacy ``_forward`` did with
+    ``allow_passthrough=True``). With neither, a secret-requiring
+    scheme refuses pre-dispatch (P0-02): an empty managed secret
+    never satisfies the requirement by itself. Adapters must never
+    invent a credential.
+    """
+    scheme_name = str(
+        getattr(scheme, "value", scheme) or "").strip().lower()
+    if (scheme_name and scheme_name != "none"
+            and not str(credential_secret or "").strip()):
+        # P0-02 strict provider authentication contract: Bearer (and
+        # x-api-key) require a secret. Refuse before serialization
+        # when no managed secret exists and the caller supplied no
+        # credential of its own. Explicit passthrough still works:
+        # a client-supplied credential IS the upstream identity.
+        # The failure carries no secret material.
+        supplied = False
+        try:
+            for _name, _value in dict(client_headers or {}).items():
+                if (str(_name or "").strip().lower()
+                        in ("authorization", "x-api-key")
+                        and str(_value or "").strip()):
+                    supplied = True
+                    break
+        except Exception:
+            supplied = False
+        if not supplied:
+            raise AdapterCapabilitiesError(
+                "%s: auth scheme %r requires a credential but none "
+                "was supplied" % (adapter_name, scheme_name),
+                feature="authentication",
+            )
+    from gateway.security.headers import build_outbound_headers
+
+    incoming = dict(client_headers or {})
+    return build_outbound_headers(
+        incoming,
+        upstream_api_key=credential_secret or "",
+        body_length=body_length,
+        auth_scheme=scheme,
+        extra_headers=dict(extra_headers or {}) or None,
+    )
+
+
 # ---------------------------------------------------------------------------
 # URL joining
 # ---------------------------------------------------------------------------
 
 
 def join_upstream_url(base: str, path: str) -> str:
-    """Join a base URL and an endpoint path without duplicating a version root."""
+    """Join a base URL and an endpoint path without duplicating a version root.
+
+    P0-08: the executable destination is validated at construction --
+    non-HTTP(S) schemes, credential-bearing bases, and absolute-URL
+    paths (a URL-substitution attempt) raise instead of concatenating.
+    """
+    from urllib.parse import urlsplit as _urlsplit
+
+    import re as _re
+
     base = (base or "").rstrip("/")
     if not base:
         raise ValueError("upstream base URL must not be empty")
+    _parsed_base = _urlsplit(base)
+    if _parsed_base.scheme not in {"http", "https"} or not _parsed_base.hostname:
+        raise ValueError("upstream base URL must be an HTTP(S) URL with a hostname")
+    if _parsed_base.username is not None or _parsed_base.password is not None:
+        raise ValueError("credential-bearing upstream URLs are not allowed")
+    if _re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", path or ""):
+        raise ValueError("upstream path must not be an absolute URL")
     if path.startswith("/v1/") and (base.endswith("/v1") or base.endswith("/v1/")):
         path = path[len("/v1"):]
     return base + path
@@ -544,6 +642,28 @@ def build_isolated_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}), NoRedirectHandler()
     )
+
+
+def _loopback_plaintext_permitted(host: str) -> bool:
+    """Explicit, well-defined loopback-plaintext policy (P1-04 item 3).
+
+    Cleartext to a strict HTTPS-only adapter is permitted only when the
+    operator explicitly pins ``FI_GW_ALLOW_LOOPBACK_HTTP=1`` AND the
+    destination is loopback. Anything else refuses pre-dispatch with
+    zero upstream contact. The flag is read live so tests can pin and
+    unpin it per case without rebinding adapters.
+    """
+    if os.environ.get("FI_GW_ALLOW_LOOPBACK_HTTP", "0") != "1":
+        return False
+    normalized = (host or "").lower()
+    if normalized == "localhost":
+        return True
+    try:
+        import ipaddress
+
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
 
 
 @dataclass
@@ -650,9 +770,48 @@ class ProviderAdapter(ABC):
             raise PreDispatchValidationError(
                 "credential-bearing upstream URLs are not allowed")
         if parsed.scheme == "http" and not policy.allow_http:
-            raise PreDispatchValidationError(
-                f"{self.name}: plain-text HTTP upstream is not allowed by transport policy"
-            )
+            # P1-04: a strict HTTPS-only adapter refuses plaintext, and a
+            # loopback destination does not override the adapter's own
+            # transport policy. The single explicit exception is an
+            # operator-pinned loopback-plaintext policy for local
+            # test/sidecar fixtures (FI_GW_ALLOW_LOOPBACK_HTTP=1);
+            # without it the refusal happens here with zero upstream
+            # contact. Matches the forward_via_adapter refusal, which
+            # has no implicit carve-out.
+            if not _loopback_plaintext_permitted(parsed.hostname or ""):
+                raise PreDispatchValidationError(
+                    f"{self.name}: plain-text HTTP upstream is not allowed "
+                    "by transport policy (set FI_GW_ALLOW_LOOPBACK_HTTP=1 "
+                    "to permit loopback cleartext explicitly)"
+                )
+        if parsed.scheme == "http":
+            # P0-08: a credential-bearing plaintext upstream requires
+            # explicit operator opt-in, else it is refused pre-dispatch
+            # with zero upstream contact. The loopback carve-out above
+            # stays the only trusted-plaintext case. Mirrors the
+            # install-time config refusal
+            # (FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH).
+            host = (parsed.hostname or "").lower()
+            loopback = host == "localhost"
+            if not loopback:
+                try:
+                    import ipaddress
+
+                    loopback = ipaddress.ip_address(host).is_loopback
+                except ValueError:
+                    loopback = False
+            if not loopback:
+                lowered = {str(k).lower() for k in (request.headers or {})}
+                carries_credential = bool(
+                    lowered & {"authorization", "x-api-key"}
+                )
+                if carries_credential and os.environ.get(
+                    "FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH", "0"
+                ) != "1":
+                    raise PreDispatchValidationError(
+                        f"{self.name}: credential-bearing plain-text HTTP "
+                        "upstream requires FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH=1"
+                    )
         if not policy.follow_redirects:
             headers = dict(request.headers)
             headers["Connection"] = "close"
@@ -669,13 +828,36 @@ class ProviderAdapter(ABC):
             response = opener.open(http_request, timeout=timeout)
         except urllib.error.HTTPError as exc:
             body = exc.read(65_536) if exc.fp else b""
+            # Lowercase keys match the legacy _forward contract: every
+            # internal consumer reads normalized names and the relayed
+            # wire bytes carry the same casing as the legacy path.
             headers_map = {str(k).lower(): str(v) for k, v in (exc.headers or {}).items()}
+            if 300 <= exc.code < 400:
+                # P0-08: redirects are refused, never followed, and the
+                # Location is dropped at transport so it cannot be
+                # relayed downstream across a route boundary (mirrors
+                # normalize_upstream_open, which drops body AND Location).
+                # The dropped body must not leave framing headers behind:
+                # a stale Content-Length would read as a truncated body
+                # downstream (retryable transport failure) instead of the
+                # terminal redirect refusal, repeating the refused dispatch.
+                headers_map.pop("location", None)
+                headers_map.pop("content-length", None)
+                headers_map.pop("transfer-encoding", None)
+                body = b""
             execution.response = ProviderResponse(
                 status=exc.code, headers=headers_map, body=body, stream=None
             )
             exc.close()
             return execution
         headers_map = {str(k).lower(): str(v) for k, v in response.headers.items()}
+        if 300 <= int(getattr(response, "status", 0) or 0) < 400:
+            # Same refusal on the non-error path: no Location survives
+            # for a downstream relay, and no framing header may claim
+            # the dropped body (see above).
+            headers_map.pop("location", None)
+            headers_map.pop("content-length", None)
+            headers_map.pop("transfer-encoding", None)
         execution.response = ProviderResponse(
             status=response.status, headers=headers_map, body=b"", stream=response
         )

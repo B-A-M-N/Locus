@@ -46,6 +46,7 @@ from gateway.providers.base import (
     decode_json_body,
     extract_retry_after,
     join_upstream_url,
+    resolve_outbound_credential_headers,
     serialize_json,
     usage_block_from,
 )
@@ -103,15 +104,11 @@ class AnthropicAdapter(FramedStreamAdapter):
         credential: ProviderCredential,
     ) -> ProviderRequest:
         check_feature_request(self.capabilities(), request)
-        if not credential.secret:
-            raise AdapterCapabilitiesError(
-                "anthropic: provider requires a credential but none was supplied"
-            )
         if request.endpoint == "models":
             return ProviderRequest(
                 "GET",
                 join_upstream_url(target.base_url, MODELS_PATH),
-                self._headers(target, credential),
+                self._headers(target, credential, client_headers=request.client_headers),
                 b"",
             )
         if request.endpoint not in {"messages", "chat", "completion"}:
@@ -141,21 +138,29 @@ class AnthropicAdapter(FramedStreamAdapter):
                 )
         body = serialize_json(payload)
         url = join_upstream_url(target.base_url, MESSAGES_PATH)
-        return ProviderRequest("POST", url, self._headers(target, credential, body), body)
+        return ProviderRequest(
+            "POST",
+            url,
+            self._headers(target, credential, body, client_headers=request.client_headers),
+            body,
+        )
 
     def _headers(
         self,
         target: ProviderTarget,
         credential: ProviderCredential,
         body: bytes = b"",
+        client_headers: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, str]:
-        headers: Dict[str, str] = {
-            "x-api-key": credential.secret,
-            "anthropic-version": self.anthropic_version,
-            "Content-Type": "application/json",
-        }
-        if body:
-            headers["Content-Length"] = str(len(body))
+        headers = resolve_outbound_credential_headers(
+            scheme="x-api-key",
+            client_headers=client_headers,
+            credential_secret=credential.secret,
+            body_length=len(body),
+            adapter_name="anthropic",
+        )
+        headers["anthropic-version"] = self.anthropic_version
+        headers["Content-Type"] = "application/json"
         return headers
 
     # -- errors ---------------------------------------------------------------

@@ -712,11 +712,13 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(
             public_methods,
             {
-                "acquire", "activate", "audit_log", "expire", "get_record",
-                "inflight_count", "lease_for_target", "promote",
-                "provider_adapter", "purge", "quarantine", "register",
-                "release", "resolve_for_principal", "revoke", "rotate",
-                "secret_for", "select", "stage_candidate", "status",
+                "acquire", "activate", "active_matches", "audit_log", "close",
+                "expire", "get_record", "inflight_count", "install_active",
+                "install_active_idempotent", "lease_for_target", "promote",
+                "provider_adapter", "purge", "quarantine", "reconcile_operation",
+                "register", "release", "resolve_for_principal",
+                "revoke", "rotate", "secret_for", "select", "stage_candidate",
+                "status",
             },
         )
 

@@ -40,6 +40,8 @@ import dataclasses
 from dataclasses import dataclass
 from typing import Dict, Mapping, Optional, Tuple
 
+from urllib.parse import urlsplit as _urlsplit
+
 from gateway.providers.base import (
     AdapterCapabilitiesError,
     AuthScheme,
@@ -54,6 +56,7 @@ from gateway.providers.base import (
     check_feature_request,
     decode_json_body,
     extract_retry_after,
+    join_upstream_url,
     serialize_json,
 )
 from gateway.providers.openai_compatible import (
@@ -103,9 +106,12 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
 
     The parent's ``build_request`` hardcodes ``/v1/chat/completions`` and
     ``/v1/models`` against the target base URL, which is wrong when the base
-    already ends in ``/api/v1``. OpenRouter owns its own composition here:
-    the effective base is normalized to end in ``/api/v1`` and the paths are
-    ``/chat/completions`` and ``/models``.
+    is a genuine OpenRouter origin ending in ``/api/v1``. OpenRouter owns
+    its own composition here: genuine ``openrouter.ai`` origins are
+    normalized to end in ``/api/v1`` and use ``/chat/completions`` and
+    ``/models``. Explicit non-OpenRouter bases (mocks, proxies, compatible
+    upstreams) are used verbatim with the parent ``/v1/...`` paths, so an
+    operator-declared destination is never rewritten.
     """
 
     name = "openrouter"
@@ -125,10 +131,38 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
             return base + "/v1"
         return base + API_VERSION_SEGMENT
 
+    @staticmethod
+    def _is_openrouter_origin(base_url: str) -> bool:
+        """True only for genuine OpenRouter origins.
+
+        Operator-declared compatibility bases (mocks, proxies, alternate
+        OpenAI-compatible upstreams) must be used verbatim: forcing
+        ``/api/v1`` onto them rewrites an explicitly validated destination.
+        """
+        try:
+            host = (_urlsplit(base_url or "").hostname or "").lower()
+        except Exception:
+            return False
+        return host == "openrouter.ai" or host.endswith(".openrouter.ai")
+
     def _effective_base(self, target: ProviderTarget) -> str:
-        return self._normalized_base(
-            target.base_url if target.base_url else self.config.base_url
-        )
+        raw = target.base_url if target.base_url else self.config.base_url
+        if self._is_openrouter_origin(raw):
+            return self._normalized_base(raw)
+        return (raw or "").rstrip("/")
+
+    def _endpoint_paths(self, target: ProviderTarget) -> Tuple[str, str]:
+        """Return (chat_path, models_path) for the target's origin.
+
+        Genuine OpenRouter origins use ``/chat/completions`` + ``/models``
+        against the normalized ``.../api/v1`` base. Compatibility bases use
+        the parent OpenAI-compatible ``/v1/...`` paths against the base
+        verbatim.
+        """
+        raw = target.base_url if target.base_url else self.config.base_url
+        if self._is_openrouter_origin(raw):
+            return (CHAT_COMPLETIONS_PATH, MODELS_PATH)
+        return ("/v1/chat/completions", "/v1/models")
 
     # -- capabilities ----------------------------------------------------------
 
@@ -164,8 +198,11 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
         target: ProviderTarget,
         credential: ProviderCredential,
         body: bytes = b"",
+        client_headers: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, str]:
-        headers = super()._headers(target, credential, body=body)
+        headers = super()._headers(
+            target, credential, body=body, client_headers=client_headers
+        )
         # Config-owned attribution applied LAST so it wins over any
         # client-supplied value in target.extra_headers. Empty config values
         # leave the header absent entirely.
@@ -220,15 +257,19 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
         check_feature_request(self.capabilities(), request)
         payload = dict(request.payload)
         base = self._effective_base(target)
+        chat_path, models_path = self._endpoint_paths(target)
         if request.endpoint == "models":
-            url = base + MODELS_PATH
-            headers = self._headers(target, credential, body=b"")
+            url = join_upstream_url(base, models_path)
+            headers = self._headers(
+                target, credential, body=b"",
+                client_headers=request.client_headers,
+            )
             return ProviderRequest("GET", url, headers, b"")
         if request.endpoint not in {"chat", "completion"}:
             raise AdapterCapabilitiesError(
                 f"{self.name}: unsupported endpoint intent {request.endpoint!r}"
             )
-        url = base + CHAT_COMPLETIONS_PATH
+        url = join_upstream_url(base, chat_path)
         if not payload:
             raise AdapterCapabilitiesError(
                 f"{self.name}: chat request carries no serializable payload"
@@ -250,7 +291,10 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
         if request.response_format and "response_format" not in payload:
             payload["response_format"] = dict(request.response_format)
         body = serialize_json(payload)
-        headers = self._headers(target, credential, body=body)
+        headers = self._headers(
+            target, credential, body=body,
+            client_headers=request.client_headers,
+        )
         return ProviderRequest("POST", url, headers, body)
 
     # -- errors -----------------------------------------------------------------------

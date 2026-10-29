@@ -40,6 +40,7 @@ __all__ = [
     "BudgetScope",
     "BudgetDecision",
     "BudgetExceededError",
+    "AccountingDegradedError",
     "BudgetGuard",
     "BudgetHold",
 ]
@@ -94,6 +95,21 @@ class BudgetExceededError(Exception):
     def __init__(self, decision: BudgetDecision) -> None:
         super().__init__(f"budget exceeded: {decision.reason}")
         self.decision = decision
+
+
+class AccountingDegradedError(BudgetExceededError):
+    """New billable dispatches are refused: accounting is degraded.
+
+    Raised by spend-authorization gates (preflight/reserve) after a
+    settlement persistence failure left an uncertain liability without
+    a confirmed durable record. Subclasses
+    :class:`BudgetExceededError` so existing denial handling
+    (gateway 429, no upstream contact) applies; the decision reason
+    names the failed phase and scope. Recording actuals stays
+    available -- only new exposure is blocked -- until
+    :meth:`AccountingService.recover` finishes the interrupted
+    settlements.
+    """
 
 
 @dataclass(frozen=True)
@@ -468,6 +484,16 @@ class BudgetGuard:
         """
         query = self._query_for(limit)
         total = Decimal("0")
+        # P0-03: one exposure, counted once. A retained in-memory
+        # liability and its durable uncertain marker row describe the
+        # SAME exposure (the marker is the crash-backup of the hold
+        # the settle path just retained). Counting both would double
+        # the fence. Shadowed rows are skipped below.
+        shadowed_attempts = set()
+        for liability in self._liabilities:
+            attempt = getattr(liability, "attempt_id", None)
+            if attempt:
+                shadowed_attempts.add(attempt)
         for hold in self._holds:
             if hold.released:
                 continue
@@ -514,13 +540,18 @@ class BudgetGuard:
         # the only record that the spend may already have happened.
         # Live ``dispatched`` rows are deliberately excluded -- their
         # in-memory hold is still open and counting both would
-        # double-reserve (see the ledger contract). Ledgers without
-        # lifecycle tracking simply contribute nothing here.
+        # double-reserve (see the ledger contract). Likewise an
+        # ``uncertain`` row shadowed by a live in-memory liability for
+        # the same attempt is skipped -- same exposure, one count.
         outstanding = getattr(
             self._ledger, "outstanding_liabilities", None
         )
         if callable(outstanding):
             for row in outstanding():
+                if row.get("attempt_id") in shadowed_attempts:
+                    # The in-memory liability above already counts
+                    # this exposure; the row is its crash-backup.
+                    continue
                 if (
                     query.client_identity is not None
                     and row.get("client_identity")
@@ -778,16 +809,37 @@ class BudgetGuard:
             return hold
 
     def check_observation(self, observation, table) -> BudgetDecision:
-        """Pre-flight estimate then check, using the observation's identities."""
+        """Pre-flight estimate then check, using the observation's identities.
+
+        An unquantified observation (no price, or incomplete usage whose
+        cost cannot be proven) denies fail-closed: projecting $0 for
+        unknown spend would authorize unbounded liability. The denial
+        names the scope and the missing evidence.
+        """
         from gateway.accounting.pricing import observation_cost
 
         estimate = observation_cost(observation, table)
-        projected = estimate if estimate is not None else Decimal("0")
+        if estimate is None:
+            return BudgetDecision(
+                allowed=False,
+                scope=BudgetScope.GLOBAL,
+                period=BudgetPeriod.DAILY,
+                limit=Decimal("0"),
+                spend_so_far=Decimal("0"),
+                projected_spend=Decimal("0"),
+                client_identity=observation.client_identity,
+                provider=observation.provider,
+                reason=(
+                    "unquantified spend: no price or incomplete usage "
+                    "for this (provider, model); unpriced spend cannot "
+                    "be proven within budget"
+                ),
+            )
         return self.check(
             client_identity=observation.client_identity,
             provider=observation.provider,
             account=observation.account,
             route_id=observation.route_id,
-            projected_cost=projected,
+            projected_cost=estimate,
             at=observation.timestamp,
         )

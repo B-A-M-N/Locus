@@ -22,7 +22,7 @@ table below is the pre-programme baseline.
 | Model registry and routing | `gateway/models/`, `gateway/router/` | wired, opt-in via `GatewayHandler.model_router` |
 | Request lifecycle state machine | `gateway/lifecycle.py` | wired, opt-in via `FI_GW_LIFECYCLE_V2` (unknown upstream outcome becomes UNCERTAIN, never an automatic replay) |
 | Hierarchical admission | `gateway/admission.py` | wired, opt-in via `FI_GW_SHARED_ADMISSION=1` |
-| Cost accounting | `gateway/accounting/` | package complete; not yet on the live path |
+| Cost accounting | `gateway/accounting/` | package complete; service built per generation, coordinator preflight/record/settle live behind `FI_GW_COORDINATOR_EXECUTE` |
 | Configuration snapshots | `gateway/config.py` | wired, opt-in via `GatewayHandler.config_manager` and `FI_GW_CONFIG_RELOAD` (admin reload action, SIGHUP, per-request generation pinning) |
 | Operational views | `gateway/observability/` | wired, opt-in via `GatewayHandler.operational_views` and `FI_GW_OPERATIONAL_VIEWS` (distinct liveness and readiness probes) |
 | Acceptance harness | `verify/` | 11 checks, exit 0 |
@@ -661,3 +661,37 @@ priority (release blockers first).
 ## Safety
 - Do NOT restart the running `fi-gateway.service` from a half-done extraction.
 - Keep `fi_gateway.py.bak-decompose-usage` until each extraction is committed.
+
+## 2026-10-29 — P0-3/P0-4 live cutover status (feat/security-principal, uncommitted)
+
+- `_proxy` delegates to `gateway/runtime/http.py::execute_coordinator_request`
+  behind `FI_GW_COORDINATOR_EXECUTE`; anything outside the adapter endpoint
+  set (or with no bound adapter) returns `"fallback"` to the legacy loop.
+- Proven: `test_gateway_runtime_coordinator_execute.py` (12 tests) and
+  `test_gateway_runtime_cutover_live.py` (real `build_runtime` + real HTTP).
+- `ProviderTarget` carries provider+account so preflight and record share
+  one accounting identity (was: holds in `probe`, charges in `""`).
+- Known deltas before legacy removal: coordinator now releases the
+  physical ticket before backoff/cooldown and re-admits after (row 76
+  DIRECT RE-ADMIT, resolved); `_legacy_generation`
+  drops `coordinator_execute`/adapter-dict (flag needs installed Runtime).
+  Cancellation/disconnect (row 72: `CLIENT_DISCONNECTED` split) and
+  mid-request reload/generation pinning (row 75) ARE proven end-to-end.
+  Update 2026-10-29 (evening): `_forward` is removed; `_proxy` is a thin
+  delegate (coordinator stages + `execute_coordinator_request` loop +
+  `settle_delegation`) with no fallback execution authority left.
+
+## 2026-10-29 — commit observation + provider-aware pricing (uncommitted)
+
+- `execute_logical_request(..., output_committed=...)`: wire-observed
+  commitment is recorded on the logical request; `evaluate_retry` refuses
+  and a `ReplayBlocked` backstop breaks the loop, so committed bytes never
+  replay. Executor passes `state["headers_sent"]` and closes on cancel.
+- `CompositePriceTable.lookup_for_provider` + `lookup_result`: (provider,
+  model) exact pricing; same model name on two providers charges each
+  provider's own rate, unknown providers stay unpriced.
+- Former residual, now FIXED (ledger row 72): cancelled-by-downstream
+  attempts classified as UPSTREAM_OUTAGE via a `NameError`. Root cause was
+  a bare `outcome` reference in `_finish_stream` (now `pumped.outcome` →
+  `CLIENT_DISCONNECTED`) plus a `_terminal_telemetry` skip so cancels
+  never record a terminal provider failure.

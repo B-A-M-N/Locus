@@ -112,13 +112,16 @@ class CoordinatorDecideTests(unittest.TestCase):
         self.coordinator = RequestCoordinator(SimpleNamespace())
 
     def test_unknown_outcome_terminates_uncertain_exactly_once(self):
+        # v2 contract: an unobserved dispatch is never replayed. The
+        # legacy path (lifecycle_v2=False) retries UNKNOWN per the old
+        # transient policy; this test pins the safe default explicitly.
         logical = LogicalRequest()
         attempt = drive_to_admitted(logical)
         logical.complete_attempt(
             attempt, status=0, outcome_category="transport",
             execution_outcome=ExecutionOutcome.UNKNOWN)
         verdict, decision = self.coordinator.decide_after_failure(
-            logical, attempt)
+            logical, attempt, lifecycle_v2=True)
         self.assertEqual(verdict, "uncertain")
         self.assertEqual(decision.action, RetryDecision.UNCERTAIN_OUTCOME)
         self.assertIs(logical.terminal_state, RequestState.UNCERTAIN)

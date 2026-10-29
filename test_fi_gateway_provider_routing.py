@@ -140,6 +140,14 @@ class ProviderRoutingTestCase(unittest.TestCase):
         loopback = pin_loopback_env()
         loopback.__enter__()
         self.addCleanup(lambda: loopback.__exit__(None, None, None))
+        # P1-04 item 3: these live tests drive real gateways against
+        # loopback mock upstreams over cleartext HTTP, including through
+        # strict HTTPS-only adapters. That is permitted here only by an
+        # explicit per-test pin of the loopback-plaintext policy.
+        explicit_loopback = pinned_env({"FI_GW_ALLOW_LOOPBACK_HTTP": "1"})
+        explicit_loopback.__enter__()
+        self.addCleanup(
+            lambda: explicit_loopback.__exit__(None, None, None))
         self._saved_attrs = {
             name: getattr(GatewayHandler, name) for name in HANDLER_ATTRS
         }
@@ -235,6 +243,78 @@ class TestLegacyUnchanged(ProviderRoutingTestCase):
             )),
             sentinel,
         )
+
+
+class TestManagedOnlyCredentialPolicy(ProviderRoutingTestCase):
+    """C1-05: no silent client-credential substitution for a missing key."""
+
+    BINDING = {"production": "freeinference"}
+
+    def test_missing_managed_credential_makes_zero_upstream_calls(self):
+        # A credential manager is configured but holds no key for the
+        # executable target. The request must fail locally with zero
+        # upstream contact -- never silently forward as passthrough.
+        with running_upstream() as upstream:
+            config = _routing_config(
+                "production", upstream.url, upstream.url, self.BINDING)
+            manager = CredentialManager(store=MemoryCredentialStore())
+            harness = self._start(config, credential_manager=manager)
+            status, _h, body = _post(harness, CHAT_ENDPOINT)
+            self.assertEqual(status, 500)
+            self.assertIn(b"credential_unavailable", body)
+            self.assertEqual(upstream.hits.snapshot(), [])
+
+    def test_wrong_account_credential_makes_zero_upstream_calls(self):
+        # A key for another account is not a substitute for the missing
+        # target key: same local failure, same zero upstream contact.
+        with running_upstream() as upstream:
+            config = _routing_config(
+                "production", upstream.url, upstream.url, self.BINDING)
+            manager = CredentialManager(store=MemoryCredentialStore())
+            manager.register(
+                "freeinference", "someone-else", "not-our-secret")
+            harness = self._start(config, credential_manager=manager)
+            status, _h, body = _post(harness, CHAT_ENDPOINT)
+            self.assertEqual(status, 500)
+            self.assertIn(b"credential_unavailable", body)
+            self.assertEqual(upstream.hits.snapshot(), [])
+
+    def test_explicit_legacy_passthrough_still_reaches_upstream(self):
+        # Intentional legacy passthrough stays available, but only
+        # through explicit validated configuration -- and the client
+        # credential IS the upstream identity (P0-02: an empty
+        # managed secret never satisfies a secret-requiring scheme
+        # by itself).
+        with running_upstream() as upstream:
+            config = _routing_config(
+                "production", upstream.url, upstream.url, self.BINDING,
+                allow_legacy_credential_passthrough=True)
+            manager = CredentialManager(store=MemoryCredentialStore())
+            harness = self._start(config, credential_manager=manager)
+            status, _h, _b = _post(
+                harness, CHAT_ENDPOINT,
+                headers={"Authorization": "Bearer client-passthrough-1"})
+            self.assertEqual(status, 200)
+            hits = upstream.hits.snapshot()
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(
+                hits[0]["headers"].get("authorization"),
+                "Bearer client-passthrough-1")
+
+    def test_explicit_passthrough_without_any_credential_is_refused(self):
+        # Explicit passthrough with neither a managed secret nor a
+        # client credential cannot authorize a secret-requiring
+        # scheme: the gateway refuses pre-dispatch with zero upstream
+        # calls instead of sending an anonymous request.
+        with running_upstream() as upstream:
+            config = _routing_config(
+                "production", upstream.url, upstream.url, self.BINDING,
+                allow_legacy_credential_passthrough=True)
+            manager = CredentialManager(store=MemoryCredentialStore())
+            harness = self._start(config, credential_manager=manager)
+            status, _h, body = _post(harness, CHAT_ENDPOINT)
+            self.assertEqual(status, 502)
+            self.assertEqual(upstream.hits.snapshot(), [])
 
 
 class TestTwoProvidersOneProcess(ProviderRoutingTestCase):
@@ -340,7 +420,15 @@ class TestProviderScopeAuthorization(ProviderRoutingTestCase):
                     "ci": ("traffic:use", "provider:freeinference"),
                 },
             )
-            harness = self._start(config)
+            # Managed credentials for both environments: this test is
+            # about provider-scope authorization (403), not about
+            # anonymous access (P0-02 refuses credential-less native
+            # dispatch before routing is even reached).
+            manager = self._managed_manager(
+                ("freeinference", "freeinference", FI_KEY),
+                ("openrouter", "openrouter", OR_KEY),
+            )
+            harness = self._start(config, credential_manager=manager)
             status, _h, _b = _post(harness, CHAT_ENDPOINT)
             self.assertEqual(status, 200)
             # The client IS scoped to the global provider id
@@ -452,7 +540,16 @@ class TestOperationalViewsIdentity(ProviderRoutingTestCase):
                 {"production": "freeinference", "openrouter": "openrouter"},
             )
             views = OperationalViews()
-            harness = self._start(config, operational_views=views)
+            # Managed credentials for both environments (P0-02):
+            # per-environment health identity is what is under
+            # test, not anonymous access.
+            manager = self._managed_manager(
+                ("freeinference", "production", FI_KEY),
+                ("openrouter", "openrouter", OR_KEY),
+            )
+            harness = self._start(
+                config, operational_views=views,
+                credential_manager=manager)
             status, _h, _b = _post(harness, CHAT_ENDPOINT)
             self.assertEqual(status, 200)
             status, _h, _b = _post(harness, "/openrouter" + CHAT_ENDPOINT)
@@ -485,7 +582,15 @@ class TestOperationalViewsIdentity(ProviderRoutingTestCase):
                 {"production": "freeinference", "openrouter": "openrouter"},
             )
             views = OperationalViews()
-            harness = self._start(config, operational_views=views)
+            # Managed credential for the failing environment (P0-02):
+            # the recorded route-environment error is what is under
+            # test, not anonymous access.
+            manager = self._managed_manager(
+                ("openrouter", "openrouter", OR_KEY),
+            )
+            harness = self._start(
+                config, operational_views=views,
+                credential_manager=manager)
             status, _h, _b = _post(harness, "/openrouter" + CHAT_ENDPOINT)
             self.assertEqual(status, 500)
             errors = views.errors_view()["errors"]

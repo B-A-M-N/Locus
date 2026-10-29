@@ -148,7 +148,9 @@ class MetaAdapter(OpenAICompatibleAdapter):
         base = self._effective_base(target)
         if request.endpoint == "models":
             url = base + MODELS_PATH
-            headers = self._headers(target, credential, body=b"")
+            headers = self._headers(
+                target, credential, body=b"",
+                client_headers=request.client_headers)
             return ProviderRequest("GET", url, headers, b"")
         if request.endpoint not in {"chat", "completion"}:
             raise AdapterCapabilitiesError(
@@ -170,7 +172,9 @@ class MetaAdapter(OpenAICompatibleAdapter):
         if request.response_format and "response_format" not in payload:
             payload["response_format"] = dict(request.response_format)
         body = serialize_json(payload)
-        headers = self._headers(target, credential, body=body)
+        headers = self._headers(
+            target, credential, body,
+            client_headers=request.client_headers)
         return ProviderRequest("POST", url, headers, body)
 
     # -- errors / usage / streaming: inherited from the OpenAI-compatible parent ---

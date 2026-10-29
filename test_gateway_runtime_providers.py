@@ -40,6 +40,7 @@ from gateway.providers.base import (
     AdapterCapabilitiesError as CapabilitiesError,
     AuthScheme,
     CanonicalRequest,
+    FramedStreamAdapter,
     ProviderAdapter,
     ProviderCapabilities,
     ProviderCredential,
@@ -57,7 +58,7 @@ from gateway.providers.base import (
     UsageProvenance,
     build_isolated_opener,
 )
-from gateway.providers.execution import execute_attempt
+from gateway.providers.execution import execute_attempt, forward_via_adapter
 from gateway.transport import OutcomeEvidence
 
 TARGET = ProviderTarget(base_url="https://upstream.example")
@@ -269,6 +270,37 @@ class SharedTransportHygieneTests(unittest.TestCase):
             headers={}, body=b"{}")
         with self.assertRaises(ValueError):
             adapter.send(request, timeout=1)
+
+    def test_bridge_declines_unmappable_path_without_dispatch(self):
+        # C3-01 replacement for the deleted bridge-parity case: an
+        # endpoint with no mappable intent declines (None) instead of
+        # dispatching. HTTPS base URL keeps transport policy out of
+        # the assertion; no socket is opened either way.
+        adapter = get("openai_compatible")
+        self.assertIsNone(
+            forward_via_adapter(
+                adapter=adapter,
+                base_url="https://upstream.example.test/v1",
+                raw_path="/v1/embeddings",
+                method="POST",
+                body=b'{"model": "m"}',
+                credential_secret="k1",
+                timeout=5.0))
+
+    def test_bridge_declines_empty_payload_without_dispatch(self):
+        # C3-01 replacement for the deleted bridge-parity case: an
+        # empty JSON payload is refused locally (None), preserving
+        # the legacy behavior of forwarding it verbatim elsewhere.
+        adapter = get("openai_compatible")
+        self.assertIsNone(
+            forward_via_adapter(
+                adapter=adapter,
+                base_url="https://upstream.example.test/v1",
+                raw_path="/v1/chat/completions",
+                method="POST",
+                body=b"{}",
+                credential_secret="k1",
+                timeout=5.0))
 
 
 class ExecutionChainTests(unittest.TestCase):
@@ -801,6 +833,219 @@ class ExecuteAttemptTests(unittest.TestCase):
         )
         self.assertEqual(result.status, 200)
         self.assertEqual(seen[0][0], 200)
+
+
+class _CursorCountingRaw:
+    """Partial-read-capable upstream handle with a read/close log.
+
+    ``infinite`` supplies more bytes whenever the buffer drains, so a
+    test can model a never-ending upstream without storing it.
+    """
+
+    def __init__(self, data=b"", *, infinite=None):
+        self._buf = bytearray(data)
+        self._pos = 0
+        self._infinite = infinite
+        self.reads = 0
+        self.closed = False
+
+    def read(self, n):
+        if self.closed:
+            raise ValueError("read after close")
+        self.reads += 1
+        while self._pos >= len(self._buf) and self._infinite is not None:
+            more = self._infinite()
+            if not more:
+                break
+            self._buf += more
+        if self._pos >= len(self._buf):
+            return b""
+        out = bytes(self._buf[self._pos:self._pos + n])
+        self._pos += len(out)
+        if self._pos > 65536:
+            del self._buf[:self._pos]
+            self._pos = 0
+        return out
+
+    def close(self):
+        self.closed = True
+
+
+class _IncrementalFakeAdapter(FramedStreamAdapter):
+    """Framed fake adapter: stops pulling chunks at its terminal marker."""
+
+    name = "fake-incr"
+    max_frame_bytes = 65536
+
+    def __init__(self, raw=None, status=200):
+        self._raw = raw
+        self._status = status
+
+    def send(self, request, *, timeout=60.0):
+        from gateway.providers.base import Execution
+
+        return Execution(
+            provider=self.name,
+            request=request,
+            response=ProviderResponse(
+                status=self._status,
+                headers={"content-type": "text/event-stream"},
+                body=b"",
+                stream=self._raw,
+            ),
+            raw_handle=self._raw,
+        )
+
+    def capabilities(self):
+        return ProviderCapabilities(
+            provider=self.name,
+            protocol_family="fake",
+            translation_mode=TranslationMode.NATIVE_PASSTHROUGH,
+            auth_scheme=AuthScheme.BEARER,
+            features=frozenset({"streaming"}),
+        )
+
+    def build_request(self, request, target, credential):
+        return ProviderRequest(
+            method="POST", url=target.base_url, headers={}, body=b"{}")
+
+    def classify_error(self, response):
+        return None
+
+    def parse_usage(self, response, *, request=None, request_body=b""):
+        return None
+
+    def transport_policy(self):
+        return TransportPolicy(allow_http=True)
+
+    def _interpret_frame(self, decoded, state):
+        data = decoded.get("data", "")
+        if data == "[DONE]":
+            yield StreamEvent(
+                kind=StreamEventKind.TERMINAL, terminal_kind="done")
+            return
+        yield StreamEvent(kind=StreamEventKind.TEXT_DELTA, text=data)
+
+
+class _DirectStreamAdapter(_FakeTestAdapter):
+    """Fake adapter with a scripted in-memory stream (no socket)."""
+
+    def __init__(self, raw, status=200):
+        super().__init__()
+        self._raw = raw
+        self._status = status
+
+    def send(self, request, *, timeout=60.0):
+        from gateway.providers.base import Execution
+
+        return Execution(
+            provider=self.name,
+            request=request,
+            response=ProviderResponse(
+                status=self._status,
+                headers={"content-type": "text/event-stream"},
+                body=b"",
+                stream=self._raw,
+            ),
+            raw_handle=self._raw,
+        )
+
+
+def _stream_request():
+    return CanonicalRequest(
+        endpoint="chat", model="m",
+        payload={"model": "m", "messages": []},
+        stream=True,
+    )
+
+
+class StreamBoundsTests(unittest.TestCase):
+    """P1-02b: incremental interpretation bounds on the stream path."""
+
+    def _execute(self, adapter, raw, **overrides):
+        kwargs = dict(
+            adapter=adapter,
+            target=ProviderTarget(base_url="https://u.example"),
+            request=_stream_request(),
+            credential=ProviderCredential(secret="upstream-secret-001"),
+            timeout=10.0,
+        )
+        kwargs.update(overrides)
+        return execute_attempt(**kwargs)
+
+    def test_long_stream_stops_pulling_after_terminal(self):
+        # Ten events, a terminal marker, then an endless tail: a
+        # buffering implementation reads the whole tail to the byte
+        # bound, but incremental interpretation stops pulling once the
+        # terminal marker arrives, so reads stay small and the result
+        # is clean with the socket closed.
+        head = b"".join(
+            b'data: {"t":%d}\n\n' % i for i in range(10))
+        head += b"data: [DONE]\n\n"
+        raw = _CursorCountingRaw(
+            head, infinite=lambda: b'data: {"pad": "x"}\n\n')
+        result = self._execute(
+            _IncrementalFakeAdapter(raw), raw, max_stream_bytes=1 << 20)
+        self.assertFalse(result.terminal_incomplete)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.evidence, OutcomeEvidence.EXECUTED)
+        texts = [e.text for e in result.events
+                 if e.kind == StreamEventKind.TEXT_DELTA]
+        self.assertEqual(len(texts), 10)
+        self.assertEqual(result.events[-1].kind, StreamEventKind.TERMINAL)
+        self.assertLessEqual(raw.reads, 600)
+        self.assertTrue(raw.closed)
+
+    def test_infinite_malformed_source_stays_bounded(self):
+        # A never-ending source with no event boundary at all must
+        # still terminate, report the failure, close the socket, and
+        # retain only a bounded diagnostic window -- never the whole
+        # bounded stream.
+        from gateway.providers import execution as execution_mod
+
+        raw = _CursorCountingRaw(infinite=lambda: b"x" * 4096)
+        result = self._execute(
+            _IncrementalFakeAdapter(raw), raw, max_stream_bytes=1 << 20)
+        self.assertTrue(result.terminal_incomplete)
+        self.assertIsNotNone(result.error)
+        self.assertEqual(result.evidence, OutcomeEvidence.UNKNOWN)
+        self.assertLessEqual(
+            len(result.body), execution_mod.MAX_RETAINED_STREAM_BYTES)
+        self.assertTrue(raw.closed)
+
+    def test_oversize_single_event_rejected_bounded(self):
+        # One SSE event over the frame bound is a bounded rejection --
+        # a single ERROR event -- with bounded reads and retention.
+        from gateway.providers import execution as execution_mod
+
+        big = b"data: " + b"y" * (256 * 1024) + b"\n\n"
+        raw = _CursorCountingRaw(big)
+        adapter = _IncrementalFakeAdapter(raw)
+        adapter.max_frame_bytes = 1024
+        result = self._execute(
+            adapter, raw, max_stream_bytes=8 << 20)
+        self.assertEqual(len(result.events), 1)
+        self.assertEqual(result.events[0].kind, StreamEventKind.ERROR)
+        self.assertIsNotNone(result.error)
+        assert result.error is not None
+        self.assertEqual(
+            result.error.kind, ProviderErrorKind.PROTOCOL_VIOLATION)
+        self.assertLessEqual(
+            len(result.body), execution_mod.MAX_RETAINED_STREAM_BYTES)
+        self.assertTrue(raw.closed)
+
+    def test_on_headers_raise_closes_upstream(self):
+        # A raising on_headers hook must not leak the upstream handle:
+        # the stream is closed and the fault propagates.
+        raw = _CursorCountingRaw(b'data: {"t":1}\n\ndata: [DONE]\n\n')
+        adapter = _DirectStreamAdapter(raw)
+
+        def _boom(status, headers):
+            raise RuntimeError("telemetry down")
+
+        with self.assertRaises(RuntimeError):
+            self._execute(adapter, raw, on_headers=_boom)
+        self.assertTrue(raw.closed)
 
 
 if __name__ == "__main__":

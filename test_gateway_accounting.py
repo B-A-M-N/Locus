@@ -225,6 +225,93 @@ class TestPricing(unittest.TestCase):
         )
         self.assertIsNone(observation_cost(obs, OPENAI_TABLE))
 
+    def test_missing_usage_is_unknown_not_zero(self):
+        # P0-04: a 200 with no usage block is NOT a proven $0 call.
+        # Missing fields must not zero-fill the cost computation.
+        for block in (None, {}, {"prompt_tokens": 100},
+                      {"completion_tokens": 40}):
+            obs = normalize_usage(
+                provider="openai", account="a", model="gpt-test",
+                route_id="r", client_identity="c", credential_id="cred",
+                credential_version="v1", attempt=1,
+                usage_block=block,
+                now=lambda: datetime(2026, 1, 1, tzinfo=UTC),
+            )
+            self.assertIsNone(
+                observation_cost(obs, OPENAI_TABLE),
+                "block %r must be unpriced, never $0" % (block,))
+
+    def test_reported_zero_is_a_real_zero(self):
+        # P0-04 guard rail: an explicitly reported zero IS billable
+        # evidence of a free call -- only ABSENT values are unknown.
+        obs = normalize_usage(
+            provider="openai", account="a", model="gpt-test",
+            route_id="r", client_identity="c", credential_id="cred",
+            credential_version="v1", attempt=1,
+            usage_block={"prompt_tokens": 0, "completion_tokens": 0},
+            now=lambda: datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        self.assertEqual(observation_cost(obs, OPENAI_TABLE), Decimal("0"))
+
+    def test_partial_cache_fields_still_price(self):
+        # Cache counters are optional evidence: input+output reported
+        # with only a cache read still prices (absent cache-write is
+        # no write, not unknown spend).
+        obs = normalize_usage(
+            provider="anthropic", account="a", model="claude-test",
+            route_id="r", client_identity="c", credential_id="cred",
+            credential_version="v1", attempt=1,
+            usage_block={"input_tokens": 500, "output_tokens": 120,
+                         "cache_read_input_tokens": 200},
+            now=lambda: datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        cost = observation_cost(obs, ANTHROPIC_TABLE)
+        self.assertEqual(
+            cost,
+            Decimal(500) * Decimal("0.000003")
+            + Decimal(120) * Decimal("0.000015")
+            + Decimal(200) * Decimal("0.0000003"))
+
+    def test_malformed_token_counts_are_unknown(self):
+        # P0-04: negative (or non-integer) counts are corrupt usage
+        # evidence, never negative spend. They poison the observation
+        # to unknown instead of minting money.
+        from gateway.providers.base import TokenCount
+        bad = normalize_usage(
+            provider="openai", account="a", model="gpt-test",
+            route_id="r", client_identity="c", credential_id="cred",
+            credential_version="v1", attempt=1,
+            usage_block={"prompt_tokens": 100, "completion_tokens": 40},
+            now=lambda: datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        object.__setattr__(
+            bad, "input_tokens",
+            TokenCount(value=-100, provenance=UsageProvenance.REPORTED))
+        self.assertIsNone(observation_cost(bad, OPENAI_TABLE))
+
+    def test_incomplete_stream_usage_records_unpriced(self):
+        # P0-04 end to end: a truncated stream's partial usage (input
+        # observed, output never arrived) records an unpriced entry --
+        # retained in the ledger, contributing no authoritative spend.
+        from gateway.accounting import AccountingService, BudgetGuard
+        ledger = SpendLedger()
+        guard = BudgetGuard(
+            ledger, (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                            Decimal("10.00")),))
+        service = AccountingService(ledger, guard, OPENAI_TABLE)
+        obs = normalize_usage(
+            provider="openai", account="a", model="gpt-test",
+            route_id="r", client_identity="c", credential_id="cred",
+            credential_version="v1", attempt=1, wasted=True,
+            usage_block={"prompt_tokens": 100},
+            now=lambda: datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        entry = service.record_attempt(obs, attempt_id="s-1")
+        self.assertIsNone(entry.cost)
+        self.assertFalse(entry.priced)
+        self.assertEqual(len(ledger), 1)
+        self.assertEqual(ledger.sum_spend(SpendQuery()), Decimal("0"))
+
     def test_known_model_prices_with_exact_decimal(self):
         obs = normalize_usage(
             provider="openai", account="a", model="gpt-test",
@@ -276,6 +363,45 @@ class TestPricing(unittest.TestCase):
         self.assertIsInstance(t2.lookup("other-model"), NoPrice)
         # original table untouched
         self.assertTrue(OPENAI_TABLE.lookup("other-model").priced)
+
+    def test_shared_model_name_resolves_per_provider(self):
+        # Two providers price the SAME model name differently: the
+        # observation's own provider selects the rate. Model-only
+        # lookup stays fail-closed ambiguous; provider-aware lookup
+        # charges each provider's exact rate, and an unknown provider
+        # stays unpriced with no cross-provider fallback.
+        from gateway.accounting.pricing import CompositePriceTable
+        cheap = PriceTable(
+            provider="cheap-ai", version="2026-01", rates={
+                "same-model": ModelPrice(
+                    input_rate=Decimal("0.000001"),
+                    output_rate=Decimal("0.000002")),
+            })
+        pricey = PriceTable(
+            provider="pricey-ai", version="2026-01", rates={
+                "same-model": ModelPrice(
+                    input_rate=Decimal("0.000100"),
+                    output_rate=Decimal("0.000200")),
+            })
+        catalog = CompositePriceTable(
+            {"cheap-ai": cheap, "pricey-ai": pricey})
+        self.assertFalse(catalog.lookup("same-model").priced)
+
+        def obs_for(provider):
+            return normalize_usage(
+                provider=provider, account="a", model="same-model",
+                route_id="r", client_identity="c", credential_id="cred",
+                credential_version="v1", attempt=1,
+                usage_block={"prompt_tokens": 1000,
+                             "completion_tokens": 500},
+                now=lambda: datetime(2026, 1, 1, tzinfo=UTC),
+            )
+
+        cheap_cost = observation_cost(obs_for("cheap-ai"), catalog)
+        pricey_cost = observation_cost(obs_for("pricey-ai"), catalog)
+        self.assertEqual(cheap_cost, Decimal("0.002"))
+        self.assertEqual(pricey_cost, Decimal("0.200"))
+        self.assertIsNone(observation_cost(obs_for("ghost-ai"), catalog))
 
     def test_cache_write_rate_used_for_anthropic_cache_creation(self):
         price = ANTHROPIC_TABLE.lookup("claude-test").price
@@ -446,6 +572,22 @@ class TestBudgets(unittest.TestCase):
         decision = guard.check_observation(obs, OPENAI_TABLE)
         self.assertTrue(decision.allowed)
         self.assertEqual(decision.projected_spend, Decimal("0.60"))
+
+    def test_unquantified_observation_check_denies_fail_closed(self):
+        # P0-04: an observation with no quantifiable cost must deny,
+        # never project $0 and allow. Missing usage is unknown spend.
+        ledger = SpendLedger()
+        guard = BudgetGuard.client_daily(ledger, "client-1", Decimal("1.00"))
+        obs = normalize_usage(
+            provider="openai", account="acct-1", model="gpt-test",
+            route_id="r", client_identity="client-1", credential_id="cred",
+            credential_version="v1", attempt=1,
+            usage_block={"prompt_tokens": 400_000},
+            now=lambda: datetime(2026, 1, 5, 12, 0, 0, tzinfo=UTC),
+        )
+        decision = guard.check_observation(obs, OPENAI_TABLE)
+        self.assertFalse(decision.allowed)
+        self.assertIn("unquantified", decision.reason)
 
     def test_naive_timestamps_treated_as_utc(self):
         ledger = self._ledger_with(Decimal("0.99"))

@@ -588,3 +588,71 @@ class TestAcquireAdmission:
         assert kind == "rejected"
         assert rej.downstream_status == 429
         assert rej.error_code == "UPSTREAM_RATE_LIMITED_COOLDOWN"
+
+
+class TestBudgetOwnership:
+    """P0-03: preflight holds are owned from acquisition, with
+    dispatch-aware scope cleanup (never a blind release)."""
+
+    def _ownership(self):
+        from gateway.runtime.context import (
+            BudgetOwnership,
+            RequestResources,
+        )
+
+        settled = []
+
+        class FakeService:
+            def settle(self, reservation, outcome):
+                settled.append((reservation, outcome))
+
+        resources = RequestResources()
+        ownership = resources.register_budget_ownership(
+            object(), FakeService())
+        return resources, ownership, settled
+
+    def test_never_dispatched_settles_not_executed(self):
+        resources, ownership, settled = self._ownership()
+        assert ownership.state == "pre_dispatch"
+        resources.close()
+        assert ownership.state == "settled"
+        assert [outcome for _, outcome in settled] == [
+            "confirmed_not_executed"]
+
+    def test_dispatched_unsettled_retains_uncertain_liability(self):
+        resources, ownership, settled = self._ownership()
+        ownership.mark_dispatched()
+        assert ownership.state == "dispatch_possible"
+        resources.close()
+        assert [outcome for _, outcome in settled] == [
+            "uncertain_execution"]
+
+    def test_coordinator_settled_is_a_scope_noop(self):
+        resources, ownership, settled = self._ownership()
+        ownership.mark_dispatched()
+        ownership.mark_settled()
+        assert ownership.state == "settled"
+        resources.close()
+        assert settled == []
+
+    def test_cleanup_is_idempotent(self):
+        resources, ownership, settled = self._ownership()
+        ownership.mark_dispatched()
+        ownership.cleanup()
+        ownership.cleanup()
+        resources.close()
+        assert [outcome for _, outcome in settled] == [
+            "uncertain_execution"]
+
+    def test_release_errors_do_not_escape_scope(self):
+        from gateway.runtime.context import RequestResources
+
+        class BadService:
+            def settle(self, reservation, outcome):
+                raise RuntimeError("ledger down")
+
+        resources = RequestResources()
+        resources.register_budget_ownership(object(), BadService())
+        resources.close()  # must not raise
+        assert resources.release_errors
+        assert resources.release_errors[0][0] == "budget-ownership"

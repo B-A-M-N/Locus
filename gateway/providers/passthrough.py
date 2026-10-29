@@ -1,0 +1,325 @@
+"""Verbatim (adapter-less) upstream passthrough.
+
+Fallback migration (P0-4): the requests the adapter-owned executor
+cannot translate -- unmapped endpoints, missing adapters, empty
+bodies, unparsable or non-dict payloads -- keep the legacy
+forward-raw contract instead of falling back to ``_proxy``/``_forward``:
+
+* method, path, headers and body cross the boundary byte-for-byte
+  (``build_outbound_headers`` hygiene still applies: gateway-control,
+  hop-by-hop, cookie and duplicate-credential headers never cross);
+* the credential is the managed upstream secret when one is bound,
+  else the client's own credential headers (pass-through mode);
+* redirects are refused, environment proxies are never inherited
+  (shared isolated transport, same as every adapter);
+* retries, admission re-entry, telemetry, accounting and the request
+  log all run through the normal coordinator pipeline -- a
+  passthrough attempt is an ordinary physical attempt.
+
+What is intentionally NOT preserved: the legacy opener inherited
+proxy handling from the process environment; the isolated transport
+does not. A deployment that relied on ``HTTP(S)_PROXY`` for gateway
+-> upstream traffic must set the explicit gateway proxy policy
+instead of inheriting it.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Generator, Iterable, Mapping
+
+from gateway.providers.base import (
+    FEATURE_MULTIMODAL,
+    FEATURE_REASONING,
+    FEATURE_STREAMING,
+    FEATURE_STRUCTURED_OUTPUT,
+    FEATURE_TOOLS,
+    FEATURE_USAGE_IN_STREAM,
+    AuthScheme,
+    CanonicalRequest,
+    PreDispatchValidationError,
+    ProviderAdapter,
+    ProviderCapabilities,
+    ProviderCredential,
+    ProviderError,
+    ProviderErrorKind,
+    ProviderRequest,
+    ProviderTarget,
+    StreamEvent,
+    StreamEventKind,
+    TranslationMode,
+    TransportPolicy,
+)
+from gateway.security.headers import build_outbound_headers
+
+#: Upper bound for the read-only usage scan: usage blocks are small;
+#: anything larger is not a usage observation worth JSON-parsing.
+_MAX_USAGE_SCAN_BYTES = 1 << 20
+
+#: ``CanonicalRequest.extra`` keys carrying the verbatim wire image.
+EXTRA_METHOD = "passthrough_method"
+EXTRA_URL = "passthrough_url"
+EXTRA_BODY = "passthrough_body"
+EXTRA_CLIENT_HEADERS = "passthrough_client_headers"
+
+
+class PassthroughAdapter(ProviderAdapter):
+    """A provider adapter that translates nothing.
+
+    ``build_request`` serializes the verbatim wire image stored on the
+    canonical request's ``extra`` mapping (see
+    :func:`passthrough_request`). Capability-wise it preserves
+    everything by construction -- bytes cross unchanged, so no
+    requested feature can be degraded by translation -- and declares
+    the full feature vocabulary accordingly. Usage observations are
+    read-only: a recognized JSON usage block is preserved as REPORTED
+    counts (cache evidence included); anything unrecognized stays
+    absent (never zero-filled) so enforced accounting stays
+    fail-closed.
+    """
+
+    name = "passthrough"
+
+    def capabilities(self) -> ProviderCapabilities:
+        return ProviderCapabilities(
+            provider=self.name,
+            protocol_family="passthrough",
+            translation_mode=TranslationMode.NATIVE_PASSTHROUGH,
+            auth_scheme=AuthScheme.BEARER,
+            features=frozenset({
+                FEATURE_STREAMING,
+                FEATURE_TOOLS,
+                FEATURE_STRUCTURED_OUTPUT,
+                FEATURE_REASONING,
+                FEATURE_MULTIMODAL,
+                FEATURE_USAGE_IN_STREAM,
+            }),
+        )
+
+    def transport_policy(self) -> TransportPolicy:
+        # Plain-HTTP upstreams are the loopback/test and on-premise
+        # case the legacy forwarder always allowed; redirects stay
+        # refused and environment proxies stay uninherited.
+        return TransportPolicy(allow_http=True)
+
+    def build_request(
+        self,
+        request: CanonicalRequest,
+        target: ProviderTarget,
+        credential: ProviderCredential,
+    ) -> ProviderRequest:
+        import urllib.request as _urllib_request
+
+        extra = dict(getattr(request, "extra", None) or {})
+        method = str(extra.get(EXTRA_METHOD, "POST") or "POST").upper()
+        url = str(extra.get(EXTRA_URL, "") or "")
+        raw_body = extra.get(EXTRA_BODY, b"")
+        body = bytes(raw_body) if isinstance(raw_body, (bytes, bytearray)) else b""
+        client_headers = dict(extra.get(EXTRA_CLIENT_HEADERS, None) or {})
+        if not url:
+            raise ValueError("passthrough requires an explicit upstream URL")
+        # P0-08: the validated executable destination is authoritative.
+        # The verbatim URL must itself be a safe HTTP(S) destination, and
+        # when the target names one it must stay under that destination's
+        # origin -- a mismatched/unsafe substitution is refused
+        # pre-dispatch, never serialized.
+        parsed_url = _urllib_request.urlsplit(url)
+        if parsed_url.scheme not in {"http", "https"} or not parsed_url.hostname:
+            raise PreDispatchValidationError(
+                "passthrough requires an HTTP(S) upstream URL with a hostname"
+            )
+        if parsed_url.username is not None or parsed_url.password is not None:
+            raise PreDispatchValidationError(
+                "credential-bearing upstream URLs are not allowed"
+            )
+        base_url = str(getattr(target, "base_url", "") or "")
+        if base_url:
+            parsed_base = _urllib_request.urlsplit(base_url)
+
+            def _origin(parsed: object) -> object:
+                host = str(getattr(parsed, "hostname", "") or "").lower()
+                try:
+                    port = int(getattr(parsed, "port", None) or 0)
+                except (TypeError, ValueError):
+                    port = 0
+                if not port:
+                    port = 443 if getattr(parsed, "scheme", "") == "https" else 80
+                return (getattr(parsed, "scheme", ""), host, port)
+
+            if _origin(parsed_url) != _origin(parsed_base):
+                raise PreDispatchValidationError(
+                    "passthrough URL origin does not match the validated target destination"
+                )
+        # P0-08: no managed secret to an unauthorized identity. When the
+        # target names a (provider, account) identity and a secret is
+        # present, the credential must be bound to that same identity;
+        # a foreign (or unbound) secret is refused pre-dispatch. An
+        # empty secret stays pass-through mode (the client credential IS
+        # the upstream identity).
+        target_provider = str(getattr(target, "provider", "") or "")
+        target_account = str(getattr(target, "account", "") or "")
+        secret = str(getattr(credential, "secret", "") or "")
+        if (target_provider or target_account) and secret:
+            if (str(getattr(credential, "provider", "") or "") != target_provider
+                    or str(getattr(credential, "account", "") or "") != target_account):
+                raise PreDispatchValidationError(
+                    "managed secret is not bound to the target provider/account identity"
+                )
+        headers = build_outbound_headers(
+            client_headers,
+            upstream_api_key=credential.secret or "",
+            body_length=len(body),
+            # No adapter owns the scheme on the passthrough route: the
+            # historical Bearer [REDACTED] (empty secret keeps the client
+            # credential, which IS the upstream credential there).
+            auth_scheme="bearer",
+        )
+        return ProviderRequest(url=url, method=method, headers=headers, body=body)
+
+    def classify_error(self, response: Any) -> Any:
+        status = int(getattr(response, "status", 0) or 0)
+        if 200 <= status < 300:
+            return None
+        if status == 429:
+            return ProviderError(
+                kind=ProviderErrorKind.RATE_LIMITED,
+                message="passthrough: upstream throttled",
+                status=status,
+            )
+        if status == 401:
+            return ProviderError(
+                kind=ProviderErrorKind.AUTH_FAILURE,
+                message="passthrough: upstream rejected the credential",
+                status=status,
+            )
+        if 300 <= status < 400:
+            # Redirects are refused by transport, never followed: a 3xx
+            # that surfaces here is terminal and must not replay.
+            return ProviderError(
+                kind=ProviderErrorKind.INVALID_REQUEST,
+                message="passthrough: upstream redirect refused",
+                status=status,
+            )
+        if 400 <= status < 500:
+            # Client errors never benefit from a replay.
+            return ProviderError(
+                kind=ProviderErrorKind.INVALID_REQUEST,
+                message="passthrough: upstream rejected the request (status %d)"
+                % status,
+                status=status,
+            )
+        return ProviderError(
+            kind=ProviderErrorKind.UPSTREAM_OUTAGE,
+            message="passthrough: upstream failure (status %d)" % status,
+            status=status,
+        )
+
+    def parse_usage(
+        self, response: Any, *, request: Any = None, request_body: bytes = b""
+    ) -> Any:
+        # Read-only usage extraction on the verbatim path: the body
+        # still crosses byte-for-byte, but a recognized JSON usage
+        # block is preserved as a REPORTED observation (cache evidence
+        # included) instead of being dropped. Anything unrecognized --
+        # oversize, non-JSON, non-dict, or no usage block -- stays
+        # absent (never zero-filled) so enforced spend stays
+        # fail-closed.
+        from gateway.providers.base import (
+            ProviderUsage,
+            TokenCount,
+            UsageProvenance,
+            usage_block_from,
+        )
+        from gateway.usage import _cache_evidence
+
+        try:
+            body = bytes(getattr(response, "body", None) or b"")
+        except (TypeError, ValueError):
+            return None
+        if len(body) > _MAX_USAGE_SCAN_BYTES:
+            return None
+        usage = usage_block_from(response)
+        if not isinstance(usage, dict):
+            return None
+
+        def _reported_int(*names: str) -> Any:
+            for name in names:
+                value = usage.get(name)
+                if (isinstance(value, int)
+                        and not isinstance(value, bool) and value >= 0):
+                    return value
+            return None
+
+        input_count = _reported_int("input_tokens", "prompt_tokens")
+        output_count = _reported_int("output_tokens", "completion_tokens")
+        evidence = _cache_evidence(usage)
+        if (input_count is None and output_count is None
+                and not evidence.reported):
+            # A usage-shaped block that measured nothing: stay unknown.
+            return None
+        return ProviderUsage(
+            input_tokens=(
+                TokenCount(input_count, UsageProvenance.REPORTED)
+                if input_count is not None else None
+            ),
+            output_tokens=(
+                TokenCount(output_count, UsageProvenance.REPORTED)
+                if output_count is not None else None
+            ),
+            cached_input_tokens=(
+                TokenCount(evidence.authoritative, UsageProvenance.REPORTED)
+                if evidence.authoritative is not None else None
+            ),
+            model=str(usage.get("model") or ""),
+            raw=dict(usage),
+        )
+
+    def interpret_stream(self, chunks: Iterable[bytes]) -> Generator[StreamEvent, None, None]:
+        # SSE-shaped traffic ends on the terminal marker; anything else
+        # is raw bytes where a clean EOF is the complete body. A stream
+        # that ends without its terminal marker is incomplete, never a
+        # successful completion.
+        buffer = b"".join(chunks)
+        if b"data:" in buffer:
+            for raw in buffer.split(b"\n\n"):
+                line = raw.strip()
+                if not line.startswith(b"data:"):
+                    continue
+                if line[len(b"data:"):].strip() == b"[DONE]":
+                    yield StreamEvent(
+                        kind=StreamEventKind.TERMINAL, terminal_kind="done"
+                    )
+                    return
+            yield StreamEvent(
+                kind=StreamEventKind.TERMINAL, terminal_kind="", incomplete=True
+            )
+            return
+        yield StreamEvent(kind=StreamEventKind.TERMINAL, terminal_kind="done")
+
+
+def passthrough_request(
+    *,
+    method: str,
+    url: str,
+    client_headers: Mapping[str, str],
+    body: bytes,
+    stream: bool = False,
+) -> CanonicalRequest:
+    """Build the canonical request carrying a verbatim wire image.
+
+    The translator-facing fields stay empty (nothing is translated);
+    the exact bytes live under ``extra`` for
+    :meth:`PassthroughAdapter.build_request`.
+    """
+    return CanonicalRequest(
+        endpoint="passthrough",
+        model="",
+        stream=bool(stream),
+        payload={},
+        client_headers=dict(client_headers or {}),
+        extra={
+            EXTRA_METHOD: method,
+            EXTRA_URL: url,
+            EXTRA_BODY: bytes(body or b""),
+            EXTRA_CLIENT_HEADERS: dict(client_headers or {}),
+        },
+    )

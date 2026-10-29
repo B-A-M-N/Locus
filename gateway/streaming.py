@@ -15,11 +15,38 @@ import json
 import time
 import zlib
 
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from gateway.guard import _RG
 from gateway.transport import DownstreamClientDisconnected, _iter_read
 from gateway.usage import _cache_evidence
+
+
+@dataclass(frozen=True)
+class TerminalGuardVerdict:
+    """Typed terminal guard verdict for one completed upstream attempt.
+
+    Owner: ``gateway.streaming`` (detection rules live here, next to the
+    legacy classifiers). Produced by :func:`classify_terminal_guard`
+    from either the shared runaway-guard bridge or the legacy inline
+    fallback, and consumed by the coordinator's retry/budget/fuse
+    logic via ``AttemptResult.guard_verdict``. ``stub_reason`` names
+    the classified placeholder (``""`` for unclassified no-progress,
+    which charges only the fuse tier); ``no_progress`` marks a
+    withheld-or-failed non-progressing completion; ``tripped`` reports
+    the guard's independent runaway backstop.
+    """
+
+    stub_reason: str = ""
+    no_progress: bool = False
+    disposition: str = ""
+    detector: str = ""
+    fingerprint: str = ""
+    guard_reason: str = ""
+    tripped: bool = False
+    retry: bool = False
+    wasted_tokens: int = 0
 
 
 class SSEFrameTooLarge(ValueError):
@@ -406,6 +433,99 @@ def _legacy_classify_terminal(event: bytes, endpoint: str,
     if input_tokens >= getattr(config, "stub_large_prompt_tokens", 32_000) and not text:
         return "empty_completion"
     return None
+
+
+def classify_terminal_guard(event: bytes, *, endpoint: str = "",
+                            config: Any = None,
+                            input_tokens: Optional[int] = None,
+                            bridge: Any = None) -> Optional[TerminalGuardVerdict]:
+    """Classify one terminal SSE event for the coordinator attempt loop.
+
+    The shared runaway-guard bridge is authoritative when present
+    (it also charges the wasted-token fuse as a side effect); the
+    legacy inline classifiers above are the fallback when the guard
+    package is unavailable. Returns None for genuine progress.
+    Never raises: classification must not fail the request it
+    observes.
+    """
+    try:
+        if bridge is not None:
+            verdict = bridge.classify(
+                event, input_tokens=input_tokens, http_status=200,
+                endpoint=endpoint or "")
+            if verdict is not None and bool(
+                    getattr(verdict, "is_no_progress", False)):
+                return TerminalGuardVerdict(
+                    stub_reason=str(
+                        getattr(verdict, "reason", "") or ""),
+                    no_progress=True,
+                    disposition=str(
+                        getattr(verdict, "disposition", "") or ""),
+                    detector=str(
+                        getattr(verdict, "detector", "") or ""),
+                    fingerprint=str(
+                        getattr(verdict, "fingerprint", "") or ""),
+                    guard_reason=str(
+                        getattr(verdict, "reason", "") or ""),
+                    tripped=bool(getattr(verdict, "tripped", False)),
+                    retry=bool(getattr(verdict, "retry", False)),
+                    wasted_tokens=int(
+                        getattr(verdict, "wasted_tokens", 0) or 0),
+                )
+            return None
+        if config is None:
+            return None
+        tokens = int(input_tokens or 0)
+        reason = _legacy_classify_terminal(
+            event, endpoint or "", config, tokens)
+        if reason:
+            return TerminalGuardVerdict(
+                stub_reason=reason, no_progress=True,
+                detector="legacy_stub_classifier",
+                guard_reason=reason)
+        if _legacy_non_progressing(event, config):
+            # Unclassified no-progress shape: withhold the completion
+            # but leave stub_reason empty so the fuse tier, not the
+            # stub tier, is what bounds it (legacy parity).
+            return TerminalGuardVerdict(
+                no_progress=True, detector="legacy_no_progress")
+        return None
+    except Exception:
+        return None
+
+
+def scan_precommit_window(held: bytes, endpoint: str = "") -> Tuple[Optional[bytes], bool, int]:
+    """Inspect held precommit bytes for the stream gate.
+
+    Returns ``(terminal_event, progress_seen, frame_count)``: the
+    first complete TERMINAL SSE frame if one is fully buffered (else
+    None); whether any complete frame already carries assistant
+    output or tool content (genuine progress: the stream is real
+    work flowing, so the gate must release it); and how many
+    complete frames are buffered. Incomplete tail bytes are never
+    treated as terminal. Never raises.
+    """
+    try:
+        terminal: Optional[bytes] = None
+        progress = False
+        frames = 0
+        for frame in _iter_sse_events([bytes(held or b"")]):
+            frames += 1
+            try:
+                if _sse_has_assistant_output(frame):
+                    progress = True
+            except Exception:
+                pass
+            try:
+                completed, failed = _sse_terminal_result(
+                    frame, endpoint or "")
+            except Exception:
+                completed, failed = None, None
+            if completed and not failed and terminal is None:
+                terminal = bytes(frame)
+        return terminal, progress, frames
+    except Exception:
+        return None, False, 0
 
 
 def _iter_sse_events(chunks, max_event_size: int = 1024 * 1024):

@@ -177,6 +177,38 @@ def compute_cost(
     return total
 
 
+def lookup_result(table: PriceTable, observation) -> object:
+    """Provider-aware price lookup for one observation.
+
+    A composite catalog resolves the observation's own validated provider
+    instead of failing closed as ambiguous; anything else (including an
+    unpriced provider/model) yields :class:`NoPrice` with no cross-provider
+    fallback.
+    """
+    provider_lookup = getattr(table, "lookup_for_provider", None)
+    if callable(provider_lookup) and getattr(
+            observation, "provider", ""):
+        return provider_lookup(observation.provider, observation.model)
+    return table.lookup(observation.model)
+
+
+def _valid_count(tc) -> Optional[int]:
+    """A token number usable for money math, or ``None``.
+
+    REPORTED and ESTIMATED values both quantify spend; only ABSENT
+    (``None``) and INVALID (non-int, bool, negative) do not. An
+    invalid count poisons the whole observation -- corrupt usage is
+    unknown spend, never negative spend or a silent zero.
+    """
+    if tc is None:
+        return None
+    value = getattr(tc, "value", None)
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or value < 0):
+        return None
+    return value
+
+
 def observation_cost(
     observation,  # gateway.accounting.usage.UsageObservation
     table: PriceTable,
@@ -184,26 +216,47 @@ def observation_cost(
     """Cost an observation using the table's CURRENT version, or ``None``.
 
     An unrecognized model yields ``None`` — never another model's rate.
-    Prefer :class:`gateway.accounting.ledger.SpendLedger.record`, which also
+    So does an INCOMPLETE observation: cost requires both input and
+    output token counts (reported or estimated) with valid values. A
+    missing count is honest absence, not a zero -- persisting it as
+    $0.00 would erase a real liability. Cache counters are optional
+    evidence (an absent cache category counts no cache discount or
+    surcharge); a present-but-invalid counter poisons the observation
+    to unknown like any other corrupt count. Prefer
+    :class:`gateway.accounting.ledger.SpendLedger.record`, which also
     pins the price version used.
     """
-    result = table.lookup(observation.model)
+    result = lookup_result(table, observation)
     if not getattr(result, "priced", False):
         return None
     assert isinstance(result, _Priced)
 
-    def _val(tc) -> int:
-        return tc.value if tc is not None else 0
+    input_tokens = _valid_count(
+        getattr(observation, "input_tokens", None))
+    output_tokens = _valid_count(
+        getattr(observation, "output_tokens", None))
+    if input_tokens is None or output_tokens is None:
+        return None
 
-    cached_read = _val(observation.cache_read_tokens)
-    if cached_read == 0:
-        cached_read = _val(observation.cached_input_tokens)
+    def _cache(tc) -> Optional[int]:
+        if tc is None:
+            return 0
+        return _valid_count(tc)
+
+    cache_read = _cache(getattr(observation, "cache_read_tokens", None))
+    if cache_read == 0:
+        cache_read = _cache(
+            getattr(observation, "cached_input_tokens", None))
+    cache_write = _cache(
+        getattr(observation, "cache_write_tokens", None))
+    if cache_read is None or cache_write is None:
+        return None
     return compute_cost(
         result.price,
-        input_tokens=_val(observation.input_tokens),
-        output_tokens=_val(observation.output_tokens),
-        cache_read_tokens=cached_read,
-        cache_write_tokens=_val(observation.cache_write_tokens),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
     )
 
 
@@ -250,6 +303,25 @@ class CompositePriceTable:
                 else "model %r is priced by multiple providers; "
                 "refusing to guess which rate applies" % (model,)),
         )
+
+    def lookup_for_provider(self, provider: object,
+                            model: object) -> object:
+        """Exact (provider, model) lookup: never ambiguous by construction.
+
+        The caller names the provider it already validated (the executable
+        target), so a model priced by several providers resolves to the
+        one rate that applies instead of failing closed as ambiguous. An
+        unknown provider -- or one that does not price the model -- still
+        yields :class:`NoPrice`; nothing ever falls back to another
+        provider's rate.
+        """
+        table = self._tables.get(str(provider or ""))
+        if table is None:
+            return NoPrice(provider=str(provider or ""),
+                           model=str(model),
+                           reason="provider %r has no price table"
+                           % (provider,))
+        return table.lookup(model)  # type: ignore[arg-type]
 
 
 def _parse_rate(raw: object, field: str, where: str) -> Decimal:

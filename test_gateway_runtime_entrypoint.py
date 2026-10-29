@@ -122,8 +122,36 @@ class TestStartupParity:
         assert generation.environment_adapters == {}
         assert generation.operational_views is None
         assert generation.health_service is None
-        assert generation.lifecycle_v2 is False
+        # C2-01: non-replay of uncertain execution is the default.
+        assert generation.lifecycle_v2 is True
         assert runtime.manager is None
+
+    def test_legacy_unknown_retry_opt_out_selects_legacy_policy(
+            self, monkeypatch):
+        # C2-01: the legacy UNKNOWN-retry contract survives ONLY behind
+        # the explicit compatibility switch (documented risk).
+        _pin_env(monkeypatch, FI_GW_LEGACY_UNKNOWN_RETRY="1")
+        from gateway.runtime.composition import build_runtime
+
+        runtime = build_runtime(_test_config(), source="test")
+        assert runtime.generation.lifecycle_v2 is False
+
+    def test_explicit_lifecycle_v2_false_selects_legacy_policy(
+            self, monkeypatch):
+        # An explicit FI_GW_LIFECYCLE_V2=false is a deliberate operator
+        # choice for the legacy contract.
+        _pin_env(monkeypatch, FI_GW_LIFECYCLE_V2="0")
+        from gateway.runtime.composition import build_runtime
+
+        runtime = build_runtime(_test_config(), source="test")
+        assert runtime.generation.lifecycle_v2 is False
+
+    def test_explicit_lifecycle_v2_true_keeps_v2(self, monkeypatch):
+        _pin_env(monkeypatch, FI_GW_LIFECYCLE_V2="1")
+        from gateway.runtime.composition import build_runtime
+
+        runtime = build_runtime(_test_config(), source="test")
+        assert runtime.generation.lifecycle_v2 is True
 
 
 class TestReloadPublication:
@@ -231,3 +259,75 @@ class TestLiveEntrypoint:
         finally:
             proc.terminate()
             proc.wait(timeout=15)
+
+
+class TestReloadSourceProvenance:
+    """C2-03: a reload rebuilds from the startup source, not always env."""
+
+    def test_env_started_reload_uses_environment(self, monkeypatch):
+        from gateway.runtime.composition import build_reload_candidate
+        monkeypatch.setenv("FI_GW_UPSTREAM", "http://env-only:9")
+        candidate = build_reload_candidate(
+            "oldkey", {"kind": "env"})
+        assert candidate.upstream == "http://env-only:9"
+
+    def test_toml_started_reload_rereads_file_not_environment(
+            self, monkeypatch, tmp_path):
+        from gateway.runtime.composition import build_reload_candidate
+        from gateway.config import ConfigValidationError, env_rebuild_candidate
+        toml_path = tmp_path / "gateway.toml"
+        toml_path.write_text(
+            "[gateway]\n"
+            "upstream = 'http://toml-only:9'\n"
+            "log_enabled = false\n")
+        monkeypatch.setenv("FI_GW_UPSTREAM", "http://env-wrong:9")
+        # Old behavior drops TOML policy: the env rebuild disagrees with
+        # the file (this documents the pre-fix defect, not a regression).
+        assert (env_rebuild_candidate("oldkey").upstream
+                == "http://env-wrong:9")
+        candidate = build_reload_candidate(
+            "oldkey",
+            {"kind": "toml", "path": str(toml_path), "cli": {}})
+        assert candidate.upstream == "http://toml-only:9"
+
+    def test_toml_cli_flags_stay_on_top_on_reload(
+            self, monkeypatch, tmp_path):
+        from gateway.runtime.composition import build_reload_candidate
+        toml_path = tmp_path / "gateway.toml"
+        toml_path.write_text(
+            "[gateway]\n"
+            "port = 11111\n"
+            "log_enabled = false\n")
+        candidate = build_reload_candidate(
+            "oldkey",
+            {"kind": "toml", "path": str(toml_path),
+             "cli": {"port": 22222}})
+        assert candidate.port == 22222
+
+    def test_missing_startup_toml_rejects_reload(self, monkeypatch):
+        from gateway.runtime.composition import build_reload_candidate
+        from gateway.config import ConfigValidationError
+        with __import__("pytest").raises(ConfigValidationError):
+            build_reload_candidate(
+                "oldkey",
+                {"kind": "toml", "path": "/nonexistent/gateway.toml",
+                 "cli": {}})
+
+    def test_launcher_delegate_reads_pinned_source(self, monkeypatch):
+        # The thin fi_gateway delegate reads the pinned startup record
+        # and forwards to the composition-owned builder.
+        from fi_gateway import GatewayHandler, build_reload_candidate
+        monkeypatch.setenv("FI_GW_UPSTREAM", "http://env-only:9")
+        previous = getattr(GatewayHandler, "startup_config_source", None)
+        GatewayHandler.startup_config_source = {"kind": "env"}
+        try:
+            candidate = build_reload_candidate("oldkey")
+        finally:
+            if previous is None:
+                try:
+                    del GatewayHandler.startup_config_source
+                except AttributeError:
+                    pass
+            else:
+                GatewayHandler.startup_config_source = previous
+        assert candidate.upstream == "http://env-only:9"
