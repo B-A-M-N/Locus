@@ -11,7 +11,7 @@ The decomposition above is the first half of the story. This section records
 the second half, so the file stays a truthful state description rather than
 a historical log. The authoritative task ledger is `TASK-LEDGER.md`.
 
-**Current suite: 793 passed, 86 subtests, exit 0.** The 187/34 figure in the
+**Current suite: 1190 passed, 132 subtests, exit 0 (at 11abbe0).** The 187/34 figure in the
 table below is the pre-programme baseline.
 
 | Area | Where it lives | Live-path status |
