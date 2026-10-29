@@ -25,20 +25,62 @@ class RequestCoordinator:
     def __init__(self, handler: Any):
         self.handler = handler
 
+    # Bindings shadowed per request, mirroring the legacy handler's own
+    # pinning loop plus the generation-owned execution constraints. The
+    # instance shadows are request scoping: later class-attribute swaps
+    # (reload) are invisible here.
+    _PINNED_BINDINGS = (
+        "environments",
+        "admission_controllers",
+        "admission_controller",
+        "principal_resolver",
+        "credential_manager",
+        "model_router",
+        "provider_adapter",
+        "environment_adapters",
+        "operational_views",
+        "health_service",
+        "lifecycle_v2",
+        "accounting_service",
+        "uncertain_attempts",
+    )
+
     # -- stage 1: pin the runtime generation for this request ------------
     def prepare_request(self) -> RuntimeGeneration:
         """Pin one generation for the whole logical request.
 
         Returns the active RuntimeGeneration, falling back to a snapshot
         built from the handler's legacy class attributes when no Runtime
-        has been installed yet (migration period).
+        has been installed yet (migration period). Every binding the
+        request path reads is shadowed onto the handler instance so a
+        mid-flight reload can never mix two generations inside one
+        logical request.
         """
         runtime = getattr(self.handler, "runtime", None)
-        if runtime is not None:
+        # Trust an attached runtime only when it belongs to the handler's
+        # current manager: a directly swapped manager (or a runtime leaked
+        # from an unrelated serving setup) must fall back to legacy
+        # pinning, never to a stale generation.
+        if (runtime is not None and getattr(runtime, "manager", None)
+                is getattr(self.handler, "config_manager", None)):
             generation = runtime.generation
-            # Shadow as an instance attribute so a mid-flight reload can
+            # Shadow as instance attributes so a mid-flight reload can
             # never mix two generations inside one logical request.
             self.handler.config = generation.config
+            controllers = getattr(generation, "controllers", None) or {}
+            try:
+                self.handler.admission_controller = controllers.get(
+                    getattr(generation.config, "provider_id", None))
+            except Exception:
+                pass
+            for _binding_name in self._PINNED_BINDINGS:
+                if _binding_name == "admission_controller":
+                    continue
+                try:
+                    setattr(self.handler, _binding_name,
+                            getattr(generation, _binding_name))
+                except AttributeError:
+                    pass
             return generation
         manager = getattr(self.handler, "config_manager", None)
         if manager is not None:
@@ -47,6 +89,22 @@ class RequestCoordinator:
                 self.handler.config = snapshot.config
             except Exception:
                 pass
+            # No runtime installed: shadow the handler's own class
+            # attributes, exactly as the legacy request path did, so
+            # fixture-wired handlers behave identically.
+            for _binding_name in self._PINNED_BINDINGS:
+                try:
+                    setattr(self.handler, _binding_name,
+                            getattr(self.handler, _binding_name))
+                except AttributeError:
+                    pass
+            return self._legacy_generation()
+        for _binding_name in self._PINNED_BINDINGS:
+            try:
+                setattr(self.handler, _binding_name,
+                        getattr(self.handler, _binding_name))
+            except AttributeError:
+                pass
         return self._legacy_generation()
 
     # -- stage 2: resolve plan (route + principal, pre-body) -------------
@@ -54,34 +112,45 @@ class RequestCoordinator:
         """Resolve inbound route and authenticate/authorize the caller.
 
         Returns a RequestPlan on success or a tuple
-        ("error", status, code, message) when the request must fail
-        before any body is read.
+        ("error", status, code, message) / ("route_error", None) when the
+        request must fail before any body is read. The exception contract
+        mirrors the legacy request path exactly: typed configuration,
+        identity, and authorization failures become typed tuples, and
+        unexpected exceptions propagate.
         """
+        from gateway.config import RouteProviderConfigError
+        from gateway.security.auth import (
+            ClientIdentityError,
+            PrincipalError,
+            RouteProviderUnconfigured,
+        )
+
         handler = self.handler
         route = handler._select_route()
         if route is None:
             return ("route_error", None)
+        # Bound before identity, exactly as the legacy path: identity
+        # resolution reads the active route's controller.
+        handler.active_route = route
         try:
             route_provider = handler._route_provider_fn(
                 handler.config, route.environment)
-        except Exception as exc:
+        except (RouteProviderConfigError, RouteProviderUnconfigured) as exc:
             status = getattr(exc, "status", 500)
             code = getattr(exc, "code", "gateway_configuration_error")
             return ("error", status, code, str(exc))
         try:
             principal = handler._identify_client()
-        except Exception as exc:
-            status = getattr(exc, "status", 400)
-            code = getattr(exc, "code", "invalid_client_identity")
-            return ("error", status, code, str(exc))
+        except ClientIdentityError as exc:
+            return ("error", 400, "invalid_client_identity", str(exc))
+        except PrincipalError as exc:
+            return ("error", exc.status, exc.code, str(exc))
         try:
             handler.principal_resolver.authorize(principal)
             handler._authorize_destination(principal, route)
             handler.principal_resolver.check_rate_limit(principal)
-        except Exception as exc:
-            status = getattr(exc, "status", 403)
-            code = getattr(exc, "code", "forbidden")
-            return ("error", status, code, str(exc))
+        except PrincipalError as exc:
+            return ("error", exc.status, exc.code, str(exc))
         return RequestPlan(
             logical_request_id=new_logical_request_id(),
             generation=generation,

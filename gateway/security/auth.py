@@ -83,6 +83,10 @@ class AuthenticationFailed(PrincipalError):
     code = "gateway_authentication_required"
 
 
+class ClientIdentityError(ValueError):
+    """A caller-supplied client label cannot be used as an identity."""
+
+
 class AuthenticationThrottled(AuthenticationFailed):
     """Too many failed authentications from one identity in a short window.
 

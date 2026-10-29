@@ -19,6 +19,7 @@ This package is a leaf: it must not import other gateway modules.
 from gateway.security.auth import (
     AuthenticationFailed,
     AuthorizationDenied,
+    ClientIdentityError,
     PrincipalError,
     PrincipalResolver,
     QuotaExceeded,
@@ -90,6 +91,7 @@ __all__ = [
     "SENSITIVE_HEADER_NAMES",
     "Principal",
     "PrincipalAudit",
+    "ClientIdentityError",
     "PrincipalError",
     "PrincipalQuota",
     "PrincipalResolver",

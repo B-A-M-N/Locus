@@ -382,6 +382,7 @@ from gateway.usage import (
 # identity (notably the status credential) to an upstream.
 from gateway.security import (
     AuthenticationFailed,
+    ClientIdentityError,
     RequestIdentity,
     RouteProviderUnconfigured,
     AuthorizationDenied,
@@ -468,10 +469,6 @@ def _make_guard_bridge(logical_request_id: str):
 #: labels sharing a prefix into a single fairness bucket.
 MAX_CLIENT_LABEL_BYTES = 64
 CLIENT_LABEL_PATTERN = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-
-
-class ClientIdentityError(ValueError):
-    """Raised when a caller-supplied client label cannot be used as an identity."""
 
 
 def _validate_client_label(label: str) -> str:
@@ -1294,84 +1291,28 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
 
 
     def _proxy(self, method: str):
-        # Environment is resolved exactly once, before anything is forwarded,
-        # and is bound to this request for every retry and streaming attempt.
-        # An unknown environment fails here locally: no upstream is contacted,
-        # so a staging request can never be served from production.
-        # OPT-IN generation pinning (FI_GW_CONFIG_RELOAD): take ONE config
-        # snapshot per request at acceptance. Every read in this request goes
-        # through the pinned generation, so a mid-flight reload can never mix
-        # two configurations inside one logical request.
-        pinned_manager = getattr(self, "config_manager", None)
-        if pinned_manager is not None:
-            try:
-                pinned_snapshot = pinned_manager.snapshot
-                self.config = pinned_snapshot.config
-            except Exception:
-                pass  # pinning must never block request acceptance
-        # Snapshot every mutable runtime binding onto this instance so a
-        # mid-flight reload can never mix two generations inside one
-        # logical request. Handler instances serve exactly one request, so
-        # instance shadowing IS request scoping: later class-attribute
-        # swaps (reload) are invisible here, while fresh instances keep
-        # reading the active class attributes.
-        for _binding_name in (
-            "environments",
-            "admission_controllers",
-            "admission_controller",
-            "principal_resolver",
-            "credential_manager",
-            "model_router",
-            "provider_adapter",
-            "environment_adapters",
-            "operational_views",
-            "health_service",
-        ):
-            try:
-                setattr(self, _binding_name, getattr(self, _binding_name))
-            except AttributeError:
-                pass
-        route = self._select_route()
-        if route is None:
-            self._send_route_error()
+        # Stages 1-2 run through the request coordinator: pin one runtime
+        # generation at acceptance, then resolve the inbound route and
+        # authenticate/authorize before any body bytes are read. The stage
+        # contract mirrors the inline code it replaces (same calls, same
+        # order, same error mapping); only the orchestration site moved.
+        from gateway.runtime.coordinator import RequestCoordinator
+        _coordinator = RequestCoordinator(self)
+        _generation = _coordinator.prepare_request()
+        _resolved = _coordinator.resolve_plan(_generation)
+        if isinstance(_resolved, tuple):
+            if _resolved[0] == "route_error":
+                self._send_route_error()
+                return
+            _, _status, _code, _message = _resolved
+            self._send_client_error(_status, _code, _message)
             return
-        self.active_route = route
-        # The provider identity owning this request's route environment,
-        # resolved ONCE per logical request and used for credential selection
-        # below. Adapter binding is decided per request by _route_adapter()
-        # from the startup-built environment map — shared class state is
-        # never mutated on the request path.
-        try:
-            route_provider = _route_provider(self.config, route.environment)
-        except (RouteProviderConfigError, RouteProviderUnconfigured) as exc:
-            # A non-empty binding table that omits this environment is a
-            # gateway configuration defect, not a client error: fail closed
-            # with a clear 500 that names the environment and the mapping.
-            # Both the config-owned error and the security-layer
-            # translation are accepted here.
-            self._send_client_error(exc.status, exc.code, str(exc))
-            return
-        # ---- identity and authorization, before any request bytes are read ----
-        # An unauthenticated or unauthorized caller must not be able to make
-        # the gateway buffer a 64 MiB body: authenticate and authorize first,
-        # then read the body inside the already-authorized budget.
-        try:
-            principal = self._identify_client()
-        except ClientIdentityError as exc:
-            self._send_client_error(400, "invalid_client_identity", str(exc))
-            return
-        except PrincipalError as exc:
-            self._send_client_error(exc.status, exc.code, str(exc))
-            return
+        _plan = _resolved
+        route = _plan.route
+        route_provider = _plan.route_provider
+        principal = _plan.principal
         # The stable identity string used for admission, fairness and logs.
         client = principal.name
-        try:
-            self.principal_resolver.authorize(principal)
-            self._authorize_destination(principal, route)
-            self.principal_resolver.check_rate_limit(principal)
-        except PrincipalError as exc:
-            self._send_client_error(exc.status, exc.code, str(exc))
-            return
         # The upstream credential is resolved and acquired AFTER validation
         # and admission (see below): acquiring here leaked the in-flight
         # reference on every early return (invalid body, denied model,

@@ -171,3 +171,146 @@ class _FakeHold:
     def __exit__(self, *exc):
         self.release()
         return False
+
+
+class _StubRoute:
+    environment = "primary"
+
+
+class _StubPrincipal:
+    name = "tester"
+    permissions = ()
+
+
+class _StubResolver:
+    def __init__(self, fail=None):
+        self.fail = fail
+        self.authorized = []
+        self.rate_limited = []
+
+    def authorize(self, principal):
+        if self.fail == "authorize":
+            from gateway.security.auth import AuthorizationDenied
+            raise AuthorizationDenied("denied")
+        self.authorized.append(principal)
+
+    def check_rate_limit(self, principal):
+        if self.fail == "rate":
+            from gateway.security.auth import QuotaExceeded
+            raise QuotaExceeded("limited")
+        self.rate_limited.append(principal)
+
+
+def _stub_handler(**overrides):
+    handler = fi_gateway.GatewayHandler.__new__(fi_gateway.GatewayHandler)
+    handler.config = _minimal_config()
+    handler.environments = {"primary": "http://127.0.0.1:9"}
+    handler.admission_controllers = {}
+    handler.config_manager = None
+    handler.runtime = None
+    handler.credential_manager = None
+    handler.model_router = None
+    handler.provider_adapter = None
+    handler.environment_adapters = None
+    handler.operational_views = None
+    handler.health_service = None
+    handler.active_route = None
+    for key, value in overrides.items():
+        setattr(handler, key, value)
+    return handler
+
+
+class TestResolvePlanContract:
+    def _coordinator(self, **overrides):
+        handler = _stub_handler(**overrides)
+        handler._select_route = lambda: _StubRoute()
+        handler._route_provider_fn = staticmethod(
+            lambda config, env: "freeinference")
+        return RequestCoordinator(handler), handler
+
+    def test_plan_binds_active_route_before_identity(self):
+        seen = {}
+
+        class _H:
+            pass
+
+        coord, handler = self._coordinator()
+        orig_identify = fi_gateway.GatewayHandler._identify_client
+
+        def _identify(self):
+            seen["active"] = self.active_route
+            return _StubPrincipal()
+
+        handler._identify_client = _identify.__get__(handler)
+        handler.principal_resolver = _StubResolver()
+        generation = coord.prepare_request()
+        plan = coord.resolve_plan(generation)
+        assert not isinstance(plan, tuple)
+        assert plan.route.environment == "primary"
+        assert plan.route_provider == "freeinference"
+        assert plan.principal.name == "tester"
+        assert seen["active"] is plan.route
+        assert handler.active_route is plan.route
+
+    def test_client_label_failure_is_typed_tuple(self):
+        from gateway.security.auth import ClientIdentityError
+
+        coord, handler = self._coordinator()
+
+        def _identify(self):
+            raise ClientIdentityError("bad label")
+
+        handler._identify_client = _identify.__get__(handler)
+        handler.principal_resolver = _StubResolver()
+        result = coord.resolve_plan(coord.prepare_request())
+        assert result[0] == "error"
+        assert result[1] == 400
+        assert result[2] == "invalid_client_identity"
+
+    def test_unexpected_identity_error_propagates(self):
+        coord, handler = self._coordinator()
+
+        def _identify(self):
+            raise RuntimeError("boom")
+
+        handler._identify_client = _identify.__get__(handler)
+        handler.principal_resolver = _StubResolver()
+        try:
+            coord.resolve_plan(coord.prepare_request())
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("unexpected errors must propagate")
+
+    def test_authorization_denial_is_typed_tuple(self):
+        coord, handler = self._coordinator()
+        handler._identify_client = (
+            lambda self: _StubPrincipal()).__get__(handler)
+        handler.principal_resolver = _StubResolver(fail="authorize")
+        result = coord.resolve_plan(coord.prepare_request())
+        assert result[0] == "error"
+        assert result[1] == 403
+
+
+class TestPrepareRequestShadowing:
+    def test_runtime_path_shadows_generation_bindings(self):
+        from gateway.runtime.composition import Runtime
+
+        config = _minimal_config(provider_id="primary")
+        generation = RuntimeGeneration(
+            generation=7,
+            config=config,
+            environments={"primary": "http://127.0.0.1:9"},
+            controllers={"primary": object()},
+            lifecycle_v2=True,
+        )
+        runtime = Runtime(generation=generation)
+        handler = _stub_handler()
+        handler.runtime = runtime
+        coord = RequestCoordinator(handler)
+        pinned = coord.prepare_request()
+        assert pinned is generation
+        assert handler.config is config
+        assert handler.admission_controller is generation.controllers["primary"]
+        assert handler.environments is generation.environments
+        assert handler.lifecycle_v2 is True

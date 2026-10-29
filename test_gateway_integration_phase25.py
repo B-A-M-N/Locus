@@ -170,6 +170,7 @@ class GatewayFixture:
                 "credential_manager", "model_router", "provider_adapter",
                 "adapter_terminal_detection", "lifecycle_v2",
                 "config_manager", "operational_audit_log",
+                "runtime", "accounting_service", "uncertain_attempts",
             )
         }
         environments = {name: c.route.upstream_root for name, c in self.controllers.items()}
