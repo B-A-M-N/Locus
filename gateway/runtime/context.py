@@ -40,6 +40,7 @@ class RuntimeGeneration:
     health_service: Any = None
     shared_budget: Any = None
     accounting_service: Any = None
+    uncertain_attempts: Any = ()
     adapter_terminal_detection: bool = False
     source: str = ""
 
@@ -58,6 +59,9 @@ class RuntimeGeneration:
         object.__setattr__(
             self, "environment_adapters",
             MappingProxyType(dict(self.environment_adapters or {})))
+        object.__setattr__(
+            self, "uncertain_attempts",
+            tuple(self.uncertain_attempts or ()))
 
 
 @dataclass(frozen=True)
@@ -99,6 +103,7 @@ class RequestResources:
         self._lock = threading.Lock()
         self._closed = False
         self.leases: list = []
+        self.reservations: list = []
         self.tickets: list = []
         self.notes: Dict[str, Any] = {}
 
@@ -129,6 +134,18 @@ class RequestResources:
         self.leases.append(lease)
         self._stack.callback(_release_quietly, lease)
         return lease
+
+    def register_reservation(self, reservation: Any) -> Any:
+        """Register a BudgetReservation; released in scope cleanup.
+
+        Explicit ownership for preflight holds: the hold frees at scope
+        exit even when the terminal settlement path is bypassed
+        (cancellation, disconnect, unexpected error). Release is
+        idempotent, so an explicit ``settle`` beforehand is safe.
+        """
+        self.reservations.append(reservation)
+        self._stack.enter_context(reservation)
+        return reservation
 
     def new_attempt_id(self) -> str:
         return uuid.uuid4().hex[:16]

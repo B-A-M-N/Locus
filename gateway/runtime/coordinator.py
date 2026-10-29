@@ -213,6 +213,60 @@ class RequestCoordinator:
             return None
         return service.record_attempt(observation, attempt_id=attempt_id)
 
+    def note_attempt_dispatch(self, plan: RequestPlan, *,
+                              attempt_id: str) -> None:
+        """Mark an attempt dispatched BEFORE the upstream call.
+
+        Leaves a recoverable ledger marker so a crash between dispatch
+        and settlement reconciles to UNCERTAIN instead of assuming
+        unspent. No-op when the generation configures no accounting
+        service (or a ledger without lifecycle tracking).
+        """
+        service = self._accounting_service(plan)
+        if service is None:
+            return
+        note = getattr(service, "note_dispatch", None)
+        if callable(note):
+            note(attempt_id)
+
+    def record_attempt_result(self, plan: RequestPlan, result: Any, *,
+                                attempt_id: str,
+                                client_identity: Any = None,
+                                credential_id: str = "",
+                                credential_version: str = "",
+                                attempt: int = 1,
+                                wasted: bool = False) -> Any:
+        """Persist one executed physical attempt from its AttemptResult.
+
+        Builds the observation from the adapter's own token counts
+        (provenance preserved: REPORTED stays reported, unobserved stays
+        absent) and records it under the stable physical-attempt ID, so a
+        restart replaying the same attempt never creates a duplicate
+        charge. Returns the ledger entry, or None when unenforced.
+        """
+        from gateway.accounting.usage import observation_from_attempt
+
+        target = getattr(plan, "target", None)
+        observation = observation_from_attempt(
+            result,
+            client_identity=(client_identity
+                             if client_identity is not None
+                             else getattr(plan, "client_identity", None)
+                             or getattr(getattr(plan, "principal", None),
+                                        "name", None) or ""),
+            account=(getattr(target, "account", "") or ""),
+            model=(getattr(plan, "target_model", "")
+                   or getattr(plan, "upstream_model_id", "")),
+            route_id=getattr(getattr(plan, "route", None),
+                             "environment", ""),
+            credential_id=credential_id,
+            credential_version=credential_version,
+            attempt=attempt,
+            wasted=wasted,
+        )
+        return self.record_attempt_usage(
+            plan, observation, attempt_id=attempt_id)
+
     def settle_budget(self, plan: RequestPlan, reservation: Any,
                       outcome: str = "completed") -> None:
         """Release a preflight reservation exactly once (idempotent)."""

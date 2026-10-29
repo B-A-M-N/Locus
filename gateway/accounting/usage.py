@@ -97,6 +97,47 @@ class UsageObservation:
         return tuple(reported)
 
 
+def observation_from_attempt(
+    result: Any,
+    *,
+    client_identity: str,
+    account: str,
+    model: str,
+    route_id: str,
+    credential_id: str = "",
+    credential_version: str = "",
+    attempt: int = 1,
+    wasted: bool = False,
+    timestamp: Optional[datetime] = None,
+) -> UsageObservation:
+    """Build an observation from a provider execution result.
+
+    The bridge between adapter-owned execution
+    (``gateway.providers.execution``) and durable accounting: token
+    numbers ride on the adapter's own :class:`TokenCount` values, so
+    REPORTED stays reported and unobserved stays absent (never
+    estimated, never zero-filled) through settlement.
+    """
+    usage = getattr(result, "usage", None)
+    return UsageObservation(
+        provider=getattr(getattr(result, "target", None), "provider", ""),
+        account=account,
+        model=model,
+        route_id=route_id,
+        client_identity=client_identity,
+        credential_id=credential_id,
+        credential_version=credential_version,
+        attempt=attempt,
+        wasted=wasted,
+        timestamp=timestamp or datetime.now(timezone.utc),
+        input_tokens=getattr(usage, "input_tokens", None),
+        output_tokens=getattr(usage, "output_tokens", None),
+        cached_input_tokens=getattr(usage, "cached_input_tokens", None),
+        cache_read_tokens=getattr(usage, "cache_read_tokens", None),
+        cache_write_tokens=getattr(usage, "cache_write_tokens", None),
+    )
+
+
 def extract_usage_block(payload: Any) -> Optional[Mapping[str, Any]]:
     """Pull the provider usage block out of a response payload, if present."""
     if not isinstance(payload, Mapping):

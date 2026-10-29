@@ -25,7 +25,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Mapping, Optional
+from typing import Any, List, Mapping, Optional
 
 from gateway.accounting.budgets import (
     BudgetDecision,
@@ -208,6 +208,29 @@ class AccountingService:
         if callable(record):
             return record(entry)
         return self._ledger.record(entry)
+
+    def note_dispatch(self, attempt_id: str) -> None:
+        """Record an attempt dispatch on the underlying ledger, if supported.
+
+        Called BEFORE the upstream call so a crash between dispatch and
+        settlement leaves a recoverable marker. Ledgers without lifecycle
+        tracking ignore it. This is the only path execution should use --
+        callers must not reach past the service into the ledger.
+        """
+        note = getattr(self._ledger, "note_dispatch", None)
+        if callable(note):
+            note(attempt_id)
+
+    def reconcile_unsettled(self) -> List[str]:
+        """Mark dispatched-but-unsettled attempts UNCERTAIN; return them.
+
+        Run at startup/recovery. Ledgers without lifecycle tracking
+        report nothing unsettled.
+        """
+        reconcile = getattr(self._ledger, "reconcile_unsettled", None)
+        if callable(reconcile):
+            return list(reconcile())
+        return []
 
     def settle(
         self,

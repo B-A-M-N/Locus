@@ -233,6 +233,13 @@ def build_generation(
             health_service = HealthService()
             seed_provider_health(health_service, environments, config.provider_id)
 
+    # Accounting is a durable deployment-level service: reuse the previous
+    # generation's service (guard holds + ledger state) when the mode is
+    # unchanged, never rebuild it per reload. Raises loudly when a
+    # required mode cannot be satisfied.
+    accounting_service, uncertain_attempts = _build_accounting_service(
+        config, previous)
+
     # Bind provider adapters without mutating shared class state here; the
     # caller installs the returned mapping atomically with the generation.
     # Rebuilt from the candidate every time: no inheritance from the
@@ -271,6 +278,8 @@ def build_generation(
         operational_views=operational_views,
         health_service=health_service,
         shared_budget=shared_budget,
+        accounting_service=accounting_service,
+        uncertain_attempts=tuple(uncertain_attempts),
         adapter_terminal_detection=bool(terminal_detection),
         source=source,
     )
@@ -339,6 +348,9 @@ def adopt_handler_runtime(handler: Any, manager: Any = None,
         shared_budget=shared_budget,
         adapter_terminal_detection=bool(
             getattr(handler, "adapter_terminal_detection", False)),
+        accounting_service=getattr(handler, "accounting_service", None),
+        uncertain_attempts=tuple(
+            getattr(handler, "uncertain_attempts", None) or ()),
         source="adopted",
     )
     return Runtime(generation=generation, manager=manager,
@@ -364,6 +376,91 @@ def _operational_views_requested() -> bool:
     return os.environ.get("FI_GW_OPERATIONAL_VIEWS", "").strip().lower() in (
         "1", "true", "yes", "on",
     )
+
+
+def _accounting_mode() -> str:
+    return os.environ.get("FI_GW_ACCOUNTING_MODE", "memory").strip().lower()
+
+
+def _build_accounting_service(config: Any, previous: Any = None) -> Any:
+    """Construct (or reuse) the generation's accounting service.
+
+    Modes (``FI_GW_ACCOUNTING_MODE``):
+
+    - ``disabled``: no service; the coordinator skips preflight/record.
+    - ``memory`` (default): in-process ledger, unbounded guard -- every
+      attempt is accounted, nothing is denied.
+    - ``durable``: SQLite WAL ledger at ``FI_GW_LEDGER_PATH`` so spend
+      survives restarts; startup fails loudly when the path is missing
+      or unwritable.
+
+    A previous generation's service is reused wholesale: its guard owns
+    outstanding in-flight holds, which must never be dropped by a
+    reload. When a durable ledger is freshly opened, dispatched-but-
+    unsettled attempts left by a killed process are reconciled to
+    UNCERTAIN (returned alongside the service) -- never silently
+    released as if no spending occurred.
+
+    Fail-closed: ``FI_GW_REQUIRE_PRICING=1`` demands a configured price
+    source before startup; without one, "enforced" budgets would deny
+    everything (strict) or price nothing, so startup raises instead of
+    running a silently unenforced gateway.
+    """
+    from gateway.accounting.budgets import BudgetGuard
+    from gateway.accounting.pricing import PriceTable
+    from gateway.accounting.service import AccountingService
+
+    mode = _accounting_mode()
+    if mode in ("disabled", "off", "none"):
+        return None, []
+
+    prev_service = getattr(previous, "accounting_service", None)
+    if (prev_service is not None
+            and getattr(prev_service, "accounting_mode", "memory") == mode):
+        return prev_service, []
+
+    if os.environ.get("FI_GW_REQUIRE_PRICING", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    ):
+        raise RuntimeError(
+            "FI_GW_REQUIRE_PRICING is set but no price source is "
+            "configured: enforced monetary budgets cannot start without "
+            "prices. Provide a PriceTable-backed accounting service "
+            "programmatically or unset FI_GW_REQUIRE_PRICING to run in "
+            "lenient (observe-only) mode."
+        )
+
+    if mode == "durable":
+        from gateway.accounting.ledger import SqliteSpendLedger
+
+        ledger_path = os.environ.get("FI_GW_LEDGER_PATH", "").strip()
+        if not ledger_path:
+            raise RuntimeError(
+                "FI_GW_ACCOUNTING_MODE=durable requires FI_GW_LEDGER_PATH"
+            )
+        ledger = SqliteSpendLedger(ledger_path)
+        fresh_open = True
+    elif mode in ("memory", ""):
+        from gateway.accounting.ledger import SpendLedger
+
+        ledger = SpendLedger()
+        fresh_open = False
+    else:
+        raise RuntimeError(
+            f"unknown FI_GW_ACCOUNTING_MODE={mode!r}; expected 'disabled', "
+            "'memory', or 'durable'"
+        )
+
+    guard = BudgetGuard.unbounded_global(ledger)
+    prices = PriceTable(provider="*", version="empty", rates={})
+    service = AccountingService(
+        ledger, guard, prices, strict_unpriced=False,
+    )
+    service.accounting_mode = mode  # type: ignore[attr-defined]
+    uncertain: list = []
+    if fresh_open:
+        uncertain = service.reconcile_unsettled()
+    return service, uncertain
 
 
 def _bind_adapters(config: Any) -> Any:

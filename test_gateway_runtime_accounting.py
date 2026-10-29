@@ -507,5 +507,194 @@ class CoordinatorBudgetTests(unittest.TestCase):
             reservation.release()
 
 
+class AttemptLifecycleTests(unittest.TestCase):
+    """Dispatched-but-unsettled attempts reconcile to UNCERTAIN, never vanish."""
+
+    def _backends(self):
+        yield SpendLedger()
+        yield SqliteSpendLedger(in_memory=True)
+
+    def test_dispatch_then_record_completes(self):
+        for ledger in self._backends():
+            ledger.note_dispatch("a-1")
+            self.assertEqual(ledger.attempt_state("a-1"), "dispatched")
+            ledger.record(make_entry("a-1"))
+            self.assertEqual(ledger.attempt_state("a-1"), "completed")
+            self.assertEqual(ledger.reconcile_unsettled(), [])
+
+    def test_reconcile_marks_only_dispatched_uncertain(self):
+        for ledger in self._backends():
+            ledger.note_dispatch("a-dispatched")
+            ledger.note_dispatch("a-completed")
+            ledger.record(make_entry("a-completed"))
+            # A dispatch replayed after completion must not regress.
+            ledger.note_dispatch("a-completed")
+            unsettled = ledger.reconcile_unsettled()
+            self.assertEqual(unsettled, ["a-dispatched"])
+            self.assertEqual(
+                ledger.attempt_state("a-dispatched"), "uncertain")
+            self.assertEqual(
+                ledger.attempt_state("a-completed"), "completed")
+            self.assertIsNone(ledger.attempt_state("a-never-seen"))
+
+    def test_empty_attempt_id_is_noop(self):
+        for ledger in self._backends():
+            ledger.note_dispatch("")
+            self.assertEqual(ledger.reconcile_unsettled(), [])
+
+    def test_duplicate_attempt_id_never_double_charges(self):
+        for ledger in self._backends():
+            first = ledger.record_idempotent(make_entry("a-dupe"))
+            second = ledger.record_idempotent(make_entry("a-dupe"))
+            self.assertEqual(len(ledger), 1)
+            self.assertEqual(second.attempt_id, "a-dupe")
+            self.assertEqual(ledger.attempt_state("a-dupe"), "completed")
+            self.assertEqual(ledger.reconcile_unsettled(), [])
+            self.assertEqual(first.cost, second.cost)
+
+    def test_restart_recovers_dispatched_as_uncertain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "spend.db")
+            ledger = SqliteSpendLedger(path)
+            ledger.note_dispatch("a-crashed")
+            ledger.record(make_entry("a-settled"))
+            ledger.close()
+            # A new process opens the same file: the settled attempt is
+            # complete, the crashed dispatch is UNCERTAIN -- never
+            # silently released as if no spending occurred.
+            reopened = SqliteSpendLedger(path)
+            try:
+                unsettled = reopened.reconcile_unsettled()
+                self.assertEqual(unsettled, ["a-crashed"])
+                self.assertEqual(
+                    reopened.attempt_state("a-crashed"), "uncertain")
+                self.assertEqual(
+                    reopened.attempt_state("a-settled"), "completed")
+                self.assertEqual(len(reopened), 1)
+            finally:
+                reopened.close()
+
+    def test_service_concurrent_preflight_on_one_dollar_budget(self):
+        ledger = SpendLedger()
+        guard = BudgetGuard(
+            ledger,
+            (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                     Decimal("1.00")),),
+            now=lambda: AT,
+        )
+        service = AccountingService(
+            ledger, guard, make_table(), strict_unpriced=False)
+        winners: list = []
+        denied: list = []
+
+        def attempt():
+            try:
+                reservation = service.preflight(
+                    client_identity="client-1", provider="openai",
+                    account="acct-1", route_id="route-a", model="gpt-test",
+                    estimate=Decimal("0.60"), attempt_id="c-1",
+                )
+                winners.append(reservation)
+            except BudgetExceededError as exc:
+                denied.append(exc)
+
+        threads = [threading.Thread(target=attempt) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        try:
+            self.assertEqual(len(winners), 1)
+            self.assertEqual(len(denied), 1)
+            # A failed reservation records no hold: capacity is intact.
+            self.assertEqual(len(guard._holds), 1)
+        finally:
+            for reservation in winners:
+                reservation.release()
+
+    def test_coordinator_dispatch_marker_and_result_round_trip(self):
+        from gateway.providers.base import (
+            ProviderUsage,
+            TokenCount,
+            UsageProvenance,
+        )
+
+        ledger = SpendLedger()
+        guard = BudgetGuard(
+            ledger,
+            (_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY,
+                     Decimal("1.00")),),
+            now=lambda: AT,
+        )
+        service = AccountingService(
+            ledger, guard, make_table(), strict_unpriced=False)
+        coordinator = RequestCoordinator(SimpleNamespace())
+        plan = SimpleNamespace(
+            generation=SimpleNamespace(accounting_service=service),
+            route=SimpleNamespace(environment="route-a"),
+            principal=SimpleNamespace(name="client-1"),
+            client_identity="client-1",
+            target_model="gpt-test",
+            upstream_model_id="",
+            target=SimpleNamespace(provider="openai", account="acct-1"),
+        )
+        coordinator.note_attempt_dispatch(plan, attempt_id="pa-1")
+        self.assertEqual(ledger.attempt_state("pa-1"), "dispatched")
+        result = SimpleNamespace(
+            target=SimpleNamespace(provider="openai"),
+            usage=ProviderUsage(
+                input_tokens=TokenCount(
+                    value=100, provenance=UsageProvenance.REPORTED),
+                output_tokens=TokenCount(
+                    value=10, provenance=UsageProvenance.REPORTED),
+            ),
+        )
+        entry = coordinator.record_attempt_result(
+            plan, result, attempt_id="pa-1", credential_id="cred-1",
+            credential_version="v7",
+        )
+        self.assertEqual(entry.attempt_id, "pa-1")
+        self.assertEqual(ledger.attempt_state("pa-1"), "completed")
+        provenance = entry.observation.input_tokens.provenance
+        self.assertEqual(provenance, UsageProvenance.REPORTED)
+        # A restart replay of the same attempt never double-charges.
+        entry2 = coordinator.record_attempt_result(
+            plan, result, attempt_id="pa-1", credential_id="cred-1",
+            credential_version="v7",
+        )
+        self.assertEqual(len(ledger), 1)
+        self.assertEqual(entry2.attempt_id, "pa-1")
+
+    def test_coordinator_dispatch_skipped_without_service(self):
+        coordinator = RequestCoordinator(SimpleNamespace())
+        plan = SimpleNamespace(
+            generation=SimpleNamespace(accounting_service=None))
+        coordinator.note_attempt_dispatch(plan, attempt_id="pa-x")
+        self.assertIsNone(
+            coordinator.record_attempt_usage(plan, make_obs()))
+
+
+def make_entry(attempt_id: str):
+    from gateway.accounting.ledger import SpendEntry
+
+    return SpendEntry(
+        observation=make_obs(),
+        cost=Decimal("0.01"),
+        priced=True,
+        price_version="2026-03",
+        provider="openai",
+        account="acct-1",
+        model="gpt-test",
+        route_id="route-a",
+        client_identity="client-1",
+        credential_id="cred-1",
+        credential_version="v7",
+        attempt=1,
+        wasted=False,
+        recorded_at=AT,
+        attempt_id=attempt_id,
+    )
+
+
 if __name__ == "__main__":
     unittest.main()

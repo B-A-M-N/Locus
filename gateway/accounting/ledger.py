@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import List, Mapping, Optional, Union
+from typing import Dict, List, Mapping, Optional, Union
 
 __all__ = ["SpendEntry", "SpendQuery", "SpendLedger", "SqliteSpendLedger"]
 
@@ -84,16 +84,66 @@ class SpendQuery:
 class SpendLedger:
     """Thread-safe, append-only spend ledger."""
 
+    # Lifecycle states for dispatched physical attempts. ``dispatched``
+    # means the gateway sent (or may have sent) the attempt; ``completed``
+    # means its spend entry landed; ``uncertain`` means recovery found a
+    # dispatch with no settlement -- explicitly NOT released-as-unspent.
+    _DISPATCHED = "dispatched"
+    _COMPLETED = "completed"
+    _UNCERTAIN = "uncertain"
+
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._entries: List[SpendEntry] = []
+        self._lifecycle: Dict[str, str] = {}
 
     # -- writes -------------------------------------------------------------
+
+    def note_dispatch(self, attempt_id: str) -> None:
+        """Record that an attempt was dispatched (durable intent marker).
+
+        Called BEFORE the upstream call. A crash between dispatch and
+        settlement leaves ``dispatched`` state behind instead of silence,
+        so recovery can mark it UNCERTAIN rather than assume unspent.
+        Never overwrites a terminal state (a replayed dispatch after
+        completion stays completed).
+        """
+        if not attempt_id:
+            return
+        with self._lock:
+            self._lifecycle.setdefault(attempt_id, self._DISPATCHED)
+
+    def reconcile_unsettled(self) -> List[str]:
+        """Mark dispatched-but-unsettled attempts UNCERTAIN; return them.
+
+        Run at startup/recovery: every attempt still ``dispatched`` with
+        no settled spend entry becomes ``uncertain`` -- explicitly flagged
+        for operator review, never silently released as if no spending
+        occurred. Completed attempts are untouched.
+        """
+        with self._lock:
+            unsettled = sorted(
+                aid for aid, state in self._lifecycle.items()
+                if state == self._DISPATCHED
+            )
+            for aid in unsettled:
+                self._lifecycle[aid] = self._UNCERTAIN
+        return unsettled
+
+    def attempt_state(self, attempt_id: str) -> Optional[str]:
+        """Lifecycle state for an attempt, or None when unknown."""
+        with self._lock:
+            return self._lifecycle.get(attempt_id)
+
+    def _mark_completed(self, attempt_id: str) -> None:
+        if attempt_id:
+            self._lifecycle[attempt_id] = self._COMPLETED
 
     def record(self, entry: SpendEntry) -> SpendEntry:
         """Append one priced entry. Returns the entry for chaining."""
         with self._lock:
             self._entries.append(entry)
+            self._mark_completed(entry.attempt_id)
         return entry
 
     def record_observation(
@@ -135,6 +185,7 @@ class SpendLedger:
                     if existing.attempt_id == entry.attempt_id:
                         return existing
                 self._entries.append(entry)
+                self._mark_completed(entry.attempt_id)
             else:
                 self._entries.append(entry)
         return entry
@@ -363,6 +414,14 @@ class SqliteSpendLedger:
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
 
+    _LIFECYCLE_SCHEMA = (
+        "CREATE TABLE IF NOT EXISTS attempt_lifecycle ("
+        "attempt_id TEXT PRIMARY KEY, "
+        "state TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL"
+        ")"
+    )
+
     def __init__(
         self,
         path: Union[str, Path, None] = None,
@@ -390,6 +449,7 @@ class SqliteSpendLedger:
             assert self._conn is not None
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute(self._SCHEMA)
+            self._conn.execute(self._LIFECYCLE_SCHEMA)
             self._conn.commit()
         self._closed = False
 
@@ -427,12 +487,87 @@ class SqliteSpendLedger:
 
     # -- writes -------------------------------------------------------------
 
+    def _set_lifecycle_locked(self, attempt_id: str, state: str) -> None:
+        assert self._conn is not None
+        now = _store_ts(datetime.now(timezone.utc))
+        self._conn.execute(
+            "INSERT OR IGNORE INTO attempt_lifecycle "
+            "(attempt_id, state, updated_at) VALUES (?, ?, ?)",
+            (attempt_id, state, now),
+        )
+        self._conn.execute(
+            "UPDATE attempt_lifecycle SET state = ?, updated_at = ? "
+            "WHERE attempt_id = ?",
+            (state, now, attempt_id),
+        )
+
+    def note_dispatch(self, attempt_id: str) -> None:
+        """Record that an attempt was dispatched (durable intent marker).
+
+        Called BEFORE the upstream call so a crash between dispatch and
+        settlement leaves ``dispatched`` state behind for recovery, which
+        marks it UNCERTAIN instead of assuming unspent. Never overwrites a
+        terminal state: a replayed dispatch after completion stays
+        completed.
+        """
+        if not attempt_id:
+            return
+        with self._lock:
+            self._ensure_open()
+            assert self._conn is not None
+            now = _store_ts(datetime.now(timezone.utc))
+            self._conn.execute(
+                "INSERT OR IGNORE INTO attempt_lifecycle "
+                "(attempt_id, state, updated_at) VALUES (?, ?, ?)",
+                (attempt_id, "dispatched", now),
+            )
+            self._conn.commit()
+
+    def reconcile_unsettled(self) -> List[str]:
+        """Mark dispatched-but-unsettled attempts UNCERTAIN; return them.
+
+        Run at startup/recovery: every attempt still ``dispatched`` with
+        no settled spend entry becomes ``uncertain`` -- explicitly flagged
+        for operator review, never silently released as if no spending
+        occurred. Completed attempts are untouched.
+        """
+        with self._lock:
+            self._ensure_open()
+            assert self._conn is not None
+            rows = self._conn.execute(
+                "SELECT attempt_id FROM attempt_lifecycle "
+                "WHERE state = 'dispatched' ORDER BY attempt_id"
+            ).fetchall()
+            unsettled = [row[0] for row in rows]
+            now = _store_ts(datetime.now(timezone.utc))
+            for aid in unsettled:
+                self._conn.execute(
+                    "UPDATE attempt_lifecycle SET state = 'uncertain', "
+                    "updated_at = ? WHERE attempt_id = ?",
+                    (now, aid),
+                )
+            self._conn.commit()
+        return unsettled
+
+    def attempt_state(self, attempt_id: str) -> Optional[str]:
+        """Lifecycle state for an attempt, or None when unknown."""
+        with self._lock:
+            self._ensure_open()
+            assert self._conn is not None
+            row = self._conn.execute(
+                "SELECT state FROM attempt_lifecycle WHERE attempt_id = ?",
+                (attempt_id,),
+            ).fetchone()
+        return row[0] if row is not None else None
+
     def record(self, entry: SpendEntry) -> SpendEntry:
         """Append one priced entry. Returns the entry for chaining."""
         with self._lock:
             self._ensure_open()
             assert self._conn is not None
             self._conn.execute(self._INSERT, self._params(entry))
+            if entry.attempt_id:
+                self._set_lifecycle_locked(entry.attempt_id, "completed")
             self._conn.commit()
         return entry
 
@@ -474,6 +609,7 @@ class SqliteSpendLedger:
             self._ensure_open()
             assert self._conn is not None
             self._conn.execute(self._INSERT_OR_IGNORE, self._params(entry))
+            self._set_lifecycle_locked(entry.attempt_id, "completed")
             self._conn.commit()
             row = self._fetch_by_attempt_id(entry.attempt_id)
             assert row is not None

@@ -87,6 +87,130 @@ def test_generation_carries_adapter_terminal_detection():
     assert bound.adapter_terminal_detection is True
 
 
+def _with_env(**values):
+    saved = {key: os.environ.get(key) for key in values}
+    os.environ.update({k: v for k, v in values.items() if v is not None})
+    for key, value in values.items():
+        if value is None:
+            os.environ.pop(key, None)
+    return saved
+
+
+def _restore_env(saved):
+    for key, value in saved.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
+def test_build_generation_attaches_memory_accounting_by_default():
+    saved = _with_env(FI_GW_ACCOUNTING_MODE=None,
+                      FI_GW_REQUIRE_PRICING=None)
+    try:
+        gen = build_generation(
+            _minimal_config(), generation_number=1, source="test")
+    finally:
+        _restore_env(saved)
+    assert gen.accounting_service is not None
+    assert gen.uncertain_attempts == ()
+
+
+def test_build_generation_disabled_mode_attaches_no_service():
+    saved = _with_env(FI_GW_ACCOUNTING_MODE="disabled")
+    try:
+        gen = build_generation(
+            _minimal_config(), generation_number=1, source="test")
+    finally:
+        _restore_env(saved)
+    assert gen.accounting_service is None
+
+
+def test_build_generation_durable_requires_ledger_path():
+    import pytest
+
+    saved = _with_env(FI_GW_ACCOUNTING_MODE="durable",
+                      FI_GW_LEDGER_PATH=None)
+    try:
+        with pytest.raises(RuntimeError):
+            build_generation(
+                _minimal_config(), generation_number=1, source="test")
+    finally:
+        _restore_env(saved)
+
+
+def test_build_generation_rejects_unknown_mode():
+    import pytest
+
+    saved = _with_env(FI_GW_ACCOUNTING_MODE="bogus")
+    try:
+        with pytest.raises(RuntimeError):
+            build_generation(
+                _minimal_config(), generation_number=1, source="test")
+    finally:
+        _restore_env(saved)
+
+
+def test_build_generation_rejects_pricing_requirement_without_source():
+    import pytest
+
+    saved = _with_env(FI_GW_REQUIRE_PRICING="1")
+    try:
+        with pytest.raises(RuntimeError):
+            build_generation(
+                _minimal_config(), generation_number=1, source="test")
+    finally:
+        _restore_env(saved)
+
+
+def test_reload_reuses_accounting_service_and_holds():
+    from decimal import Decimal
+
+    saved = _with_env(FI_GW_ACCOUNTING_MODE=None,
+                      FI_GW_REQUIRE_PRICING=None)
+    try:
+        first = build_generation(
+            _minimal_config(), generation_number=1, source="test")
+        service = first.accounting_service
+        reservation = service.preflight(
+            client_identity="ci", provider="test", account="",
+            route_id="", model="m", estimate=Decimal("0.10"),
+            attempt_id="hold-1",
+        )
+        try:
+            second = build_generation(
+                _minimal_config(), generation_number=2, source="test",
+                previous=first,
+            )
+        finally:
+            reservation.release()
+    finally:
+        _restore_env(saved)
+    # Reload must not drop the guard that owns in-flight holds.
+    assert second.accounting_service is service
+
+
+def test_durable_restart_reconciles_uncertain_into_generation():
+    import tempfile
+
+    from gateway.accounting.ledger import SqliteSpendLedger
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "spend.db")
+        ledger = SqliteSpendLedger(path)
+        ledger.note_dispatch("crashed-attempt")
+        ledger.close()
+        saved = _with_env(FI_GW_ACCOUNTING_MODE="durable",
+                          FI_GW_LEDGER_PATH=path,
+                          FI_GW_REQUIRE_PRICING=None)
+        try:
+            gen = build_generation(
+                _minimal_config(), generation_number=1, source="test")
+        finally:
+            _restore_env(saved)
+    assert gen.uncertain_attempts == ("crashed-attempt",)
+
+
 def test_legacy_handler_names_resolve_to_runtime_owners():
     import gateway.observability.logging as logging_owner
     import gateway.runtime.server as server_owner

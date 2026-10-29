@@ -246,6 +246,18 @@ class BudgetGuard:
             _Limit(BudgetScope.CLIENT, BudgetPeriod.MONTHLY, limit, client_identity=client_identity),
         ), **kw)
 
+    @staticmethod
+    def unbounded_global(ledger: SpendLedger, **kw) -> "BudgetGuard":
+        """Guard that records holds without enforcing any ceiling.
+
+        Disabled-enforcement mode: every request reserves against an
+        infinite global limit (always ALLOW), so attempts are still
+        accounted in the ledger while no budget can deny dispatch.
+        """
+        return BudgetGuard(ledger, (
+            _Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY, Decimal("Infinity")),
+        ), **kw)
+
     # -- scope-correct queries -------------------------------------------------
 
     def _query_for(self, limit: _Limit) -> SpendQuery:
