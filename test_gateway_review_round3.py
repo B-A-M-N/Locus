@@ -132,10 +132,17 @@ class StatusGateFollowsActiveGenerationTestCase(unittest.TestCase):
         self.assertIn("environments", json.loads(body))
 
 
-class AdapterFallbackExceptionHygieneTestCase(unittest.TestCase):
-    """FIX B: the fallback records only the exception TYPE NAME."""
+class AdapterFailClosedExceptionHygieneTestCase(unittest.TestCase):
+    """R5: a broken adapter fails closed, and the typed error leaks nothing.
 
-    def test_reason_is_type_name_only_everywhere(self):
+    Only the exception TYPE NAME may surface (adapter name + reason type);
+    the exception message — potentially attacker-influenced — must not
+    survive anywhere.
+    """
+
+    def test_failure_is_typed_and_hygiene_scrubbed(self):
+        from gateway.providers import ProviderUnavailableError
+
         audit_path = os.path.join(
             tempfile.mkdtemp(prefix="fi-round3-audit-"), "audit.jsonl")
         audit_log = OperationalAuditLog(path=audit_path)
@@ -148,32 +155,18 @@ class AdapterFallbackExceptionHygieneTestCase(unittest.TestCase):
             provider_adapter=_LeakyAdapter(),
             operational_audit_log=audit_log,
         )
-        with self.assertLogs("fi_gateway", level="WARNING") as captured:
-            scheme = GatewayHandler._outbound_auth_scheme(probe)
-        # The fallback behaviour is unchanged: bearer, request not blocked.
-        self.assertEqual(scheme, "bearer")
-        # The warning carries the exception TYPE NAME and the downgrade, but
-        # NOT the exception message.
-        self.assertTrue(
-            any("downgraded to bearer" in m and "RuntimeError" in m
-                for m in captured.output),
-            captured.output,
-        )
-        for message in captured.output:
-            self.assertNotIn(LEAKED_SECRET, message)
-        # The durable audit record is likewise hygiene-scrubbed at the
-        # source: reason is the type name only.
+        with self.assertRaises(ProviderUnavailableError) as ctx:
+            GatewayHandler._outbound_auth_scheme(probe)
+        self.assertEqual(ctx.exception.code, "provider_unavailable")
+        # Type name only: adapter name + RuntimeError, never the message.
+        text = str(ctx.exception)
+        self.assertIn("RuntimeError", text)
+        self.assertIn("_LeakyAdapter", text)
+        self.assertNotIn(LEAKED_SECRET, text)
+        # No silent downgrade is recorded anywhere.
         records = [r for r in audit_log.read_all()
                    if r.action == "adapter.auth_scheme_fallback"]
-        self.assertEqual(len(records), 1, [r.action for r in audit_log.read_all()])
-        detail = records[0].detail
-        self.assertEqual(detail["fallback_scheme"], "bearer")
-        self.assertEqual(detail["adapter"], "_LeakyAdapter")
-        self.assertIn("RuntimeError", detail["reason"])
-        self.assertNotIn(LEAKED_SECRET, detail["reason"])
-        # The message must not survive anywhere in the record either.
-        serialized = json.dumps(records[0].to_dict())
-        self.assertNotIn(LEAKED_SECRET, serialized)
+        self.assertEqual(records, [])
 
 
 if __name__ == "__main__":

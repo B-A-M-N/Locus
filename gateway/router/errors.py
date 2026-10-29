@@ -29,3 +29,13 @@ class NoCapabilityMatchError(RoutingError):
 
 class AllUnhealthyError(RoutingError):
     """Eligible candidates exist but all are unhealthy. Maps to 503."""
+
+
+class CrossEnvironmentFallbackDenied(RoutingError):
+    """A routing target escapes the inbound environment without authorization.
+
+    Model equivalence alone never authorizes changing credential accounts
+    or security domains: a request accepted into one environment must not
+    execute in another unless an explicit fallback policy permits it.
+    Maps to 403, and the request must make zero upstream calls.
+    """

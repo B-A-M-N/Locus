@@ -149,6 +149,22 @@ class AdapterCapabilitiesError(ProviderError):
         self.feature = feature
 
 
+class ProviderUnavailableError(Exception):
+    """A bound provider adapter cannot serve this request.
+
+    Raised when a CONFIGURED provider's adapter fails to supply its
+    declared protocol behavior (e.g. ``capabilities()`` raises). For a
+    configured provider, falling back to another auth scheme or a generic
+    passthrough would be an unsafe default: fail closed with a typed
+    configuration/provider-unavailable error instead. Bearer compatibility
+    is retained only for an explicitly configured legacy passthrough
+    route (no adapter bound).
+    """
+
+    status = 500
+    code = "provider_unavailable"
+
+
 class UnknownProviderError(KeyError):
     """Registry lookup for a provider name that has no adapter.
 

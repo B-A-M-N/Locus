@@ -2,6 +2,7 @@
 
 from gateway.router.errors import (
     AllUnhealthyError,
+    CrossEnvironmentFallbackDenied,
     NoCapabilityMatchError,
     NotPermittedError,
     RoutingError,
@@ -22,6 +23,7 @@ from gateway.router.resolver import (
 
 __all__ = [
     "AllUnhealthyError",
+    "CrossEnvironmentFallbackDenied",
     "FallbackDeniedError",
     "FallbackDecision",
     "HealthSource",

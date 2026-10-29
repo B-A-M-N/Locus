@@ -793,9 +793,14 @@ class ProviderAdapterOptInTestCase(unittest.TestCase):
 
 
 class AuthSchemeFallbackVisibilityTestCase(unittest.TestCase):
-    """FIX 7b: the capabilities() fallback to bearer is explicit, not silent."""
+    """R5: a bound adapter whose capabilities() raises fails closed.
+    Substituting a default scheme for a configured provider is unsafe;
+    ProviderUnavailableError is raised instead of downgrading.
+    """
 
-    def test_fallback_warns_and_audits(self):
+    def test_broken_adapter_fails_closed(self):
+        from gateway.providers import ProviderUnavailableError
+
         audit_path = os.path.join(
             tempfile.mkdtemp(prefix="fi-round2-audit-"), "audit.jsonl")
         audit_log = OperationalAuditLog(path=audit_path)
@@ -808,15 +813,12 @@ class AuthSchemeFallbackVisibilityTestCase(unittest.TestCase):
             provider_adapter=_BrokenAdapter(),
             operational_audit_log=audit_log,
         )
-        with self.assertLogs("fi_gateway", level="WARNING") as captured:
-            scheme = GatewayHandler._outbound_auth_scheme(probe)
-        self.assertEqual(scheme, "bearer")  # still does not crash
-        self.assertTrue(
-            any("bearer" in message for message in captured.output),
-            captured.output,
-        )
+        with self.assertRaises(ProviderUnavailableError) as ctx:
+            GatewayHandler._outbound_auth_scheme(probe)
+        self.assertEqual(ctx.exception.code, "provider_unavailable")
+        # Failing closed records nothing as a silent downgrade.
         records = audit_log.read_all()
-        self.assertTrue(
+        self.assertFalse(
             any(r.action == "adapter.auth_scheme_fallback" for r in records),
             [r.action for r in records],
         )

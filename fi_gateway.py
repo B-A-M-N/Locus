@@ -159,13 +159,20 @@ from gateway.credentials.resolution import (
 # fi_gateway.py before credential resolution moved to gateway.credentials.
 _route_account_identity = route_account_identity
 from gateway.router import (
+    CrossEnvironmentFallbackDenied,
     NotPermittedError,
     RoutingError,
     UnknownRequestModelError,
 )
+from gateway.router.execution import (
+    apply_target_model,
+    request_requirements,
+    resolve_executable_target,
+)
 from gateway.providers.binding import bind_provider_adapters
 from gateway.providers import (
     ProviderAdapter,
+    ProviderUnavailableError,
     UnknownProviderError,
     capabilities_for,
     get,
@@ -1388,12 +1395,17 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
 
         # OPT-IN router resolution: when a model router is configured, the
         # requested model must resolve through it or the request FAILS
-        # LOUDLY. An explicit model request is never silently served by a
-        # different model: the router only substitutes through an explicitly
-        # permitted fallback or a declared equivalent_group, and the live
-        # path does not enable fallback at all — resolve() either returns the
-        # requested model's own target or raises. Unconfigured (router None),
-        # this is a no-op and model handling is unchanged.
+        # LOUDLY. The RoutingDecision is captured (never discarded) and
+        # becomes the executable target: its provider/account select the
+        # credential, its upstream root selects the destination, and its
+        # upstream model id is what the body carries. An explicit model
+        # request is never silently served by a different model: the router
+        # only substitutes through an explicitly permitted fallback or a
+        # declared equivalent_group, and the live path does not enable
+        # fallback at all — resolve() either returns the requested model's
+        # own target or raises. Unconfigured (router None), this is a no-op
+        # and model handling is unchanged.
+        self._executable_target = None
         if self.model_router is not None and route_model:
             # Scope families with NO grants are unrestricted in the gateway's
             # own authorization model, so a principal holding no scope token
@@ -1407,14 +1419,47 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 )
                 else None
             )
+            # Request capabilities and context travel into routing alongside
+            # permissions, so a tools/structured-output/streaming request
+            # cannot land on a target that lacks them.
+            req_features, _ = request_requirements(body)
             try:
-                self.model_router.resolve(route_model, permissions=permissions)
+                executable_decision = resolve_executable_target(
+                    router=self.model_router,
+                    requested_model=route_model,
+                    permissions=permissions,
+                    inbound_environment=route.environment,
+                    required_features=req_features,
+                    context_tokens=estimate_tokens(
+                        body, self.config.chars_per_token),
+                )
+            except CrossEnvironmentFallbackDenied as exc:
+                # Model equivalence alone never authorizes changing
+                # credential accounts or security domains: zero upstream
+                # calls, fail closed at the boundary.
+                self._send_client_error(403, "cross_environment_fallback_denied",
+                                        str(exc))
+                return
+            except AuthorizationDenied as exc:
+                self._send_client_error(exc.status, exc.code, str(exc))
+                return
             except (UnknownRequestModelError, NotPermittedError) as exc:
                 self._send_client_error(404, "model_not_routed", str(exc))
                 return
             except RoutingError as exc:
                 self._send_client_error(503, "model_unroutable", str(exc))
                 return
+            self._executable_target = executable_decision.target
+            # The outbound request carries the target's upstream model id;
+            # requested (route_model as received), resolved (served id) and
+            # actually-served (backend headers) stay distinct in the log.
+            if executable_decision.target.model_id:
+                body, _ = apply_target_model(
+                    body, executable_decision.target.model_id)
+                route_model = executable_decision.target.model_id
+            route_model_resolved = executable_decision.served_model
+        else:
+            route_model_resolved = route_model
 
         # Estimate tokens and classify
         est_tokens = estimate_tokens(body, self.config.chars_per_token)
@@ -1459,7 +1504,7 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
             session_id=session_id,
             endpoint=_bounded_log_field(self.path.split("?", 1)[0]),
             model=_bounded_log_field(raw_model),
-            resolved_model=_bounded_log_field(route_model),
+            resolved_model=_bounded_log_field(route_model_resolved),
             provider_id=self._ctl()._provider_id,
             endpoint_id=self._ctl()._endpoint_id,
             request_body_size=len(body),
@@ -1637,18 +1682,30 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         credential_lease: Optional[CredentialLease] = None
         credential_record = None
         upstream_api_key = ""
+        # The executable routing target (when a router decided) selects the
+        # credential identity: its actual provider/account, not the
+        # preliminary environment route's. Without a router the environment
+        # route selects, exactly as before.
+        executable_target = getattr(self, "_executable_target", None)
+        if executable_target is not None:
+            lease_provider = executable_target.provider
+            lease_account = executable_target.account
+        else:
+            lease_provider = route_provider
+            lease_account = _route_account_identity(
+                self.active_route.environment)
         if credential_manager is None:
             _, upstream_api_key = resolve_managed_credential(
                 None,
-                route_provider,
-                _route_account_identity(self.active_route.environment),
+                lease_provider,
+                lease_account,
                 self.active_route.environment,
                 self.config.provider_id,
             )
         else:
             credential_lease = credential_manager.lease_for_target(
-                route_provider,
-                _route_account_identity(self.active_route.environment),
+                lease_provider,
+                lease_account,
             )
             if credential_lease is not None:
                 credential_record = credential_lease.record
@@ -2803,41 +2860,32 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         FI_GW_ENVIRONMENT_PROVIDERS (``_route_adapter``) — the ADAPTER owns
         the scheme (gateway.providers.base.AuthScheme -> plain string,
         because gateway.security is a leaf and must not import the provider
-        package). An adapter whose capabilities() raises still falls back to
-        bearer rather than blocking the request — scheme selection must
-        never turn a healthy route into an outage — but the downgrade is
-        recorded EXPLICITLY (logger warning + operational audit record) so a
-        misbehaving adapter can never downgrade the scheme silently.
-        """
+        package). A bound adapter whose capabilities() raises is a
+        FAIL-CLOSED configuration/provider defect: substituting the historical
+        default for a configured provider is unsafe, so
+        ProviderUnavailableError is raised instead of downgrading the
+        credential (see below). With no adapter bound (the explicitly
+        configured legacy passthrough route) the historical default is
+        retained."""
         adapter = _resolve_route_adapter(self)
         if adapter is None:
             return "bearer"
         try:
             scheme = adapter.capabilities().auth_scheme
         except Exception as exc:
-            logger.warning(
-                "provider adapter %s capabilities() failed (%s); "
-                "outbound auth scheme downgraded to bearer",
-                type(adapter).__name__, type(exc).__name__,
-            )
-            audit_log = getattr(self, "operational_audit_log", None)
-            if audit_log is not None:
-                try:
-                    audit_log.record(
-                        action="adapter.auth_scheme_fallback",
-                        actor="gateway",
-                        target="outbound_auth_scheme",
-                        detail={
-                            "adapter": type(adapter).__name__,
-                            "reason": type(exc).__name__,
-                            "fallback_scheme": "bearer",
-                        },
-                    )
-                except Exception:
-                    pass  # the warning above already makes the downgrade visible
-            return "bearer"
+            raise ProviderUnavailableError(
+                f"provider adapter {type(adapter).__name__} cannot supply "
+                f"its auth scheme ({type(exc).__name__}); refusing to "
+                f"substitute a default scheme for a configured provider"
+            ) from exc
         value = getattr(scheme, "value", scheme)
-        return str(value) if value else "bearer"
+        if not value:
+            raise ProviderUnavailableError(
+                f"provider adapter {type(adapter).__name__} declares no "
+                f"auth scheme; refusing to substitute a default scheme "
+                f"for a configured provider"
+            )
+        return str(value)
 
     def _terminal_result(self, chunk: bytes, endpoint: str):
         """GatewayHandler entry point for the module-level terminal decision."""
@@ -2854,9 +2902,21 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         route = self.route
         self._current_stream_diagnostics = None
         self._forward_outcome_phase = ""  # "" on a completed HTTP exchange
-        upstream_url = join_upstream_url(
-            route.upstream_root, route.forwarded_path or self.path
-        )
+        # An executable routing decision selects the actual destination:
+        # the target's upstream root, not the preliminary environment
+        # route's. Without a router the environment route selects, exactly
+        # as before.
+        executable_target = getattr(self, "_executable_target", None)
+        if executable_target is not None and executable_target.upstream_root:
+            upstream_url = join_upstream_url(
+                executable_target.upstream_root,
+                executable_target.forwarded_path
+                or route.forwarded_path or self.path,
+            )
+        else:
+            upstream_url = join_upstream_url(
+                route.upstream_root, route.forwarded_path or self.path
+            )
         # Deny-by-default outbound headers: only explicitly allowlisted client
         # headers cross the gateway->upstream boundary. This is what keeps a
         # client from relaying the gateway's own control headers (the status

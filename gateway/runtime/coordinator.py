@@ -95,6 +95,41 @@ class RequestCoordinator:
         """Create the scoped resource owner for this logical request."""
         return RequestResources()
 
+    def resolve_execution(self, *, router: Any, requested_model: str,
+                            permissions: Any, inbound_environment: str,
+                            required_features: Any = (),
+                            context_tokens: Any = None,
+                            max_cost: Any = None) -> Any:
+        """Accept the router's authorized decision or return typed failure.
+
+        Returns ``("ok", RoutingDecision)`` or ``("routing_error", status,
+        code, message)``; never implements routing policy itself.
+        """
+        from gateway.router.errors import RoutingError
+        from gateway.router.execution import (
+            resolve_executable_target,
+            routing_http_status,
+        )
+
+        try:
+            decision = resolve_executable_target(
+                router=router,
+                requested_model=requested_model,
+                permissions=permissions,
+                inbound_environment=inbound_environment,
+                required_features=required_features,
+                context_tokens=context_tokens,
+                max_cost=max_cost,
+            )
+        except Exception as exc:
+            from gateway.security.auth import PrincipalError
+
+            if not isinstance(exc, (RoutingError, PrincipalError)):
+                raise
+            status, code = routing_http_status(exc)
+            return ("routing_error", status, code, str(exc))
+        return ("ok", decision)
+
     def acquire_credential(self, plan: RequestPlan,
                            resources: RequestResources) -> Any:
         """Atomically lease the plan's executable credential into scope.
