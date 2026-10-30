@@ -78,6 +78,19 @@ class TestTypeSafeDecisions(unittest.TestCase):
         )
         self.assertEqual(json.loads(request.body)["model"], "jev-latest")
 
+    def test_forwards_client_typesafe_bearer_when_no_managed_key_is_configured(self):
+        request = self.adapter.build_request(
+            CanonicalRequest(endpoint="decisions", payload={
+                "model": "jev-latest", "state": "hello",
+                "questions": {"q": {"type": "noul", "instructions": "yes?"}},
+            }, client_headers={"Authorization": "Bearer client-typesafe-key"}),
+            ProviderTarget(base_url="https://api.typesafe.ai"),
+            ProviderCredential(secret=""),
+        )
+        self.assertEqual(
+            request.headers["Authorization"], "Bearer client-typesafe-key"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

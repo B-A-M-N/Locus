@@ -40,7 +40,13 @@ OpenCode ─────┘
 | `POST /v1/messages` | Anthropic-compatible (Claude Code) |
 | `POST /v1/responses` | Codex Responses API |
 | `GET /v1/models` | Model discovery |
-| `POST /jev/api/alpha/decisions` | Typed Jev Decisions (routes to the configured `jev` upstream environment) |
+| `GET /jev/v1/models` | TypeSafe Jev model discovery |
+| `POST /jev/api/alpha/decisions` | Typed Jev Decisions (routes to TypeSafe's System One API) |
+
+The Jev route accepts the TypeSafe System One request schema and forwards to
+`/v1/systemone`. Gateway client identity is handled separately; unless
+`FI_GW_JEV_API_KEY` is configured, send the TypeSafe API key as the upstream
+`Authorization: Bearer` credential.
 
 ## Quick start
 
