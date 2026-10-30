@@ -496,6 +496,7 @@ class SemanticGatewayTests(unittest.TestCase):
 
     # -- §1.frame_count: two metadata frames alone never release ------------
 
+    @mock.patch("gateway.runtime.http.PRECOMMIT_HOLD_GRACE_S", 0.05)
     def test_two_metadata_frames_alone_never_release(self):
         def responder(hit, handler):
             handler.send_response(200)

@@ -297,6 +297,13 @@ class PrecommitFailClosedTests(unittest.TestCase):
                 self.assertTrue(all(c["state"] == "CLOSED"
                                     for c in state["circuits"]))
                 self.assertEqual(controller._active_count, 0)
+                completed = [e for e in gateway.log_entries()
+                             if e.get("gateway_error_code") == "GATEWAY_PRECOMMIT_FAILED"]
+                self.assertTrue(completed)
+                self.assertEqual(completed[-1]["upstream_status"], 200)
+                self.assertEqual(completed[-1]["downstream_status"], 504)
+                self.assertEqual(completed[-1]["upstream_outcome"], "unknown")
+                self.assertEqual(completed[-1]["physical_attempt_count"], 1)
 
     @mock.patch("gateway.runtime.http.PRECOMMIT_WINDOW_BYTES", 64 * 1024)
     def test_window_exhaustion_fail_closed(self):

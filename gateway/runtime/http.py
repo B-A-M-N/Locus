@@ -3019,7 +3019,11 @@ def execute_coordinator_request(
         log_entry.gateway_error_code = code
         log_entry.error = message
         log_entry.failure_category = "gateway_precommit"
+        log_entry.upstream_status = status
         log_entry.upstream_outcome = "unknown"
+        log_entry.downstream_outcome = "rejected_precommit"
+        log_entry.final_gateway_outcome = "precommit_failed"
+        log_entry.physical_attempt_count = int(getattr(outcome, "attempts", 0) or 0)
         log_entry.retry_decision = "precommit_unknown_no_replay"
         _record_request_views()
         return True
