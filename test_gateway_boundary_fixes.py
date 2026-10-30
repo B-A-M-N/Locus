@@ -192,6 +192,7 @@ class GatewayBoundaryTests(unittest.TestCase):
         headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
+            "X-FI-Local-Client": "boundary-test",
         }
         if request_id:
             headers["X-Request-ID"] = request_id
@@ -220,6 +221,8 @@ class GatewayBoundaryTests(unittest.TestCase):
             ("/v1/models?", "freeinference", "/v1/models?"),
             ("/staging/v1/models?b=2&a=&b=1&encoded=%2f+%20", "staging",
              "/v1/models?b=2&a=&b=1&encoded=%2f+%20"),
+            ("/staging/api/alpha/decisions?trace=sample", "staging",
+             "/api/alpha/decisions?trace=sample"),
             ("/staging/anthropic/v1/messages?url=https%3A%2F%2Fx.test%2Fa%3Fb%3D1",
              "staging", "/anthropic/v1/messages?url=https%3A%2F%2Fx.test%2Fa%3Fb%3D1"),
             ("/anthropic/v1/messages?x=staging&x=production", "freeinference",
