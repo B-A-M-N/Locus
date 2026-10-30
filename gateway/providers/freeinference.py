@@ -122,6 +122,9 @@ class FIAdaptiveSignals:
 class FIConfig:
     supports_reasoning: bool = True
     large_prompt_tokens: int = 32_000
+    # The generic urllib User-Agent is rejected by the FreeInference edge
+    # (Cloudflare 1010). Identify this provider client explicitly instead.
+    user_agent: str = "FI-Gateway/1.0 (BAMNLABS GATEWAY)"
     extra_default_headers: Mapping[str, str] = field(default_factory=dict)
 
 
@@ -238,8 +241,12 @@ class FreeInferenceAdapter(FramedStreamAdapter):
         )
         headers["Content-Type"] = "application/json"
         headers["Accept-Encoding"] = "identity"
+        headers["User-Agent"] = self.config.user_agent
         for name, value in self.config.extra_default_headers.items():
-            headers.setdefault(name, value)
+            if name.lower() == "user-agent":
+                headers["User-Agent"] = value
+            else:
+                headers.setdefault(name, value)
         return headers
 
     # -- errors: FI-specific interpretation ------------------------------------

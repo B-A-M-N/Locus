@@ -222,11 +222,19 @@ class TestRequestBuilding(unittest.TestCase):
         openai_req = adapter.build_request(chat_request(), TARGET, CREDENTIAL)
         self.assertEqual(openai_req.url, "https://upstream.example/v1/chat/completions")
         self.assertEqual(openai_req.headers["Authorization"], "Bearer sk-test-secret")
+        self.assertEqual(
+            openai_req.headers["User-Agent"],
+            "FI-Gateway/1.0 (BAMNLABS GATEWAY)",
+        )
         anthropic_req = adapter.build_request(
             chat_request(endpoint="messages"), TARGET, CREDENTIAL
         )
         self.assertEqual(anthropic_req.url, "https://upstream.example/v1/messages")
         self.assertEqual(anthropic_req.headers["Authorization"], "Bearer sk-test-secret")
+        self.assertEqual(
+            anthropic_req.headers["User-Agent"],
+            "FI-Gateway/1.0 (BAMNLABS GATEWAY)",
+        )
 
     def test_freeinference_models_get_request(self):
         adapter = FreeInferenceAdapter()
@@ -236,6 +244,10 @@ class TestRequestBuilding(unittest.TestCase):
         self.assertEqual(req.method, "GET")
         self.assertEqual(req.url, "https://upstream.example/v1/models")
         self.assertEqual(req.body, b"")
+        self.assertEqual(
+            req.headers["User-Agent"],
+            "FI-Gateway/1.0 (BAMNLABS GATEWAY)",
+        )
 
 
 # ---------------------------------------------------------------------------
