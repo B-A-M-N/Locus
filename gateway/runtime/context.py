@@ -60,6 +60,7 @@ class RuntimeGeneration:
     # cannot silently alter permissions for in-flight requests.
     transport_allow_loopback_plaintext: bool = False
     transport_allow_insecure_auth: bool = False
+    transport_allow_connection_reuse: bool = False
     # OPT-IN coordinator-executed transport (FI_GW_COORDINATOR_EXECUTE):
     # one physical attempt goes through the bound provider adapter
     # (adapter-owned serialization + isolated transport) instead of the

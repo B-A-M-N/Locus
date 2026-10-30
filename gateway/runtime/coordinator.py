@@ -1914,9 +1914,12 @@ class RequestCoordinator:
                 _legacy_tp, "allow_loopback_plaintext", False))
             _legacy_insec = bool(getattr(
                 _legacy_tp, "allow_insecure_upstream_auth", False))
+            _legacy_reuse = bool(getattr(
+                _legacy_tp, "allow_upstream_connection_reuse", False))
         except Exception:
             _legacy_loop = False
             _legacy_insec = False
+            _legacy_reuse = False
         return RuntimeGeneration(
             generation=getattr(config, "generation", 0) or 0,
             config=config,
@@ -1933,5 +1936,6 @@ class RequestCoordinator:
             shared_budget=None,
             transport_allow_loopback_plaintext=_legacy_loop,
             transport_allow_insecure_auth=_legacy_insec,
+            transport_allow_connection_reuse=_legacy_reuse,
             source="legacy-handler",
         )

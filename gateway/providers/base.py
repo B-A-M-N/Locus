@@ -24,6 +24,11 @@ from __future__ import annotations
 
 import json
 import os
+import http.client
+import socket
+import ssl
+import threading
+import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
@@ -649,15 +654,15 @@ class TransportPolicySnapshot:
     """Immutable generation-owned transport policy (P1-02).
 
     Frozen at generation build / request pin time so unrelated
-    environment changes cannot silently alter permissions for
-    in-flight requests. Exactly one bit today: whether the explicit,
-    documented loopback-plaintext opt-in is active. No expansion of
-    plaintext permissions: everything else still refuses pre-dispatch
-    with zero upstream contact.
+    environment changes cannot silently alter transport policy for
+    in-flight requests. Plaintext remains independently opt-in. Connection
+    reuse is an off-by-default performance experiment and does not relax
+    TLS, proxy, redirect, or credential checks.
     """
 
     allow_loopback_plaintext: bool = False
     allow_insecure_upstream_auth: bool = False
+    allow_upstream_connection_reuse: bool = False
 
 
 def snapshot_transport_policy_from_env() -> "TransportPolicySnapshot":
@@ -671,9 +676,14 @@ def snapshot_transport_policy_from_env() -> "TransportPolicySnapshot":
             "FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH", "0") == "1"
     except Exception:
         insecure = False
+    try:
+        reuse = os.environ.get("FI_GW_UPSTREAM_CONNECTION_REUSE", "0") == "1"
+    except Exception:
+        reuse = False
     return TransportPolicySnapshot(
         allow_loopback_plaintext=bool(loop),
-        allow_insecure_upstream_auth=bool(insecure))
+        allow_insecure_upstream_auth=bool(insecure),
+        allow_upstream_connection_reuse=bool(reuse))
 
 
 import contextvars as _ctxvars
@@ -709,6 +719,240 @@ def pinned_transport_policy() -> Any:
         return _pinned_transport_policy.get()
     except Exception:
         return None
+
+
+class _DirectHTTPConnectionPool:
+    """Small process-local pool for explicitly opted-in direct connections.
+
+    Only idle, fully consumed HTTP/1.1 responses are retained. Connections are
+    keyed by origin, never by credentials or request headers. Partial reads,
+    redirects, close-signaled responses, and transport errors discard the
+    connection. No proxy discovery or redirect handler is involved.
+    """
+
+    def __init__(self, *, max_idle_per_origin: int = 4,
+                 max_total_idle: int = 64, idle_ttl_seconds: float = 30.0):
+        self.max_idle_per_origin = max_idle_per_origin
+        self.max_total_idle = max_total_idle
+        self.idle_ttl_seconds = idle_ttl_seconds
+        self._lock = threading.Lock()
+        self._idle = {}
+        self.connections_created = 0
+        self.connections_reused = 0
+
+    @staticmethod
+    def _key(parsed):
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return parsed.scheme.lower(), parsed.hostname.lower(), port
+
+    @staticmethod
+    def _new_connection(key, timeout):
+        scheme, host, port = key
+        if scheme == "https":
+            return _ReusableHTTPSConnection(
+                host, port, timeout=timeout,
+                context=ssl.create_default_context())
+        return _ReusableHTTPConnection(host, port, timeout=timeout)
+
+    def _purge_locked(self, now):
+        for key, items in list(self._idle.items()):
+            retained = []
+            for created_at, conn in items:
+                if now - created_at <= self.idle_ttl_seconds and conn.sock is not None:
+                    retained.append((created_at, conn))
+                else:
+                    conn.close()
+            if retained:
+                self._idle[key] = retained
+            else:
+                self._idle.pop(key, None)
+
+    def acquire(self, key, timeout):
+        now = time.monotonic()
+        with self._lock:
+            self._purge_locked(now)
+            items = self._idle.get(key)
+            if items:
+                _created_at, conn = items.pop()
+                if not items:
+                    self._idle.pop(key, None)
+                self.connections_reused += 1
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+                return conn
+            self.connections_created += 1
+        return self._new_connection(key, timeout)
+
+    def discard(self, conn, response=None):
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def release(self, key, conn, response):
+        reusable = (
+            response is not None
+            and response.isclosed()
+            and not bool(response.will_close)
+            and conn.sock is not None
+        )
+        if not reusable:
+            self.discard(conn, response)
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._purge_locked(now)
+            items = self._idle.setdefault(key, [])
+            if len(items) >= self.max_idle_per_origin:
+                _old_time, old = items.pop(0)
+                old.close()
+            total = sum(len(value) for value in self._idle.values())
+            if total >= self.max_total_idle:
+                oldest_key = None
+                oldest_idx = None
+                oldest_time = float("inf")
+                for candidate_key, values in self._idle.items():
+                    for index, (created_at, _candidate) in enumerate(values):
+                        if created_at < oldest_time:
+                            oldest_key, oldest_idx, oldest_time = candidate_key, index, created_at
+                if oldest_key is not None:
+                    _old_time, old = self._idle[oldest_key].pop(oldest_idx)
+                    old.close()
+                    if not self._idle[oldest_key]:
+                        self._idle.pop(oldest_key, None)
+                    # The selected list may have been this origin's `items`.
+                    items = self._idle.setdefault(key, [])
+            items.append((now, conn))
+
+    def request(self, request, timeout):
+        parsed = urllib.request.urlsplit(request.url)
+        key = self._key(parsed)
+        conn = self.acquire(key, timeout)
+        response = None
+        try:
+            path = parsed.path or "/"
+            if parsed.query:
+                path += "?" + parsed.query
+            headers = {
+                str(name): str(value)
+                for name, value in (request.headers or {}).items()
+                if str(name).lower() not in {"connection", "proxy-connection"}
+            }
+            # HTTP/1.1 is persistent by default. Explicit keep-alive makes the
+            # opt-in easy to inspect in packet captures and local benchmarks.
+            headers["Connection"] = "keep-alive"
+            conn.request(
+                request.method, path,
+                body=request.body if request.body else None,
+                headers=headers,
+            )
+            response = conn.getresponse()
+            headers_map = {
+                str(name).lower(): str(value)
+                for name, value in response.getheaders()
+            }
+            status = int(response.status)
+            if 300 <= status < 400:
+                # Redirects are never followed, and the connection is
+                # discarded to match the existing refusal path exactly.
+                self.discard(conn, response)
+                headers_map.pop("location", None)
+                headers_map.pop("content-length", None)
+                headers_map.pop("transfer-encoding", None)
+                return status, headers_map, b"", None, None
+            if status >= 400:
+                body = response.read(65_536)
+                self.release(key, conn, response)
+                return status, headers_map, body, None, None
+            stream = _PooledHTTPResponse(self, key, conn, response)
+            return status, headers_map, b"", stream, stream
+        except (OSError, http.client.HTTPException) as exc:
+            self.discard(conn, response)
+            # Keep urllib's existing conservative transport classification:
+            # refusal/unreachable may prove no dispatch; resets, TLS errors,
+            # and all other errors remain outcome-uncertain.
+            raise urllib.error.URLError(exc) from exc
+        except BaseException:
+            self.discard(conn, response)
+            raise
+
+
+class _PooledHTTPResponse:
+    """Read/close facade that returns only clean EOF responses to the pool."""
+
+    def __init__(self, pool, key, conn, response):
+        self._pool = pool
+        self._key = key
+        self._conn = conn
+        self._response = response
+        self._finished = False
+
+    def read(self, amount=None):
+        if self._finished:
+            return b""
+        try:
+            data = self._response.read(amount)
+        except BaseException:
+            self._finish(reuse=False)
+            raise
+        if not data:
+            self._finish(reuse=True)
+        return data
+
+    def close(self):
+        # close() before EOF is cancellation/truncation: never drain an
+        # untrusted or potentially stalled response just to retain a socket.
+        self._finish(reuse=bool(self._response.isclosed()))
+
+    def _finish(self, *, reuse):
+        if self._finished:
+            return
+        self._finished = True
+        if reuse:
+            self._pool.release(self._key, self._conn, self._response)
+        else:
+            self._pool.discard(self._conn, self._response)
+
+    def __getattr__(self, name):
+        return getattr(self._response, name)
+
+
+_DIRECT_CONNECTION_POOL = _DirectHTTPConnectionPool()
+
+
+def _enable_low_latency_tcp(sock):
+    """Avoid delayed-ACK stalls for sequential HTTP/1.1 keep-alive requests."""
+    if sock is None or sock.family not in (socket.AF_INET, socket.AF_INET6):
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+
+
+class _ReusableHTTPConnection(http.client.HTTPConnection):
+    def connect(self):
+        super().connect()
+        _enable_low_latency_tcp(self.sock)
+
+
+class _ReusableHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self):
+        super().connect()
+        _enable_low_latency_tcp(self.sock)
+
+
+def _connection_reuse_enabled():
+    snapshot = pinned_transport_policy()
+    if snapshot is not None:
+        return bool(getattr(snapshot, "allow_upstream_connection_reuse", False))
+    return os.environ.get("FI_GW_UPSTREAM_CONNECTION_REUSE", "0") == "1"
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -946,7 +1190,17 @@ class ProviderAdapter(ABC):
                         f"{self.name}: credential-bearing plain-text HTTP "
                         "upstream requires FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH=1"
                     )
-        if not policy.follow_redirects:
+        reuse_connections = (
+            _connection_reuse_enabled()
+            and not policy.follow_redirects
+            and not policy.use_environment_proxies
+        )
+        if reuse_connections:
+            headers = {
+                key: value for key, value in request.headers.items()
+                if str(key).lower() not in {"connection", "proxy-connection"}
+            }
+        elif not policy.follow_redirects:
             headers = dict(request.headers)
             headers["Connection"] = "close"
         else:  # pragma: no cover - no adapter ships follow_redirects today
@@ -957,6 +1211,13 @@ class ProviderAdapter(ABC):
             method=request.method,
             headers=headers,
         )
+        if reuse_connections:
+            status, headers_map, body, stream, raw_handle = (
+                _DIRECT_CONNECTION_POOL.request(request, timeout))
+            execution.response = ProviderResponse(
+                status=status, headers=headers_map, body=body, stream=stream)
+            execution.raw_handle = raw_handle
+            return execution
         opener = build_isolated_opener()
         try:
             response = opener.open(http_request, timeout=timeout)

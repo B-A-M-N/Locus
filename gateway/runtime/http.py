@@ -2710,13 +2710,17 @@ def execute_coordinator_request(
             generation, "transport_allow_loopback_plaintext", False))
         _gen_insec = bool(getattr(
             generation, "transport_allow_insecure_auth", False))
+        _gen_reuse = bool(getattr(
+            generation, "transport_allow_connection_reuse", False))
         _has_gen_tp = (
             hasattr(generation, "transport_allow_loopback_plaintext")
-            or hasattr(generation, "transport_allow_insecure_auth"))
+            or hasattr(generation, "transport_allow_insecure_auth")
+            or hasattr(generation, "transport_allow_connection_reuse"))
         if _has_gen_tp:
             _transport_pin_token = _pin_tp(_TPS(
                 allow_loopback_plaintext=_gen_loop,
-                allow_insecure_upstream_auth=_gen_insec))
+                allow_insecure_upstream_auth=_gen_insec,
+                allow_upstream_connection_reuse=_gen_reuse))
         else:
             _transport_pin_token = _pin_tp()
     except Exception:
