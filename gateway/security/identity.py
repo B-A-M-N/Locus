@@ -218,10 +218,19 @@ class RequestIdentity:
 
 
     def _request_priority(self, body: bytes, client: str) -> int:
-        """Honor explicit priority claims only for authorized authenticated IDs."""
+        """Keep P0 behind auth while assigning background work to P2."""
         effective = self._ctl().config
+        trusted = (
+            effective.client_identity_mode == "authenticated"
+            and client in effective.priority_clients
+        )
         intent = self.headers.get("X-FI-Request-Intent", "")
-        if (effective.client_identity_mode != "authenticated"
-                or client not in effective.priority_clients):
+        if not trusted:
             intent = ""
-        return kind_to_priority(classify_request_kind(body, intent))
+        return kind_to_priority(classify_request_kind(
+            body,
+            intent,
+            path=getattr(self, "path", ""),
+            method=getattr(self, "command", ""),
+            trusted_muse_foreground=trusted,
+        ))

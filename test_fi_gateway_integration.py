@@ -513,6 +513,39 @@ class TestStreamingIntegrity(unittest.TestCase):
         self.assertEqual(classify_request_kind(body, "background"), "classifier")
         self.assertEqual(classify_request_kind(body, "primary"), "primary")
 
+    def test_batch_files_and_model_discovery_are_ancillary(self):
+        body = json.dumps({"model": "muse-spark-1.3-contributor"}).encode()
+        for path, method in (
+            ("/v1/batches", "POST"),
+            ("/staging/v1/batches/batch_123", "GET"),
+            ("/v1/files/file_123", "DELETE"),
+            ("/staging/v1/models", "GET"),
+        ):
+            with self.subTest(path=path, method=method):
+                self.assertEqual(
+                    classify_request_kind(
+                        body, "primary", path=path, method=method,
+                        trusted_muse_foreground=True,
+                    ),
+                    "classifier",
+                )
+
+    def test_only_allowlisted_foreground_muse_generation_gets_p0(self):
+        body = json.dumps({"model": "muse-spark-1.3-contributor"}).encode()
+        self.assertEqual(
+            classify_request_kind(
+                body, path="/v1/chat/completions", method="POST",
+                trusted_muse_foreground=True,
+            ),
+            "primary",
+        )
+        self.assertEqual(
+            classify_request_kind(
+                body, path="/v1/chat/completions", method="POST",
+            ),
+            "unknown",
+        )
+
     def test_lowercase_content_type_is_treated_as_sse(self):
         self.assertEqual(rate_limit_scope({"x-ratelimit-scope": "MODEL"}), "model")
         self.assertEqual(rate_limit_scope({"X-RateLimit-Scope": "account"}), "account")
@@ -883,11 +916,20 @@ class TestGatewayQueueDeadline(unittest.TestCase):
         handler.headers = {"X-FI-Request-Intent": "primary"}
         self.assertEqual(handler._request_priority(b"{}", "intruder"), 1)
         self.assertEqual(handler._request_priority(b"{}", "trusted"), 0)
+        handler.path = "/v1/chat/completions"
+        handler.command = "POST"
+        muse_body = json.dumps({"model": "muse-spark-1.3-contributor"}).encode()
+        self.assertEqual(handler._request_priority(muse_body, "trusted"), 0)
+        self.assertEqual(handler._request_priority(muse_body, "intruder"), 1)
+        handler.path = "/v1/batches"
+        self.assertEqual(handler._request_priority(muse_body, "trusted"), 2)
         cooperative = GatewayConfig(client_identity_mode="cooperative")
         handler.config = cooperative
         handler.admission_controller = type(
             "Controller", (), {"config": cooperative})()
+        handler.path = "/v1/chat/completions"
         self.assertEqual(handler._request_priority(b"{}", "trusted"), 1)
+        self.assertEqual(handler._request_priority(muse_body, "trusted"), 1)
 
 
 class TestGatewayOperationalBoundaries(unittest.TestCase):
