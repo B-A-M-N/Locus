@@ -113,17 +113,52 @@ class TestCircuitAdmissionDeadline(unittest.TestCase):
             first = controller.request_admission(
                 client="client-a", priority=1, timeout=25.0, model="m",
             )
+            second_diagnostic = {}
             second = controller.request_admission(
                 client="client-b", priority=1, timeout=25.0, model="m",
+                result_diagnostic=second_diagnostic,
             )
 
             self.assertIsNotNone(first)
             self.assertTrue(first.is_set())
             self.assertEqual(route.state, "HALF_OPEN")
             self.assertEqual(route.half_open_probes, 1)
-            self.assertIsNotNone(second)
-            self.assertTrue(second._was_queued)
+            self.assertIsNone(second)
+            self.assertEqual(
+                second_diagnostic["rejection_reason"], "provider_circuit_open"
+            )
+            self.assertEqual(second_diagnostic["retry_after_seconds"], 1.0)
+            self.assertEqual(controller.get_status()["queued"], 0)
             self.assertEqual(route.half_open_probes, 1)
+        finally:
+            controller.close()
+
+    def test_busy_half_open_probe_rejects_promptly_with_nonzero_retry_after(self):
+        clock = self.Clock(now=140.0)
+        controller = AdmissionController(
+            _config(circuit_breaker_probe_max=1), clock=clock,
+        )
+        try:
+            route = controller._route("m")
+            route.state = "HALF_OPEN"
+            route.next_probe_at = 130.0  # stale OPEN deadline
+            route.half_open_probes = 1
+            diagnostic = {}
+
+            ticket = controller.request_admission(
+                client="client-b", priority=1, timeout=25.0, model="m",
+                result_diagnostic=diagnostic,
+            )
+
+            self.assertIsNone(ticket)
+            self.assertEqual(diagnostic["rejection_reason"], "provider_circuit_open")
+            self.assertEqual(diagnostic["retry_after_seconds"], 1.0)
+            self.assertEqual(
+                diagnostic["retry_not_before_monotonic"], clock.now + 1.0
+            )
+            self.assertEqual(controller.get_status()["queued"], 0)
+            readiness = controller.retry_readiness("client-b", 1, "m")
+            self.assertEqual(readiness["retry_after_seconds"], 1.0)
         finally:
             controller.close()
 

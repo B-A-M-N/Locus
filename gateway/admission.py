@@ -1390,6 +1390,23 @@ class AdmissionController:
         remaining = max(0.0, deadline - self._clock())
         return datetime.fromtimestamp(time.time() + remaining).astimezone().isoformat()
 
+    @staticmethod
+    def _circuit_retry_not_before(route: RouteCircuit, now: float) -> float:
+        """Return the earliest useful recheck time for a blocked circuit.
+
+        OPEN circuits have a scheduled probe time. A HALF_OPEN circuit with
+        all probe slots occupied has no scheduled next-probe time because its
+        existing probe is still running; advertise a one-second recheck
+        interval instead of the stale, already elapsed ``next_probe_at``.
+        This is a retry hint, not a claim that the current probe will finish
+        within one second.
+        """
+        if route.state == "HALF_OPEN" and (
+            route.half_open_probes >= route.config.circuit_breaker_probe_max
+        ):
+            return now + 1.0
+        return max(now, route.next_probe_at)
+
     def retry_readiness(self, client: str, priority: int, model: str = "",
                         retry_deadline: Optional[float] = None) -> Dict[str, Any]:
         """Return the earliest known retry time and the current admission cause."""
@@ -1424,8 +1441,12 @@ class AdmissionController:
                     scope_source = state.scope_source if state else "header"
                     known_cooldown = True
             if reason == "provider_circuit_open":
-                circuit_not_before = max(circuit_not_before, route.next_probe_at)
+                circuit_not_before = max(
+                    circuit_not_before,
+                    self._circuit_retry_not_before(route, now),
+                )
                 not_before = max(not_before, route.next_probe_at)
+                not_before = max(not_before, circuit_not_before)
             retry_after = max(0.0, not_before - now)
             return {
                 "rejection_reason": reason,
@@ -1447,8 +1468,13 @@ class AdmissionController:
                     if retry_deadline is not None else None
                 ),
                 "cooldown_exceeds_retry_budget": bool(
-                    known_cooldown and retry_deadline is not None
-                    and cooldown_not_before >= retry_deadline
+                    retry_deadline is not None
+                    and (
+                        known_cooldown
+                        and cooldown_not_before >= retry_deadline
+                        or reason == "provider_circuit_open"
+                        and circuit_not_before >= retry_deadline
+                    )
                 ),
                 "model_pause_remaining_seconds": max(0.0, model_pause_until - now),
                 "model_pause_reason": model_pause_reason,
@@ -1721,15 +1747,24 @@ class AdmissionController:
             # became eligible, leaving no budget to execute it.
             route = self._route(model)
             now = self._clock()
-            if route.state == "OPEN" and not route.can_attempt(now):
-                retry_after = max(0.0, route.next_probe_at - now)
-                if retry_after >= max(0.0, deadline - now):
+            if initial_reason == "provider_circuit_open":
+                retry_not_before = self._circuit_retry_not_before(route, now)
+                retry_after = max(0.0, retry_not_before - now)
+                # A live HALF_OPEN probe has no known completion time. Fail
+                # fast rather than queue behind an uncertain operation and
+                # return a zero-second retry hint based on the stale OPEN
+                # deadline. For an OPEN circuit, only queue when its scheduled
+                # probe can start strictly inside this request's budget.
+                if (
+                    route.state == "HALF_OPEN"
+                    or retry_after >= max(0.0, deadline - now)
+                ):
                     circuit_diagnostic = {
                         "retry_admission_reason": "provider_circuit_open",
                         "retry_after_seconds": retry_after,
-                        "retry_not_before_monotonic": route.next_probe_at,
+                        "retry_not_before_monotonic": retry_not_before,
                         "retry_not_before": self._wall_time_for_deadline(
-                            route.next_probe_at
+                            retry_not_before
                         ) if retry_after > 0 else "",
                         "remaining_retry_budget_ms": max(
                             0, int((deadline - now) * 1000)
@@ -1826,13 +1861,14 @@ class AdmissionController:
                 if reason == "provider_circuit_open":
                     route = self._route(getattr(entry, "_model", ""))
                     now = self._clock()
-                    retry_after = max(0.0, route.next_probe_at - now)
+                    retry_not_before = self._circuit_retry_not_before(route, now)
+                    retry_after = max(0.0, retry_not_before - now)
                     diagnostic.update({
                         "retry_admission_reason": reason,
                         "retry_after_seconds": retry_after,
-                        "retry_not_before_monotonic": route.next_probe_at,
+                        "retry_not_before_monotonic": retry_not_before,
                         "retry_not_before": self._wall_time_for_deadline(
-                            route.next_probe_at
+                            retry_not_before
                         ) if retry_after > 0 else "",
                         "remaining_retry_budget_ms": max(
                             0, int((deadline - now) * 1000)
