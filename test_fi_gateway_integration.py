@@ -626,7 +626,7 @@ class TestStreamingIntegrity(unittest.TestCase):
                 f"http://127.0.0.1:{server.server_port}/v1/responses",
                 data=body,
                 method="POST",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
             )
             with urllib.request.urlopen(request, timeout=2) as response:
                 self.assertEqual(response.status, 200)
@@ -671,7 +671,7 @@ class TestStreamingIntegrity(unittest.TestCase):
                 f"http://127.0.0.1:{server.server_port}/v1/responses",
                 data=body,
                 method="POST",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
             )
             with urllib.request.urlopen(request, timeout=2) as response:
                 self.assertEqual(response.status, 200)
@@ -710,7 +710,7 @@ class TestStreamingIntegrity(unittest.TestCase):
                 request = urllib.request.Request(
                     f"http://127.0.0.1:{server.server_port}/v1/responses",
                     data=body, method="POST",
-                    headers={"Content-Type": "application/json", "X-Request-ID": "client-req-1"},
+                    headers={"Content-Type": "application/json", "X-Request-ID": "client-req-1", "X-FI-Local-Client": "test"},
                 )
                 started = time.monotonic()
                 with urllib.request.urlopen(request, timeout=2) as response:
@@ -729,6 +729,12 @@ class TestStreamingIntegrity(unittest.TestCase):
         self.assertEqual(entry["upstream_request_id"], "test-req-123")
         self.assertEqual(len(entry["physical_attempts"]), 1)
         self.assertEqual(entry["physical_attempts"][0]["downstream_bytes"], len(payload))
+        self.assertGreater(entry["upstream_service_ms"], 0)
+        self.assertGreater(
+            entry["physical_attempts"][0]["upstream_service_ms"], 0)
+        self.assertTrue(entry["physical_attempts"][0]["body_finished"])
+        self.assertLessEqual(
+            entry["upstream_service_ms"], entry["duration_ms"] + 100)
         self.assertLess(abs(entry["duration_ms"] - elapsed_ms), 1000)
         self.assertGreaterEqual(entry["duration_ms"], 0)
 
@@ -877,6 +883,11 @@ class TestGatewayQueueDeadline(unittest.TestCase):
         handler.headers = {"X-FI-Request-Intent": "primary"}
         self.assertEqual(handler._request_priority(b"{}", "intruder"), 1)
         self.assertEqual(handler._request_priority(b"{}", "trusted"), 0)
+        cooperative = GatewayConfig(client_identity_mode="cooperative")
+        handler.config = cooperative
+        handler.admission_controller = type(
+            "Controller", (), {"config": cooperative})()
+        self.assertEqual(handler._request_priority(b"{}", "trusted"), 1)
 
 
 class TestGatewayOperationalBoundaries(unittest.TestCase):
@@ -1026,7 +1037,7 @@ class TestGatewayOperationalBoundaries(unittest.TestCase):
                 request = urllib.request.Request(
                     f"http://127.0.0.1:{server.server_port}/v1/responses",
                     data=json.dumps({"model": "test-model", "input": "x"}).encode(),
-                    method="POST", headers={"Content-Type": "application/json"},
+                    method="POST", headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
                 )
                 with self.assertRaises(urllib.error.HTTPError) as response:
                     urllib.request.urlopen(request, timeout=2)
@@ -1219,9 +1230,11 @@ class TestMultiClientCoordination(unittest.TestCase):
         server = HTTPServer(("127.0.0.1", 0), GatewayHandler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            with urllib.request.urlopen(
-                f"http://127.0.0.1:{server.server_port}/v1/models", timeout=2
-            ) as response:
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}/v1/models",
+                headers={"X-FI-Local-Client": "test"},
+            )
+            with urllib.request.urlopen(request, timeout=2) as response:
                 self.assertEqual(response.status, 200)
                 response.read()
         finally:
@@ -1251,7 +1264,7 @@ class TestMultiClientCoordination(unittest.TestCase):
                 f"http://127.0.0.1:{server.server_port}/anthropic/v1/messages",
                 data=body,
                 method="POST",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
             )
             with urllib.request.urlopen(request, timeout=2) as response:
                 self.assertEqual(response.status, 200)
@@ -1295,7 +1308,7 @@ class TestMultiClientCoordination(unittest.TestCase):
                 f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
                 data=body,
                 method="POST",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
             )
             with urllib.request.urlopen(request, timeout=2) as response:
                 self.assertEqual(response.status, 200)
@@ -1334,7 +1347,7 @@ class TestMultiClientCoordination(unittest.TestCase):
                 f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
                 data=body,
                 method="POST",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
             )
             with urllib.request.urlopen(request, timeout=2) as response:
                 self.assertEqual(response.status, 200)
@@ -1808,7 +1821,7 @@ class TestServedIdentityPropagation(unittest.TestCase):
                 request = urllib.request.Request(
                     f"http://127.0.0.1:{server.server_port}/v1/responses",
                     data=body, method="POST",
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
                 )
                 with urllib.request.urlopen(request, timeout=2) as response:
                     response.read()
@@ -2030,7 +2043,7 @@ class TestGatewayRateLimitRetryIntegration(unittest.TestCase):
                     f"http://127.0.0.1:{gateway.server_port}/v1/responses",
                     data=request_body,
                     method="POST",
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
                 )
                 try:
                     with urllib.request.urlopen(request, timeout=3) as response:
@@ -2047,7 +2060,7 @@ class TestGatewayRateLimitRetryIntegration(unittest.TestCase):
                         f"http://127.0.0.1:{gateway.server_port}/v1/responses",
                         data=request_body,
                         method="POST",
-                        headers={"Content-Type": "application/json"},
+                        headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
                     )
                     try:
                         with urllib.request.urlopen(repeat_request, timeout=3) as response:

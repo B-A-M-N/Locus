@@ -40,6 +40,12 @@ from gateway.security.auth import (
     Principal,
     RouteProviderUnconfigured,
 )
+from gateway.security.client_labels import (
+    CLIENT_LABEL_PATTERN,
+    MAX_CLIENT_LABEL_BYTES,
+    ClientIdentityError,
+    _validate_client_label,
+)
 from gateway.security.secrets import credential_fingerprint
 
 __all__ = ["RequestIdentity"]
@@ -98,31 +104,17 @@ class RequestIdentity:
                 credential.name, credential_fingerprint(credential.secret)
             )
         explicit = self.headers.get("X-FI-Local-Client", "").strip()
-        if explicit:
-            # Validated, never truncated: truncation collapsed two labels sharing
-            # a 64-character prefix into one fairness bucket. An unusable label is
-            # a client error, reported before admission.
-            label = _validate_client_label(explicit)
-            return self.principal_resolver.resolve_cooperative(
-                label, source="client_label"
+        if not explicit:
+            raise ClientIdentityError(
+                "X-FI-Local-Client is required in cooperative identity mode; "
+                "API paths identify protocols, not callers"
             )
-        # Classify from the environment-resolved upstream path, so the same
-        # surface reached through an environment prefix (/staging/v1/responses)
-        # is identified exactly like the primary one. ``self.route`` is resolved
-        # once at request entry; matching on the raw local path left every
-        # /<environment>/v1/... request classified as "unknown", which silently
-        # disabled per-client attribution for that environment.
-        path = (self.route.forwarded_path or self.path).split("?", 1)[0]
-        if path.startswith("/anthropic/") or path == "/v1/messages":
-            label = "claude"
-        elif path == "/v1/responses":
-            label = "codex"
-        elif path == "/v1/chat/completions":
-            label = "openai-compatible"
-        else:
-            label = "unknown"
+        # Validated, never truncated: truncation collapsed two labels sharing
+        # a prefix into one fairness bucket. An unusable label is a client
+        # error, reported before admission.
+        label = _validate_client_label(explicit)
         return self.principal_resolver.resolve_cooperative(
-            label, source="path_default"
+            label, source="client_label"
         )
 
 
@@ -229,7 +221,7 @@ class RequestIdentity:
         """Honor explicit priority claims only for authorized authenticated IDs."""
         effective = self._ctl().config
         intent = self.headers.get("X-FI-Request-Intent", "")
-        if (effective.client_identity_mode == "authenticated"
-                and client not in effective.priority_clients):
+        if (effective.client_identity_mode != "authenticated"
+                or client not in effective.priority_clients):
             intent = ""
         return kind_to_priority(classify_request_kind(body, intent))

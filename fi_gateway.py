@@ -397,6 +397,11 @@ from gateway.security import (
     build_outbound_headers,
     credential_fingerprint,
 )
+from gateway.security.client_labels import (
+    CLIENT_LABEL_PATTERN,
+    MAX_CLIENT_LABEL_BYTES,
+    _validate_client_label,
+)
 from gateway.security.secrets import redact_header_values, redact_stream
 
 
@@ -437,6 +442,8 @@ def _make_guard_bridge(logical_request_id: str):
     """
     if _GuardBridge is None:
         return None
+
+
     config = GatewayHandler.config
     try:
         bridge_config = _GuardConfig(
@@ -458,6 +465,41 @@ def _make_guard_bridge(logical_request_id: str):
         return None
 
 
+def _startup_build_identity() -> Tuple[str, str]:
+    """Return the deployed commit and deterministic source-tree identity."""
+    import subprocess
+
+    root = os.path.dirname(os.path.abspath(__file__))
+    commit = os.environ.get("FI_GW_BUILD_COMMIT", "").strip()
+    if not commit:
+        try:
+            commit = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=root,
+                check=True, capture_output=True, text=True, timeout=2,
+            ).stdout.strip()
+        except Exception:
+            commit = "unknown"
+    digest = hashlib.sha256()
+    source_paths = [os.path.join(root, "fi_gateway.py")]
+    gateway_root = os.path.join(root, "gateway")
+    for current, _dirs, files in os.walk(gateway_root):
+        for filename in files:
+            if filename.endswith(".py"):
+                source_paths.append(os.path.join(current, filename))
+    for path in sorted(source_paths):
+        relative = os.path.relpath(path, root).replace(os.sep, "/")
+        try:
+            with open(path, "rb") as source_file:
+                content = source_file.read()
+        except OSError:
+            content = b"<unreadable>"
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(content)
+        digest.update(b"\0")
+    return commit, digest.hexdigest()
+
+
     # Any remaining bytes are incomplete framing and are intentionally dropped.
 
 
@@ -465,43 +507,6 @@ def _make_guard_bridge(logical_request_id: str):
 # ===========================================================================
 # Gateway handler
 # ===========================================================================
-
-
-#: Client label constraints for cooperative identity mode. The label is
-#: caller-supplied, so it identifies a cooperating local client -- it does not
-#: authenticate one. Validated rather than truncated: truncation collapsed two
-#: labels sharing a prefix into a single fairness bucket.
-MAX_CLIENT_LABEL_BYTES = 64
-CLIENT_LABEL_PATTERN = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-
-
-def _validate_client_label(label: str) -> str:
-    """Validate a caller-supplied client label for cooperative identity mode.
-
-    Returns the label unchanged, or raises :class:`ClientIdentityError`. The check
-    is deliberately conservative: a label that cannot be represented safely is a
-    client error, not a silent identity collision.
-    """
-    if not label:
-        raise ClientIdentityError("client label must not be empty")
-    encoded_length = len(label.encode("utf-8", errors="replace"))
-    if encoded_length > MAX_CLIENT_LABEL_BYTES:
-        raise ClientIdentityError(
-            f"client label exceeds {MAX_CLIENT_LABEL_BYTES} UTF-8 bytes"
-        )
-    if not CLIENT_LABEL_PATTERN.match(label):
-        raise ClientIdentityError(
-            "client label may contain only letters, digits, '.', '_' and '-', "
-            "must start with a letter or digit, and be at most "
-            f"{MAX_CLIENT_LABEL_BYTES} characters"
-        )
-    return label
-
-
-
-
-
-
 
 
 
@@ -1516,6 +1521,10 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
             credential_id=principal.credential_id,
             client_identity_mode=principal.identity_mode,
             session_id=session_id,
+            runtime_generation=int(
+                getattr(_plan.generation, "generation", 0) or 0),
+            build_commit=str(getattr(self, "build_commit", "") or ""),
+            code_identity=str(getattr(self, "code_identity", "") or ""),
             endpoint=_bounded_log_field(self.path.split("?", 1)[0]),
             model=_bounded_log_field(raw_model),
             resolved_model=_bounded_log_field(route_model_resolved),
@@ -2144,6 +2153,22 @@ def main():
     except UnknownProviderError as exc:
         parser.error(str(exc))
     publish_runtime_to_handler(_runtime, GatewayHandler)
+    build_commit, code_identity = _startup_build_identity()
+    GatewayHandler.build_commit = build_commit
+    GatewayHandler.code_identity = code_identity
+    startup_record = {
+        "event": "gateway_startup",
+        "deployed_commit": build_commit,
+        "code_identity": code_identity,
+        "runtime_generation": int(
+            getattr(_runtime.generation, "generation", 0) or 0),
+        "shared_admission": any(
+            getattr(controller, "shared_budget", None) is not None
+            for controller in getattr(
+                _runtime.generation, "controllers", {}).values()
+        ),
+    }
+    print(json.dumps(startup_record, sort_keys=True), file=sys.stderr)
     credential_receiver = None
     credential_socket = os.environ.get("FI_GW_CREDENTIAL_SOCKET", "").strip()
     if credential_socket:

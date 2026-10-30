@@ -836,6 +836,11 @@ def execute_coordinator_request(
         # fired, so every attempt reports its own byte count and the
         # cumulative counter covers both relay styles.
         "attempt_upstream_bytes": 0,
+        "attempt_started_monotonic": 0.0,
+        "attempt_service_seconds": 0.0,
+        "header_latency_ms": 0.0,
+        "first_event_latency_ms": 0.0,
+        "stream_chunk_count": 0,
         "stream_view_id": "",
         "attempt_no": 0,
         "retry_after": None,
@@ -880,9 +885,20 @@ def execute_coordinator_request(
     }
     redactor = StreamingRedactor(downstream_secrets)
 
+    def _attempt_start() -> None:
+        state["attempt_started_monotonic"] = time.monotonic()
+        state["header_latency_ms"] = 0.0
+        state["first_event_latency_ms"] = 0.0
+        state["stream_chunk_count"] = 0
+
     def _report_headers(status: int, headers: Any) -> None:
         state["headers_status"] = status
         state["headers"] = dict(headers or {})
+        started = float(state.get("attempt_started_monotonic", 0.0) or 0.0)
+        state["header_latency_ms"] = (
+            max(0.0, time.monotonic() - started) * 1000
+            if started else 0.0
+        )
         # A new physical attempt starts its own byte count here, ahead
         # of any body byte (buffered bodies are filled in at _deliver).
         state["attempt_upstream_bytes"] = 0
@@ -1418,6 +1434,14 @@ def execute_coordinator_request(
         return False
 
     def _on_chunk(chunk: bytes) -> Any:
+        state["stream_chunk_count"] = int(
+            state.get("stream_chunk_count", 0) or 0) + 1
+        if not state.get("first_event_latency_ms"):
+            started = float(
+                state.get("attempt_started_monotonic", 0.0) or 0.0)
+            if started:
+                state["first_event_latency_ms"] = max(
+                    0.0, time.monotonic() - started) * 1000
         state["upstream_bytes"] += len(chunk)
         state["attempt_upstream_bytes"] += len(chunk)
         if not 200 <= state["headers_status"] < 300:
@@ -2069,6 +2093,13 @@ def execute_coordinator_request(
         # watchdog fire either fully precedes (settle sees the stall
         # event) or fully follows (disarmed: the fire is a no-op).
         _disarm_precommit_watchdog()
+        attempt_started = float(
+            state.get("attempt_started_monotonic", 0.0) or 0.0)
+        service_seconds = (
+            max(0.0, time.monotonic() - attempt_started)
+            if attempt_started else 0.0
+        )
+        state["attempt_service_seconds"] = service_seconds
         # Fail-closed stall settle (P0-01): a fired deadline or an
         # overflow/classifier/redactor failure observed pre-commit
         # terminates with a typed upstream-incomplete outcome BEFORE
@@ -2553,6 +2584,20 @@ def execute_coordinator_request(
                 "request_id": attempt_id,
                 "upstream_status": status,
                 "upstream_bytes": attempt_bytes,
+                "upstream_service_ms": service_seconds * 1000,
+                "header_latency_ms": float(
+                    state.get("header_latency_ms", 0.0) or 0.0),
+                "first_event_latency_ms": float(
+                    state.get("first_event_latency_ms", 0.0) or 0.0),
+                "stream_chunk_count": int(
+                    state.get("stream_chunk_count", 0) or 0),
+                "terminal_event_present": (
+                    not bool(getattr(result, "terminal_incomplete", False))
+                    if state.get("upstream_is_sse") else None
+                ),
+                "body_finished": bool(
+                    status > 0 and not bool(getattr(
+                        result, "terminal_incomplete", False))),
                 "downstream_status": None,
                 "downstream_bytes": None,
                 "error": (result.error.message
@@ -2615,12 +2660,31 @@ def execute_coordinator_request(
                 pass
         if upstream_ok:
             _observe_delivery_completion(attempt_id, result)
+        log_entry.upstream_service_ms = service_seconds * 1000
+        log_entry.header_latency_ms = float(
+            state.get("header_latency_ms", 0.0) or 0.0)
+        log_entry.first_event_latency_ms = float(
+            state.get("first_event_latency_ms", 0.0) or 0.0)
+        log_entry.terminal_event_present = (
+            not bool(getattr(result, "terminal_incomplete", False))
+            if state.get("upstream_is_sse") else None
+        )
+        log_entry.body_finished = bool(
+            status > 0 and not bool(getattr(
+                result, "terminal_incomplete", False)))
+        log_entry.stream_diagnostics = {
+            "chunk_count": int(state.get("stream_chunk_count", 0) or 0),
+            "upstream_bytes": int(state.get("attempt_upstream_bytes", 0) or 0),
+            "terminal_event_present": log_entry.terminal_event_present,
+            "body_finished": log_entry.body_finished,
+        }
         return result
 
     import functools
 
     bound_execute = functools.partial(
         execute_attempt,
+        on_attempt_start=_attempt_start,
         on_headers=_report_headers,
         on_stream_chunk=_on_chunk,
         on_wait_tick=_pump_wait_tick,
@@ -3079,14 +3143,17 @@ def execute_coordinator_request(
             log_entry.cancellation_cause = "client_disconnected"
             log_entry.downstream_outcome = "disconnected"
             log_entry.final_gateway_outcome = "client_disconnected"
-        # Legacy parity: report_success takes the model identity plus
-        # optional latency/token observations. The executor has no
-        # per-attempt service clock, so it reports the model outcome
-        # only -- never a fabricated latency. A mismatched keyword
-        # here 502s every coordinator success against a real
-        # controller (FakeCtl-based tests masked it by accepting
-        # **kwargs).
-        H._ctl().report_success(model=route_model)
+        # Report the final physical attempt's monotonic service duration
+        # and reported output-token count. Admission queue time is
+        # excluded because the attempt clock starts at dispatch.
+        H._ctl().report_success(
+            model=route_model,
+            latency_seconds=(log_entry.upstream_service_ms / 1000.0),
+            output_tokens=(
+                int(log_entry.actual_output_tokens)
+                if int(log_entry.actual_output_tokens or 0) > 0 else None
+            ),
+        )
         if state.get("streamed_raw"):
             # Incrementally relayed SSE has no length framing: delimit
             # the completed response by closing, exactly like the

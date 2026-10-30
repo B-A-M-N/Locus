@@ -11,7 +11,7 @@ Covers the Work Package A acceptance cases:
 - managed versus pass-through upstream credential handling;
 - credential-fingerprint audit fields in the structured request log;
 - per-principal rate-limit quotas (429 ``gateway_client_quota_exceeded``);
-- the cooperative-mode regression guard (unchanged default behaviour).
+- cooperative mode requires an explicit stable client label.
 """
 
 import json
@@ -457,12 +457,23 @@ class SecurityIntegrationTests(unittest.TestCase):
         self.assertEqual(self.error_code(payload), "gateway_authentication_required")
         self.assertEqual(self.states["production"].snapshot(), [])
 
-    def test_cooperative_mode_default_behaviour_is_unchanged(self):
+    def test_cooperative_mode_requires_explicit_client_label(self):
         self.start_gateway(self.base_config())
         body = b'{"model":"glm-5.3-flash","messages":[]}'
-        status, _headers, _payload = self.request(
+        status, _headers, payload = self.request(
             "/v1/chat/completions", method="POST", body=body,
             headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(self.error_code(payload), "invalid_client_identity")
+        self.assertEqual(self.states["production"].snapshot(), [])
+
+        status, _headers, _payload = self.request(
+            "/v1/chat/completions", method="POST", body=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-FI-Local-Client": "muse-code",
+            },
         )
         self.assertEqual(status, 200)
         hits = self.states["production"].snapshot()

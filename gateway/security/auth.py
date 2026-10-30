@@ -39,6 +39,7 @@ from gateway.security.principal import (
     PrincipalAudit,
     PrincipalQuota,
 )
+from gateway.security.client_labels import ClientIdentityError
 
 _RATE_WINDOW_SECONDS = 60.0
 
@@ -81,10 +82,6 @@ class RouteProviderUnconfigured(PrincipalError):
 class AuthenticationFailed(PrincipalError):
     status = 401
     code = "gateway_authentication_required"
-
-
-class ClientIdentityError(ValueError):
-    """A caller-supplied client label cannot be used as an identity."""
 
 
 class AuthenticationThrottled(AuthenticationFailed):

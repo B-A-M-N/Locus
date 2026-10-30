@@ -97,6 +97,9 @@ class RequestLogEntry:
     #: "authenticated".
     client_identity_mode: str = ""
     session_id: str = ""
+    runtime_generation: int = 0
+    build_commit: str = ""
+    code_identity: str = ""
     endpoint: str = ""
     model: str = ""
     resolved_model: str = ""

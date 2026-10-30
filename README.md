@@ -116,11 +116,12 @@ runtime write failures emit one warning and set
 
 `FI_GW_CLIENT_IDENTITY_MODE` selects how the gateway decides who is calling.
 
-- **`cooperative` (default)** — the client self-declares via the
-  `X-FI-Local-Client` header (or the gateway derives a default identity such
-  as `claude`, `codex`, `openai-compatible`, `unknown` from the request path).
-  There is no authentication: the label is a grouping hint among cooperating
-  local clients, and a caller can change it per request. The gateway refuses
+- **`cooperative` (default)** — the client must send a stable
+  `X-FI-Local-Client` label on every inference request. The gateway rejects a
+  missing, malformed, or oversized label with a typed 400; an API path names a
+  protocol, not the application using it. There is no authentication: the
+  label separates fairness buckets among cooperating local clients, and a
+  caller can change it per request. Do not use labels to evade limits. The gateway refuses
   any non-loopback bind address (`FI_GW_BIND` accepts only `127.0.0.1`,
   `::1`, and `localhost`), so this mode is only reachable locally.
 - **`authenticated`** — the client MUST present `X-FI-Gateway-Credential`
@@ -958,11 +959,12 @@ export OPENAI_BASE_URL="http://127.0.0.1:18769/v1"
 
 ## Client identity
 
-The gateway identifies clients via the `X-FI-Local-Client` header, which
-is consumed locally and **stripped before sending upstream**. Set it to:
-`claude`, `codex`, `opencode`, or any client name.
-
-If not provided, the gateway logs the client as `unknown`.
+The gateway identifies cooperative clients via the required
+`X-FI-Local-Client` header, which is consumed locally and **stripped before
+sending upstream**. Set it to a stable application identity such as
+`muse-code` or `codex`. Use `X-FI-Local-Session` separately for request
+correlation. Client labels are not authentication; use authenticated identity
+mode for enforceable quotas or privileged priority.
 
 ## Observability
 

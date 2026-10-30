@@ -277,6 +277,7 @@ MAX_BUDGET_TRACKED_ACCOUNTS = 256
 MAX_BUDGET_TRACKED_MODELS = 512
 #: Maximum tokens/usage samples retained for spend/rpm accounting per client.
 MAX_BUDGET_RPM_SAMPLES = 240
+PRIORITY_AGING_SECONDS = 15.0
 
 
 def _bounded_budget_identity_key(identity: str) -> str:
@@ -2027,8 +2028,18 @@ class AdmissionController:
         ]
         if not eligible:
             return
-        best_priority = min(item[1][2] for item in eligible)
-        candidates = [(i, item) for i, item in eligible if item[2] == best_priority]
+        now = self._clock()
+        effective_priority = lambda item: max(
+            0,
+            int(item[2]) - int(max(
+                0.0, now - float(getattr(item[0], "_queued_monotonic", now))
+            ) / PRIORITY_AGING_SECONDS),
+        )
+        best_priority = min(effective_priority(item[1]) for item in eligible)
+        candidates = [
+            (i, item) for i, item in eligible
+            if effective_priority(item) == best_priority
+        ]
         clients = []
         for _, item in candidates:
             if item[1] not in clients:

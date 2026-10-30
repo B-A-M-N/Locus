@@ -114,6 +114,7 @@ def execute_attempt(
     max_stream_bytes: Optional[int] = None,
     on_headers: Any = None,
     on_stream_chunk: Any = None,
+    on_attempt_start: Any = None,
     adapter_terminal_detection: bool = False,
     terminal_classifier: Any = None,
     on_wait_tick: Any = None,
@@ -170,6 +171,8 @@ def execute_attempt(
             )
     provider_request = adapter.build_request(request, target, credential)
 
+    if on_attempt_start is not None:
+        on_attempt_start()
     try:
         execution = adapter.send(provider_request, timeout=timeout)
     except urllib.error.URLError as exc:
