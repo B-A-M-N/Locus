@@ -67,7 +67,11 @@ class MuseCompatibilityTests(unittest.TestCase):
             upstream=self.origin_url,
             client_identity_mode="authenticated",
             client_credentials=(ClientCredential("muse", "muse-test-secret"),),
-            client_permissions={"muse": ("traffic:use", "model:usable-model")},
+            client_permissions={
+                "muse": (
+                    "traffic:use", "model:usable-model", "model:hidden-model"
+                ),
+            },
             max_retries_small=0,
             retry_base_seconds=0,
             retry_max_seconds=0,
@@ -93,6 +97,24 @@ class MuseCompatibilityTests(unittest.TestCase):
                 },
             ),
         )
+        hidden_spec = ModelSpec(
+            model_id="hidden-model",
+            provider=self.config.provider_id,
+            account=self.config.provider_id,
+            environment=self.config.provider_id,
+            upstream_root=self.origin_url,
+            forwarded_path="/v1/responses",
+            capabilities=ModelCapabilities(
+                context_window=100_000,
+                metadata={
+                    "muse-code": {
+                        "release_date": "2026-01-01",
+                        "is_hidden": True,
+                        "limit": {"output": 2048},
+                    },
+                },
+            ),
+        )
         GatewayHandler.config = self.config
         GatewayHandler.admission_controller = controller
         GatewayHandler.admission_controllers = {self.config.provider_id: controller}
@@ -101,7 +123,9 @@ class MuseCompatibilityTests(unittest.TestCase):
             permissions_by_client=self.config.client_permissions,
             quotas_by_client=self.config.client_quotas,
         )
-        GatewayHandler.model_router = Router(ModelRegistry([spec]), RoutingPolicy())
+        GatewayHandler.model_router = Router(
+            ModelRegistry([spec, hidden_spec]), RoutingPolicy()
+        )
         GatewayHandler.log_file_handle = self.log_receipts
         self.gateway = ThreadingHTTPServer(("127.0.0.1", 0), GatewayHandler)
         self.gateway.daemon_threads = True
@@ -179,10 +203,18 @@ class MuseCompatibilityTests(unittest.TestCase):
         self.assertEqual((method, path), ("POST", "/v1/responses"))
         self.assertEqual(json.loads(forwarded)["model"], "usable-model")
         receipt = json.loads(self.log_receipts.getvalue().strip())
+        self.assertEqual(receipt["request_id"], headers["X-FI-Gateway-Request-ID"])
         self.assertEqual(receipt["endpoint"], "/v1/responses")
         self.assertEqual(receipt["model"], "usable-model")
         self.assertEqual(receipt["session_id"], "muse-session-123")
         self.assertEqual(receipt["http_status"], 200)
+
+    def test_malformed_catalog_path_is_not_treated_as_a_catalog_request(self):
+        status, _headers, body = self.request(
+            "/muse-code/models/extra",
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(self.origin_hits, [])
 
     def test_model_scope_hides_unusable_registry_entries(self):
         GatewayHandler.principal_resolver = PrincipalResolver(

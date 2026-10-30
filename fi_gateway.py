@@ -977,9 +977,7 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 limits.setdefault("context", spec.capabilities.context_window)
             for key in ("output", "max_output_tokens", "output_limit"):
                 value = registered.get(key)
-                if key == "output" and isinstance(value, int) and value > 0:
-                    limits.setdefault("output", value)
-                elif key != "output" and isinstance(value, int) and value > 0:
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
                     limits.setdefault("output", value)
             if limits:
                 muse["limit"] = limits
@@ -990,7 +988,9 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 "metadata": {"muse-code": muse},
             })
 
-        body = json.dumps({"object": "list", "data": data}, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(
+            {"object": "list", "data": data}, separators=(",", ":")
+        ).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
