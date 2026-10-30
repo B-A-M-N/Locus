@@ -280,7 +280,6 @@ MAX_BUDGET_TRACKED_MODELS = 512
 #: Maximum tokens/usage samples retained for spend/rpm accounting per client.
 MAX_BUDGET_RPM_SAMPLES = 240
 PRIORITY_AGING_SECONDS = 15.0
-MIN_SERVICE_LATENCY_SAMPLES_FOR_DEADLINE = 3
 
 
 def _bounded_budget_identity_key(identity: str) -> str:
@@ -1120,10 +1119,6 @@ class AdmissionController:
         self._model_pause_reason: Dict[str, str] = {}
         self._model_successes: Dict[str, int] = defaultdict(int)
         self._model_ewma_latency: Dict[str, float] = {}
-        # Raw upstream service latency is kept separately from the existing
-        # output-token-normalized EWMA used by adaptive model capacity.
-        self._model_service_latency_ewma: Dict[str, float] = {}
-        self._model_service_latency_samples: Dict[str, deque] = {}
         self._model_latency_baseline: Dict[str, float] = {}
         #: Bounded rolling window of upstream service-time samples per model,
         #: used to derive the contraction baseline.
@@ -1284,7 +1279,6 @@ class AdmissionController:
     _MODEL_STATE_DICTS = (
         "_active_by_model", "_model_limits", "_model_paused_until",
         "_model_pause_reason", "_model_successes", "_model_ewma_latency",
-        "_model_service_latency_ewma", "_model_service_latency_samples",
         "_model_latency_baseline", "_model_latency_samples",
         "_latency_contractions", "_model_last_contraction",
         "_model_latency_basis", "_model_last_recovery", "_token_calibration",
@@ -1434,64 +1428,6 @@ class AdmissionController:
         if self._active_count >= max_conc or self._client_inflight.get(client, 0) >= self.config.max_concurrent_per_client:
             return "admission_capacity"
         return ""
-
-    def _deadline_pressure_diagnostic(self, priority: int, model: str,
-                                      deadline: float) -> Optional[Dict[str, Any]]:
-        """Estimate whether matching queued work can start before this deadline.
-
-        This conservative estimate is used only after the model's current
-        dispatch cap is occupied and three positive raw service samples exist.
-        It does not change capacity or provider health.
-        """
-        if not model:
-            return None
-        model_key = self._model_key(model)
-        dispatch_cap = max(1, min(
-            self._effective_max_concurrent(), self._model_limit(model)
-        ))
-        if self._active_by_model.get(model_key, 0) < dispatch_cap:
-            return None
-        samples = self._model_service_latency_samples.get(model_key, ())
-        if len(samples) < MIN_SERVICE_LATENCY_SAMPLES_FOR_DEADLINE:
-            return None
-        service_ewma = self._model_service_latency_ewma.get(model_key, 0.0)
-        if service_ewma <= 0 or not math.isfinite(service_ewma):
-            return None
-
-        now = self._clock()
-        matching_queued = 0
-        for queued_entry, _, queued_priority, queued_model in self._queue:
-            if self._model_key(queued_model) != model_key:
-                continue
-            effective_priority = max(
-                0,
-                int(queued_priority) - int(max(
-                    0.0, now - float(getattr(
-                        queued_entry, "_queued_monotonic", now
-                    ))
-                ) / PRIORITY_AGING_SECONDS),
-            )
-            if effective_priority <= priority:
-                matching_queued += 1
-
-        estimated_delay = (
-            (matching_queued + 1) / float(dispatch_cap)
-        ) * service_ewma
-        remaining = max(0.0, deadline - now)
-        if estimated_delay <= remaining:
-            return None
-        return {
-            "estimated_queue_delay_seconds": estimated_delay,
-            "remaining_admission_budget_seconds": remaining,
-            "service_latency_ewma_seconds": service_ewma,
-            "service_latency_samples": len(samples),
-            "matching_queued_requests": matching_queued,
-            "model_dispatch_cap": dispatch_cap,
-            "retry_admission_reason": "admission_deadline",
-            "retry_after_seconds": max(
-                1, min(60, int(math.ceil(estimated_delay)))
-            ),
-        }
 
     def _wall_time_for_deadline(self, deadline: float) -> str:
         if deadline <= 0:
@@ -1916,12 +1852,6 @@ class AdmissionController:
                     "retry_admission_reason": "client_queue_full",
                     "retry_after_seconds": self._capacity_retry_after_seconds(),
                 })
-
-            deadline_pressure = self._deadline_pressure_diagnostic(
-                priority, model, deadline,
-            )
-            if deadline_pressure is not None:
-                return reject("admission_deadline", deadline_pressure)
 
             queue_entry = (entry, client, priority, model)
             entry._admission_state = "queued"
@@ -2523,9 +2453,10 @@ class AdmissionController:
         """Report a successful response.
 
         ``latency_seconds`` is upstream service time, with the gateway queue wait
-        excluded. A raw service-time EWMA is kept for admission deadline
-        estimates. The existing adaptive-capacity EWMA is still normalised to
-        seconds per generated token when ``output_tokens`` is known.
+        excluded. When ``output_tokens`` is known, the sample is normalised to
+        seconds per generated token, because raw duration cannot distinguish a
+        60s generation that produced 2700 tokens from a 30s stall that produced
+        50. Without a token count the raw duration is used.
         """
         with self._condition:
             now = self._clock()
@@ -2547,21 +2478,6 @@ class AdmissionController:
             if model:
                 contract = False
                 if latency_seconds is not None and latency_seconds >= 0:
-                    raw_service_latency = float(latency_seconds)
-                    if raw_service_latency > 0 and math.isfinite(raw_service_latency):
-                        prior_service_ewma = self._model_service_latency_ewma.get(
-                            model_key
-                        )
-                        alpha = 0.2
-                        self._model_service_latency_ewma[model_key] = (
-                            raw_service_latency if prior_service_ewma is None else
-                            alpha * raw_service_latency
-                            + (1 - alpha) * prior_service_ewma
-                        )
-                        service_samples = self._model_service_latency_samples.setdefault(
-                            model_key, deque(maxlen=8),
-                        )
-                        service_samples.append(raw_service_latency)
                     latency = float(latency_seconds)
                     if output_tokens and int(output_tokens) > 0 and latency > 0:
                         latency /= float(output_tokens)
@@ -2700,20 +2616,6 @@ class AdmissionController:
                 "accounting_anomalies": self._accounting_anomalies,
                 "active_by_model": dict(self._active_by_model),
                 "queued": len(self._queue),
-                "queue_oldest_age_seconds": max((
-                    max(0.0, now - float(getattr(
-                        item[0], "_queued_monotonic", now
-                    ))) for item in self._queue
-                ), default=0.0),
-                "service_latency_by_model": {
-                    model: {
-                        "ewma_seconds": self._model_service_latency_ewma.get(model),
-                        "samples": len(self._model_service_latency_samples.get(
-                            model, ()
-                        )),
-                    }
-                    for model in self._model_service_latency_ewma
-                },
                 "queued_by_client": {
                     client: count for client, count in self._client_queued.items() if count
                 },

@@ -130,7 +130,7 @@ def map_admission_rejection(diagnostic: Any,
 
     Pure function of the diagnostic snapshot: replicates the legacy
     request path's exact status/code/message/retry-after mapping
-    (cooldown -> 429, circuit/model-pause/deadline/timeout/capacity -> 503
+    (cooldown -> 429, circuit/model-pause/timeout/capacity -> 503
     variants). Imported here so the mapping is unit-testable without
     a handler; the coordinator calls it from ``acquire_admission``.
     """
@@ -160,11 +160,6 @@ def map_admission_rejection(diagnostic: Any,
     elif model_paused:
         error_message = "model capacity is paused"
         error_code = "MODEL_CAPACITY_PAUSED"
-    elif reason == "admission_deadline":
-        error_message = (
-            "estimated gateway queue delay exceeds the remaining request budget"
-        )
-        error_code = "GATEWAY_DEADLINE_UNLIKELY"
     elif reason == "admission_timeout":
         error_message = "gateway queue wait exceeded its request budget"
         error_code = "GATEWAY_QUEUE_TIMEOUT"
