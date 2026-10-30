@@ -222,6 +222,21 @@ from gateway.runtime import http as _runtime_http_mod
 logger = logging.getLogger("fi_gateway")
 
 
+def _log_unsupported_http_method(method: str, request_target: str) -> None:
+    """Emit a bounded diagnostic for methods rejected before proxy routing."""
+    raw_method = str(method or "")[:16].upper()
+    pathname = str(request_target or "").split("?", 1)[0]
+    safe_route = "".join(
+        char if char.isalnum() or char in "/._:-" else "?"
+        for char in pathname
+    )[:160]
+    logger.warning(
+        "unsupported_http_method method=%s route=%s status=501",
+        raw_method or "UNKNOWN",
+        safe_route or "/",
+    )
+
+
 # --- shared runaway/no-progress guard -------------------------------------
 # Classification, fingerprinting, retry policy and the wasted-work fuse live in
 # the reusable `runaway_guard` package. This gateway is a thin consumer: it owns
@@ -725,6 +740,7 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 return
             method_name = "do_" + self.command
             if not hasattr(self, method_name):
+                _log_unsupported_http_method(self.command, self.path)
                 self.send_error(501, "Unsupported method (%r)" % self.command)
                 return
             request_method = getattr(self, method_name)

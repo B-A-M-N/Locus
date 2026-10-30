@@ -157,6 +157,7 @@ def rebuild_runtime_bindings(config: Any, *, previous: Any = None) -> dict:
     from gateway.config import freeze_config, resolve_environments
     from gateway.runtime.composition_helpers import (
         build_controllers_for_config,
+        shared_admission_policy_config,
     )
 
     # Same installed-copy discipline as build_generation: compile from
@@ -179,15 +180,18 @@ def rebuild_runtime_bindings(config: Any, *, previous: Any = None) -> dict:
     if shared_budget is None and _shared_admission_requested():
         from gateway.admission import SharedAdmissionBudget
 
-        shared_budget = SharedAdmissionBudget.from_config(config)
+        shared_budget = SharedAdmissionBudget.from_config(
+            shared_admission_policy_config(config))
     controllers = build_controllers_for_config(config)
     if shared_budget is not None:
         # Same retained-budget discipline as build_generation: a new
         # policy view shares the live counters without mutating the
         # active budget, so a rejected candidate rolls back cleanly.
-        shared_budget = shared_budget.with_policy(config)
+        shared_budget = shared_budget.with_policy(
+            shared_admission_policy_config(config))
         for name, controller in controllers.items():
             controller.shared_budget = shared_budget
+            shared_budget.register_controller(controller)
             controller.account = controller.account or name
 
     principal_resolver = _build_principal_resolver(config)
@@ -237,7 +241,10 @@ def build_generation(
     accounting state are referenced, not copied).
     """
     from gateway.config import freeze_config, resolve_environments
-    from gateway.runtime.composition_helpers import build_controllers_for_config
+    from gateway.runtime.composition_helpers import (
+        build_controllers_for_config,
+        shared_admission_policy_config,
+    )
 
     # Install an immutable policy snapshot: every component below is
     # built from (and the generation publishes) this frozen copy, so no
@@ -301,19 +308,21 @@ def build_generation(
 
         shared_budget = getattr(previous, "shared_budget", None)
         if _shared_admission_requested():
+            shared_policy = shared_admission_policy_config(config)
             if shared_budget is None:
                 from gateway.admission import SharedAdmissionBudget
 
-                shared_budget = SharedAdmissionBudget.from_config(config)
+                shared_budget = SharedAdmissionBudget.from_config(shared_policy)
             else:
                 # Retained budget keeps in-flight reservations; the new
                 # generation gets a policy view sharing those live counters.
                 # The ACTIVE budget object is never mutated during
                 # preparation, so a rejected candidate leaves old limits and
                 # reservations exactly as they were.
-                shared_budget = shared_budget.with_policy(config)
+                shared_budget = shared_budget.with_policy(shared_policy)
             for name, controller in controllers.items():
                 controller.shared_budget = shared_budget
+                shared_budget.register_controller(controller)
                 controller.account = controller.account or name
 
         operational_views = getattr(previous, "operational_views", None)

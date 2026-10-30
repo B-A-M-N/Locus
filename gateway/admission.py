@@ -11,10 +11,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import random
 import threading
 import time
+import weakref
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -389,6 +391,7 @@ class SharedAdmissionBudget:
         self.config = config
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()
+        self._controllers = weakref.WeakSet()
         self._shared_counters = {
             "gateway_active": 0,
             "logical_requests_total": 0,
@@ -464,9 +467,22 @@ class SharedAdmissionBudget:
         new = SharedAdmissionBudget(config, clock=self._clock)
         new._shared_counters = self._shared_counters
         new._lock = self._lock
+        new._controllers = self._controllers
         for attr in self._SHARED_MAPPINGS:
             setattr(new, attr, getattr(self, attr))
         return new
+
+    def register_controller(self, controller: "AdmissionController") -> None:
+        """Register a weak waiter reference for prompt cross-environment wakeups."""
+        with self._lock:
+            self._controllers.add(controller)
+
+    def wake_waiters(self) -> None:
+        """Notify all live controllers after a shared reservation is released."""
+        with self._lock:
+            controllers = tuple(self._controllers)
+        for controller in controllers:
+            controller._wake_from_shared_release()
 
     # ---- key bounding -------------------------------------------------
 
@@ -1056,6 +1072,8 @@ class AdmissionController:
         self._lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
         self._shutdown = False
+        if self.shared_budget is not None:
+            self.shared_budget.register_controller(self)
 
         # Concurrency tracking
         self._active_count = 0
@@ -1592,6 +1610,14 @@ class AdmissionController:
         if reason:
             self._last_rejection_reason = reason
             return False
+        if self.shared_budget is not None:
+            shared_reason = self.shared_budget.probe(
+                client, self._provider_id, self._model_key(model),
+                account=self.account,
+            )
+            if shared_reason:
+                self._last_rejection_reason = shared_reason
+                return False
         return True
 
     def _environment_degraded(self) -> bool:
@@ -1665,6 +1691,7 @@ class AdmissionController:
         entry._priority = priority
         entry._model = model
         entry._recovery_probe = False
+        entry._admission_timeout = max(0.0, timeout)
 
         with self._condition:
             self._last_rejection_reason = ""
@@ -1697,11 +1724,16 @@ class AdmissionController:
                     client, self._provider_id, self._model_key(model),
                     account=self.account,
                 )
+                if shared_reason in {"client_rate_limit", "client_spend_limit"}:
+                    return reject(shared_reason, {
+                        "retry_admission_reason": shared_reason,
+                        "retry_after_seconds": self._capacity_retry_after_seconds(),
+                    })
                 if shared_reason:
                     initial_reason = initial_reason or "admission_capacity"
-                    if not wait_for_cooldown:
-                        return reject(shared_reason)
-                    # Keep waiting; the queue path will re-probe.
+                    # Shared concurrency is transient. Allow it to use the
+                    # same bounded local queue as model/provider capacity;
+                    # reserve() rechecks atomically before admission.
             if initial_reason in {"rate_limit_backoff", "model_paused"} and not wait_for_cooldown:
                 # New client submissions fail fast during known throttles.
                 # Only the gateway-owned retry path opts into waiting, and it
@@ -1735,9 +1767,6 @@ class AdmissionController:
                     if result_diagnostic is not None:
                         result_diagnostic["admitted"] = True
                     return entry
-                if not can_admit_now and self.shared_budget is not None and \
-                        self._client_inflight.get(client, 0) >= self.config.max_concurrent_per_client:
-                    return reject("admission_capacity")
 
             # An OPEN circuit whose recovery window cannot elapse within this
             # ticket's admission budget must fail immediately. Otherwise a
@@ -1777,15 +1806,21 @@ class AdmissionController:
             if priority >= 2 and self._health_state in ("rate_limited", "degraded"):
                 return reject(
                     "rate_limit_backoff" if self._health_state == "rate_limited"
-                    else "admission_capacity"
+                    else "admission_capacity",
+                    {"retry_admission_reason": "degraded_capacity",
+                     "retry_after_seconds": self._capacity_retry_after_seconds()},
                 )
 
-            if self._client_inflight.get(client, 0) >= self.config.max_concurrent_per_client:
-                return reject("admission_capacity")
             if len(self._queue) >= self.config.max_queue_size:
-                return reject("admission_capacity")
+                return reject("admission_capacity", {
+                    "retry_admission_reason": "gateway_queue_full",
+                    "retry_after_seconds": self._capacity_retry_after_seconds(),
+                })
             if self._client_queued.get(client, 0) >= self.config.max_queued_per_client:
-                return reject("admission_capacity")
+                return reject("admission_capacity", {
+                    "retry_admission_reason": "client_queue_full",
+                    "retry_after_seconds": self._capacity_retry_after_seconds(),
+                })
 
             queue_entry = (entry, client, priority, model)
             entry._admission_state = "queued"
@@ -1808,6 +1843,11 @@ class AdmissionController:
             self._client_queued[client] -= 1
         if self._client_queued.get(client, 0) == 0:
             self._client_queued.pop(client, None)
+
+    def _capacity_retry_after_seconds(self) -> int:
+        """Suggest a bounded retry delay after queue capacity is exhausted."""
+        configured = max(1.0, float(self.config.max_queue_wait_seconds or 0.0))
+        return max(1, min(60, int(math.ceil(configured))))
 
     def _dequeue(self, entry: threading.Event) -> bool:
         """Remove a queued entry and release its per-client slot exactly once.
@@ -1908,12 +1948,25 @@ class AdmissionController:
                 remaining = deadline - self._clock()
                 if remaining <= 0:
                     self._dequeue(entry)
-                    reason = self._admission_failure_reason(
+                    capacity_reason = self._admission_failure_reason(
                         getattr(entry, "_client", ""),
                         getattr(entry, "_priority", 1),
                         getattr(entry, "_model", ""),
                     )
-                    set_rejection(reason or "admission_timeout")
+                    if capacity_reason in {
+                        "admission_capacity", "model_capacity",
+                    }:
+                        if diagnostic is not None:
+                            diagnostic.update({
+                                "retry_admission_reason": capacity_reason,
+                                "retry_after_seconds": max(
+                                    1, int(math.ceil(float(getattr(
+                                        entry, "_admission_timeout", 0.0
+                                    ) or 0.0)))),
+                            })
+                        set_rejection("admission_timeout")
+                    else:
+                        set_rejection(capacity_reason or "admission_timeout")
                     self._try_admit_next()
                     self._condition.notify_all()
                     return False
@@ -2014,6 +2067,13 @@ class AdmissionController:
             entry._priority = priority
             entry._model = model
 
+    def _wake_from_shared_release(self) -> None:
+        """Reconsider this controller's bounded queue after shared capacity frees."""
+        with self._condition:
+            if self._queue and not self._shutdown:
+                self._try_admit_next()
+            self._condition.notify_all()
+
     def release(self, client: str, priority: int = 1, model: str = "",
                 cancelled: bool = False, ticket=None):
         """Release request capacity and its owned half-open probe slot.
@@ -2024,6 +2084,7 @@ class AdmissionController:
         and returns without touching capacity. The flag lives on the ticket
         itself, so it is collected with it rather than accumulating here.
         """
+        released_shared_budget = None
         with self._condition:
             if ticket is not None:
                 if getattr(ticket, "_released", False):
@@ -2041,6 +2102,7 @@ class AdmissionController:
                 if shared_reservation is not None and self.shared_budget is not None:
                     self.shared_budget.release(shared_reservation)
                     ticket._shared_reservation = None
+                    released_shared_budget = self.shared_budget
             self._active_count = max(0, self._active_count - 1)
             self._active_by_priority[priority] = max(0, self._active_by_priority[priority] - 1)
             # Prune the identity when its last admitted request completes, so the
@@ -2067,6 +2129,8 @@ class AdmissionController:
             else:
                 self._accounting_anomalies += 1
             self._try_admit_next()
+        if released_shared_budget is not None:
+            released_shared_budget.wake_waiters()
 
     #: Aggregate bucket for client identities evicted from ``_client_total``.
     OTHER_CLIENT = "__other__"

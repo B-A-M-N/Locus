@@ -11,6 +11,7 @@ that, and that the pre-existing standalone behaviour is preserved.
 from __future__ import annotations
 
 import threading
+import time
 import unittest
 
 from gateway.admission import (
@@ -62,7 +63,7 @@ class TestGatewayWideSharedBudget(SharedBudgetTestBase):
             tickets_a.append(ticket)
         # Controller A holds 8. B's own local limit is also 8, but the shared
         # gateway-wide budget is full: B's next admission must be refused.
-        self.assertIsNone(b.acquire(client="d0", model="m"))
+        self.assertIsNone(b.acquire(client="d0", model="m", timeout=0))
         self.assertEqual(budget.gateway_active, 8)
         self.assertEqual(a._active_count, 8)
         self.assertEqual(b._active_count, 0)
@@ -86,7 +87,7 @@ class TestGatewayWideSharedBudget(SharedBudgetTestBase):
         a = self.controller(config, budget)
         b = self.controller(config, budget)
         tickets = [a.acquire(client=f"c{i}", model="m") for i in range(8)]
-        self.assertIsNone(b.acquire(client="d0", model="m"))
+        self.assertIsNone(b.acquire(client="d0", model="m", timeout=0))
         a.release(client="c0", model="m", ticket=tickets[0])
         self.assertIsNotNone(b.acquire(client="d0", model="m"))
         self.assertEqual(budget.gateway_active, 8)
@@ -113,7 +114,7 @@ class TestGatewayWideSharedBudget(SharedBudgetTestBase):
         self.assertEqual(a._accounting_anomalies, 1)
         self.assertEqual(budget.accounting_anomalies, 0)
         # Only one slot free, so exactly one of B's requests gets through.
-        admitted = [b.acquire(client=f"d{i}", model="m") for i in range(2)]
+        admitted = [b.acquire(client=f"d{i}", model="m", timeout=0) for i in range(2)]
         self.assertEqual(budget.gateway_active, 8)
         self.assertEqual(sum(1 for t in admitted if t is not None), 1)
         # Clean up: the second release anomaly did not corrupt accounting.
@@ -175,8 +176,8 @@ class TestPerClientSharedDimension(SharedBudgetTestBase):
         # The 4th slot for alice comes through B — still one shared counter.
         self.assertIsNotNone(b.acquire(client="alice", model="m"))
         # The 5th is refused wherever it arrives.
-        self.assertIsNone(a.acquire(client="alice", model="m"))
-        self.assertIsNone(b.acquire(client="alice", model="m"))
+        self.assertIsNone(a.acquire(client="alice", model="m", timeout=0))
+        self.assertIsNone(b.acquire(client="alice", model="m", timeout=0))
         # A DIFFERENT client is unaffected by alice's usage.
         self.assertIsNotNone(b.acquire(client="bob", model="m"))
 
@@ -187,8 +188,114 @@ class TestPerClientSharedDimension(SharedBudgetTestBase):
         b = self.controller(config, budget)
         self.assertIsNotNone(a.acquire(client="alice", model="m"))
         self.assertIsNotNone(b.acquire(client="alice", model="m"))
-        self.assertIsNone(a.acquire(client="alice", model="m"))
-        self.assertIsNone(b.acquire(client="alice", model="m"))
+        self.assertIsNone(a.acquire(client="alice", model="m", timeout=0))
+        self.assertIsNone(b.acquire(client="alice", model="m", timeout=0))
+
+    def test_shared_capacity_uses_bounded_queue_then_admits_after_release(self):
+        budget_config = make_config(
+            max_concurrent_global=4, max_concurrent_per_client=1,
+            max_queue_size=4, max_queued_per_client=2,
+        )
+        budget = self.budget(budget_config)
+        local_config = make_config(
+            max_concurrent_global=4, max_concurrent_per_client=4,
+            max_queue_size=4, max_queued_per_client=2,
+        )
+        first = self.controller(local_config, budget)
+        second = self.controller(local_config, budget)
+        active = first.acquire(client="muse-code", model="m")
+        self.assertIsNotNone(active)
+
+        diagnostic = {}
+        waiting = second.request_admission(
+            client="muse-code", model="m", timeout=2.0,
+            result_diagnostic=diagnostic,
+        )
+        self.assertIsNotNone(waiting)
+        self.assertFalse(waiting.is_set())
+        self.assertEqual(waiting._admission_state, "queued")
+        self.assertEqual(len(second._queue), 1)
+        self.assertEqual(budget.gateway_active, 1)
+
+        result = {}
+        waiter = threading.Thread(
+            target=lambda: result.setdefault(
+                "admitted", second.wait_for_admission(
+                    waiting, timeout=2.0, result_diagnostic=diagnostic
+                )
+            )
+        )
+        waiter.start()
+        first.release(client="muse-code", model="m", ticket=active)
+        waiter.join(timeout=3.0)
+        self.assertFalse(waiter.is_alive(), "queued admission should resolve")
+        self.assertTrue(result.get("admitted"))
+        self.assertEqual(budget.gateway_active, 1)
+        self.assertEqual(len(second._queue), 0)
+        second.release(client="muse-code", model="m", ticket=waiting)
+        self.assertEqual(budget.gateway_active, 0)
+
+    def test_twenty_muse_and_four_hermes_burst_obeys_global_budget_and_drains(self):
+        """Synthetic in-memory upstream slots model short complete requests."""
+        shared_config = make_config(
+            max_concurrent_global=6, max_concurrent_per_client=16,
+            max_queue_size=32, max_queued_per_client=24,
+        )
+        budget = self.budget(shared_config)
+        muse = self.controller(make_config(
+            max_concurrent_global=24, max_concurrent_per_client=16,
+            max_concurrent_per_model=4, max_queue_size=32,
+            max_queued_per_client=24,
+        ), budget)
+        hermes = self.controller(make_config(
+            max_concurrent_global=24, max_concurrent_per_client=4,
+            max_concurrent_per_model=4, max_queue_size=32,
+            max_queued_per_client=8,
+        ), budget)
+        start = threading.Barrier(25)
+        lock = threading.Lock()
+        completed = {"muse": 0, "hermes": 0}
+        peak_global = 0
+        errors = []
+
+        def request(controller, client, model, group):
+            nonlocal peak_global
+            start.wait(timeout=3)
+            ticket = controller.acquire(
+                client=client, model=model, priority=1, timeout=5.0
+            )
+            if ticket is None:
+                with lock:
+                    errors.append((group, "not admitted", controller._last_rejection_reason))
+                return
+            with lock:
+                peak_global = max(peak_global, budget.gateway_active)
+            # Deterministic mock-upstream service interval.
+            time.sleep(0.01)
+            controller.release(client=client, model=model, ticket=ticket)
+            with lock:
+                completed[group] += 1
+
+        workers = [
+            threading.Thread(target=request, args=(muse, "muse-code", "muse-model", "muse"))
+            for _ in range(20)
+        ] + [
+            threading.Thread(target=request, args=(hermes, "hermes-c", "hermes-model", "hermes"))
+            for _ in range(4)
+        ]
+        for worker in workers:
+            worker.start()
+        start.wait(timeout=3)
+        for worker in workers:
+            worker.join(timeout=7)
+        self.assertFalse(any(worker.is_alive() for worker in workers),
+                         "bounded burst should drain before request deadlines")
+        self.assertEqual(errors, [])
+        self.assertEqual(completed, {"muse": 20, "hermes": 4})
+        self.assertLessEqual(peak_global, 6)
+        self.assertEqual(budget.gateway_active, 0)
+        self.assertEqual(muse._active_count, 0)
+        self.assertEqual(hermes._active_count, 0)
 
 
 class TestReservationAtomicity(SharedBudgetTestBase):
@@ -203,7 +310,7 @@ class TestReservationAtomicity(SharedBudgetTestBase):
         # Everything is full. A new client's admission must be refused
         # atomically: zero per-client and per-model residue. The model "m"
         # keeps exactly its 8 live reservations — no extra slot was taken.
-        self.assertIsNone(a.acquire(client="newcomer", model="m"))
+        self.assertIsNone(a.acquire(client="newcomer", model="m", timeout=0))
         snapshot = budget.snapshot()
         self.assertNotIn("newcomer", snapshot["active_by_client"])
         self.assertEqual(snapshot["active_by_model"], {"m": 8})
@@ -412,7 +519,7 @@ class TestPerAccountDimension(SharedBudgetTestBase):
         a = self.controller(config, budget, account="acct-x")
         first = a.acquire(client="c0", model="m")
         self.assertIsNotNone(first)
-        second = a.acquire(client="c1", model="m")
+        second = a.acquire(client="c1", model="m", timeout=0)
         self.assertIsNone(second)
         snapshot = budget.snapshot()
         self.assertEqual(snapshot["gateway_wide"]["active"], 1)
@@ -540,7 +647,7 @@ class TestProbeRecordsRefusalReason(SharedBudgetTestBase):
         budget = self.budget(config)
         a = self.controller(config, budget)
         tickets = [a.acquire(client=f"c{i}", model="m") for i in range(8)]
-        self.assertIsNone(a.acquire(client="newcomer", model="m"))
+        self.assertIsNone(a.acquire(client="newcomer", model="m", timeout=0))
         self.assertEqual(budget.last_rejection_reason, "gateway_capacity")
         for i, t in enumerate(tickets):
             a.release(client=f"c{i}", model="m", ticket=t)

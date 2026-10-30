@@ -1317,3 +1317,43 @@ def test_reload_shares_unresolved_recovery_state():
             assert not svc1.degraded
         finally:
             _restore_env(saved)
+
+
+def test_shared_budget_honors_largest_environment_client_override():
+    saved = _with_env(
+        FI_GW_SHARED_ADMISSION="1",
+        FI_GW_META_MAX_PER_CLIENT="16",
+        FI_GW_ACCOUNTING_MODE="disabled",
+        FI_GW_REQUIRE_PRICING=None,
+    )
+    try:
+        config = _minimal_config(
+            max_concurrent_global=24,
+            max_concurrent_per_client=4,
+            upstreams={"meta": "http://127.0.0.1:10",
+                       "staging": "http://127.0.0.1:11"},
+        )
+        generation = build_generation(config, generation_number=1, source="test")
+    finally:
+        _restore_env(saved)
+
+    assert generation.controllers["meta"].config.max_concurrent_per_client == 16
+    assert generation.controllers["test"].config.max_concurrent_per_client == 4
+    assert generation.shared_budget is not None
+    assert generation.shared_budget.config.max_concurrent_per_client == 16
+    assert generation.shared_budget.config.max_concurrent_global == 24
+
+
+def test_unsupported_method_diagnostic_drops_query_and_bounds_route():
+    import unittest
+
+    with unittest.TestCase().assertLogs("fi_gateway", level="WARNING") as captured:
+        fi_gateway._log_unsupported_http_method(
+            "OPTIONS", "/v1/batches?api_key=secret"
+        )
+    record = captured.output[0]
+    assert "method=OPTIONS" in record
+    assert "route=/v1/batches" in record
+    assert "status=501" in record
+    assert "api_key" not in record
+    assert "secret" not in record
