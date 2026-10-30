@@ -1,0 +1,257 @@
+"""Deterministic regressions for queued admission deadline ownership."""
+
+from __future__ import annotations
+
+import threading
+import time
+import unittest
+
+from gateway.admission import AdmissionController, SharedAdmissionBudget
+from gateway.config import GatewayConfig
+from gateway.runtime.composition_helpers import (
+    build_controllers_for_config,
+    shared_admission_policy_config,
+)
+
+
+def config(**overrides):
+    values = dict(
+        max_concurrent_global=4,
+        max_concurrent_per_client=4,
+        max_concurrent_per_model=4,
+        max_queue_size=4,
+        max_queued_per_client=2,
+        max_queue_wait_seconds=3,
+        max_client_history=32,
+    )
+    values.update(overrides)
+    return GatewayConfig(**values)
+
+
+class AdmissionDeadlineTests(unittest.TestCase):
+    def test_scoped_max16_shared_budget_preserves_local_caps_and_global24(self):
+        import os
+
+        old_meta = os.environ.get("FI_GW_META_MAX_PER_CLIENT")
+        old_hermes = os.environ.get("FI_GW_HERMES_MAX_PER_CLIENT")
+        os.environ["FI_GW_META_MAX_PER_CLIENT"] = "16"
+        os.environ["FI_GW_HERMES_MAX_PER_CLIENT"] = "4"
+        try:
+            cfg = config(
+                max_concurrent_global=24,
+                max_concurrent_per_client=4,
+                upstreams={"meta": "https://meta.invalid", "hermes": "https://hermes.invalid"},
+            )
+            controllers = build_controllers_for_config(cfg)
+            policy = shared_admission_policy_config(cfg)
+            budget = SharedAdmissionBudget.from_config(policy)
+            for controller in controllers.values():
+                controller.shared_budget = budget
+                budget.register_controller(controller)
+
+            self.assertEqual(policy.max_concurrent_global, 24)
+            self.assertEqual(policy.max_concurrent_per_client, 16)
+            self.assertEqual(controllers["meta"].config.max_concurrent_per_client, 16)
+            self.assertEqual(controllers["hermes"].config.max_concurrent_per_client, 4)
+
+            # Hermes still enforces its own narrower local client cap even
+            # though the shared cross-environment allowance is sixteen.
+            hermes_tickets = [
+                controllers["hermes"].acquire("same-client", model=f"h{i}")
+                for i in range(4)
+            ]
+            self.assertTrue(all(hermes_tickets))
+            self.assertIsNone(
+                controllers["hermes"].acquire("same-client", model="h4", timeout=0)
+            )
+            for i, ticket in enumerate(hermes_tickets):
+                controllers["hermes"].release(
+                    "same-client", model=f"h{i}", ticket=ticket,
+                )
+
+            # The shared client counter combines both environment controllers:
+            # 12 Meta + 4 Hermes are accepted, the seventeenth is refused.
+            tickets = []
+            for i in range(12):
+                tickets.append(controllers["meta"].acquire(
+                    "same-client", model=f"m{i}"))
+            for i in range(4):
+                tickets.append(controllers["hermes"].acquire(
+                    "same-client", model=f"x{i}"))
+            self.assertTrue(all(tickets))
+            self.assertEqual(budget.gateway_active, 16)
+            self.assertIsNone(controllers["meta"].acquire(
+                "same-client", model="m-over", timeout=0))
+            for i, ticket in enumerate(tickets[:12]):
+                controllers["meta"].release(
+                    "same-client", model=f"m{i}", ticket=ticket)
+            for i, ticket in enumerate(tickets[12:]):
+                controllers["hermes"].release(
+                    "same-client", model=f"x{i}", ticket=ticket)
+            self.assertEqual(budget.gateway_active, 0)
+            self.assertEqual(budget.accounting_anomalies, 0)
+        finally:
+            if old_meta is None:
+                os.environ.pop("FI_GW_META_MAX_PER_CLIENT", None)
+            else:
+                os.environ["FI_GW_META_MAX_PER_CLIENT"] = old_meta
+            if old_hermes is None:
+                os.environ.pop("FI_GW_HERMES_MAX_PER_CLIENT", None)
+            else:
+                os.environ["FI_GW_HERMES_MAX_PER_CLIENT"] = old_hermes
+
+    def test_reload_policy_view_keeps_live_reservations_and_changes_ceiling(self):
+        import os
+
+        previous = os.environ.get("FI_GW_META_MAX_PER_CLIENT")
+        try:
+            os.environ["FI_GW_META_MAX_PER_CLIENT"] = "4"
+            cfg = config(
+                max_concurrent_global=24,
+                max_concurrent_per_client=4,
+                upstreams={"meta": "https://meta.invalid"},
+            )
+            old_budget = SharedAdmissionBudget.from_config(
+                shared_admission_policy_config(cfg))
+            old_controller = build_controllers_for_config(cfg)["meta"]
+            old_controller.shared_budget = old_budget
+            old_budget.register_controller(old_controller)
+            old_tickets = [
+                old_controller.acquire("same-client", model=f"old{i}")
+                for i in range(4)
+            ]
+            self.assertTrue(all(old_tickets))
+
+            os.environ["FI_GW_META_MAX_PER_CLIENT"] = "16"
+            new_policy = shared_admission_policy_config(cfg)
+            new_budget = old_budget.with_policy(new_policy)
+            new_controller = build_controllers_for_config(cfg)["meta"]
+            new_controller.shared_budget = new_budget
+            new_budget.register_controller(new_controller)
+
+            self.assertIs(new_budget._lock, old_budget._lock)
+            self.assertEqual(new_budget.gateway_active, 4)
+            self.assertEqual(old_budget.config.max_concurrent_per_client, 4)
+            self.assertEqual(new_budget.config.max_concurrent_per_client, 16)
+            new_tickets = [
+                new_controller.acquire("same-client", model=f"new{i}")
+                for i in range(12)
+            ]
+            self.assertTrue(all(new_tickets))
+            self.assertEqual(new_budget.gateway_active, 16)
+            self.assertIsNone(new_controller.acquire(
+                "same-client", model="new-over", timeout=0))
+            for i, ticket in enumerate(old_tickets):
+                old_controller.release("same-client", model=f"old{i}", ticket=ticket)
+            for i, ticket in enumerate(new_tickets):
+                new_controller.release("same-client", model=f"new{i}", ticket=ticket)
+            self.assertEqual(new_budget.gateway_active, 0)
+            self.assertEqual(new_budget.accounting_anomalies, 0)
+        finally:
+            if previous is None:
+                os.environ.pop("FI_GW_META_MAX_PER_CLIENT", None)
+            else:
+                os.environ["FI_GW_META_MAX_PER_CLIENT"] = previous
+
+    def test_release_discards_expired_ticket_without_reserving(self):
+        now = [100.0]
+        cfg = config(max_concurrent_global=1)
+        budget = SharedAdmissionBudget.from_config(cfg, clock=lambda: now[0])
+        owner = AdmissionController(cfg, shared_budget=budget, clock=lambda: now[0])
+        waiter = AdmissionController(cfg, shared_budget=budget, clock=lambda: now[0])
+        active = owner.acquire("owner", model="m")
+        queued = waiter.request_admission("waiter", model="m", timeout=2)
+        self.assertFalse(queued.is_set())
+        self.assertEqual(waiter._client_queued["waiter"], 1)
+
+        now[0] = 103.0
+        owner.release("owner", model="m", ticket=active)
+
+        self.assertFalse(queued.is_set())
+        self.assertEqual(queued._admission_state, "timed_out")
+        self.assertEqual(queued._rejection_reason, "admission_timeout")
+        self.assertFalse(waiter._queue)
+        self.assertNotIn("waiter", waiter._client_queued)
+        self.assertEqual(waiter._active_count, 0)
+        self.assertEqual(budget.gateway_active, 0)
+        self.assertFalse(waiter.wait_for_admission(queued, timeout=0))
+
+    def test_cancelled_ticket_is_removed_before_shared_release_callback(self):
+        cfg = config(max_concurrent_global=1)
+        budget = SharedAdmissionBudget.from_config(cfg)
+        owner = AdmissionController(cfg, shared_budget=budget)
+        waiter = AdmissionController(cfg, shared_budget=budget)
+        active = owner.acquire("owner", model="m")
+        queued = waiter.request_admission("waiter", model="m", timeout=5)
+        cancel = threading.Event()
+        waiter_thread_result = []
+        thread = threading.Thread(target=lambda: waiter_thread_result.append(
+            waiter.wait_for_admission(
+                queued, cancel_check=cancel.is_set,
+            )
+        ))
+        thread.start()
+        deadline = time.monotonic() + 1
+        while getattr(queued, "_cancel_check", None) is None and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertIsNotNone(queued._cancel_check)
+
+        cancel.set()
+        owner.release("owner", model="m", ticket=active)
+        thread.join(1)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(waiter_thread_result, [False])
+        self.assertFalse(queued.is_set())
+        self.assertEqual(queued._admission_state, "client_disconnected")
+        self.assertFalse(waiter._queue)
+        self.assertNotIn("waiter", waiter._client_queued)
+        self.assertEqual(waiter._active_count, 0)
+        self.assertEqual(budget.gateway_active, 0)
+        self.assertEqual(waiter._accounting_anomalies, 0)
+
+    def test_shared_release_gives_peer_controller_first_claim(self):
+        cfg = config(max_concurrent_global=1)
+        budget = SharedAdmissionBudget.from_config(cfg)
+        releasing = AdmissionController(cfg, shared_budget=budget)
+        peer = AdmissionController(cfg, shared_budget=budget)
+        active = releasing.acquire("owner", model="m")
+        own_waiter = releasing.request_admission("own", model="m", timeout=5)
+        peer_waiter = peer.request_admission("peer", model="m", timeout=5)
+
+        releasing.release("owner", model="m", ticket=active)
+
+        self.assertTrue(peer_waiter.is_set())
+        self.assertFalse(own_waiter.is_set())
+        self.assertEqual(budget.gateway_active, 1)
+        peer.release("peer", model="m", ticket=peer_waiter)
+        self.assertTrue(own_waiter.is_set())
+        releasing.release("own", model="m", ticket=own_waiter)
+        self.assertEqual(budget.gateway_active, 0)
+
+    def test_queue_full_has_bounded_retry_guidance_and_no_ticket_leak(self):
+        cfg = config(max_concurrent_global=1, max_queue_size=1,
+                     max_queued_per_client=1)
+        controller = AdmissionController(cfg)
+        active = controller.acquire("active", model="m")
+        queued = controller.request_admission("queued", model="m", timeout=5)
+        diagnostic = {}
+        rejected = controller.request_admission(
+            "third", model="m", timeout=5, result_diagnostic=diagnostic,
+        )
+
+        self.assertIsNone(rejected)
+        self.assertEqual(diagnostic["retry_admission_reason"], "gateway_queue_full")
+        self.assertGreaterEqual(diagnostic["retry_after_seconds"], 1)
+        self.assertLessEqual(diagnostic["retry_after_seconds"], 60)
+        self.assertEqual(controller._client_queued, {"queued": 1})
+        controller.release("active", model="m", ticket=active)
+        self.assertTrue(queued.is_set())
+        controller.release("queued", model="m", ticket=queued)
+        self.assertFalse(controller._client_queued)
+        self.assertEqual(controller._active_count, 0)
+        self.assertEqual(controller._accounting_anomalies, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

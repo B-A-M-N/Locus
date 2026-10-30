@@ -477,10 +477,18 @@ class SharedAdmissionBudget:
         with self._lock:
             self._controllers.add(controller)
 
-    def wake_waiters(self) -> None:
-        """Notify all live controllers after a shared reservation is released."""
+    def wake_waiters(self, exclude=None) -> None:
+        """Notify peer controllers after a shared reservation is released.
+
+        The controller releasing a slot is woken separately, after peers have
+        had their first chance to claim it. This prevents its own continuously
+        populated queue from winning every shared-capacity release.
+        """
         with self._lock:
-            controllers = tuple(self._controllers)
+            controllers = tuple(
+                controller for controller in self._controllers
+                if controller is not exclude
+            )
         for controller in controllers:
             controller._wake_from_shared_release()
 
@@ -1692,6 +1700,8 @@ class AdmissionController:
         entry._model = model
         entry._recovery_probe = False
         entry._admission_timeout = max(0.0, timeout)
+        entry._cancel_check = None
+        entry._cancelled = False
 
         with self._condition:
             self._last_rejection_reason = ""
@@ -1717,6 +1727,8 @@ class AdmissionController:
             # queue is never drained again.
             if self._shutdown:
                 return reject("controller_shutdown")
+
+            self._discard_inactive_queued()
 
             initial_reason = self._admission_failure_reason(client, priority, model)
             if self.shared_budget is not None:
@@ -1921,11 +1933,17 @@ class AdmissionController:
         with self._condition:
             while True:
                 if cancel_check is not None:
+                    # Publish the cancellation predicate while holding the
+                    # same condition lock used by release callbacks. A release
+                    # racing this waiter can then discard the ticket instead
+                    # of reserving capacity for work whose client disconnected.
+                    entry._cancel_check = cancel_check
                     try:
                         cancelled = bool(cancel_check())
                     except Exception:
                         cancelled = False
                     if cancelled:
+                        entry._cancelled = True
                         if entry.is_set():
                             return True
                         self._dequeue(entry)
@@ -1939,6 +1957,14 @@ class AdmissionController:
                     if diagnostic is not None:
                         diagnostic["admitted"] = True
                     return True
+                if getattr(entry, "_admission_state", "") in {
+                    "timed_out", "client_disconnected",
+                }:
+                    if diagnostic is not None:
+                        diagnostic["rejection_reason"] = getattr(
+                            entry, "_rejection_reason", "admission_timeout"
+                        )
+                    return False
                 if self._shutdown:
                     self._dequeue(entry)
                     set_rejection("controller_shutdown")
@@ -2128,9 +2154,13 @@ class AdmissionController:
                 self._active_by_model.pop(canonical, None)
             else:
                 self._accounting_anomalies += 1
-            self._try_admit_next()
+            if released_shared_budget is None:
+                self._try_admit_next()
         if released_shared_budget is not None:
-            released_shared_budget.wake_waiters()
+            # Let other environments compete for the newly freed shared slot
+            # before this controller's own queue is reconsidered.
+            released_shared_budget.wake_waiters(exclude=self)
+            self._wake_from_shared_release()
 
     #: Aggregate bucket for client identities evicted from ``_client_total``.
     OTHER_CLIENT = "__other__"
@@ -2156,6 +2186,12 @@ class AdmissionController:
         """Try to admit the next queued request."""
         if not self._queue:
             return
+
+        # A capacity release can race the thread waiting on a ticket. Expired
+        # and already-cancelled entries must be withdrawn here as well as in
+        # wait_for_admission(), so a callback can never reserve for a dead
+        # request merely because its waiter has not reacquired this lock yet.
+        self._discard_inactive_queued()
 
         # Find the highest-priority eligible class, then rotate clients within
         # that class so one busy terminal cannot monopolize the model queue.
@@ -2209,6 +2245,33 @@ class AdmissionController:
             self._client_queued[client] += 1
             return
         entry.set()
+
+    def _discard_inactive_queued(self) -> None:
+        """Withdraw expired/cancelled tickets while the condition is held."""
+        now = self._clock()
+        for entry, client, _, _ in tuple(self._queue):
+            if float(getattr(entry, "_admission_deadline", float("inf"))) <= now:
+                self._dequeue(entry)
+                entry._admission_state = "timed_out"
+                entry._rejection_reason = "admission_timeout"
+                continue
+            if getattr(entry, "_cancelled", False):
+                self._dequeue(entry)
+                entry._admission_state = "client_disconnected"
+                entry._rejection_reason = "client_disconnected"
+                continue
+            cancel_check = getattr(entry, "_cancel_check", None)
+            if cancel_check is not None:
+                try:
+                    cancelled = bool(cancel_check())
+                except Exception:
+                    cancelled = False
+                if cancelled:
+                    entry._cancelled = True
+                    self._dequeue(entry)
+                    entry._admission_state = "client_disconnected"
+                    entry._rejection_reason = "client_disconnected"
+
 
     def _bounded_model_rate_state(self, model_key: str) -> RateLimitState:
         state = self._model_rate_limits.pop(model_key, None)
