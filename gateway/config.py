@@ -1075,6 +1075,7 @@ def resolve_environments(config: GatewayConfig) -> Dict[str, str]:
 #: second config object or a second process.
 ENVIRONMENT_SETTING_SUFFIXES: Dict[str, str] = {
     "MAX_CONCURRENT": "max_concurrent_global",
+    "MAX_PER_CLIENT": "max_concurrent_per_client",
     "MAX_PER_MODEL": "max_concurrent_per_model",
     "MODEL_CEILING": "model_max_concurrent",
     "MAX_QUEUE_WAIT": "max_queue_wait_seconds",

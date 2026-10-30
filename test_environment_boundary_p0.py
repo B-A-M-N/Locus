@@ -169,6 +169,28 @@ class TestEnvironmentIdentityPolicyEnforcement(unittest.TestCase):
         finally:
             os.environ.pop("FI_GW_DEV_CLIENT_IDENTITY_MODE", None)
 
+    def test_max_per_client_override_is_environment_scoped(self):
+        base = GatewayConfig(
+            max_concurrent_per_client=4,
+            upstreams={
+                "meta": "https://api.meta.ai/v1",
+                "openrouter": "https://openrouter.ai/api/v1",
+            },
+        )
+        key = "FI_GW_META_MAX_PER_CLIENT"
+        previous = os.environ.get(key)
+        os.environ[key] = "16"
+        try:
+            meta = self._controller_config(base, "meta")
+            openrouter = self._controller_config(base, "openrouter")
+        finally:
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+        self.assertEqual(meta.max_concurrent_per_client, 16)
+        self.assertEqual(openrouter.max_concurrent_per_client, 4)
+
 
 if __name__ == "__main__":
     unittest.main()
