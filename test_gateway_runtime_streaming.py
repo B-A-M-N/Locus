@@ -114,7 +114,8 @@ class LiveStreamingTests(unittest.TestCase):
             return None
 
         with _mock.patch.dict(
-                _os.environ, {"FI_GW_PRECOMMIT_BEST_EFFORT": "1"}):
+                _os.environ, {"FI_GW_PRECOMMIT_BEST_EFFORT": "1"}), _mock.patch(
+                    "gateway.runtime.http.PRECOMMIT_HOLD_GRACE_S", 0.05):
             with running_upstream(slow_responder) as upstream:
                 gateway = self._start(upstream)
                 conn = http.client.HTTPConnection(

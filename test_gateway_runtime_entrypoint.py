@@ -233,6 +233,9 @@ class TestLiveEntrypoint:
                 del env[key]
         env.update({
             "FI_GW_LOG_ENABLED": "0",
+            # Liveness qualification must run in isolated source worktrees
+            # without requiring the optional sibling runaway_guard checkout.
+            "FI_GW_FUSE": "0",
             "FI_GW_CONFIG_RELOAD": "1",
             "FI_GW_STATUS_API_KEY": "entrypoint-key",
         })
