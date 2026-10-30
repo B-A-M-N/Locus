@@ -86,6 +86,8 @@ class PrecommitGate:
 
     def __init__(self, *, window: int = PRECOMMIT_WINDOW_BYTES, generation: int = 0):
         self.lock = threading.Lock()
+        self._created_monotonic = time.monotonic()
+        self.transitions = []
         self.policy = PrecommitPolicy.HOLDING
         self.buffer = bytearray()
         self.window = int(window or PRECOMMIT_WINDOW_BYTES)
@@ -99,6 +101,20 @@ class PrecommitGate:
         self.closed = False
         self.deadline = time.monotonic() + PRECOMMIT_HOLD_GRACE_S
         self.best_effort = _precommit_best_effort_enabled()
+
+    @property
+    def policy(self) -> PrecommitPolicy:
+        return self._policy
+
+    @policy.setter
+    def policy(self, value: PrecommitPolicy) -> None:
+        if getattr(self, "_policy", None) != value:
+            self.transitions.append({
+                "policy": value.value,
+                "elapsed_ms": max(0.0, time.monotonic() - self._created_monotonic) * 1000,
+            })
+            del self.transitions[:-16]
+        self._policy = value
 
     def arm_deadline(self, grace_s: float = PRECOMMIT_HOLD_GRACE_S) -> None:
         with self.lock:
@@ -898,6 +914,7 @@ def execute_coordinator_request(
         state["header_latency_ms"] = 0.0
         state["first_event_latency_ms"] = 0.0
         state["stream_chunk_count"] = 0
+        state["last_stream_chunk_monotonic"] = 0.0
 
     def _report_headers(status: int, headers: Any) -> None:
         state["headers_status"] = status
@@ -1442,6 +1459,7 @@ def execute_coordinator_request(
         return False
 
     def _on_chunk(chunk: bytes) -> Any:
+        state["last_stream_chunk_monotonic"] = time.monotonic()
         state["stream_chunk_count"] = int(
             state.get("stream_chunk_count", 0) or 0) + 1
         if not state.get("first_event_latency_ms"):
@@ -2696,6 +2714,21 @@ def execute_coordinator_request(
             "terminal_event_present": log_entry.terminal_event_present,
             "body_finished": log_entry.body_finished,
         }
+        evidence = state.get("precommit_evidence")
+        log_entry.stream_diagnostics["event_type_counts"] = dict(
+            getattr(evidence, "event_type_counts", {}) or {})
+        log_entry.stream_diagnostics["semantic_event_count"] = int(
+            getattr(evidence, "events_seen", 0) or 0)
+        log_entry.stream_diagnostics["tool_event_count"] = int(
+            getattr(evidence, "tool_calls", 0) or 0)
+        last_chunk = float(state.get("last_stream_chunk_monotonic", 0.0) or 0.0)
+        log_entry.stream_diagnostics["last_chunk_age_ms"] = (
+            max(0.0, time.monotonic() - last_chunk) * 1000 if last_chunk else None)
+        gate = state.get("precommit_gate")
+        if gate is not None:
+            with gate.lock:
+                log_entry.stream_diagnostics["gate_transitions"] = list(gate.transitions)
+                log_entry.stream_diagnostics["gate_policy"] = gate.policy.value
         return result
 
     import functools

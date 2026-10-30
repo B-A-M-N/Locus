@@ -339,6 +339,14 @@ def _extract_output_text(payload: Any) -> str:
     Delegates to the shared adapter so gateway and library cannot drift on how
     provider output is located.
     """
+    if isinstance(payload, dict):
+        kind = str(payload.get("type") or "")
+        delta = payload.get("delta")
+        delta_kind = str(delta.get("type") or "") if isinstance(delta, dict) else ""
+        if (kind.startswith("response.reasoning")
+                or kind in {"reasoning", "reasoning_delta", "thinking", "thinking_delta"}
+                or delta_kind in {"thinking_delta", "reasoning_delta", "signature_delta"}):
+            return ""
     if _RG is not None:
         from runaway_guard.adapters.sse import extract_output_text as _extract
         return _extract(payload)
@@ -916,6 +924,7 @@ class IncrementalStreamEvidence:
         self._max_events = max(1, int(max_events or 0))
         self._framed_offset = 0
         self.events_seen = 0
+        self.event_type_counts: Dict[str, int] = {}
         self.text_chars_total = 0
         self.tool_calls = 0
         self.reasoning_deltas = 0
@@ -1103,6 +1112,26 @@ class IncrementalStreamEvidence:
         except Exception:
             return
         payload = parsed.get("json")
+        # Protocol vocabulary only: arbitrary provider strings must never
+        # become log fields, even when a malformed type contains content.
+        known_types = {
+            "response.created", "response.in_progress", "response.completed",
+            "response.failed", "response.incomplete", "response.output_item.added",
+            "response.output_item.done", "response.content_part.added",
+            "response.content_part.done", "response.output_text.delta",
+            "response.output_text.done", "response.function_call_arguments.delta",
+            "response.function_call_arguments.done", "response.reasoning.delta",
+            "response.reasoning_summary_text.delta", "message_start",
+            "message_delta", "message_stop", "content_block_start",
+            "content_block_delta", "content_block_stop", "ping", "error",
+        }
+        raw_type = (payload.get("type") if isinstance(payload, dict) else None) or parsed.get("event")
+        event_type = raw_type if isinstance(raw_type, str) and raw_type in known_types else "unknown"
+        if isinstance(payload, dict) and isinstance(payload.get("choices"), list):
+            event_type = "chat.choices"
+        elif parsed.get("data") == "[DONE]":
+            event_type = "done"
+        self.event_type_counts[event_type] = self.event_type_counts.get(event_type, 0) + 1
         try:
             if adapter is not None:
                 completed, failed = adapter.terminal_result(
