@@ -345,8 +345,13 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
                 target, credential, body=body,
                 client_headers=request.client_headers,
             )
+            decisions_base = (target.base_url or self.config.base_url).rstrip("/")
+            if self._is_openrouter_origin(decisions_base) and decisions_base.endswith(
+                API_VERSION_SEGMENT
+            ):
+                decisions_base = decisions_base[:-len(API_VERSION_SEGMENT)]
             return ProviderRequest(
-                "POST", join_upstream_url(target.base_url or self.config.base_url, DECISIONS_PATH),
+                "POST", join_upstream_url(decisions_base, DECISIONS_PATH),
                 headers, body,
             )
         if request.endpoint not in {"chat", "completion"}:
