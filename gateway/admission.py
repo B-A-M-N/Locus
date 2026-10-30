@@ -1645,11 +1645,13 @@ class AdmissionController:
             if result_diagnostic is not None:
                 result_diagnostic.clear()
 
-            def reject(reason: str):
+            def reject(reason: str, diagnostic: Optional[Dict[str, Any]] = None):
                 self._last_rejection_reason = reason
                 entry._admission_state = "rejected"
                 entry._rejection_reason = reason
                 if result_diagnostic is not None:
+                    if diagnostic:
+                        result_diagnostic.update(diagnostic)
                     result_diagnostic["rejection_reason"] = reason
                 return None
 
@@ -1711,13 +1713,30 @@ class AdmissionController:
                         self._client_inflight.get(client, 0) >= self.config.max_concurrent_per_client:
                     return reject("admission_capacity")
 
-            # An OPEN circuit whose recovery window has NOT yet elapsed fails
-            # fast for every caller. A probe-ready caller is allowed through
-            # so recovery remains possible.
+            # An OPEN circuit whose recovery window cannot elapse within this
+            # ticket's admission budget must fail immediately. Otherwise a
+            # known-unusable route sits in the queue for the full budget (often
+            # 25 seconds) and only then returns a 503. Equality is also
+            # impossible: the request would time out at the instant the probe
+            # became eligible, leaving no budget to execute it.
             route = self._route(model)
-            if route.state == "OPEN" and not route.can_attempt(self._clock()):
-                if not model or route.next_probe_at - self._clock() > timeout:
-                    return reject("provider_circuit_open")
+            now = self._clock()
+            if route.state == "OPEN" and not route.can_attempt(now):
+                retry_after = max(0.0, route.next_probe_at - now)
+                if retry_after >= max(0.0, deadline - now):
+                    circuit_diagnostic = {
+                        "retry_admission_reason": "provider_circuit_open",
+                        "retry_after_seconds": retry_after,
+                        "retry_not_before_monotonic": route.next_probe_at,
+                        "retry_not_before": self._wall_time_for_deadline(
+                            route.next_probe_at
+                        ) if retry_after > 0 else "",
+                        "remaining_retry_budget_ms": max(
+                            0, int((deadline - now) * 1000)
+                        ),
+                        "cooldown_exceeds_retry_budget": True,
+                    }
+                    return reject("provider_circuit_open", circuit_diagnostic)
 
             # During rate_limited/degraded, P2 is rejected immediately.
             if priority >= 2 and self._health_state in ("rate_limited", "degraded"):
@@ -1804,6 +1823,24 @@ class AdmissionController:
             entry._rejection_reason = reason
             if diagnostic is not None:
                 diagnostic["rejection_reason"] = reason
+                if reason == "provider_circuit_open":
+                    route = self._route(getattr(entry, "_model", ""))
+                    now = self._clock()
+                    retry_after = max(0.0, route.next_probe_at - now)
+                    diagnostic.update({
+                        "retry_admission_reason": reason,
+                        "retry_after_seconds": retry_after,
+                        "retry_not_before_monotonic": route.next_probe_at,
+                        "retry_not_before": self._wall_time_for_deadline(
+                            route.next_probe_at
+                        ) if retry_after > 0 else "",
+                        "remaining_retry_budget_ms": max(
+                            0, int((deadline - now) * 1000)
+                        ),
+                        "cooldown_exceeds_retry_budget": (
+                            route.next_probe_at >= deadline
+                        ),
+                    })
 
         with self._condition:
             while True:

@@ -51,6 +51,82 @@ class TestModelIdentityBounds(unittest.TestCase):
         finally:
             controller.close()
 
+
+class TestCircuitAdmissionDeadline(unittest.TestCase):
+    class Clock:
+        def __init__(self, now=100.0):
+            self.now = now
+
+        def __call__(self):
+            return self.now
+
+    def test_open_circuit_rejects_immediately_at_budget_boundary(self):
+        clock = self.Clock()
+        controller = AdmissionController(_config(), clock=clock)
+        try:
+            route = controller._route("m")
+            route.state = "OPEN"
+            route.next_probe_at = 125.0
+            diagnostic = {}
+
+            ticket = controller.request_admission(
+                client="client-a", priority=1, timeout=25.0, model="m",
+                result_diagnostic=diagnostic,
+            )
+
+            self.assertIsNone(ticket)
+            self.assertEqual(diagnostic["rejection_reason"], "provider_circuit_open")
+            self.assertEqual(diagnostic["retry_after_seconds"], 25.0)
+            self.assertTrue(diagnostic["cooldown_exceeds_retry_budget"])
+            self.assertEqual(controller.get_status()["queued"], 0)
+        finally:
+            controller.close()
+
+    def test_open_circuit_queues_when_probe_fits_inside_budget(self):
+        clock = self.Clock()
+        controller = AdmissionController(_config(), clock=clock)
+        try:
+            route = controller._route("m")
+            route.state = "OPEN"
+            route.next_probe_at = 124.0
+
+            ticket = controller.request_admission(
+                client="client-a", priority=1, timeout=25.0, model="m",
+            )
+
+            self.assertIsNotNone(ticket)
+            self.assertTrue(ticket._was_queued)
+            self.assertEqual(controller.get_status()["queued"], 1)
+        finally:
+            controller.close()
+
+    def test_half_open_probe_remains_single_and_serial(self):
+        clock = self.Clock(now=130.0)
+        controller = AdmissionController(
+            _config(circuit_breaker_probe_max=1), clock=clock,
+        )
+        try:
+            route = controller._route("m")
+            route.state = "OPEN"
+            route.next_probe_at = 130.0
+
+            first = controller.request_admission(
+                client="client-a", priority=1, timeout=25.0, model="m",
+            )
+            second = controller.request_admission(
+                client="client-b", priority=1, timeout=25.0, model="m",
+            )
+
+            self.assertIsNotNone(first)
+            self.assertTrue(first.is_set())
+            self.assertEqual(route.state, "HALF_OPEN")
+            self.assertEqual(route.half_open_probes, 1)
+            self.assertIsNotNone(second)
+            self.assertTrue(second._was_queued)
+            self.assertEqual(route.half_open_probes, 1)
+        finally:
+            controller.close()
+
     def test_defaultdict_reads_do_not_create_entries(self):
         controller = AdmissionController(_config())
         try:
