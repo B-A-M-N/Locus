@@ -30,6 +30,7 @@ class TestMetaModelApiAdapter(unittest.TestCase):
             payload={
                 "model": "muse-spark-1.3-contributor",
                 "input": [{"role": "user", "content": "synthetic"}],
+                "reasoning": {"effort": "high"},
                 "stream": True,
             },
         )
@@ -46,8 +47,11 @@ class TestMetaModelApiAdapter(unittest.TestCase):
         self.assertEqual(
             json.loads(outbound.body)["model"], "muse-spark-1.3-contributor"
         )
+        self.assertEqual(
+            json.loads(outbound.body)["reasoning"], {"effort": "high"}
+        )
         self.assertEqual(adapter.capabilities().auth_scheme, AuthScheme.BEARER)
-        self.assertFalse(adapter.capabilities().features.__contains__("reasoning"))
+        self.assertIn("reasoning", adapter.capabilities().features)
 
 
 if __name__ == "__main__":

@@ -1450,7 +1450,9 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 pass
         body, sanitized_patterns = sanitize_unsupported_schema_patterns(body)
         session_id = _safe_provider_identifier(
-            self.headers.get("X-FI-Local-Session", ""), 128
+            self.headers.get("X-FI-Local-Session", "")
+            or self.headers.get("X-Session-Id", ""),
+            128,
         )
         raw_model = self._extract_model(body)
         route_model = canonical_model_id(raw_model)

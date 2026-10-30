@@ -20,8 +20,8 @@ class MetaModelApiAdapter(OpenAIAdapter):
     name = "meta_model_api"
 
     def __init__(self) -> None:
-        # The API has a Responses-compatible surface. Leave reasoning disabled
-        # until Meta documents a stable request contract for it.
+        # The Responses API accepts Muse's reasoning field. Keep the request
+        # intact so Muse can use its configured reasoning effort.
         super().__init__(
-            OpenAINativeConfig(surface="responses", supports_reasoning=False)
+            OpenAINativeConfig(surface="responses", supports_reasoning=True)
         )

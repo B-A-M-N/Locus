@@ -193,7 +193,7 @@ class MuseCompatibilityTests(unittest.TestCase):
         body = json.dumps({"model": "usable-model", "input": "ping"}).encode()
         status, headers, response = self.request(
             "/responses", method="POST", body=body,
-            extra_headers={"X-FI-Local-Session": "muse-session-123"},
+            extra_headers={"X-Session-Id": "muse-session-123"},
         )
         self.assertEqual(status, 200)
         self.assertTrue(headers.get("X-FI-Gateway-Request-ID"))

@@ -270,6 +270,18 @@ class BridgelessFallbackTests(unittest.TestCase):
             self.assertTrue(progress)
             self.assertIn("hello", accumulated_output_text(genuine))
 
+    def test_responses_created_releases_precommit_without_claiming_completion(self):
+        from gateway.streaming import scan_precommit_window
+        started = (b'data: ' + json.dumps({
+            "type": "response.created",
+            "response": {"id": "resp_123", "status": "in_progress"},
+        }).encode() + b"\n\n")
+        with self._no_bridge():
+            terminal, release, _ = scan_precommit_window(
+                started, endpoint="/v1/responses")
+        self.assertIsNone(terminal)
+        self.assertTrue(release)
+
     def test_genuine_completion_legitimate_without_bridge(self):
         from gateway.streaming import (
             classify_terminal_guard,

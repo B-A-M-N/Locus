@@ -412,6 +412,27 @@ def _sse_has_assistant_output(event: bytes) -> bool:
     return _payload_has_tool(payload)
 
 
+def _sse_is_responses_start(event: bytes) -> bool:
+    """Recognize a real, nonterminal OpenAI Responses start frame.
+
+    Long-context providers can take a while before their first answer delta.
+    A valid ``response.created`` event lets the client begin waiting for that
+    answer without treating the start event as completed work.
+    """
+    try:
+        payload = _parse_sse_event(event)["json"]
+        response = payload.get("response")
+        return (
+            isinstance(payload, dict)
+            and payload.get("type") == "response.created"
+            and isinstance(response, dict)
+            and bool(response.get("id"))
+            and response.get("status") == "in_progress"
+        )
+    except Exception:
+        return False
+
+
 def _payload_has_tool(payload: Any) -> bool:
     """Whether a decoded SSE payload carries tool-call content.
 
@@ -1808,8 +1829,8 @@ def scan_precommit_window(held: bytes, endpoint: str = "") -> Tuple[Optional[byt
     Returns ``(terminal_event, progress_seen, frame_count)``: the
     first complete TERMINAL SSE frame if one is fully buffered (else
     None); whether any complete frame already carries assistant
-    output or tool content (genuine progress: the stream is real
-    work flowing, so the gate must release it); and how many
+    output, tool content, or a valid nonterminal Responses start event
+    (safe to release the stream while terminal checks remain active); and how many
     complete frames are buffered. Incomplete tail bytes are never
     treated as terminal. Never raises.
     """
@@ -1820,7 +1841,8 @@ def scan_precommit_window(held: bytes, endpoint: str = "") -> Tuple[Optional[byt
         for frame in _iter_sse_events([bytes(held or b"")]):
             frames += 1
             try:
-                if _sse_has_assistant_output(frame):
+                if (_sse_has_assistant_output(frame)
+                        or _sse_is_responses_start(frame)):
                     progress = True
             except Exception:
                 pass

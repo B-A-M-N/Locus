@@ -36,7 +36,12 @@ CONTROL_BODY_MAX_BYTES = 64 * 1024
 #: opt-in: ``FI_GW_PRECOMMIT_BEST_EFFORT=1`` restores best-effort
 #: early forwarding after the grace (documented as NOT guaranteeing
 #: stub suppression). The default (unset/``0``) is fail-closed.
-PRECOMMIT_HOLD_GRACE_S = 1.0
+PRECOMMIT_HOLD_GRACE_S = 15.0
+
+# Long-context Responses streams may emit large setup/reasoning frames before
+# the first answer delta. Keep the fail-closed inspection buffer bounded while
+# accommodating those real provider streams.
+PRECOMMIT_WINDOW_BYTES = 1 << 20
 
 
 class PrecommitPolicy(str, Enum):
@@ -79,11 +84,11 @@ class PrecommitGate:
     attempt's window.
     """
 
-    def __init__(self, *, window: int = 65536, generation: int = 0):
+    def __init__(self, *, window: int = PRECOMMIT_WINDOW_BYTES, generation: int = 0):
         self.lock = threading.Lock()
         self.policy = PrecommitPolicy.HOLDING
         self.buffer = bytearray()
-        self.window = int(window or 65536)
+        self.window = int(window or PRECOMMIT_WINDOW_BYTES)
         self.generation = int(generation or 0)
         self.stalled = threading.Event()
         self.stall_reason = ""
@@ -835,7 +840,7 @@ def execute_coordinator_request(
         "upstream_is_sse": False,
         "precommit_held": bytearray(),
         "precommit_released": False,
-        "precommit_window": 65536,
+        "precommit_window": PRECOMMIT_WINDOW_BYTES,
         "withheld_guard_verdict": None,
         # Attempt-scoped incremental stream evidence (P1/P2): created
         # fresh for every physical attempt in _report_headers, reset
@@ -909,7 +914,7 @@ def execute_coordinator_request(
         state["precommit_generation"] = new_generation
         try:
             state["precommit_gate"] = PrecommitGate(
-                window=int(state.get("precommit_window") or 65536),
+                window=int(state.get("precommit_window") or PRECOMMIT_WINDOW_BYTES),
                 generation=new_generation)
         except Exception:
             state["precommit_gate"] = None
@@ -1037,7 +1042,7 @@ def execute_coordinator_request(
         if gate is None:
             try:
                 gate = PrecommitGate(
-                    window=int(state.get("precommit_window") or 65536),
+                    window=int(state.get("precommit_window") or PRECOMMIT_WINDOW_BYTES),
                     generation=int(
                         state.get("precommit_generation", 0) or 0))
             except Exception:
@@ -1476,7 +1481,7 @@ def execute_coordinator_request(
             try:
                 window = int(state["precommit_window"])
             except Exception:
-                window = 65536
+                window = PRECOMMIT_WINDOW_BYTES
             if len(held_bytes) > window:
                 if gate is not None and bool(getattr(
                         gate, "best_effort", False)):
