@@ -318,10 +318,19 @@ class OpenAIAdapter(FramedStreamAdapter):
             response = payload.get("response")
             usage = None
             finish = ""
+            incomplete_reason = ""
             if isinstance(response, dict):
                 usage = self._usage_from(response.get("usage"))
                 status = str(response.get("status") or "")
                 finish = "incomplete" if event_type == "response.incomplete" else status
+                if event_type == "response.incomplete":
+                    incomplete_details = response.get("incomplete_details")
+                    reason = (incomplete_details.get("reason")
+                              if isinstance(incomplete_details, dict) else "")
+                    incomplete_reason = (
+                        str(reason) if reason in {
+                            "max_output_tokens", "content_filter"}
+                        else "unknown")
             if usage is None:
                 usage = self._usage_from(payload.get("usage"))
             if usage is not None:
@@ -330,7 +339,9 @@ class OpenAIAdapter(FramedStreamAdapter):
                 kind=StreamEventKind.TERMINAL,
                 terminal_kind=event_type,
                 finish_reason=finish,
-                incomplete=(event_type == "response.failed"),
+                incomplete=(event_type in {
+                    "response.failed", "response.incomplete"}),
+                detail=incomplete_reason,
             )
             return
         if event_type == "response.output_text.delta":

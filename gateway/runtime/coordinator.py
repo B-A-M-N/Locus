@@ -42,6 +42,7 @@ _ERROR_CATEGORY_BY_KIND = {
     "overload": "upstream_5xx",
     "upstream_outage": "transport",
     "protocol_violation": "transport",
+    "incomplete_response": "incomplete_response",
     "edge_rejection": "edge_rejection",
     # Downstream delivery outcome, never a provider-health signal and
     # never a replay trigger on its own.
@@ -1526,6 +1527,28 @@ class RequestCoordinator:
                                % (reason, deliver_error))
                               if reason else
                               "delivery failed: %s" % deliver_error)
+                if (getattr(getattr(getattr(result, "error", None),
+                                    "kind", None), "value", "")
+                        == "incomplete_response"):
+                    # An explicit provider terminal says execution occurred
+                    # but did not complete. Never replay it, including when
+                    # the client is idempotent or legacy unknown-retry is on.
+                    if log_entry is not None:
+                        try:
+                            log_entry.retry_decision = "no_retry_incomplete"
+                            log_entry.gateway_error_code = (
+                                "UPSTREAM_RESPONSE_INCOMPLETE")
+                        except Exception:
+                            pass
+                    try:
+                        logical.transition(
+                            RequestState.FAILED,
+                            "provider returned an incomplete terminal response")
+                    except Exception:
+                        pass
+                    outcome, reason = (
+                        "failed", "UPSTREAM_RESPONSE_INCOMPLETE: " + reason)
+                    break
                 guard_verdict = getattr(result, "guard_verdict", None)
                 if (guard_verdict is not None and bool(
                         getattr(guard_verdict, "no_progress", False))):

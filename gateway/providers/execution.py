@@ -1027,6 +1027,24 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
             error = event.error
     if events and events[-1].kind.name == "TERMINAL":
         terminal_incomplete = bool(events[-1].incomplete)
+        terminal_event = events[-1]
+        if (terminal_incomplete
+                and terminal_event.terminal_kind == "response.incomplete"
+                and error is None):
+            detail = str(terminal_event.detail or "").strip()
+            error = ProviderError(
+                kind=ProviderErrorKind.INCOMPLETE_RESPONSE,
+                message=("upstream response incomplete"
+                         + (": " + detail if detail else "")),
+                status=response.status,
+                provider_code=detail or "response.incomplete",
+            )
+    explicit_incomplete_terminal = bool(
+        events
+        and events[-1].kind.name == "TERMINAL"
+        and events[-1].terminal_kind == "response.incomplete"
+        and terminal_incomplete
+    )
     if event_cap_hit:
         # P1-01: interpretation stopped at the event cap while the
         # stream could continue (no TERMINAL seen): unfinished, never
@@ -1136,7 +1154,8 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
         error=error,
         usage=usage,
         evidence=OutcomeEvidence.EXECUTED
-        if not terminal_incomplete and error is None
+        if (explicit_incomplete_terminal
+            or (not terminal_incomplete and error is None))
         else OutcomeEvidence.UNKNOWN,
     )
 

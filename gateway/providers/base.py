@@ -86,6 +86,10 @@ class ProviderErrorKind(str, Enum):
     #: may have been perfectly healthy.
     CLIENT_DISCONNECTED = "client_disconnected"
     PROTOCOL_VIOLATION = "protocol_violation"
+    #: Provider accepted and executed a request but returned an explicit
+    #: non-complete terminal response (for example Responses max_output_tokens).
+    #: This is not a transport-health failure and must never authorize replay.
+    INCOMPLETE_RESPONSE = "incomplete_response"
     UNKNOWN = "unknown"
     #: Raised by the GATEWAY (not the provider) when a request asks for a
     #: feature the adapter cannot preserve correctly.
@@ -357,9 +361,10 @@ def usage_block_from(response: ProviderResponse) -> Optional[Dict[str, Any]]:
 class StreamEvent:
     """One normalized stream event.
 
-    ``terminal`` events with ``incomplete=True`` mean the raw stream ENDED
-    without the adapter's own terminal marker: reported as incomplete, never
-    as a successful completion.
+    ``terminal`` events with ``incomplete=True`` mean inference did not
+    complete. This can be an explicit provider terminal such as
+    ``response.incomplete`` or an adapter marker for a stream that ended
+    without a terminal frame; both are unsuccessful outcomes.
     """
 
     kind: StreamEventKind
@@ -1321,7 +1326,11 @@ class FramedStreamAdapter(ProviderAdapter):
                 )
                 return
             for event in self._interpret_frame(decoded, state):
-                if event.kind is StreamEventKind.TERMINAL and not event.incomplete:
+                # Both completed and explicitly incomplete terminal events
+                # end the provider event stream. Continuing after an
+                # incomplete terminal can otherwise let a later generic
+                # marker (for example [DONE]) overwrite provider truth.
+                if event.kind is StreamEventKind.TERMINAL:
                     terminal = True
                 elif event.kind is StreamEventKind.ERROR:
                     error_seen = True

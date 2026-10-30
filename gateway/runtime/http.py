@@ -442,6 +442,28 @@ def downstream_may_emit_status(state: Any) -> bool:
     return not downstream_output_committed(state)
 
 
+def _terminal_event_present(result: Any) -> bool:
+    """Whether an adapter reported a real provider terminal frame.
+
+    ``terminal_incomplete`` describes inference success, not whether a
+    terminal frame was present. Responses ``response.incomplete`` is a
+    present terminal with an unsuccessful inference outcome.
+    """
+    for event in getattr(result, "events", None) or ():
+        if (getattr(getattr(event, "kind", None), "name", "") == "TERMINAL"
+                and bool(getattr(event, "terminal_kind", ""))):
+            return True
+    return False
+
+
+def _upstream_body_finished(result: Any) -> bool:
+    """Whether the upstream body reached EOF or an explicit terminal frame."""
+    if not int(getattr(result, "status", 0) or 0):
+        return False
+    return (not bool(getattr(result, "terminal_incomplete", False))
+            or _terminal_event_present(result))
+
+
 def _observe(report: Any, *args: Any, **kwargs: Any) -> None:
     """Emit one telemetry observation, best-effort.
 
@@ -1766,6 +1788,12 @@ def execute_coordinator_request(
                        and not result.terminal_incomplete)
         kind = getattr(getattr(result, "error", None), "kind", None)
         kind_name = getattr(kind, "value", "") or ""
+        if kind_name == "incomplete_response":
+            # A provider's explicit incomplete terminal is a request outcome,
+            # not evidence that the provider is unhealthy. The headers-phase
+            # observation already recorded acceptance; do not add a completed
+            # failure (or success) health sample here.
+            return False
         if kind_name == "client_disconnected":
             # Downstream delivery outcome, not provider health: the
             # headers-phase report already stands as accepted, and no
@@ -1887,6 +1915,11 @@ def execute_coordinator_request(
         if is_local_precommit_failure(getattr(result, "guard_verdict", None)):
             # Local inspection terminated this stream. It establishes neither
             # upstream transport failure nor a classified completed stub.
+            return
+        if (getattr(getattr(getattr(result, "error", None), "kind", None),
+                    "value", "") == "incomplete_response"):
+            # An explicit incomplete terminal is a provider response, not a
+            # transport or health failure. Keep it out of circuit accounting.
             return
         status = int(result.status or 0)
         headers = dict(result.headers or {})
@@ -2628,12 +2661,10 @@ def execute_coordinator_request(
                 "stream_chunk_count": int(
                     state.get("stream_chunk_count", 0) or 0),
                 "terminal_event_present": (
-                    not bool(getattr(result, "terminal_incomplete", False))
+                    _terminal_event_present(result)
                     if state.get("upstream_is_sse") else None
                 ),
-                "body_finished": bool(
-                    status > 0 and not bool(getattr(
-                        result, "terminal_incomplete", False))),
+                "body_finished": _upstream_body_finished(result),
                 "downstream_status": None,
                 "downstream_bytes": None,
                 "error": (result.error.message
@@ -2702,12 +2733,10 @@ def execute_coordinator_request(
         log_entry.first_event_latency_ms = float(
             state.get("first_event_latency_ms", 0.0) or 0.0)
         log_entry.terminal_event_present = (
-            not bool(getattr(result, "terminal_incomplete", False))
+            _terminal_event_present(result)
             if state.get("upstream_is_sse") else None
         )
-        log_entry.body_finished = bool(
-            status > 0 and not bool(getattr(
-                result, "terminal_incomplete", False)))
+        log_entry.body_finished = _upstream_body_finished(result)
         log_entry.stream_diagnostics = {
             "chunk_count": int(state.get("stream_chunk_count", 0) or 0),
             "upstream_bytes": int(state.get("attempt_upstream_bytes", 0) or 0),
@@ -3274,6 +3303,12 @@ def execute_coordinator_request(
             log_entry.final_gateway_outcome = "client_disconnected"
         else:
             log_entry.final_gateway_outcome = "upstream_incomplete"
+            if (result is not None and getattr(
+                    getattr(getattr(result, "error", None), "kind", None),
+                    "value", "") == "incomplete_response"):
+                log_entry.gateway_error_code = "UPSTREAM_RESPONSE_INCOMPLETE"
+                log_entry.failure_category = "incomplete_response"
+                log_entry.upstream_outcome = "incomplete"
         H.close_connection = True
         _record_request_views()
         return True
@@ -3306,21 +3341,35 @@ def execute_coordinator_request(
             log_entry.final_gateway_outcome = (
                 "upstream_redirect_rejected")
         else:
+            incomplete_response = (
+                getattr(getattr(getattr(result, "error", None),
+                                "kind", None), "value", "")
+                == "incomplete_response")
+            error_code = ("UPSTREAM_RESPONSE_INCOMPLETE"
+                          if incomplete_response
+                          else "UPSTREAM_TRANSPORT_ERROR")
+            message = ("The upstream response was incomplete."
+                       if incomplete_response
+                       else "Gateway could not obtain an upstream response.")
             error_body = json.dumps({
                 "error": {
                     "type": "upstream_error",
-                    "code": "upstream_transport_error",
-                    "message": (
-                        "Gateway could not obtain an upstream response."),
+                    "code": error_code.lower(),
+                    "message": message,
                 },
-                "error_code": "UPSTREAM_TRANSPORT_ERROR",
-                "upstream_status": 0,
+                "error_code": error_code,
+                "upstream_status": status,
                 "downstream_status": 502,
                 "upstream_failure_category": category,
             }).encode("utf-8")
             wire_status = 502
-            log_entry.gateway_error_code = "UPSTREAM_TRANSPORT_ERROR"
-            log_entry.final_gateway_outcome = "upstream_transport_error"
+            log_entry.gateway_error_code = error_code
+            log_entry.failure_category = category
+            log_entry.upstream_outcome = (
+                "incomplete" if incomplete_response else "unknown")
+            log_entry.final_gateway_outcome = (
+                "upstream_response_incomplete" if incomplete_response
+                else "upstream_transport_error")
         _relay_buffered(wire_status, error_body)
         wire = wire_status
     elif result is not None and result.body:
