@@ -590,6 +590,29 @@ class FreeInferenceAdapter(FramedStreamAdapter):
         lowered = (text or "").lower()
         return any(phrase in lowered for phrase in STUB_WARMUP_PHRASES)
 
+    def stub_evidence_of(self, text: str, *, tool_calls: int = 0,
+                         provider_startup_signal: bool = False) -> str:
+        """FI-only: evidence level for a completed output text.
+
+        Delegates to the gateway's shared structural classifier over
+        FI's own phrase list, so the adapter and the gateway cannot
+        drift on what counts as a placeholder versus a quotation:
+        CONFIRMED (bare/short/unquoted/low-diversity), SUSPECTED
+        (quoted, code-fenced, diverse, or tool-bearing), or NONE.
+        Observational only -- never control authority here.
+        """
+        try:
+            from gateway.streaming import stub_evidence_for
+            return stub_evidence_for(
+                text, tool_calls=tool_calls,
+                provider_startup_signal=provider_startup_signal,
+                phrases=STUB_WARMUP_PHRASES)
+        except Exception:
+            lowered = str(text or "").lower()
+            if any(phrase in lowered for phrase in STUB_WARMUP_PHRASES):
+                return "suspected"
+            return "none"
+
 
 def _reported_or_none(value: Any) -> Optional[TokenCount]:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:

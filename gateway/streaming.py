@@ -12,6 +12,7 @@ No import cycle: transport is a leaf, streaming builds on it.
 from __future__ import annotations
 
 import json
+import re
 import time
 import zlib
 
@@ -63,6 +64,12 @@ class TerminalGuardVerdict:
     wasted_tokens: int = 0
     classification_error: bool = False
     classification_error_reason: str = ""
+    # Explicit SUSPECTED record (P2): a warmup phrase embedded in
+    # otherwise substantive content. ``no_progress`` stays False, so
+    # every consumer observes a legitimate outcome; the suspicion is
+    # preserved here as telemetry instead of being silently dropped
+    # (returned as None) or silently upgraded to a stub (CONFIRMED).
+    suspect_reason: str = ""
 
 
 def guard_outcome_of(
@@ -402,6 +409,16 @@ def _sse_has_assistant_output(event: bytes) -> bool:
     if has_text_delta(payload):
         return True
 
+    return _payload_has_tool(payload)
+
+
+def _payload_has_tool(payload: Any) -> bool:
+    """Whether a decoded SSE payload carries tool-call content.
+
+    Shared by :func:`_sse_has_assistant_output` and the incremental
+    stream evidence: one tool rule, not two that can drift.
+    """
+
     def has_tool(node: Any, depth: int = 0) -> bool:
         if depth > 8:
             return False
@@ -417,7 +434,10 @@ def _sse_has_assistant_output(event: bytes) -> bool:
                    if key in {"content", "content_block", "delta", "message",
                               "output", "response", "choices"})
 
-    return has_tool(payload)
+    try:
+        return bool(has_tool(payload))
+    except Exception:
+        return False
 
 
 def _legacy_non_progressing(event: bytes, config: "GatewayConfig") -> bool:
@@ -535,29 +555,1019 @@ def accumulated_stub_match(context_text: str) -> str:
 
 
 def _accumulated_stub_reason(context_text: str) -> str:
-    """Stub-phrase match over accumulated precommit text (P1-01).
+    """Stub-phrase match over accumulated precommit text (P1-01/P2).
 
-    Applies only to SHORT accumulated text: a warmup placeholder is a
-    one-liner, while a legitimate response that quotes a startup
-    message runs longer. Returns ``"model_warming"`` or ``""``.
+    Kept for backward compatibility: reports ``"model_warming"`` only
+    for CONFIRMED evidence now (bare/short/unquoted/low-diversity
+    matches). Quoted, code-fenced, tool-bearing, or substantively
+    diverse matches are SUSPECTED and no longer suppress here; the
+    terminal classifier records that suspicion explicitly instead.
+    Never raises.
     """
     try:
-        lowered = (context_text or "").strip().lower()
+        if stub_evidence_for(context_text) is StubEvidence.CONFIRMED:
+            return "model_warming"
+        return ""
     except Exception:
         return ""
-    if not lowered or len(lowered) > ACCUMULATED_CONTEXT_CHARS:
-        return ""
-    for phrase in _STUB_PHRASES:
-        if phrase in lowered:
-            return "model_warming"
-    return ""
+
+
+class StubEvidence(str):
+    """Evidence level for a warmup-phrase match (P2).
+
+    A substring match is evidence of a *possible* stub, not proof the
+    whole response is a placeholder:
+
+    - ``NONE``: no registered warmup phrase observed.
+    - ``SUSPECTED``: a phrase embedded in otherwise meaningful content
+      (quotation, code example, diverse prose, or alongside tool
+      calls). Released as legitimate; the suspicion is preserved as
+      telemetry, never silently upgraded to CONFIRMED.
+    - ``CONFIRMED``: an explicit provider startup signal, or a
+      complete terminal response matching a recognized no-progress
+      template (bare, short, unquoted, low-diversity filler). Withheld
+      as a stub.
+    """
+
+    NONE = "none"
+    SUSPECTED = "suspected"
+    CONFIRMED = "confirmed"
+
+
+#: Words making up the registered warmup phrases: excluded from the
+#: substantive-diversity sketch so a repeated placeholder cannot
+#: exonerate itself by its own vocabulary.
+_STUB_PHRASE_WORDS = frozenset(
+    word for _phrase in (
+        "the model is starting up", "model is starting up",
+        "model is warming up", "warming up the model",
+        "model is loading, please wait",
+        "loading the model, please wait")
+    for word in _phrase.split())
+
+#: A match whose surrounding text (phrase occurrences removed) fits in
+#: this many characters is a no-progress template, not a discussion
+#: about one: a bare placeholder with at most brief framing.
+_TEMPLATE_SLACK_CHARS = 120
+
+#: Distinct non-phrase words that mark substantive assistant content.
+#: A padded placeholder repeats a handful of filler tokens; genuine
+#: prose clears this quickly. Tune only with the padding-matrix tests.
+_DIVERSE_WORD_COUNT = 64
+
+#: Cap on distinct sketch words retained for the diversity check.
+_DIAGNOSTIC_SKETCH_WORDS = 512
+
+#: Characters of left context retained for quotation-occurrence
+#: evaluation (diagnostic retention: bounded, and independent of
+#: phrase detection itself).
+_Q_TAIL_CHARS = 64
+
+#: A quotation span open longer than this many characters is
+#: force-closed (fail-closed: stale inside-state can never leak a
+#: later bare stub into SUSPECTED).
+_QUOTE_SPAN_CAP_CHARS = 2000
+
+#: Characters of recent normalized text retained as a bounded
+#: diagnostic sample (never used for detection state).
+_DIAGNOSTIC_SAMPLE_CHARS = 2048
+
+
+def _match_is_quoted(lowered: str, start: int, end: int) -> bool:
+    """Whether a phrase occurrence sits inside quotes or a code fence.
+
+    Checks fenced spans (triple backticks, multiline) and inline
+    ``"..."`` / ``'...'`` / ``...`` spans on one line. Single quotes
+    only open after whitespace or an opening punctuation mark, so
+    contractions (``isn't``) cannot fabricate a span around a stub.
+    Heuristic and documented: an adversary quoting its own filler
+    evades this check, which is why padding without quotation still
+    CONFIRMs via the diversity rule below.
+    """
+    try:
+        text = lowered or ""
+        if start < 0 or end > len(text) or start >= end:
+            return False
+        spans: List[Tuple[int, int]] = []
+        # Fenced code blocks first (may span lines).
+        idx = 0
+        while True:
+            opener = text.find("```", idx)
+            if opener < 0:
+                break
+            closer = text.find("```", opener + 3)
+            if closer < 0:
+                spans.append((opener, len(text)))
+                break
+            spans.append((opener, closer + 3))
+            idx = closer + 3
+        # Inline spans: same line, bounded length.
+        for quoter in ("\"", "'", "`"):
+            idx = 0
+            while True:
+                opener = text.find(quoter, idx)
+                if opener < 0:
+                    break
+                if quoter == "'":
+                    prev = text[opener - 1] if opener > 0 else " "
+                    if prev.isalnum():
+                        idx = opener + 1
+                        continue
+                line_end = text.find("\n", opener + 1)
+                if line_end < 0:
+                    line_end = len(text)
+                closer = text.find(quoter, opener + 1,
+                                   min(line_end, opener + 2001))
+                if closer < 0:
+                    idx = opener + 1
+                    continue
+                spans.append((opener, closer + 1))
+                idx = closer + 1
+        for span_start, span_end in spans:
+            if span_start <= start and end <= span_end:
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def stub_evidence_for(text: Any, *, tool_calls: int = 0,
+                      provider_startup_signal: bool = False,
+                      phrases: Optional[Tuple[str, ...]] = None
+                      ) -> str:
+    """Classify one complete text for warmup-stub evidence (P2).
+
+    Pure function over caller-held text: used for terminal-own text,
+    small accumulated windows, and tests. The streaming gate prefers
+    :meth:`IncrementalStreamEvidence.stub_evidence`, which maintains
+    the same judgment incrementally without retaining the body.
+    Never raises.
+    """
+    try:
+        lowered = str(text or "").lower()
+    except Exception:
+        return StubEvidence.NONE
+    candidates = phrases or _STUB_PHRASES
+    first = -1
+    for phrase in candidates:
+        try:
+            at = lowered.find(phrase)
+        except Exception:
+            continue
+        if at >= 0 and (first < 0 or at < first):
+            first = at
+    if first < 0:
+        return StubEvidence.NONE
+    if provider_startup_signal:
+        return StubEvidence.CONFIRMED
+    if int(tool_calls or 0) > 0:
+        # Tool calls never appear in warmup placeholders: the attempt
+        # did real work, so the phrase is incidental.
+        return StubEvidence.SUSPECTED
+    try:
+        end = first + len(candidates[0])
+        for phrase in candidates:
+            at = lowered.find(phrase)
+            if at == first:
+                end = first + len(phrase)
+                break
+        if _match_is_quoted(lowered, first, end):
+            return StubEvidence.SUSPECTED
+    except Exception:
+        pass
+    try:
+        remaining = lowered
+        for phrase in candidates:
+            remaining = remaining.replace(phrase, " ")
+        if len(remaining.strip()) <= _TEMPLATE_SLACK_CHARS:
+            return StubEvidence.CONFIRMED
+        words = re.findall(r"[a-z0-9]+", remaining)
+        distinct = {word for word in words
+                    if len(word) <= 32 and word not in _STUB_PHRASE_WORDS}
+        if len(distinct) >= _DIVERSE_WORD_COUNT:
+            return StubEvidence.SUSPECTED
+        # Low-diversity filler around a phrase is padding, not prose:
+        # a one-liner placeholder and a 65 KiB repeated-filler
+        # placeholder CONFIRM alike.
+        return StubEvidence.CONFIRMED
+    except Exception:
+        return StubEvidence.CONFIRMED
+
+
+class IncrementalPhraseMatcher:
+    """Rolling-suffix streaming matcher over normalized stub phrases.
+
+    Detects any registered phrase spanning event/chunk boundaries
+    while retaining only a fixed-size suffix (longest phrase minus one
+    character): detection state is O(longest phrase), never O(stream).
+    ``feed`` returns the matched phrase (sticky: first match wins) or
+    ``""``. Never raises.
+    """
+
+    def __init__(self, phrases: Optional[Tuple[str, ...]] = None) -> None:
+        self._phrases = tuple(phrases or _STUB_PHRASES)
+        self._keep = max((len(phrase)
+                          for phrase in self._phrases), default=1) - 1
+        self._tail = ""
+        self._matched = ""
+
+    def feed(self, text: Any) -> str:
+        """Consume normalized text; return the matched phrase or ``""``."""
+        try:
+            if self._matched:
+                return self._matched
+            try:
+                lowered = str(text or "").lower()
+            except Exception:
+                return ""
+            if not lowered:
+                return ""
+            window = (self._tail + lowered)[-self._keep - len(lowered):]
+            for phrase in self._phrases:
+                if phrase in window:
+                    self._matched = phrase
+                    break
+            self._tail = (self._tail + lowered)[-self._keep:] if self._keep else ""
+            return self._matched
+        except Exception:
+            return self._matched
+
+    @property
+    def matched(self) -> str:
+        """The first matched phrase, or ``""`` when nothing matched."""
+        return self._matched
+
+    @property
+    def matched_any(self) -> bool:
+        """Whether any registered phrase has been observed."""
+        return bool(self._matched)
+
+    #: Minimum run length for a partial-phrase hold. One-to-three
+    #: character coincidences (``"hello"`` ending in ``"lo"``,
+    #: ``"loading…"``'s prefix; any text ending in ``l``/``m``/``w``/``t``)
+    #: are ubiquitous in ordinary prose and must never wedge the
+    #: best-effort gate shut; a 4+ character phrase-prefix run aligned
+    #: to a word boundary is a deliberate hold signal.
+    MIN_PARTIAL_CHARS = 4
+
+    def has_partial_suffix(self) -> bool:
+        """Whether the tail ends with a proper phrase prefix.
+
+        A partial warmup phrase in flight is not evidence of success:
+        the gate holds instead of releasing. Returns False once a
+        full phrase matched (the match itself governs then). Only
+        runs of at least :attr:`MIN_PARTIAL_CHARS` that start at a
+        word boundary (stream start or a non-alphanumeric predecessor)
+        count: shorter or mid-word coincidences are ordinary prose,
+        not a phrase in flight. Never raises.
+        """
+        try:
+            if self._matched or not self._tail:
+                return False
+            tail = self._tail
+            for phrase in self._phrases:
+                limit = min(len(tail), len(phrase) - 1)
+                for size in range(self.MIN_PARTIAL_CHARS,
+                                  limit + 1):
+                    if not phrase.startswith(tail[-size:]):
+                        continue
+                    start = len(tail) - size
+                    if start == 0 or not tail[start - 1].isalnum():
+                        return True
+            return False
+        except Exception:
+            return False
+
+    def reset(self) -> None:
+        """Clear attempt-local detection state (new physical attempt)."""
+        self._tail = ""
+        self._matched = ""
+
+    @property
+    def state_bytes(self) -> int:
+        """Bounded detection-state size (O(longest phrase))."""
+        try:
+            return len(self._tail.encode("utf-8"))
+        except Exception:
+            return 0
+
+
+class IncrementalStreamEvidence:
+    """Request-attempt-scoped incremental semantic accumulator (P1/P2).
+
+    Consumes normalized assistant text event by event (or held precommit
+    bytes incrementally) and maintains, with bounded memory:
+
+    - phrase detection (:class:`IncrementalPhraseMatcher`: O(phrase));
+    - a bounded word-diversity sketch and quote-window sample
+      (diagnostic retention: bounded, independent of detection);
+    - separate counters for tool calls, terminal markers, provider
+      failures, heartbeats, framed events, and total text observed.
+
+    Framed bytes are processed exactly once: ``feed_held`` tracks a
+    consumed offset, so re-scanning the whole accumulated body on every
+    chunk is never needed. Limits are independent:
+
+    - maximum raw precommit bytes: the gate window (owner: http gate);
+    - maximum SSE frame size: ``max_pending_bytes`` (oversize becomes
+      a typed frame error, never a release);
+    - maximum diagnostic text retained: sketch + quote/sample windows;
+    - maximum semantic events examined: ``max_events`` (tripping holds
+      the stream for the terminal verdict, never releases);
+    - total text length observed: ``text_chars_total`` (counter only).
+    """
+
+    def __init__(self, phrases: Optional[Tuple[str, ...]] = None, *,
+                 max_pending_bytes: int = 1024 * 1024,
+                 max_events: int = 200_000) -> None:
+        self._phrases = tuple(phrases or _STUB_PHRASES)
+        self._matcher = IncrementalPhraseMatcher(self._phrases)
+        self._max_pending = max(1, int(max_pending_bytes or 0))
+        self._max_events = max(1, int(max_events or 0))
+        self._framed_offset = 0
+        self.events_seen = 0
+        self.text_chars_total = 0
+        self.tool_calls = 0
+        self.reasoning_deltas = 0
+        self.terminal_seen = False
+        self.terminal_kind = ""
+        self.terminal_incomplete = False
+        self.error_seen = False
+        self.error_message = ""
+        self.heartbeats = 0
+        self.saturated = False
+        self.frame_error = False
+        self.frame_error_reason = ""
+        self._provider_startup_signal = False
+        self._sketch: Dict[str, None] = {}
+        self._sketch_capped = False
+        self._recent = ""
+        # Running quotation-parity lexer state (P2): per-quoter
+        # inside/outside flags with a bounded open-span cap. O(1)
+        # memory, exact across feed boundaries (no window-edge
+        # misalignment: parity is positional state, not a re-paired
+        # slice). A `'` counts only with a non-alphanumeric neighbor
+        # so contractions (isn't) never toggle parity; `"` and backtick
+        # toggle unconditionally. Spans open longer than the cap are
+        # force-closed (fail-closed: stale inside-state can never leak
+        # a later bare stub into SUSPECTED).
+        self._q_inside: Dict[str, bool] = {
+            '"': False, "'": False, "`": False}
+        self._q_open_len: Dict[str, int] = {
+            '"': 0, "'": 0, "`": 0}
+        self._q_prev_char = ""
+        self._q_pend = ""
+        self._q_pend_prev = ""
+        self._q_pend_prov = False
+        # Retained left context for occurrence evaluation (bounded).
+        self._q_tail = ""
+        self._match_quoted = False
+        self._match_unquoted = False
+
+    # -- normalized event intake --------------------------------------
+
+    def feed_event(self, event: Any) -> None:
+        """Consume one normalized provider stream event.
+
+        Accepts :class:`gateway.providers.base.StreamEvent` (or any
+        duck-typed object with ``kind``/``text``/``tool_*``/
+        ``terminal_*``/``error`` attributes): reuses the adapter's
+        event interpretation instead of reparsing provider JSON here.
+        UTF-8/JSON-escape reassembly already happened upstream: this
+        layer only ever sees decoded text deltas, in semantic order
+        across Responses deltas, Chat Completions deltas, Anthropic
+        text deltas, and FI-specific events. Never raises.
+        """
+        try:
+            if event is None:
+                return
+            kind = str(getattr(event, "kind", "") or "").lower()
+            if kind == "text_delta":
+                try:
+                    text = str(getattr(event, "text", "") or "")
+                except Exception:
+                    text = ""
+                if text:
+                    self._observe_text(text)
+            elif kind == "tool_call_delta":
+                self.tool_calls += 1
+            elif kind == "reasoning_delta":
+                self.reasoning_deltas += 1
+            elif kind == "terminal":
+                self.terminal_seen = True
+                try:
+                    self.terminal_kind = str(
+                        getattr(event, "terminal_kind", "") or "")
+                    self.terminal_incomplete = bool(
+                        getattr(event, "incomplete", False))
+                except Exception:
+                    pass
+            elif kind == "error":
+                self.error_seen = True
+                try:
+                    message = str(
+                        getattr(getattr(event, "error", None),
+                                "message", "") or "")[:200]
+                except Exception:
+                    message = "stream_error"
+                if not self.error_message:
+                    self.error_message = message or "stream_error"
+            # "usage" and unknown kinds are metadata: counted nowhere,
+            # retained nowhere; they never release the gate.
+        except Exception:
+            pass
+
+    def mark_provider_startup(self, reason: str = "") -> None:
+        """Record an explicit provider startup signal (CONFIRMs)."""
+        try:
+            self._provider_startup_signal = True
+        except Exception:
+            pass
+
+    # -- incremental raw-byte intake -----------------------------------
+
+    def feed_held(self, held: Any, *, endpoint: str = "",
+                  adapter: Any = None) -> None:
+        """Fold newly arrived held bytes into the evidence, once each.
+
+        ``held`` is the gate's full withheld window; only bytes past
+        the consumed offset are framed, so the accumulated body is
+        never re-read or reclassified per chunk. Framing reuses the
+        shared SSE boundary rules; terminal detection reuses the
+        adapter's own ``terminal_result`` when one is supplied, else
+        the shared legacy rule -- never a new parallel vocabulary.
+        Never raises.
+        """
+        try:
+            data = bytes(held or b"")
+        except Exception:
+            return
+        try:
+            if len(data) < self._framed_offset:
+                # Window replaced under us (new attempt reusing a stale
+                # object): restart rather than double-count.
+                self.reset()
+            offset = self._framed_offset
+            if offset >= len(data):
+                return
+            pending = len(data) - offset
+            if pending > self._max_pending + 2 * 1024 * 1024:
+                # Defensive: the gate window bounds this in practice;
+                # never retain an unbounded tail here.
+                self.frame_error = True
+                self.frame_error_reason = "precommit_evidence_overflow"
+                self._framed_offset = len(data)
+                return
+            cursor = offset
+            length = len(data)
+            while cursor < length:
+                lf = data.find(b"\n\n", cursor)
+                crlf = data.find(b"\r\n\r\n", cursor)
+                if crlf >= 0 and (lf < 0 or crlf < lf):
+                    boundary, sep = crlf, 4
+                elif lf >= 0:
+                    boundary, sep = lf, 2
+                else:
+                    break
+                frame_end = boundary + sep
+                if frame_end - cursor > self._max_pending:
+                    self.frame_error = True
+                    self.frame_error_reason = "sse_frame_too_large"
+                    cursor = frame_end
+                    continue
+                try:
+                    self._observe_frame(
+                        data[cursor:frame_end],
+                        endpoint=endpoint, adapter=adapter)
+                except Exception:
+                    pass
+                cursor = frame_end
+            self._framed_offset = cursor
+            tail = length - cursor
+            if tail > self._max_pending:
+                self.frame_error = True
+                self.frame_error_reason = "sse_frame_too_large"
+                self._framed_offset = length
+        except Exception:
+            pass
+
+    def _observe_frame(self, frame: bytes, *, endpoint: str = "",
+                       adapter: Any = None) -> None:
+        """Classify one complete SSE frame into the evidence counters."""
+        self.events_seen += 1
+        if self.events_seen > self._max_events:
+            # Event-ceiling backstop: keep draining (offset still
+            # advances, memory stays bounded) but stop decoding, and
+            # force hold-till-terminal below. Never a release.
+            self.saturated = True
+            return
+        try:
+            stripped = frame.strip()
+        except Exception:
+            return
+        if not stripped or stripped.startswith(b":"):
+            self.heartbeats += 1
+            return
+        try:
+            parsed = _parse_sse_event(frame)
+        except Exception:
+            return
+        payload = parsed.get("json")
+        try:
+            if adapter is not None:
+                completed, failed = adapter.terminal_result(
+                    bytes(frame), endpoint or "")
+            else:
+                completed, failed = _sse_terminal_result(
+                    bytes(frame), endpoint or "")
+        except Exception:
+            completed, failed = None, None
+        if failed:
+            self.error_seen = True
+            if not self.error_message:
+                self.error_message = "in_stream_failure"
+        if completed:
+            self.terminal_seen = True
+            self.terminal_kind = str(completed or "")
+        text = ""
+        try:
+            if isinstance(payload, dict):
+                text = _extract_output_text(payload) or ""
+            elif isinstance(payload, str):
+                text = payload if payload != "[DONE]" else ""
+        except Exception:
+            text = ""
+        if text:
+            self._observe_text(text)
+        try:
+            if isinstance(payload, dict) and _payload_has_tool(payload):
+                self.tool_calls += 1
+        except Exception:
+            pass
+
+    @staticmethod
+    def _quoter_event(quoter: str, prev_ch: str, next_ch: str) -> bool:
+        """Whether a quoter char toggles quotation parity.
+
+        `"` and backtick toggle unconditionally. `'` toggles only
+        with a non-alphanumeric neighbor, so contractions (isn't)
+        and possessives never flip parity. Empty neighbors mean a
+        text boundary, which always counts. Never raises.
+        """
+        try:
+            if quoter != "'":
+                return True
+            prev_ok = (not prev_ch) or (not prev_ch.isalnum())
+            next_ok = (not next_ch) or (not next_ch.isalnum())
+            return bool(prev_ok or next_ok)
+        except Exception:
+            return False
+
+    def _revise_quote_pending(self, next_ch: str) -> None:
+        """Revise the previous feed's trailing `'` with its real next.
+
+        The last char of each feed is counted provisionally (its next
+        neighbor is unknown until the following feed arrives). Before
+        judging new occurrences, reconcile that provisional bit with
+        the now-known neighbor so the running parity stays exact.
+        Never raises.
+        """
+        try:
+            if not self._q_pend:
+                return
+            if not next_ch:
+                return
+            final = self._quoter_event("'", self._q_pend_prev, next_ch)
+            if bool(final) != bool(self._q_pend_prov):
+                self._q_inside["'"] = not self._q_inside["'"]
+                self._q_open_len["'"] = 0
+            self._q_pend = ""
+            self._q_pend_prev = ""
+            self._q_pend_prov = False
+        except Exception:
+            pass
+
+    def _scan_quote_events(self, text: str, prev_char: str,
+                           provisional_last: bool = False,
+                           last_next: Optional[str] = None,
+                           ):
+        """Yield ``(pos, quoter, is_provisional)`` toggle positions.
+
+        ``prev_char`` is the character before ``text[0]`` ("" means a
+        text boundary, "x" forces the fail-closed alphanumeric
+        assumption for a retention edge). The last position's next
+        neighbor is ``last_next`` when given (exact), "" when unknown
+        (boundary assumption); with ``provisional_last`` a trailing
+        `'` with an unknown next is still yielded marked provisional,
+        otherwise it is skipped for the next feed's revision.
+        Never raises.
+        """
+        try:
+            if not text:
+                return
+            for quoter in ("\"", "'", "`"):
+                pos = text.find(quoter)
+                while pos >= 0:
+                    if provisional_last and quoter == "'" \
+                            and pos == len(text) - 1 and last_next is None:
+                        yield (pos, quoter, True)
+                        pos = text.find(quoter, pos + 1)
+                        continue
+                    if pos == len(text) - 1 and quoter == "'" \
+                            and last_next is None:
+                        # Next neighbor unknown: defer to the pending
+                        # revision instead of guessing.
+                        pos = text.find(quoter, pos + 1)
+                        continue
+                    prev = text[pos - 1] if pos > 0 else (prev_char or "")
+                    if pos + 1 < len(text):
+                        nxt = text[pos + 1]
+                    elif last_next is not None:
+                        nxt = last_next
+                    else:
+                        nxt = ""
+                    if self._quoter_event(quoter, prev, nxt):
+                        yield (pos, quoter, False)
+                    pos = text.find(quoter, pos + 1)
+        except Exception:
+            return
+
+    def _events_of(self, segment: str, first_prev: str = "",
+                   last_next: Optional[str] = None) -> Dict[str, bool]:
+        """XOR parity contributed by one fully-known text segment.
+
+        Both edge neighbors are caller-supplied, so short retained
+        windows replay exactly. Never raises.
+        """
+        parity = {'"': False, "'": False, "`": False}
+        try:
+            for _pos, quoter, _prov in self._scan_quote_events(
+                    segment, first_prev, provisional_last=False,
+                    last_next=last_next):
+                parity[quoter] = not parity[quoter]
+            return parity
+        except Exception:
+            return parity
+
+    @staticmethod
+    def _xor_parity(left: Dict[str, bool],
+                    right: Dict[str, bool]) -> Dict[str, bool]:
+        try:
+            return {key: bool(left.get(key, False))
+                    != bool(right.get(key, False))
+                    for key in ("\"", "'", "`")}
+        except Exception:
+            return dict(left)
+
+    def _apply_quote_toggles(self, text: str, prev_char: str,
+                             provisional_last: bool = False) -> None:
+        """Fold one text span's quoter toggles into the running parity.
+
+        State stays O(1): three flags plus bounded open-span lengths.
+        A span open longer than the cap force-closes (fail-closed: a
+        stale inside-state can never leak a later bare stub into
+        SUSPECTED). Never raises.
+        """
+        try:
+            for _pos, quoter, provisional in self._scan_quote_events(
+                    text, prev_char,
+                    provisional_last=provisional_last):
+                if provisional:
+                    self._q_pend = "'"
+                    self._q_pend_prev = (
+                        text[-2] if len(text) > 1 else (prev_char or ""))
+                    self._q_pend_prov = True
+                was_inside = self._q_inside[quoter]
+                self._q_inside[quoter] = not was_inside
+                if was_inside:
+                    self._q_open_len[quoter] = 0
+                else:
+                    self._q_open_len[quoter] = 1
+            for quoter in ("\"", "'", "`"):
+                if self._q_inside[quoter]:
+                    self._q_open_len[quoter] += len(text or "")
+                    if self._q_open_len[quoter] > _QUOTE_SPAN_CAP_CHARS:
+                        self._q_inside[quoter] = False
+                        self._q_open_len[quoter] = 0
+        except Exception:
+            pass
+
+    def _update_quote_lexer(self, lowered: str) -> None:
+        """Advance the running quotation parity with one feed of text."""
+        try:
+            if not lowered:
+                return
+            prev = self._q_prev_char
+            self._apply_quote_toggles(lowered, prev,
+                                      provisional_last=True)
+            self._q_prev_char = lowered[-1]
+        except Exception:
+            pass
+
+    def _evaluate_quote_occurrences(self, tail_before: str, lowered: str,
+                                    prev_before: str,
+                                    base_inside: Dict[str, bool]) -> None:
+        """Judge each newly-completed phrase occurrence for quotation.
+
+        Only occurrences ending in the new feed are judged
+        (exactly-once: earlier feeds judged their own). The parity at
+        an occurrence start is the exact running parity replayed over
+        only the new bytes since the base snapshot: occurrences
+        starting in the new feed replay the feed prefix (all neighbors
+        known); occurrences starting in the retained tail replay just
+        the tail suffix, whose first char uses the fail-closed
+        alphanumeric-edge assumption (a missed opener there can only
+        push toward CONFIRMED, never toward a false SUSPECTED).
+        Window-edge misalignment is impossible: parity is positional
+        state, never a re-paired slice. Any unquoted occurrence
+        defeats the quoted exoneration (a padded stub quoting itself
+        once is still a stub). Never raises.
+        """
+        try:
+            tail = tail_before or ""
+            text = lowered or ""
+            window = tail + text
+            tlen = len(tail)
+            if not window or not text:
+                return
+            base = {
+                "\"": bool(base_inside.get("\"", False)),
+                "'": bool(base_inside.get("'", False)),
+                "`": bool(base_inside.get("`", False)),
+            }
+            for phrase in self._phrases:
+                start = 0
+                while True:
+                    at = window.find(phrase, start)
+                    if at < 0:
+                        break
+                    start = at + 1
+                    if at + len(phrase) <= tlen:
+                        continue  # fully in old text: judged before
+                    if at >= tlen:
+                        # Starts in the new feed: replay the feed
+                        # prefix (previous feed's last char is exact
+                        # left context; every next neighbor is known
+                        # because the occurrence needs bytes after it).
+                        j = at - tlen
+                        nxt = text[j] if j < len(text) else ""
+                        seg_parity = self._events_of(
+                            text[:j], first_prev=(prev_before or ""),
+                            last_next=nxt)
+                        parity = self._xor_parity(base, seg_parity)
+                    else:
+                        # Starts in the retained tail: parity at the
+                        # tail start is the base with the whole tail
+                        # replayed out, then the tail PREFIX up to the
+                        # occurrence is replayed back in. The retention
+                        # edge assumption applies identically to both
+                        # replays, so it cancels in XOR and the verdict
+                        # stays exact.
+                        prefix = tail[:at]
+                        nxt = window[at] if at < len(window) else ""
+                        step_parity = self._events_of(
+                            prefix, first_prev="x", last_next=nxt)
+                        tail_parity = self._events_of(
+                            tail, first_prev="x",
+                            last_next=(text[:1] if text else ""))
+                        parity = self._xor_parity(
+                            self._xor_parity(base, tail_parity),
+                            step_parity)
+                    if parity.get("\"", False) or parity.get("'", False) \
+                            or parity.get("`", False):
+                        self._match_quoted = True
+                    else:
+                        self._match_unquoted = True
+        except Exception:
+            pass
+
+    def _observe_text(self, text: str) -> None:
+        """Fold decoded assistant text into matcher/sketch/sample."""
+        try:
+            lowered = str(text or "").lower()
+        except Exception:
+            return
+        if not lowered:
+            return
+        self.text_chars_total += len(lowered)
+        # Bounded recent-text sample (diagnostic only).
+        self._recent = (self._recent + lowered)[-_DIAGNOSTIC_SAMPLE_CHARS:]
+        # Quotation accounting via the running parity lexer: the base
+        # parity is exact through the previous feed (pending char
+        # revised below), so every occurrence completing in this feed
+        # is judged at its exact stream position -- no window-edge
+        # misalignment possible.
+        tail_before = self._q_tail
+        prev_before = self._q_prev_char
+        self._revise_quote_pending(lowered[:1])
+        base_inside = dict(self._q_inside)
+        self._evaluate_quote_occurrences(
+            tail_before, lowered, prev_before, base_inside)
+        self._matcher.feed(lowered)
+        self._update_quote_lexer(lowered)
+        self._q_tail = (self._q_tail + lowered)[-_Q_TAIL_CHARS:]
+        # Bounded diversity sketch (phrase vocabulary excluded so a
+        # repeated placeholder cannot exonerate itself).
+        if not self._sketch_capped:
+            try:
+                for word in re.findall(r"[a-z0-9]+", lowered):
+                    if len(word) > 32 or word in _STUB_PHRASE_WORDS:
+                        continue
+                    if word not in self._sketch:
+                        self._sketch[word] = None
+                        if len(self._sketch) >= _DIAGNOSTIC_SKETCH_WORDS:
+                            self._sketch_capped = True
+                            break
+            except Exception:
+                pass
+
+    # -- verdicts --------------------------------------------------------
+
+    def exonerated(self) -> bool:
+        """Whether positive work evidence clears a phrase match.
+
+        Tool calls, a quoted/code-fenced match, or substantively
+        diverse prose exonerate; anything else (bare, short, padded
+        filler) stays unexonerated. Never raises.
+        """
+        try:
+            if self.tool_calls > 0:
+                return True
+            if self._match_quoted and not self._match_unquoted:
+                return True
+            return len(self._sketch) >= _DIVERSE_WORD_COUNT
+        except Exception:
+            return False
+
+    def stub_evidence(self) -> str:
+        """Current evidence level over everything observed so far."""
+        try:
+            if not self._matcher.matched_any:
+                return StubEvidence.NONE
+            if self._provider_startup_signal:
+                return StubEvidence.CONFIRMED
+            if self.exonerated():
+                return StubEvidence.SUSPECTED
+            return StubEvidence.CONFIRMED
+        except Exception:
+            return StubEvidence.CONFIRMED
+
+    def classify(self) -> str:
+        """Mid-stream release verdict for the precommit gate.
+
+        LEGITIMATE only on positive exonerating evidence (tool calls,
+        quoted/code matches, substantive diversity). Anything else --
+        heartbeats/metadata, lone short deltas, partial phrases,
+        saturation -- holds (INCOMPLETE). Frame errors and observed
+        provider failures fail closed (CLASSIFICATION_ERROR), never
+        release. Never raises.
+        """
+        try:
+            if self.frame_error or self.error_seen:
+                return GuardOutcome.CLASSIFICATION_ERROR
+            if self.exonerated():
+                return GuardOutcome.LEGITIMATE
+            return GuardOutcome.INCOMPLETE
+        except Exception:
+            return GuardOutcome.INCOMPLETE
+
+    def finish(self) -> str:
+        """Terminal-time verdict over the complete observation."""
+        try:
+            if self.frame_error or self.error_seen:
+                return GuardOutcome.CLASSIFICATION_ERROR
+            if self.saturated and not self.exonerated():
+                # Event ceiling without a safe completion verdict:
+                # typed incomplete, never a fabricated success.
+                return GuardOutcome.INCOMPLETE
+            level = self.stub_evidence()
+            if level is StubEvidence.CONFIRMED:
+                return GuardOutcome.STUB
+            return GuardOutcome.LEGITIMATE
+        except Exception:
+            return GuardOutcome.CLASSIFICATION_ERROR
+
+    def reset(self) -> None:
+        """Clear attempt-local evidence (new physical attempt).
+
+        Only text buffers, matcher, and counters reset: logical-request
+        fuse history lives in the coordinator, never here, and is
+        untouched by attempt rotation.
+        """
+        try:
+            self._matcher.reset()
+            self._framed_offset = 0
+            self.events_seen = 0
+            self.text_chars_total = 0
+            self.tool_calls = 0
+            self.reasoning_deltas = 0
+            self.terminal_seen = False
+            self.terminal_kind = ""
+            self.terminal_incomplete = False
+            self.error_seen = False
+            self.error_message = ""
+            self.heartbeats = 0
+            self.saturated = False
+            self.frame_error = False
+            self.frame_error_reason = ""
+            self._provider_startup_signal = False
+            self._sketch = {}
+            self._sketch_capped = False
+            self._recent = ""
+            self._q_inside = {'"': False, "'": False, "`": False}
+            self._q_open_len = {'"': 0, "'": 0, "`": 0}
+            self._q_prev_char = ""
+            self._q_pend = ""
+            self._q_pend_prev = ""
+            self._q_pend_prov = False
+            self._q_tail = ""
+            self._match_quoted = False
+            self._match_unquoted = False
+        except Exception:
+            pass
+
+    # -- bounded-state introspection (tests/telemetry) ---------------------
+
+    @property
+    def matched(self) -> bool:
+        """Whether any registered phrase has been observed."""
+        try:
+            return self._matcher.matched_any
+        except Exception:
+            return False
+
+    @property
+    def matched_phrase(self) -> str:
+        """The first matched phrase, or ``""``."""
+        try:
+            return self._matcher.matched
+        except Exception:
+            return ""
+
+    def partial_phrase_pending(self) -> bool:
+        """Whether a warmup phrase may be mid-delivery (hold, not release)."""
+        try:
+            return self._matcher.has_partial_suffix()
+        except Exception:
+            return False
+
+    def diagnostic_sample(self) -> str:
+        """Bounded recent-text sample (diagnostic only, never detection)."""
+        try:
+            return self._recent[-1024:]
+        except Exception:
+            return ""
+
+    def diagnostic_bytes(self) -> int:
+        """Bounded diagnostic-retention size (sample+sketch+quote)."""
+        try:
+            total = len(self._recent.encode("utf-8", errors="ignore"))
+            total += len(self._q_tail.encode("utf-8", errors="ignore"))
+            total += len(self._q_pend.encode("utf-8", errors="ignore"))
+            for word in self._sketch:
+                total += len(word) + 1
+            return total
+        except Exception:
+            return 0
+
+    def detection_state_bytes(self) -> int:
+        """Bounded detection-state size (matcher suffix only)."""
+        try:
+            return self._matcher.state_bytes()
+        except Exception:
+            return 0
+
+
+def _terminal_stub_level(*, event: bytes = b"",
+                         evidence: Any = None,
+                         context_text: str = "",
+                         tool_calls: int = 0) -> str:
+    """Evidence level for a text-free terminal (shared helper).
+
+    Prefers the incremental attempt evidence (which observed every
+    frame exactly once, regardless of padding or fragmentation) and
+    falls back to the pure-function judgment over caller-held context
+    text for paths without an accumulator. Never raises.
+    """
+    try:
+        if evidence is not None:
+            try:
+                if int(getattr(evidence, "events_seen", 0) or 0) > 0:
+                    return evidence.stub_evidence()
+            except Exception:
+                pass
+        return stub_evidence_for(context_text or "",
+                                 tool_calls=int(tool_calls or 0))
+    except Exception:
+        return StubEvidence.CONFIRMED
 
 
 def classify_terminal_guard(event: bytes, *, endpoint: str = "",
                             config: Any = None,
                             input_tokens: Optional[int] = None,
                             bridge: Any = None,
-                            context_text: Optional[str] = None
+                            context_text: Optional[str] = None,
+                            evidence: Any = None
                             ) -> Optional[TerminalGuardVerdict]:
     """Classify one terminal SSE event for the coordinator attempt loop.
 
@@ -608,13 +1618,17 @@ def classify_terminal_guard(event: bytes, *, endpoint: str = "",
                 # but a TEXT-FREE terminal ([DONE], empty payload) carries
                 # no content for any content rule to judge -- including
                 # the bridge, which only ever saw this one frame. Apply
-                # the bounded accumulated stub-phrase check (P1-01)
-                # before reporting legitimate: a warmup placeholder
-                # split across independent SSE events is only visible
-                # in the accumulation. Terminals WITH their own text
-                # were already judged on that text; long accumulations
-                # merely quoting a startup message stay legitimate.
-                if (config is not None and context_text
+                # the incremental evidence judgment (P1/P2) before
+                # reporting legitimate: a warmup placeholder split
+                # across independent SSE events is only visible in the
+                # accumulation, while a quoted/code-fenced/diverse
+                # accumulation is SUSPECTED (released with telemetry),
+                # never CONFIRMED. Terminals WITH their own text were
+                # already judged on that text.
+                if (config is not None
+                        and (context_text
+                             or (evidence is not None and bool(
+                                 getattr(evidence, "events_seen", 0))))
                         and getattr(config,
                                     "stub_phrase_detection_enabled", True)):
                     try:
@@ -624,18 +1638,42 @@ def classify_terminal_guard(event: bytes, *, endpoint: str = "",
                         _own = ""
                     if (_own or "").strip() in ("", "[DONE]"):
                         try:
-                            _acc_reason = _accumulated_stub_reason(
-                                context_text)
+                            _tools = 0
+                            if evidence is not None:
+                                try:
+                                    _tools = int(
+                                        getattr(evidence, "tool_calls",
+                                                0) or 0)
+                                except Exception:
+                                    _tools = 0
+                            _level = _terminal_stub_level(
+                                evidence=evidence,
+                                context_text=context_text or "",
+                                tool_calls=_tools)
                         except Exception:
-                            _acc_reason = ""
-                        if _acc_reason:
+                            _level = StubEvidence.CONFIRMED
+                        if _level is StubEvidence.CONFIRMED:
                             return TerminalGuardVerdict(
-                                stub_reason=_acc_reason,
+                                stub_reason="model_warming",
                                 no_progress=True,
-                                detector="legacy_stub_classifier",
+                                detector="stream_evidence",
                                 guard_reason=(
                                     "accumulated precommit text matches "
                                     "stub phrase"))
+                        if _level is StubEvidence.SUSPECTED:
+                            # The shared guard already cleared this
+                            # terminal: the suspicion stands as
+                            # telemetry (bridge is the policy
+                            # authority), and the outcome stays
+                            # legitimate -- never silently upgraded.
+                            return TerminalGuardVerdict(
+                                no_progress=False,
+                                detector="stream_evidence",
+                                guard_reason=(
+                                    "suspected_stub_phrase_released"),
+                                suspect_reason=(
+                                    "warmup phrase in substantive "
+                                    "content"))
                 return None
             if bridge_error is not None:
                 # Bridge unavailable and produced no verdict: fall
@@ -677,37 +1715,56 @@ def classify_terminal_guard(event: bytes, *, endpoint: str = "",
                 stub_reason=reason, no_progress=True,
                 detector="legacy_stub_classifier",
                 guard_reason=reason)
-        if (context_text
+        if ((context_text
+             or (evidence is not None and bool(
+                 getattr(evidence, "events_seen", 0))))
                 and getattr(config, "stub_phrase_detection_enabled", True)):
-            # P1-01: a warmup placeholder split across independent SSE
-            # events carries no text on its terminal frame, so the
-            # event-only rule above misses it. Judge the BOUNDED
-            # accumulated text instead -- but only when the terminal
-            # frame itself carries no output text (a terminal WITH its
-            # own genuine text was already judged above) and only for
-            # short accumulations (a long response merely quoting a
-            # startup message is legitimate discussion, not a stub).
+            # A warmup placeholder split across independent SSE events
+            # carries no text on its terminal frame, so the event-only
+            # rule above misses it. Judge the incremental evidence
+            # instead -- but only when the terminal frame itself
+            # carries no output text (a terminal WITH its own genuine
+            # text was already judged above). CONFIRMED withholds;
+            # SUSPECTED releases with an explicit verdict (the local
+            # fallback is the policy authority when no bridge
+            # cleared/flagged this terminal); NONE stays legitimate.
             try:
                 own_text = _extract_output_text(
                     _parse_sse_event(event).get("json"))
             except Exception:
                 own_text = ""
             # A bare terminal marker ([DONE], empty payload) carries no
-            # output text of its own: judge the bounded accumulation.
+            # output text of its own: judge the accumulation.
             if (own_text or "").strip() in ("", "[DONE]"):
                 try:
-                    accumulated_reason = _accumulated_stub_reason(
-                        context_text)
+                    _tools = 0
+                    if evidence is not None:
+                        try:
+                            _tools = int(
+                                getattr(evidence, "tool_calls", 0) or 0)
+                        except Exception:
+                            _tools = 0
+                    _level = _terminal_stub_level(
+                        evidence=evidence,
+                        context_text=context_text or "",
+                        tool_calls=_tools)
                 except Exception:
-                    accumulated_reason = ""
-                if accumulated_reason:
+                    _level = StubEvidence.CONFIRMED
+                if _level is StubEvidence.CONFIRMED:
                     return TerminalGuardVerdict(
-                        stub_reason=accumulated_reason,
+                        stub_reason="model_warming",
                         no_progress=True,
-                        detector="legacy_stub_classifier",
+                        detector="stream_evidence",
                         guard_reason=(
                             "accumulated precommit text matches stub "
                             "phrase"))
+                if _level is StubEvidence.SUSPECTED:
+                    return TerminalGuardVerdict(
+                        no_progress=False,
+                        detector="stream_evidence",
+                        guard_reason="suspected_stub_phrase_released",
+                        suspect_reason=(
+                            "warmup phrase in substantive content"))
         try:
             non_progressing = bool(_legacy_non_progressing(event, config))
         except Exception as exc:

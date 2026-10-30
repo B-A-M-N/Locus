@@ -18,6 +18,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -229,6 +230,22 @@ class SecurityIntegrationTests(unittest.TestCase):
         with open(self.log_file.name) as stream:
             return [json.loads(line) for line in stream if line.strip()]
 
+    def await_log(self, predicate, timeout=15.0):
+        """Poll the request log until predicate(entries) is truthy.
+
+        The gateway writes the terminal log row after delivery returns,
+        so a loaded machine can lag between the HTTP response and the
+        flushed row. Same poll-for-content discipline as the other
+        suites; assertions themselves are unchanged.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            entries = self.read_log()
+            if predicate(entries):
+                return entries
+            time.sleep(0.05)
+        return self.read_log()
+
     # -- authentication ---------------------------------------------------
 
     def test_missing_gateway_credential_is_401_and_never_reaches_upstream(self):
@@ -389,7 +406,9 @@ class SecurityIntegrationTests(unittest.TestCase):
             },
         )
         self.assertEqual(status, 200)
-        entries = [e for e in self.read_log() if e.get("client") == "ci"]
+        entries = [e for e in self.await_log(
+            lambda rows: any(r.get("client") == "ci" for r in rows))
+            if e.get("client") == "ci"]
         self.assertTrue(entries)
         entry = entries[-1]
         credential_id = entry.get("credential_id", "")

@@ -837,6 +837,11 @@ def execute_coordinator_request(
         "precommit_released": False,
         "precommit_window": 65536,
         "withheld_guard_verdict": None,
+        # Attempt-scoped incremental stream evidence (P1/P2): created
+        # fresh for every physical attempt in _report_headers, reset
+        # never within an attempt. Fuse history lives in the
+        # coordinator, never here.
+        "precommit_evidence": None,
         # P0-01 stall watchdog: one-shot timer releasing a held
         # prefix when the upstream stalls. All gate transitions
         # (sync or watchdog) run under gate_lock and are idempotent
@@ -908,6 +913,15 @@ def execute_coordinator_request(
                 generation=new_generation)
         except Exception:
             state["precommit_gate"] = None
+        # A new physical attempt starts with empty semantic evidence:
+        # an earlier attempt's text buffer must never leak into this
+        # one's gate (and a previous verdict stays on its own attempt
+        # record, never on this one).
+        try:
+            from gateway.streaming import IncrementalStreamEvidence
+            state["precommit_evidence"] = IncrementalStreamEvidence()
+        except Exception:
+            state["precommit_evidence"] = None
         if views is not None:
             ok = 200 <= status < 300
             _observe(
@@ -950,17 +964,21 @@ def execute_coordinator_request(
 
     def _classify_terminal_event(event: bytes,
                                    input_tokens: Any,
-                                   held: bytes = b"") -> Any:
-        # Coordinator-path terminal classifier (P0-01/P0-03/P1-01): the
-        # shared runaway-guard bridge when present, else the legacy
+                                   held: bytes = b"",
+                                   evidence: Any = "__unset__") -> Any:
+        # Coordinator-path terminal classifier (P0-01/P0-03/P1-01/P2):
+        # the shared runaway-guard bridge when present, else the legacy
         # inline fallback. Never raises. ``None`` means positively
         # LEGITIMATE genuine progress; a verdict with
         # ``classification_error`` means the classifier itself is
         # unavailable (fail-closed); ``no_progress`` means STUB or
-        # INCOMPLETE. Use ``guard_outcome_of`` at consumption sites.
-        # ``held`` carries the bounded accumulated window so a warmup
-        # placeholder split across independent SSE events is still
-        # judged on its accumulated text (P1-01).
+        # INCOMPLETE; an explicit non-no-progress verdict with
+        # ``suspect_reason`` records SUSPECTED evidence as telemetry
+        # while staying legitimate. Use ``guard_outcome_of`` at
+        # consumption sites. ``held`` carries the withheld window and
+        # ``evidence`` the attempt's incremental observation, so a
+        # warmup placeholder split across independent SSE events --
+        # at any padding -- is still judged on its accumulated text.
         try:
             from gateway.streaming import (
                 accumulated_output_text,
@@ -970,12 +988,15 @@ def execute_coordinator_request(
                 context = accumulated_output_text(bytes(held or b""))
             except Exception:
                 context = ""
+            if evidence == "__unset__":
+                evidence = state.get("precommit_evidence")
             return classify_terminal_guard(
                 event, endpoint=(intent or ""),
                 config=getattr(H, "config", None),
                 input_tokens=input_tokens,
                 bridge=getattr(H, "guard_bridge", None),
-                context_text=context)
+                context_text=context,
+                evidence=evidence)
         except Exception as exc:
             try:
                 from gateway.streaming import TerminalGuardVerdict
@@ -1023,6 +1044,19 @@ def execute_coordinator_request(
                 return None
             state["precommit_gate"] = gate
         return gate
+
+    def _evidence() -> Any:
+        evidence = state.get("precommit_evidence")
+        if evidence is None:
+            try:
+                from gateway.streaming import (
+                    IncrementalStreamEvidence,
+                )
+                evidence = IncrementalStreamEvidence()
+            except Exception:
+                return None
+            state["precommit_evidence"] = evidence
+        return evidence
 
     def _take_and_redact_held() -> bytes:
         # Request-thread only, phase 1 of the commit: snapshot held
@@ -1288,6 +1322,30 @@ def execute_coordinator_request(
         except Exception:
             pass
 
+    def _rearm_precommit_watchdog() -> None:
+        # Liveness re-arm: each newly arrived chunk proves the
+        # upstream is still sending, so the stall clock restarts from
+        # now. Only genuine silence (no chunks for a full grace)
+        # trips the stall and fails closed. Without this, the
+        # hold-until-terminal policy would fail-closed any healthy
+        # stream whose first-byte-to-terminal span exceeds the grace
+        # (e.g. a 1.2 s trickle of genuine deltas against a 1.0 s
+        # grace). A slow-drip stub is still caught at its terminal
+        # (stub verdict) or at window exhaustion; the stall backstop
+        # keeps its bite for silent upstreams.
+        try:
+            with state["gate_lock"]:
+                timer = state.get("precommit_timer")
+                state["precommit_timer"] = None
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        _arm_precommit_watchdog()
+
     def _disarm_precommit_watchdog() -> None:
         # Pin the gate once delivery settles: cancel the pending
         # timer and mark disarmed so a racing fire no-ops via its
@@ -1391,6 +1449,9 @@ def execute_coordinator_request(
                 return _fail_gate_closed(
                     "precommit_append: %s: %s"
                     % (type(exc).__name__, exc))
+            # The upstream is provably alive (bytes just arrived):
+            # restart the stall clock. Silence still fails closed.
+            _rearm_precommit_watchdog()
             # A fired stall deadline observed on this chunk fails
             # closed BEFORE any classification or commit -- a timeout
             # is never evidence of successful generation. Best-effort
@@ -1458,6 +1519,32 @@ def execute_coordinator_request(
                     verdict = None
                 return _fail_gate_closed(
                     "precommit_scan_error", verdict)
+            # Fold new bytes into the attempt's incremental evidence
+            # (exactly-once framing; the accumulated body is never
+            # re-scanned). The evidence shares the scan's terminal
+            # vocabulary, so the two cannot disagree on what a
+            # terminal is.
+            ev = _evidence()
+            if ev is not None:
+                try:
+                    ev.feed_held(bytes(held_bytes),
+                                 endpoint=gate_endpoint)
+                except Exception:
+                    pass
+            try:
+                if ev is not None and bool(
+                        getattr(ev, "frame_error", False)):
+                    return _fail_gate_closed(
+                        "precommit_frame_too_large")
+            except Exception:
+                pass
+            try:
+                if ev is not None and bool(
+                        getattr(ev, "error_seen", False)):
+                    return _fail_gate_closed(
+                        "precommit_upstream_error")
+            except Exception:
+                pass
             if terminal_event is not None:
                 verdict = _classify_terminal_event(
                     terminal_event, _gate_input_tokens(),
@@ -1511,34 +1598,48 @@ def execute_coordinator_request(
                         "precommit_commit: %s: %s"
                         % (type(exc).__name__, exc))
                 return True
-            if progress or frame_count >= 2:
-                # A flowing multi-event stream is real work in flight
-                # (single-terminal placeholders are classified above).
-                # release and relay live -- UNLESS the bounded
-                # accumulated text already reads as a warmup
-                # placeholder (P1-01): an incrementally dripped stub
-                # carries progress in its early deltas, so release
-                # here would commit a placeholder as HTTP 200 before
-                # the terminal arrives. Hold for the terminal
-                # instead; the terminal rules then withhold (stub) or
-                # commit (legitimate). Long accumulations are
-                # discussion, not placeholders (length-capped match),
-                # so genuine streams still release live. A padded
-                # adversarial warmup past the accumulation cap can
-                # still release: documented trade-off (finite
-                # inspection cannot out-wait arbitrary fragmentation
-                # while forwarding live).
-                try:
-                    from gateway.streaming import (
-                        accumulated_output_text as _acc_text,
-                        accumulated_stub_match as _acc_match,
-                    )
-                    _acc = _acc_text(bytes(held_bytes))
-                    if _acc and _acc_match(_acc):
-                        _arm_precommit_watchdog()
-                        return True
-                except Exception:
-                    pass
+            # Release only on positive evidence (P1-C/P2). None of
+            # the following ever releases here: two complete frames,
+            # heartbeats/metadata, a lone short text delta, an
+            # incomplete warmup phrase, or grace expiry. Release needs
+            # one of:
+            # - tool-call evidence (stubs never carry tool calls);
+            # - exonerated text: a quoted/code-fenced match or
+            #   substantively diverse prose (strict and best-effort);
+            # - best-effort opt-in: matcher-clear progress (documented
+            #   as carrying no suppression guarantee).
+            # A matched-but-unexonerated stream holds for the terminal
+            # verdict instead of committing a placeholder as HTTP 200;
+            # short genuine text holds too, and its terminal (or the
+            # EOF flush, or the stall/overflow policy) resolves it.
+            # The frame count alone never releases: metadata-only
+            # prefixes hold until a verdict exists.
+            release = False
+            try:
+                if ev is not None and int(
+                        getattr(ev, "tool_calls", 0) or 0) > 0:
+                    release = True
+                elif progress and ev is not None and bool(
+                        ev.exonerated()):
+                    release = True
+                elif (progress and gate is not None and bool(
+                        getattr(gate, "best_effort", False))):
+                    try:
+                        _matched = bool(ev.matched) if ev is not None \
+                            else True
+                    except Exception:
+                        _matched = True
+                    try:
+                        _partial = bool(
+                            ev.partial_phrase_pending()
+                        ) if ev is not None else True
+                    except Exception:
+                        _partial = True
+                    if not _matched and not _partial:
+                        release = True
+            except Exception:
+                release = False
+            if release:
                 try:
                     if gate is not None:
                         gate.mark_progress()
@@ -2067,8 +2168,9 @@ def execute_coordinator_request(
                         result, "terminal_incomplete", False))):
                 from gateway.streaming import scan_precommit_window
                 try:
-                    terminal_event, _progress = scan_precommit_window(
-                        held, endpoint=(intent or ""))
+                    terminal_event, _progress, _frames = (
+                        scan_precommit_window(
+                            held, endpoint=(intent or "")))
                 except Exception as exc:
                     # Settle-time scan failure is CLASSIFICATION_ERROR:
                     # fail closed (never commit held bytes as success).
@@ -2205,9 +2307,199 @@ def execute_coordinator_request(
                 and err_now is None
                 and not bool(getattr(
                     result, "terminal_incomplete", False)))
-            if clean_marker or legitimate:
+            # P1/P2: consult the attempt evidence before flushing held
+            # bytes at EOF. A CONFIRMED stub that never produced a
+            # scan-classified terminal (clean close, adapter/gateway
+            # terminal-vocabulary gap) must withhold here, never flush
+            # as a verified success; a frame error fails closed the
+            # same way. SUSPECTED stays releasable (terminal policy).
+            try:
+                _ev = state.get("precommit_evidence")
+                _ev_level = ""
+                _ev_frame_error = False
+                if _ev is not None and int(
+                        getattr(_ev, "events_seen", 0) or 0) > 0:
+                    _ev_frame_error = bool(
+                        getattr(_ev, "frame_error", False))
+                    try:
+                        _ev_level = str(_ev.stub_evidence() or "")
+                    except Exception:
+                        _ev_level = ""
+                if withheld_now is None and (
+                        _ev_frame_error or _ev_level == "confirmed"):
+                    from gateway.streaming import (
+                        TerminalGuardVerdict as _TGV3,
+                    )
+                    withheld_now = _TGV3(
+                        no_progress=True,
+                        classification_error=bool(_ev_frame_error),
+                        classification_error_reason=(
+                            "precommit_evidence_frame_error"
+                            if _ev_frame_error else ""),
+                        stub_reason=(
+                            "" if _ev_frame_error else "model_warming"),
+                        detector="stream_evidence",
+                        guard_reason=(
+                            "precommit evidence frame error"
+                            if _ev_frame_error
+                            else "held bytes match stub phrase"))
+                    state["withheld_guard_verdict"] = withheld_now
+                    # Amend the attempt result like the scan-classify
+                    # path does: EXECUTED evidence (the upstream
+                    # provably ran), a typed non-progressing error, and
+                    # the verdict for the coordinator's stub-budget and
+                    # fuse logic. Without this the withheld bytes would
+                    # settle as a verified success.
+                    try:
+                        import dataclasses as _dataclasses_eof
+                        from gateway.providers.base import (
+                            ProviderError as _PEOF,
+                            ProviderErrorKind as _PEKOF,
+                        )
+                        from gateway.transport import (
+                            OutcomeEvidence as _OEOF,
+                        )
+                        result = _dataclasses_eof.replace(
+                            result,
+                            guard_verdict=withheld_now,
+                            error=_PEOF(
+                                kind=_PEKOF.UPSTREAM_OUTAGE,
+                                message=(
+                                    "upstream returned non-progressing "
+                                    "completion (%s)" % (
+                                        getattr(withheld_now,
+                                                "stub_reason", "")
+                                        or "no_progress")),
+                                status=int(result.status or 0),
+                            ),
+                            evidence=_OEOF.EXECUTED,
+                        )
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            # Interrupted-stream prefix flush (legacy parity): the
+            # upstream died (error or truncation) while matcher-clear,
+            # non-partial bytes were held. A dead stream cannot
+            # complete a stub phrase, and the held bytes contain none,
+            # so relaying them is not a stub release -- it preserves
+            # the legacy observable (200 + genuine prefix + explicit
+            # truncation marker; the outcome stays failed and the
+            # marker, appended by the committed-wire paths below,
+            # keeps it from presenting as a verified success).
+            # Matcher/partial/frame-error holds stay withheld.
+            def _flush_precommit_settle() -> bool:
+                # Settle-time commit that never lets a redactor/header
+                # failure masquerade as success: True only when bytes
+                # are committed to the wire. Pre-commit failures record
+                # the typed error, amend the attempt result to a typed
+                # upstream-incomplete (EXECUTED: the upstream provably
+                # ran), publish a fail-closed verdict so no later
+                # branch can commit the drained window as success, and
+                # return False; when headers already went out, wire
+                # truth stands and True is returned.
+                nonlocal result
+                try:
+                    return bool(_release_precommit_live())
+                except Exception as _flush_exc:
+                    try:
+                        if state.get("headers_sent"):
+                            return True
+                        _flush_reason = (
+                            "settle_commit: %s: %s"
+                            % (type(_flush_exc).__name__, _flush_exc))
+                        state["precommit_error"] = _flush_reason
+                        state["precommit_flush_failed"] = True
+                    except Exception:
+                        pass
+                    try:
+                        from gateway.streaming import (
+                            TerminalGuardVerdict as _TGVflush,
+                        )
+                        from gateway.providers.base import (
+                            ProviderError as _PEFlush,
+                            ProviderErrorKind as _PEKFlush,
+                        )
+                        from gateway.transport import (
+                            OutcomeEvidence as _OEFlush,
+                        )
+                        import dataclasses as _dc_flush
+                        _flush_verdict = _TGVflush(
+                            no_progress=True,
+                            classification_error=True,
+                            classification_error_reason=_flush_reason,
+                            detector="precommit_gate",
+                            guard_reason=_flush_reason)
+                        state["withheld_guard_verdict"] = _flush_verdict
+                        _safe_flush_reason = "".join(
+                            ch for ch in str(_flush_reason or "")
+                            if ch.isalnum() or ch in " _:.-")[:160]
+                        result = _dc_flush.replace(
+                            result,
+                            guard_verdict=_flush_verdict,
+                            error=_PEFlush(
+                                kind=_PEKFlush.UPSTREAM_OUTAGE,
+                                message=(
+                                    "upstream incomplete before commit "
+                                    "(%s)" % (_safe_flush_reason or
+                                              "settle_commit")),
+                                status=int(
+                                    getattr(result, "status", 0) or 0),
+                            ),
+                            evidence=_OEFlush.EXECUTED,
+                            terminal_incomplete=True,
+                        )
+                    except Exception:
+                        pass
+                    return False
+
+            try:
+                _interrupted = (
+                    withheld_now is None
+                    and state.get("withheld_guard_verdict") is None
+                    and not bool(state.get("precommit_released"))
+                    and not bool(state.get("headers_sent")))
+                _held_now = bytes(state.get("precommit_held") or b"")
+                _err_now = getattr(result, "error", None)
+                _truncated = bool(getattr(
+                    result, "terminal_incomplete", False))
+                _ev2 = state.get("precommit_evidence")
+                _ev_ok = False
+                if _ev2 is not None and int(
+                        getattr(_ev2, "events_seen", 0) or 0) > 0:
+                    try:
+                        _ev_ok = (
+                            not bool(getattr(
+                                _ev2, "frame_error", False))
+                            and not bool(getattr(
+                                _ev2, "error_seen", False))
+                            and not bool(_ev2.matched)
+                            and not bool(
+                                _ev2.partial_phrase_pending()))
+                    except Exception:
+                        _ev_ok = False
+                try:
+                    _down_alive = (
+                        not bool(state.get("downstream_disconnected"))
+                        and not bool(H._client_is_disconnected()))
+                except Exception:
+                    _down_alive = not bool(
+                        state.get("downstream_disconnected"))
+                if (_interrupted and _held_now and _ev_ok and _down_alive
+                        and (_err_now is not None or _truncated)
+                        and 200 <= int(result.status or 0) < 300):
+                    if _flush_precommit_settle():
+                        import dataclasses as _dataclasses_intr
+                        result = _dataclasses_intr.replace(
+                            result, body=b"")
+            except Exception:
+                pass
+            if ((clean_marker or legitimate)
+                    and withheld_now is None
+                    and state.get("withheld_guard_verdict") is None
+                    and not state.get("precommit_flush_failed")):
                 import dataclasses as _dataclasses_flush
-                if _release_precommit_live():
+                if _flush_precommit_settle():
                     # result.body already carries these bytes:
                     # blank it so the relay branch below cannot
                     # send them twice.

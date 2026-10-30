@@ -580,6 +580,71 @@ def _budget_mode() -> str:
     return os.environ.get("FI_GW_BUDGET_MODE", "observe").strip().lower()
 
 
+#: Supported cross-process reservation authorities for enforced
+#: budgets. Empty: no shared reservation authority is implemented in
+#: this release, so any multi-process deployment sharing an
+#: accounting domain is rejected under enforce (fail closed).
+SUPPORTED_RESERVATION_AUTHORITIES = frozenset()
+
+
+def _check_multiprocess_envelope(budget: str) -> None:
+    """Reject enforced multi-process operation without a shared authority.
+
+    Budget reservations are coordinated in memory per process: two
+    independent gateway processes would each admit to the full limit
+    against the same accounting domain, even when they share one
+    durable spend ledger (whose rows record settled spend, not live
+    holds -- SQLite persistence alone is not enforcement). The same
+    ledger file opened twice is already refused by the ledger's
+    exclusive claim; this envelope covers the rest: separate ledger
+    files (or separate hosts) behind one logical limit.
+
+    Operators declare the deployment shape with FI_GW_PROCESS_COUNT
+    (default 1). Under FI_GW_BUDGET_MODE=enforce with a count above 1,
+    startup fails unless FI_GW_RESERVATION_AUTHORITY names a supported
+    cross-process reservation authority -- none is implemented yet,
+    so multi-process enforce is rejected with this diagnostic until
+    the shared atomic reservation ledger lands (a separate
+    architecture migration, explicitly out of scope here). Observe
+    mode denies nothing, so process count is irrelevant there; the
+    default single-process configuration is unaffected everywhere.
+    """
+    raw = os.environ.get("FI_GW_PROCESS_COUNT", "").strip()
+    if not raw:
+        count = 1
+    else:
+        try:
+            count = int(raw)
+        except (TypeError, ValueError):
+            raise RuntimeError(
+                "FI_GW_PROCESS_COUNT=%r is not an integer process "
+                "count" % (raw,))
+        if count < 1:
+            raise RuntimeError(
+                "FI_GW_PROCESS_COUNT=%r must be at least 1" % (raw,))
+    if count <= 1 or budget != "enforce":
+        return None
+    authority = os.environ.get(
+        "FI_GW_RESERVATION_AUTHORITY", "").strip().lower()
+    if authority in SUPPORTED_RESERVATION_AUTHORITIES:
+        return None
+    raise RuntimeError(
+        "FI_GW_BUDGET_MODE=enforce with FI_GW_PROCESS_COUNT=%d: "
+        "enforced budgets cannot share an accounting domain across "
+        "processes because reservations are coordinated in memory "
+        "per process (each process would admit to the full limit). "
+        "Set FI_GW_RESERVATION_AUTHORITY to a supported cross-process "
+        "reservation authority; none is implemented in this release "
+        "(supported: none), so run a single gateway process per "
+        "accounting domain. The same ledger file opened by a second "
+        "live process is already refused by the ledger exclusive "
+        "claim; this envelope covers separate files/hosts behind one "
+        "logical limit. Multi-process enforcement needs the shared "
+        "atomic reservation ledger (not implemented; out of scope)."
+        % (count,))
+    return None
+
+
 def _compile_spend_limits(config: Any, ledger: Any) -> list:
     """Compile enforceable spend limits from actual configuration.
 
@@ -865,6 +930,7 @@ def _build_accounting_service(config: Any, previous: Any = None) -> Any:
             "with FI_GW_LEDGER_PATH. In-process ledgers cannot "
             "coordinate reservations across restarts."
         )
+    _check_multiprocess_envelope(budget)
     if mode in ("durable", "sqlite") and not ledger_path:
         raise RuntimeError(
             "durable accounting storage requires FI_GW_LEDGER_PATH"

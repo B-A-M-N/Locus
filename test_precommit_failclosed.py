@@ -444,7 +444,8 @@ class AccumulatedContextRuleTests(unittest.TestCase):
         self.assertEqual(verdict.stub_reason, "model_warming")
 
     def test_long_quoted_discussion_is_not_stub(self):
-        from gateway.streaming import classify_terminal_guard
+        from gateway.streaming import classify_terminal_guard, \
+            guard_outcome_of, GuardOutcome
         essay = ("A long discussion quoting 'the model is warming up, "
                  "please wait' at length. " * 40)
         self.assertGreater(len(essay), 1000)
@@ -452,7 +453,14 @@ class AccumulatedContextRuleTests(unittest.TestCase):
             done_frame(), endpoint="/v1/chat/completions",
             config=self._config(), input_tokens=10,
             bridge=None, context_text=essay)
-        self.assertIsNone(verdict)
+        # P2: SUSPECTED is an explicit verdict, not a silent None --
+        # but its outcome stays legitimate (no_progress False), never
+        # a suppression.
+        self.assertIsNotNone(verdict)
+        self.assertFalse(verdict.no_progress)
+        self.assertEqual(verdict.stub_reason, "")
+        self.assertTrue(verdict.suspect_reason)
+        self.assertIs(guard_outcome_of(verdict), GuardOutcome.LEGITIMATE)
 
     def test_terminal_text_still_wins_over_context(self):
         from gateway.streaming import classify_terminal_guard

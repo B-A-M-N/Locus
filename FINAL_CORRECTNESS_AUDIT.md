@@ -212,3 +212,231 @@ no skips/weakened asserts; `P(fail|regression)` preserved. 11/11 observed.
 - Short responses quoting a warmup phrase verbatim can withhold as stub
   (length-capped rule; long discussion exempt) — pre-existing policy.
 - Multi-process reservation coordination remains in-memory (pre-existing).
+
+## 10. Residual code corrections — semantic stream evidence (this slice)
+
+Baseline: `5ea531a` (clean tree, branch `feat/security-principal`).
+Product code was frozen at `095b169`; this slice unfreezes it with the
+corrections below. Prior addendum (§9) remains the qualified baseline.
+
+### Files and functions changed
+
+- `gateway/streaming.py`
+  - `StubEvidence` (NONE/SUSPECTED/CONFIRMED str levels): a substring
+    match is evidence of a *possible* stub, never proof the whole
+    response is a placeholder.
+  - `IncrementalPhraseMatcher`: rolling-suffix streaming matcher over
+    the normalized phrases. Detection state is O(longest phrase);
+    the 1,000-char diagnostic cap no longer gates detection at any
+    padding (999/1,000/1,001/4,096/65,536 before and after the phrase
+    all match with bounded state).
+  - `IncrementalStreamEvidence` (`feed_event`/`feed_held`/`classify`/
+    `finish`/`reset`/`stub_evidence`/`exonerated`): attempt-scoped
+    accumulator. Consumes normalized `StreamEvent`s (adapter
+    interpretation reused, no parallel terminal vocabulary) or raw
+    held bytes incrementally (consumed-offset framing: each byte is
+    framed exactly once, the body is never re-scanned per chunk).
+    Tracks text/tool-calls/reasoning/terminal/error/heartbeat
+    counters separately; word-diversity sketch (512 words, phrase
+    vocabulary excluded), 2 KiB diagnostic sample, 64-char quote
+    context, 200k-event backstop (hold-till-terminal, never release),
+    1 MiB frame bound (typed frame error, fail closed).
+  - Stall watchdog measures upstream *silence*
+    (`_rearm_precommit_watchdog` restarts the 1.0 s clock on every
+    held chunk): a healthy stream whose first-byte-to-terminal span
+    exceeds the grace (e.g. a 1.2 s genuine trickle) no longer races
+    the stall into a false 504. Silence still fails closed; a
+    slow-drip stub is still caught at its terminal (stub verdict) or
+    at window exhaustion.
+  - Quotation judgment is a running parity lexer (per-quoter
+    inside/outside + bounded open-span cap with force-close), not a
+    re-paired window: positional state is exact across feed
+    boundaries, so window-edge misalignment is impossible. `'` only
+    toggles with a non-alphanumeric neighbor (contractions never
+    flip parity); a still-open span past the cap force-closes
+    fail-closed. The pure function `stub_evidence_for` keeps the
+    full-text span check for terminal-own text and context fallbacks.
+  - `classify_terminal_guard(..., evidence=None)`: CONFIRMED →
+    STUB verdict (`model_warming`, unchanged shape); SUSPECTED →
+    explicit non-no-progress verdict (`suspect_reason` set, outcome
+    stays LEGITIMATE via `guard_outcome_of` — the shared guard stays
+    the policy authority, suspicion is telemetry, never a silent
+    upgrade); NONE → None. Terminals WITH their own text keep the
+    exact legacy rules.
+  - `TerminalGuardVerdict.suspect_reason`: new defaulted field;
+    all construction sites use keywords (verified); every consumer
+    keys off `no_progress`, so SUSPECTED verdicts behave exactly
+    like legacy `None` outcomes.
+  - `_payload_has_tool` factored out of `_sse_has_assistant_output`
+    (single tool rule shared with the evidence).
+- `gateway/runtime/http.py`
+  - Per-attempt `state["precommit_evidence"]` created fresh in
+    `_report_headers` (attempt-local reset; fuse history untouched in
+    the coordinator) with an `_evidence()` lazy fallback.
+  - `_on_chunk` feeds each new chunk once, then releases ONLY on:
+    tool-call evidence, or exonerated text (quoted/code-fenced match
+    or substantive diversity), or best-effort matcher-clear progress.
+    Two complete frames, heartbeats/metadata, lone short deltas,
+    partial phrases, and grace expiry never release. Frame/evidence
+    errors fail closed (`precommit_frame_too_large`,
+    `precommit_upstream_error`).
+  - `_classify_terminal_event` passes the attempt evidence through.
+  - Settle: fixed a stale 2-tuple unpack of the 3-tuple
+    `scan_precommit_window` (dead code that always raised into a
+    spurious CLASSIFICATION_ERROR); EOF flush now consults the
+    evidence (CONFIRMED with no scan-classified terminal withholds
+    with an amended EXECUTED/UPSTREAM_OUTAGE result instead of
+    flushing as success; SUSPECTED still flushes).
+  - Interrupted-stream prefix flush: upstream error/truncation with
+    held matcher-clear, non-partial bytes relays the genuine prefix
+    with the legacy `event: error` truncation marker (200 + prefix +
+    marker, outcome stays failed) — restores the exact legacy
+    observable that holding short text would otherwise strand as 504.
+  - Settle-flush fail-closed (`_flush_precommit_settle`): a
+    redactor/header failure during the EOF commit amends the attempt
+    result to typed UPSTREAM_OUTAGE (EXECUTED evidence,
+    `terminal_incomplete=True`) with a published fail-closed verdict
+    and a `precommit_flush_failed` latch, instead of returning False
+    and letting the clean-marker branch re-commit the drained (empty)
+    window as HTTP 200. Without this, held-till-EOF genuine text +
+    redactor-down committed an empty 200 recorded as success
+    (`test_redactor_failure_fails_closed` regression, caught by the
+    full suite; pump-time redactor failures were already fail-closed
+    via `_fail_gate_closed`).
+- `gateway/providers/freeinference.py`: `stub_evidence_of` delegates
+  to the shared classifier over FI's own phrase list (observational;
+  `is_warmup_stub_text` semantics unchanged).
+- `gateway/runtime/composition.py`: `_check_multiprocess_envelope`
+  (+ `SUPPORTED_RESERVATION_AUTHORITIES`, currently empty) rejects
+  `FI_GW_BUDGET_MODE=enforce` with `FI_GW_PROCESS_COUNT>1` unless a
+  supported cross-process reservation authority is configured;
+  single-process and observe-mode behavior unchanged.
+- Tests: new `test_precommit_semantic_stream.py` (27 unit + 12
+  gateway: split events, every-boundary splits, multibyte/escape
+  splits, heartbeats, repeated deltas, metadata-then-valid, tool
+  calls, stub→retry isolation, short/code quotes, padded
+  after/before, two-metadata-frames hold); new
+  `test_accounting_multiprocess_envelope.py` (5: single-process
+  builds, multi-process rejected with/without authority, bad counts,
+  observe unaffected); `test_precommit_failclosed.py` SUSPECTED
+  assertion updated to the explicit-verdict contract.
+
+### Before/after failing reproductions
+
+- Split-phrase stub (`"The model is ..." / "...starting up"` +
+  `[DONE]`): before → released live as HTTP 200 (phrase never
+  matched a single frame); after → held on the partial suffix,
+  STUB-withheld at the terminal → 503, no leak.
+- 65,536-char padded stub: before → released past the 1000-char cap
+  as 200; after → matcher fires at any offset, terminal → 503
+  (or 504 on window exhaustion — never 200).
+- Short quoted mention: before → suppressed as stub (503);
+  after → SUSPECTED → HTTP 200 with `suspect_reason` telemetry.
+- Interrupted SSE (`data: first` then connection cut): first
+  regressed to 504 by the hold policy; restored via the
+  interrupted-prefix flush → 200 + prefix + `event: error` marker,
+  outcome stays failed (legacy parity, proven by the pre-existing
+  `test_interrupted_sse_...` test).
+- Settle unpack: `terminal_event, _progress = scan_precommit_window(...)`
+  always raised ValueError (3-tuple) into a spurious
+  CLASSIFICATION_ERROR; fixed to 3-unpack (found by reading, proven
+  by the EOF-flush tests that now reach the scan).
+- Settle double-commit (redactor down + held-till-EOF genuine
+  stream): before → first flush raised, drained the window, returned
+  False; clean-marker branch re-flushed the empty window → HTTP 200
+  with empty body recorded as `success`. After → typed
+  UPSTREAM_OUTAGE/EXECUTED amendment + fail-closed verdict latch;
+  falls through to the 502 terminal-error branch, outcome never
+  `success`.
+
+### False-positive and false-negative regression results
+
+- FP down: short quoted, code-fenced, long-diverse, and tool-bearing
+  mentions now release (SUSPECTED with telemetry) instead of
+  withholding; short *unquoted* mentions still withhold (fail-closed,
+  documented: indistinguishable from a bare placeholder).
+- FN down: split-across-events, split-across-reads (UTF-8/escapes),
+  and padded-to-65 KiB stubs are now CONFIRMED at the terminal.
+- No silent CONFIRM→release path: SUSPECTED never becomes a stub
+  verdict; CONFIRMED never releases pre-commit; ceilings produce
+  typed INCOMPLETE/CLASSIFICATION_ERROR, never LEGITIMATE.
+
+### Stream buffering and latency trade-offs
+
+- Strict mode now holds short/ordinary text until the terminal
+  verdict (or exoneration: tool calls, quoted/code matches, ≥64
+  distinct-word diversity, which release live). Header latency for
+  small text streams becomes time-to-terminal; bodies still relay in
+  full. Quoted/diverse/tool streams keep live release.
+- Best-effort mode keeps matcher-clear live release (partial phrases
+  still hold); post-commit stub discovery still closes with
+  incomplete-delivery reporting and no status rewrite — the
+  documented invariant (unlimited immediate streaming and guaranteed
+  future-stub detection cannot both hold).
+- Memory per attempt is bounded: ≤64 B matcher suffix + ≤2 KiB
+  diagnostic sample + ≤512-word sketch + counters; framing is
+  exactly-once over the gate window.
+
+### Independent limits (recap)
+
+Raw precommit bytes (64 KiB gate window) · SSE frame size (1 MiB,
+typed error) · diagnostic text retained (2 KiB sample + 512-word
+sketch + 64-char tail; never gates detection) · semantic events
+examined (200k backstop → hold-till-terminal) · classification time
+(stall grace → typed 504; overflow → typed 504) · total text
+observed (counter only, unbounded by design).
+
+### Remaining explicit limitations
+
+- A stub phrase arriving only *after* genuinely exonerated text was
+  already released still commits 200 first (streaming trade-off,
+  now narrowed to post-exoneration arrivals; recorded accurately,
+  never claimed as suppression).
+- Short unquoted mentions withhold as CONFIRMED (fail-closed).
+- `'`-quoting relies on the alphanumeric-neighbor rule; pathological
+  contractions flanking a phrase fall back to CONFIRMED (fail-closed).
+- Single-quote spans >2000 chars force-close (fail-closed).
+- Multi-process enforcement still in-memory (envelope rejects
+  unsupported enforce configurations at startup; §4 future work
+  untouched).
+- Retry-after-withhold on the fixture path needs `max_retries_small>0`
+  (fixture default 0 refuses after one strike → generic 502, a
+  pre-existing mapping; stub-budget exhaustion still yields the
+  legacy 503).
+
+### Final gate evidence
+
+- Focused six + security file: **127 passed**
+  (`test_precommit_semantic_stream/failclosed/gate_race/guard_errors`,
+  `test_fi_stub_integration/runaway`, `test_security_integration`).
+- Full pytest: **1534 passed, 1 skipped, 137 subtests, 0 failed**
+  (331.68 s, `python3 -m pytest -q -p no:cacheprovider`).
+- `verify/run_all.py`: **11/11 PASS** (final tree).
+- Installed smoke (`ops/smoke_installed.py`, both wheels isolated
+  reinstall): **9/9 PASS** — wheel sha256
+  `1254072613a5a0410cac9abec627f4d7746e7d6b95a858722b57c11428f151`
+  (gateway) + runaway_guard wheel per `pyproject.toml` pin.
+- `test_security_integration.py::test_principal_audit_fields_are_recorded`
+  hardened with the same poll-for-content log wait as the other
+  suites (single flush+read raced the settle write under full-suite
+  load; assertion unchanged): the only non-product file touched after
+  the green full run besides this audit.
+- `git diff --check`: clean (verified at commit time).
+- Secret scan of the slice diff: clean (no key/secret/token material;
+  test credentials are synthetic fixtures; operator keys live only in
+  the deployment environment, never in the tree).
+
+### Post-green fixes after the first full-suite pass (all re-gated above)
+
+1. Settle double-commit on redactor failure (full-suite regression,
+   `test_redactor_failure_fails_closed` 200-empty-success):
+   `_flush_precommit_settle` amends typed UPSTREAM_OUTAGE +
+   fail-closed verdict latch; clean-marker branch guarded.
+2. Stall watchdog measured first-byte-to-terminal instead of silence
+   (1.2 s genuine trickle vs 1.0 s grace → false 504 under load):
+   `_rearm_precommit_watchdog` restarts the clock per held chunk.
+3. `has_partial_suffix` 1-char coincidence wedge (`"hello"`→`"lo"`
+   held best-effort forever; installed smoke 7 timed out):
+   `MIN_PARTIAL_CHARS = 4` + word-boundary rule; boundary unit test
+   updated to assert the floor (short fragments must NOT hold,
+   longer ones must, full match at every boundary preserved).
