@@ -50,6 +50,7 @@ import traceback
 import urllib.error
 import urllib.request
 import zlib
+from collections.abc import Mapping
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
@@ -870,6 +871,8 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
             self._handle_liveness()
         elif path == "/__fi_gateway_readiness":
             self._handle_readiness()
+        elif path == "/muse-code/models":
+            self._handle_muse_catalog()
         elif self._is_proxy_path(path):
             self._proxy(method="GET")
         else:
@@ -880,12 +883,120 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
             self._send_invalid_target()
             return
         path = self.path.split("?", 1)[0]
-        if self._is_proxy_path(path):
+        if path == "/responses":
+            # Muse's endpoint transport uses the origin path for Responses,
+            # while this gateway's public OpenAI-compatible surface is /v1.
+            # Canonicalize at the edge so every existing auth, model routing,
+            # session, accounting, and receipt stage remains shared.
+            query = self.path[len(path):]
+            self.path = "/v1/responses" + query
+            self._proxy(method="POST")
+        elif self._is_proxy_path(path):
             self._proxy(method="POST")
         elif path == "/__fi_gateway_reload":
             self._handle_reload()
         else:
             self.send_error(404, "not found")
+
+    def _handle_muse_catalog(self):
+        """Serve Muse's origin-root catalog from the executable model registry.
+
+        The request uses the normal request coordinator for authentication,
+        environment selection, provider/account authorization, and rate limits.
+        A model appears only when the same router can currently resolve it for
+        this principal and environment. Muse-specific metadata is copied only
+        from the registered model's verified capability metadata; context
+        limits are also taken from the registry's capability record.
+        """
+        from gateway.runtime.coordinator import RequestCoordinator
+
+        coordinator = RequestCoordinator(self)
+        generation = coordinator.prepare_request()
+        # The catalog is deliberately at the origin root, outside /v1. Route
+        # resolution treats unknown first path segments as environment names,
+        # so bind this local compatibility surface to the primary /v1 route
+        # while the coordinator resolves authentication and authorization.
+        original_path = self.path
+        self.path = "/v1/models"
+        try:
+            plan = coordinator.resolve_plan(generation)
+        finally:
+            self.path = original_path
+        if isinstance(plan, tuple):
+            if plan[0] == "route_error":
+                self._send_route_error()
+            else:
+                _, status, code, message = plan
+                self._send_client_error(status, code, message)
+            return
+
+        router = getattr(generation, "model_router", None)
+        if router is None:
+            self._send_client_error(
+                503, "gateway_model_catalog_unavailable",
+                "Muse model discovery requires a configured model registry.",
+            )
+            return
+
+        permissions = plan.principal.permissions
+        scoped = any(
+            token.startswith(("provider:", "account:", "model:"))
+            for token in permissions
+        )
+        if not scoped:
+            permissions = None
+
+        from gateway.router.errors import RoutingError
+        from gateway.security.auth import PrincipalError
+
+        data = []
+        for spec in router.catalog():
+            try:
+                decision = router.resolve(spec.model_id, permissions=permissions)
+            except (RoutingError, PrincipalError):
+                # Unknown/unhealthy/not-permitted entries are not visible.
+                continue
+            target = decision.target
+            if target.environment and target.environment != plan.route.environment:
+                continue
+            try:
+                self._authorize_model(plan.principal, "", spec.model_id, "GET")
+            except PrincipalError:
+                continue
+
+            registered = spec.capabilities.metadata
+            muse = registered.get("muse-code", {})
+            muse = dict(muse) if isinstance(muse, Mapping) else {}
+            if muse.get("is_hidden", registered.get("is_hidden", False)):
+                continue
+            if "release_date" not in muse and isinstance(registered.get("release_date"), str):
+                muse["release_date"] = registered["release_date"]
+            limits = muse.get("limit", {})
+            limits = dict(limits) if isinstance(limits, Mapping) else {}
+            if spec.capabilities.context_window is not None:
+                limits.setdefault("context", spec.capabilities.context_window)
+            for key in ("output", "max_output_tokens", "output_limit"):
+                value = registered.get(key)
+                if key == "output" and isinstance(value, int) and value > 0:
+                    limits.setdefault("output", value)
+                elif key != "output" and isinstance(value, int) and value > 0:
+                    limits.setdefault("output", value)
+            if limits:
+                muse["limit"] = limits
+            muse["is_hidden"] = False
+            data.append({
+                "id": spec.model_id,
+                "object": "model",
+                "metadata": {"muse-code": muse},
+            })
+
+        body = json.dumps({"object": "list", "data": data}, separators=(",", ":")).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
 
     def _is_origin_form_target(self) -> bool:
         """Reject absolute-form and authority-form request targets.

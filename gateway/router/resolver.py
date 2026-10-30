@@ -138,6 +138,19 @@ class Router:
         self._policy = policy
         self._aliases = aliases if aliases is not None else registry.alias_table()
 
+    def catalog(self) -> List[ModelSpec]:
+        """Return the deterministic registry snapshot used for discovery.
+
+        Callers still have to apply principal permissions, environment
+        boundaries, and current health before exposing a model. Returning the
+        immutable specs keeps discovery tied to the same registry that routes
+        inference instead of maintaining a second catalog.
+        """
+        return [
+            self._registry.get(model_id)
+            for model_id in sorted(self._registry.all_ids())
+        ]
+
     # -- helpers -----------------------------------------------------------
 
     def _permissions_allow(self, permissions, spec: ModelSpec) -> bool:
