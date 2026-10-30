@@ -215,22 +215,26 @@ class LogBoundsSecurityTests(unittest.TestCase):
             headers=self.auth_headers,
         )
 
-    def read_log_lines(self):
+    def read_log_lines(self, minimum=1):
         # The entry is written when the logical request completes, which can
-        # lag the client-visible response by a scheduler tick; poll briefly.
-        deadline = time.monotonic() + 2.0
+        # lag the client-visible response by a scheduler tick; poll until
+        # the EXPECTED number of lines is present, not merely the first:
+        # returning early on line one drops a second request's write that
+        # lands a tick later (observed under full-suite load).
+        deadline = time.monotonic() + 5.0
         lines = []
         while time.monotonic() < deadline:
             self.log_file.flush()
             with open(self.log_file.name, "rb") as stream:
                 lines = [line for line in stream.read().splitlines() if line.strip()]
-            if lines:
+            if len(lines) >= minimum:
                 return lines
             time.sleep(0.05)
         return lines
 
-    def read_log(self):
-        return [json.loads(line) for line in self.read_log_lines()]
+    def read_log(self, expect=1):
+        return [json.loads(line)
+                for line in self.read_log_lines(minimum=expect)]
 
     def expected_bounded(self, value):
         digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
@@ -285,7 +289,7 @@ class LogBoundsSecurityTests(unittest.TestCase):
         for model in (first, second):
             status, _headers, _payload = self.chat_post(model)
             self.assertEqual(status, 200)
-        entries = self.read_log()
+        entries = self.read_log(expect=2)
         self.assertEqual(len(entries), 2)
         first_value = entries[0]["model"]
         second_value = entries[1]["model"]

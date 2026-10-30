@@ -16,6 +16,7 @@ Proves, through the real gateway with real upstreams:
 from __future__ import annotations
 
 import json
+import time
 import unittest
 import sys
 from pathlib import Path
@@ -196,8 +197,17 @@ class LiveTelemetryTests(unittest.TestCase):
                 {"model": "m", "messages": [{"role": "user",
                                              "content": PROMPT_MARKER}]})
             self.assertEqual(status, 200)
-            with open(gateway.log_path, encoding="utf-8") as stream:
-                lines = stream.read()
+            # The log write lands in settle after delivery; poll for the
+            # expected content instead of asserting a first read, which
+            # races the write under full-suite load.
+            deadline = time.monotonic() + 5.0
+            lines = ""
+            while time.monotonic() < deadline:
+                with open(gateway.log_path, encoding="utf-8") as stream:
+                    lines = stream.read()
+                if "physical_attempts" in lines:
+                    break
+                time.sleep(0.05)
             self.assertIn("physical_attempts", lines)
             # Prompt bodies never reach the log...
             self.assertNotIn(PROMPT_MARKER, lines)
