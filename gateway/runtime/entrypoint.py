@@ -223,18 +223,31 @@ logger = logging.getLogger("fi_gateway")
 
 
 def _log_unsupported_http_method(method: str, request_target: str) -> None:
-    """Emit a bounded diagnostic for methods rejected before proxy routing."""
-    raw_method = str(method or "")[:16].upper()
+    """Emit one bounded JSON diagnostic for a method rejected at the edge."""
+    raw_method = str(method or "")[:32].upper()
+    safe_method = "".join(
+        char if char.isascii() and (
+            char.isalnum() or char in "!#$%&'*+-.^_`|~"
+        ) else "?"
+        for char in raw_method
+    )
     pathname = str(request_target or "").split("?", 1)[0]
     safe_route = "".join(
-        char if char.isalnum() or char in "/._:-" else "?"
+        char if char.isascii() and (char.isalnum() or char in "/._:-") else "?"
         for char in pathname
     )[:160]
-    logger.warning(
-        "unsupported_http_method method=%s route=%s status=501",
-        raw_method or "UNKNOWN",
-        safe_route or "/",
-    )
+    logger.warning("%s", json.dumps({
+        "event": "unsupported_http_method",
+        "method": safe_method or "UNKNOWN",
+        "route": safe_route or "/",
+        "status": 501,
+        # Retain a human-searchable summary for existing log queries while
+        # keeping the record itself valid structured JSON.
+        "summary": (
+            f"method={safe_method or 'UNKNOWN'} "
+            f"route={safe_route or '/'} status=501"
+        ),
+    }, separators=(",", ":")))
 
 
 # --- shared runaway/no-progress guard -------------------------------------
@@ -740,8 +753,14 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                 return
             method_name = "do_" + self.command
             if not hasattr(self, method_name):
+                # Unsupported methods are rejected before their do_* handler
+                # could enforce the origin-form boundary. Keep that boundary
+                # authoritative for every HTTP method.
+                if not self._is_origin_form_target():
+                    self._send_invalid_target()
+                    return
                 _log_unsupported_http_method(self.command, self.path)
-                self.send_error(501, "Unsupported method (%r)" % self.command)
+                self._send_unsupported_method()
                 return
             request_method = getattr(self, method_name)
         except TimeoutError as exc:
@@ -1083,6 +1102,32 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
             # Client already went away; nothing further to report.
             pass
         self.close_connection = True
+
+    def _send_unsupported_method(self) -> None:
+        """Reject an unsupported method without reflecting request data.
+
+        Close the connection because the body, if any, is intentionally left
+        unread. This prevents those bytes from being parsed as another request.
+        """
+        body = json.dumps({
+            "error": {
+                "type": "invalid_request_error",
+                "code": "unsupported_http_method",
+                "error_code": "unsupported_http_method",
+                "message": "This HTTP method is not supported by the gateway.",
+            }
+        }, separators=(",", ":")).encode("utf-8")
+        self.close_connection = True
+        try:
+            self.send_response(501)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+        except (OSError, TimeoutError):
+            # The peer may have closed while the local rejection was sent.
+            pass
 
     def _is_proxy_path(self, path: str) -> bool:
         """True for any path this gateway proxies: primary or an environment.
