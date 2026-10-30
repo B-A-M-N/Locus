@@ -519,6 +519,21 @@ _STUB_PHRASES = ("the model is starting up", "model is starting up",
                  "loading the model, please wait")
 
 
+def accumulated_stub_match(context_text: str) -> str:
+    """Public wrapper for the bounded stub-phrase match (P1-01).
+
+    Returns ``"model_warming"`` when short accumulated assistant
+    text matches a registered warmup placeholder, else ``""``.
+    Used by the streaming precommit gate to hold (not release) a
+    stream whose early deltas already read as a warmup placeholder.
+    Never raises.
+    """
+    try:
+        return _accumulated_stub_reason(context_text)
+    except Exception:
+        return ""
+
+
 def _accumulated_stub_reason(context_text: str) -> str:
     """Stub-phrase match over accumulated precommit text (P1-01).
 

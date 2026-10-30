@@ -377,6 +377,44 @@ class PrecommitFailClosedTests(unittest.TestCase):
             self.assertIn(status, (502, 503, 504), body[:300])
             self.assertNotEqual(status, 200)
 
+    def test_streaming_phrase_warmup_held_for_terminal(self):
+        # Streaming intake (chunked): a warmup placeholder arriving as
+        # an early progress delta would otherwise release live at the
+        # first delta, committing a 200 before the terminal arrives.
+        # The bounded accumulated stub match holds for the terminal
+        # instead; the terminal withholds (503).
+        # Boundary (documented trade-off, see _on_chunk): a warmup
+        # FRAGMENTED across deltas so no single prefix matches yet
+        # still releases live on first progress -- finite inspection
+        # cannot out-wait adversarial fragmentation while forwarding
+        # live. The buffered intake (split_warmup_across_events)
+        # suppresses those; the fuse/stub-budget and uncertain
+        # liability remain as backstops on the streaming intake.
+        frames = [delta("The model is warming up, please wait"),
+                  done_frame()]
+
+        def drip(hit, handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            for frame in frames:
+                handler.wfile.write(
+                    ("%X\r\n" % len(frame)).encode() + frame + b"\r\n")
+                handler.wfile.flush()
+                time.sleep(0.2)
+            handler.wfile.write(b"0\r\n\r\n")
+            handler.wfile.flush()
+            return None
+
+        with running_upstream(drip) as upstream:
+            gateway = self._start(upstream)
+            status, _, body = gateway.post(
+                "/v1/chat/completions", self._stream_body())
+            self.assertEqual(status, 503, body[:300])
+            self.assertNotIn(b"The model is warming", body)
+            self.assertEqual(upstream.hit_count(), 1)
+
 
 class AccumulatedContextRuleTests(unittest.TestCase):
     """Unit proof for the bounded accumulated semantic state (P1-01)."""

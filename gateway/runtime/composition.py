@@ -467,6 +467,10 @@ def publish_runtime_to_handler(runtime: Runtime, handler: Any) -> Any:
         getattr(generation, "coordinator_execute", False))
     handler.accounting_service = generation.accounting_service
     handler.uncertain_attempts = generation.uncertain_attempts
+    handler.transport_allow_loopback_plaintext = bool(
+        getattr(generation, "transport_allow_loopback_plaintext", False))
+    handler.transport_allow_insecure_auth = bool(
+        getattr(generation, "transport_allow_insecure_auth", False))
     return handler
 
 

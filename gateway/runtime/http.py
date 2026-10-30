@@ -1290,8 +1290,9 @@ def execute_coordinator_request(
 
     def _disarm_precommit_watchdog() -> None:
         # Pin the gate once delivery settles: cancel the pending
-        # timer and close the gate so a racing fire no-ops via its
-        # generation/closed check. Never writes.
+        # timer and mark disarmed so a racing fire no-ops via its
+        # generation/disarm check. The gate object itself stays open
+        # for settle inspection (verdict, stall state). Never writes.
         try:
             with state["gate_lock"]:
                 state["precommit_disarmed"] = True
@@ -1512,8 +1513,32 @@ def execute_coordinator_request(
                 return True
             if progress or frame_count >= 2:
                 # A flowing multi-event stream is real work in flight
-                # (single-terminal placeholders are classified above):
-                # release and relay live.
+                # (single-terminal placeholders are classified above).
+                # release and relay live -- UNLESS the bounded
+                # accumulated text already reads as a warmup
+                # placeholder (P1-01): an incrementally dripped stub
+                # carries progress in its early deltas, so release
+                # here would commit a placeholder as HTTP 200 before
+                # the terminal arrives. Hold for the terminal
+                # instead; the terminal rules then withhold (stub) or
+                # commit (legitimate). Long accumulations are
+                # discussion, not placeholders (length-capped match),
+                # so genuine streams still release live. A padded
+                # adversarial warmup past the accumulation cap can
+                # still release: documented trade-off (finite
+                # inspection cannot out-wait arbitrary fragmentation
+                # while forwarding live).
+                try:
+                    from gateway.streaming import (
+                        accumulated_output_text as _acc_text,
+                        accumulated_stub_match as _acc_match,
+                    )
+                    _acc = _acc_text(bytes(held_bytes))
+                    if _acc and _acc_match(_acc):
+                        _arm_precommit_watchdog()
+                        return True
+                except Exception:
+                    pass
                 try:
                     if gate is not None:
                         gate.mark_progress()
@@ -1527,20 +1552,8 @@ def execute_coordinator_request(
             # still yields this chunk to the interpreter. Arm the
             # stall watchdog so a quiet upstream cannot deadlock the
             # client waiting for these headers.
-                _arm_precommit_watchdog()
-                return True
-            try:
-                if progress or frame_count >= 2:
-                    if gate is not None:
-                        gate.mark_progress()
-                    _release_precommit_live()
-                    return True
-                _arm_precommit_watchdog()
-                return True
-            except Exception as exc:
-                return _fail_gate_closed(
-                    "precommit_commit: %s: %s"
-                    % (type(exc).__name__, exc))
+            _arm_precommit_watchdog()
+            return True
         if not state["headers_sent"]:
             _send_downstream_headers(state["headers_status"])
         try:
