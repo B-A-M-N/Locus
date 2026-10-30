@@ -229,7 +229,7 @@ class ManifestTests(unittest.TestCase):
             self.assertFalse(name.startswith("test_"))
 
     def test_console_script_points_at_the_launcher(self):
-        self.assertEqual(self.project["scripts"]["fi-gateway"], "fi_gateway:main")
+        self.assertEqual(self.project["scripts"]["fi-gateway"], "gateway.runtime.entrypoint:main")
 
     def test_extras_are_version_pinned(self):
         extras = self.project["optional-dependencies"]

@@ -54,7 +54,7 @@ all = [
 ]
 
 [project.scripts]
-fi-gateway = "fi_gateway:main"
+fi-gateway = "gateway.runtime.entrypoint:main"
 
 [tool.setuptools]
 # Explicit package list.  A new subpackage under gateway/ must be added here
