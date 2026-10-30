@@ -67,6 +67,7 @@ from gateway.providers.ollama import OllamaAdapter
 from gateway.providers.openai import OpenAIAdapter
 from gateway.providers.openai_compatible import OpenAICompatibleAdapter
 from gateway.providers.openrouter import OpenRouterAdapter
+from gateway.providers.typesafe import TypeSafeAdapter, TypeSafeConfig
 from gateway.providers.registry import (
     DEFAULT_PROVIDER,
     capabilities_for,
@@ -118,6 +119,8 @@ __all__ = [
     "OllamaAdapter",
     "LlamaCppAdapter",
     "OpenRouterAdapter",
+    "TypeSafeAdapter",
+    "TypeSafeConfig",
     "NvidiaNimAdapter",
     "MetaAdapter",
     "MetaModelApiAdapter",

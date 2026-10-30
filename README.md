@@ -40,6 +40,7 @@ OpenCode ─────┘
 | `POST /v1/messages` | Anthropic-compatible (Claude Code) |
 | `POST /v1/responses` | Codex Responses API |
 | `GET /v1/models` | Model discovery |
+| `POST /jev/api/alpha/decisions` | Typed Jev Decisions (routes to the configured `jev` upstream environment) |
 
 ## Quick start
 

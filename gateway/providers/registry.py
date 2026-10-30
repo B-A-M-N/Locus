@@ -33,6 +33,7 @@ from gateway.providers.ollama import OllamaAdapter
 from gateway.providers.openai import OpenAIAdapter
 from gateway.providers.openai_compatible import OpenAICompatibleAdapter
 from gateway.providers.openrouter import OpenRouterAdapter, OpenRouterConfig
+from gateway.providers.typesafe import TypeSafeAdapter
 
 #: Deterministic default provider (the incumbent). Selection must be explicit.
 DEFAULT_PROVIDER = "freeinference"
@@ -63,6 +64,7 @@ _ADAPTER_FACTORIES: Dict[str, Callable[[], ProviderAdapter]] = {
     "ollama": OllamaAdapter,
     "llama_cpp": LlamaCppAdapter,
     "openrouter": _create_openrouter,
+    "typesafe": TypeSafeAdapter,
     "nvidia_nim": NvidiaNimAdapter,
     "meta": MetaAdapter,
     "meta_model_api": MetaModelApiAdapter,
@@ -81,6 +83,7 @@ _ALIASES: Mapping[str, str] = {
     "llamacpp": "llama_cpp",
     "llama-cpp": "llama_cpp",
     "openrouter": "openrouter",
+    "typesafe": "typesafe",
     "open_router": "openrouter",
     "nvidia_nim": "nvidia_nim",
     "nvidia-nim": "nvidia_nim",

@@ -1163,6 +1163,7 @@ _ADAPTER_INTENT_BY_SUFFIX = (
     ("/v1/responses", "POST", "responses"),
     ("/v1/messages", "POST", "messages"),
     ("/v1/models", "GET", "models"),
+    ("/api/alpha/decisions", "POST", "decisions"),
 )
 
 

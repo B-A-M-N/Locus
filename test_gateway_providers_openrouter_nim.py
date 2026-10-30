@@ -174,6 +174,84 @@ class TestOpenRouterUrls(unittest.TestCase):
         )
         self.assertEqual(req.url, "https://openrouter.ai/api/v1/chat/completions")
 
+    def test_jev_decisions_use_typed_alpha_endpoint_and_scoped_auth(self):
+        payload = {
+            "model": "typesafe/jev-1.14",
+            "state": {"candidate": "A"},
+            "questions": [{"id": "choice", "type": "choice"}],
+        }
+        request = self.adapter.build_request(
+            CanonicalRequest(endpoint="decisions", payload=payload),
+            ProviderTarget(base_url="https://openrouter.ai"),
+            CREDENTIAL,
+        )
+        self.assertEqual(request.method, "POST")
+        self.assertEqual(
+            request.url, "https://openrouter.ai/api/alpha/decisions"
+        )
+        self.assertEqual(request.headers["Authorization"], "Bearer sk-or-test-secret")
+        self.assertEqual(json.loads(request.body), {
+            "model": "typesafe/jev-1.14",
+            "state": {"candidate": "A"},
+            "questions": {"choice": {"type": "choice"}},
+        })
+
+    def test_jev_decisions_reject_non_jev_model_or_extra_fields(self):
+        adapter = self.adapter
+        base = {"state": {}, "questions": [{"id": "choice"}]}
+        for payload in (
+            {"model": "openai/gpt-4o", **base},
+            {"model": "typesafe/jev-1.14", **base, "metadata": {}},
+        ):
+            with self.assertRaises(AdapterCapabilitiesError):
+                adapter.build_request(
+                    CanonicalRequest(endpoint="decisions", payload=payload),
+                    ProviderTarget(base_url="https://openrouter.ai"),
+                    CREDENTIAL,
+                )
+
+    def test_jev_decisions_accept_official_question_map_without_changing_correlation(self):
+        payload = {
+            "model": "typesafe/jev-1.14",
+            "state": {"candidate": "A"},
+            "questions": {"closure": {"type": "choice", "instructions": "done?"}},
+        }
+        request = self.adapter.build_request(
+            CanonicalRequest(endpoint="decisions", payload=payload),
+            ProviderTarget(base_url="https://openrouter.ai"),
+            CREDENTIAL,
+        )
+        self.assertEqual(json.loads(request.body)["questions"], payload["questions"])
+
+    def test_jev_decisions_reject_duplicate_or_malformed_question_ids(self):
+        invalid_questions = (
+            [{"id": "q", "type": "noul"}, {"id": "q", "type": "choice"}],
+            [{"type": "noul"}],
+            [{"id": "q", "type": "unknown"}],
+        )
+        for questions in invalid_questions:
+            with self.subTest(questions=questions), self.assertRaises(AdapterCapabilitiesError):
+                self.adapter.build_request(
+                    CanonicalRequest(endpoint="decisions", payload={
+                        "model": "typesafe/jev-1.14", "state": {}, "questions": questions,
+                    }),
+                    ProviderTarget(base_url="https://openrouter.ai"),
+                    CREDENTIAL,
+                )
+
+    def test_jev_decisions_reject_streaming(self):
+        payload = {
+            "model": "typesafe/jev-1.14",
+            "state": {},
+            "questions": [{"id": "choice"}],
+        }
+        with self.assertRaises(AdapterCapabilitiesError):
+            self.adapter.build_request(
+                CanonicalRequest(endpoint="decisions", payload=payload, stream=True),
+                ProviderTarget(base_url="https://openrouter.ai"),
+                CREDENTIAL,
+            )
+
 
 class TestNvidiaNimUrls(unittest.TestCase):
     def setUp(self):

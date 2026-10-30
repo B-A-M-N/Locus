@@ -1221,6 +1221,12 @@ def resolve_route(path: str, config: GatewayConfig) -> RouteContext:
     for name in config.upstreams or {}:
         if name == config.provider_id:
             continue
+        if pathname == f"/{name}/api/alpha/decisions":
+            return RouteContext(
+                environment=name,
+                upstream_root=environments[name],
+                forwarded_path="/api/alpha/decisions" + query_suffix,
+            )
         for prefix in (f"/{name}/v1", f"/{name}/anthropic/v1"):
             if pathname == prefix or pathname.startswith(prefix + "/"):
                 forwarded = pathname[len(f"/{name}"):] or "/"

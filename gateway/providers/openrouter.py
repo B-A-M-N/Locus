@@ -73,6 +73,57 @@ FREE_MODEL_ID_SUFFIX = ":free"
 CHAT_COMPLETIONS_PATH = "/chat/completions"
 MODELS_PATH = "/models"
 API_VERSION_SEGMENT = "/api/v1"
+DECISIONS_PATH = "/api/alpha/decisions"
+JEV_MODELS = frozenset({"typesafe/jev-1.14", "typesafe/jev-latest"})
+
+
+def _normalize_jev_questions(raw):
+    """Convert the gateway slot's correlated question list to Jev's wire map."""
+    if isinstance(raw, dict):
+        questions = raw
+    elif isinstance(raw, list):
+        questions = {}
+        for item in raw:
+            if not isinstance(item, dict):
+                raise AdapterCapabilitiesError(
+                    "openrouter: each Jev question must be an object", feature="payload"
+                )
+            question_id = item.get("id")
+            if not isinstance(question_id, str) or not question_id.strip():
+                raise AdapterCapabilitiesError(
+                    "openrouter: each Jev question needs a non-empty id", feature="payload"
+                )
+            question_id = question_id.strip()
+            if question_id in questions:
+                raise AdapterCapabilitiesError(
+                    f"openrouter: duplicate Jev question id {question_id!r}", feature="payload"
+                )
+            question = {key: value for key, value in item.items() if key != "id"}
+            if question.get("type") not in {"choice", "noul", "score", "box"}:
+                raise AdapterCapabilitiesError(
+                    f"openrouter: unsupported Jev question type for {question_id!r}", feature="payload"
+                )
+            questions[question_id] = question
+    else:
+        raise AdapterCapabilitiesError(
+            "openrouter: Jev questions must be a question-id object or identified list",
+            feature="payload",
+        )
+    if not questions:
+        raise AdapterCapabilitiesError(
+            "openrouter: Jev decisions require non-empty questions", feature="payload"
+        )
+    for question_id, question in questions.items():
+        if not isinstance(question_id, str) or not question_id.strip() or not isinstance(question, dict):
+            raise AdapterCapabilitiesError(
+                "openrouter: Jev questions must map non-empty ids to question objects",
+                feature="payload",
+            )
+        if question.get("type") not in {"choice", "noul", "score", "box"}:
+            raise AdapterCapabilitiesError(
+                f"openrouter: unsupported Jev question type for {question_id!r}", feature="payload"
+            )
+    return questions
 
 
 @dataclass(frozen=True)
@@ -265,6 +316,39 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
                 client_headers=request.client_headers,
             )
             return ProviderRequest("GET", url, headers, b"")
+        if request.endpoint == "decisions":
+            if request.stream:
+                raise AdapterCapabilitiesError(
+                    "openrouter: Jev decisions do not support streaming",
+                    feature="streaming",
+                )
+            model = str(payload.get("model", "") or request.model or "")
+            if model not in JEV_MODELS:
+                raise AdapterCapabilitiesError(
+                    "openrouter: Jev route requires an approved TypeSafe Jev model",
+                    feature="model",
+                )
+            if set(payload) != {"model", "state", "questions"}:
+                raise AdapterCapabilitiesError(
+                    "openrouter: Jev decisions require exactly model, state, and questions",
+                    feature="payload",
+                )
+            if not isinstance(payload.get("state"), dict):
+                raise AdapterCapabilitiesError(
+                    "openrouter: Jev decisions require an object state",
+                    feature="payload",
+                )
+            payload["questions"] = _normalize_jev_questions(payload.get("questions"))
+            payload["model"] = model
+            body = serialize_json(payload)
+            headers = self._headers(
+                target, credential, body=body,
+                client_headers=request.client_headers,
+            )
+            return ProviderRequest(
+                "POST", join_upstream_url(target.base_url or self.config.base_url, DECISIONS_PATH),
+                headers, body,
+            )
         if request.endpoint not in {"chat", "completion"}:
             raise AdapterCapabilitiesError(
                 f"{self.name}: unsupported endpoint intent {request.endpoint!r}"
