@@ -116,6 +116,7 @@ def execute_attempt(
     on_stream_chunk: Any = None,
     adapter_terminal_detection: bool = False,
     terminal_classifier: Any = None,
+    on_wait_tick: Any = None,
 ) -> AttemptResult:
     """Run one physical attempt through the adapter and normalize it.
 
@@ -154,6 +155,10 @@ def execute_attempt(
       non-progressing verdict turns the attempt into an unsuccessful
       one (error set, evidence stays EXECUTED) carrying the typed
       verdict for the coordinator's stub-budget/fuse logic.
+      Callables accepting an optional ``held`` keyword additionally
+      receive the complete body bytes so a warmup placeholder split
+      across independent SSE events is judged on bounded accumulated
+      text (P1-01); two-argument callables keep working unchanged.
     """
     capabilities = adapter.capabilities()
     for feature in required_features:
@@ -304,6 +309,7 @@ def execute_attempt(
         adapter_terminal_detection=adapter_terminal_detection,
         legacy_endpoint=legacy_endpoint,
         expect_terminal=expect_terminal,
+        on_wait_tick=on_wait_tick,
     )
 
 
@@ -410,8 +416,14 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
                             bytes(provider_request.body or b"")) or 0)
                     except Exception:
                         input_tokens = 0
-                guard_verdict = terminal_classifier(
-                    terminal_event, input_tokens)
+                try:
+                    guard_verdict = terminal_classifier(
+                        terminal_event, input_tokens, held=bytes(body))
+                except TypeError:
+                    # Callables with the legacy two-argument contract
+                    # classify the terminal event alone.
+                    guard_verdict = terminal_classifier(
+                        terminal_event, input_tokens)
         except Exception:
             guard_verdict = None
         if guard_verdict is not None and bool(
@@ -467,13 +479,115 @@ class _PumpBox:
         self.chunks = 0
 
 
+class PumpWaitAborted(Exception):
+    """The wait-tick aborted a blocked pump read (request thread).
+
+    Raised by an ``on_wait_tick`` callback to stop the relay promptly
+    (precommit stall deadline, downstream disconnect observed while
+    idle). Caught by the pump and reported as ``cancelled``, never as
+    a transport ``read_error``.
+    """
+
+
+def _read_with_tick(raw: Any, read_size: int, *,
+                    on_wait_tick: Any = None,
+                    cancel_check: Any = None) -> bytes:
+    """Blocking read with 0.25s-granularity wait ticks (request thread).
+
+    Used only when ``on_wait_tick`` is installed AND the raw handle
+    exposes a selectable socket; otherwise a plain blocking read with
+    exactly the legacy behavior. Each empty poll invokes the tick on
+    the request thread (the gate lock is never held across it): the
+    tick returning ``False`` -- or raising :class:`PumpWaitAborted` --
+    aborts the pump as cancelled. Silence beyond the socket's own
+    timeout preserves the legacy read-timeout failure.
+
+    Bounded skew: buffered-reader over-read can delay an already
+    available chunk by up to one 0.25s poll quantum; EOF/FIN surfaces
+    immediately (readable) so completion is never delayed.
+    """
+    if on_wait_tick is None:
+        return raw.read(read_size)
+    try:
+        from gateway.transport import _transport_socket as _tsock
+        sock = _tsock(raw)
+    except Exception:
+        sock = None
+    if sock is not None:
+        try:
+            sock.fileno()
+        except Exception:
+            sock = None
+    if sock is None:
+        return raw.read(read_size)
+
+    def _has_pending(s: Any) -> bool:
+        pending = getattr(s, "pending", None)
+        if not callable(pending):
+            return False
+        try:
+            return bool(pending())
+        except Exception:
+            return False
+
+    try:
+        sock_timeout = sock.gettimeout()
+        idle_cap = (None if sock_timeout is None
+                    else max(0.0, float(sock_timeout)))
+    except Exception:
+        idle_cap = None
+    import select as _select
+    import time as _time
+    quiet_since = _time.monotonic()
+    while True:
+        if cancel_check is not None:
+            try:
+                if cancel_check():
+                    raise PumpWaitAborted("cancelled by downstream")
+            except PumpWaitAborted:
+                raise
+            except Exception:
+                pass
+        # Buffered bytes are served immediately and never starve behind
+        # the readiness poll: the accounted reader (installed by
+        # _finish_stream) reports them through pending(), and a direct
+        # read serves them without touching the socket timeout (which
+        # must never be shortened: a timed-out SocketIO is unusable).
+        if _has_pending(sock):
+            return raw.read(read_size)
+        remaining = None
+        if idle_cap is not None:
+            remaining = max(
+                0.0, idle_cap - (_time.monotonic() - quiet_since))
+            if remaining <= 0:
+                return raw.read(read_size)
+        try:
+            readable, _, _ = _select.select(
+                [sock], [], [],
+                (min(0.25, remaining)
+                 if remaining is not None else 0.25))
+        except (OSError, ValueError):
+            return raw.read(read_size)
+        if readable:
+            return raw.read(read_size)
+        try:
+            keep = on_wait_tick()
+        except PumpWaitAborted:
+            raise
+        except Exception:
+            keep = True
+        if keep is False:
+            raise PumpWaitAborted("precommit wait aborted")
+
+
 def _pump_chunks(raw: Any, box: _PumpBox, *, on_chunk: Any,
                  cancel_check: Any = None,
                  byte_budget: Any = None, budget_timeout: Any = None,
                  max_bytes: int, chunk_size: int = 16384,
                  max_chunks: Any = None,
                  initial_quantum: int = 1,
-                 initial_quantum_bytes: int = 0) -> Any:
+                 initial_quantum_bytes: int = 0,
+                 on_wait_tick: Any = None) -> Any:
     """Lazily yield upstream chunks as the consumer pulls.
 
     This is the pump_stream read loop as a generator: bounds, budget
@@ -493,7 +607,12 @@ def _pump_chunks(raw: Any, box: _PumpBox, *, on_chunk: Any,
             in_prefix = prefix_remaining > 0
             read_size = initial_quantum if in_prefix else chunk_size
             try:
-                chunk = raw.read(read_size)
+                chunk = _read_with_tick(
+                    raw, read_size, on_wait_tick=on_wait_tick,
+                    cancel_check=cancel_check)
+            except PumpWaitAborted as exc:
+                box.outcome, box.error = "cancelled", str(exc)
+                return
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
                 box.outcome, box.error = "read_error", \
                     "stream read failed: %s" % (exc,)
@@ -560,7 +679,8 @@ def pump_stream(raw: Any, *, on_chunk: Any, cancel_check: Any = None,
                 max_bytes: int, chunk_size: int = 16384,
                 max_chunks: Any = None,
                 initial_quantum: int = 1,
-                initial_quantum_bytes: int = 0) -> StreamPumpResult:
+                initial_quantum_bytes: int = 0,
+                on_wait_tick: Any = None) -> StreamPumpResult:
     """Relay an upstream byte stream incrementally.
 
     Reads ``raw`` chunk by chunk, acquiring each chunk from
@@ -594,7 +714,8 @@ def pump_stream(raw: Any, *, on_chunk: Any, cancel_check: Any = None,
             byte_budget=byte_budget, budget_timeout=budget_timeout,
             max_bytes=max_bytes, chunk_size=chunk_size,
             max_chunks=max_chunks, initial_quantum=initial_quantum,
-            initial_quantum_bytes=initial_quantum_bytes):
+            initial_quantum_bytes=initial_quantum_bytes,
+            on_wait_tick=on_wait_tick):
         pass
     return StreamPumpResult(outcome=box.outcome, bytes_read=box.bytes_read,
                             chunks=box.chunks, error=box.error)
@@ -704,7 +825,8 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
                    on_stream_chunk: Any = None,
                    adapter_terminal_detection: bool = False,
                    legacy_endpoint: str = "",
-                   expect_terminal: bool = True) -> AttemptResult:
+                   expect_terminal: bool = True,
+                   on_wait_tick: Any = None) -> AttemptResult:
     # Two intake modes share the terminal verdict below. Whole-byte
     # mode accumulates the (bounded) stream, then interprets: it serves
     # non-2xx error-body relay, which replays the whole bounded body.
@@ -718,6 +840,20 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
     # only fires when the adapter itself already recognized the end
     # marker.
     raw = response.stream
+    # Pending-visible buffering (P0-02): http.client parses headers
+    # through an 8 KiB BufferedReader that opportunistically over-reads
+    # body bytes into user space, where a select()-gated pump cannot see
+    # them. Install the accounted reader (same as the legacy normalize
+    # path) so buffered bytes stay visible through pending() and the
+    # wait-tick readiness poll never starves while data is waiting.
+    # No-op for fake/test streams without the stdlib reader shape.
+    try:
+        from gateway.transport import (
+            _install_accounted_upstream_reader as _install_reader,
+        )
+        _install_reader(raw)
+    except Exception:
+        pass
     stream_2xx = 200 <= response.status < 300
     lazy_pull = stream_2xx
     # The legacy verdict replays raw SSE frames, so it needs the whole
@@ -757,7 +893,8 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
             # breaking; keep the bound exact.
             max_chunks=max_events * 4 + 1,
             # Prompt-delivery prefix, same as the buffered path.
-            initial_quantum=1, initial_quantum_bytes=1024)
+            initial_quantum=1, initial_quantum_bytes=1024,
+            on_wait_tick=on_wait_tick)
         event_stream = adapter.interpret_stream(chunk_iter)
         try:
             event_iter = iter(event_stream)
@@ -828,7 +965,8 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
             # at a time so early upstream bytes -- and early downstream
             # disconnects -- are observed before the upstream finishes
             # sending. Bounded (1024 reads max) and byte-bound as usual.
-            initial_quantum=1, initial_quantum_bytes=1024)
+            initial_quantum=1, initial_quantum_bytes=1024,
+            on_wait_tick=on_wait_tick)
         pump_outcome = pumped.outcome
         if pumped.outcome != "completed":
             read_error = pumped.error or "stream %s" % (pumped.outcome,)

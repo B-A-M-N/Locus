@@ -369,6 +369,17 @@ def build_generation(
             credential_manager, accounting_service, active=previous)
         raise
 
+    try:
+        from gateway.providers.base import (
+            snapshot_transport_policy_from_env as _snap_transport,
+        )
+        _transport_snapshot = _snap_transport()
+    except Exception:
+        _transport_snapshot = None
+    _allow_loop = bool(getattr(
+        _transport_snapshot, "allow_loopback_plaintext", False))
+    _allow_insecure = bool(getattr(
+        _transport_snapshot, "allow_insecure_upstream_auth", False))
     return RuntimeGeneration(
         generation=generation_number,
         config=config,
@@ -387,6 +398,8 @@ def build_generation(
         uncertain_attempts=tuple(uncertain_attempts),
         adapter_terminal_detection=bool(terminal_detection),
         lifecycle_v2=lifecycle_v2,
+        transport_allow_loopback_plaintext=_allow_loop,
+        transport_allow_insecure_auth=_allow_insecure,
         coordinator_execute=coordinator_execute,
         source=source,
         base_generation=base_generation,
@@ -486,6 +499,22 @@ def adopt_handler_runtime(handler: Any, manager: Any = None,
         if candidate is not None:
             shared_budget = candidate
             break
+    # P1-02: adopted generations freeze the transport opt-ins from the
+    # environment at adoption time, exactly like build_generation --
+    # otherwise the request pin would freeze the field defaults
+    # (deny) and ignore an explicit operator opt-in.
+    try:
+        from gateway.providers.base import (
+            snapshot_transport_policy_from_env as _snap_tp_adopt,
+        )
+        _adopt_tp = _snap_tp_adopt()
+        _adopt_loop = bool(getattr(
+            _adopt_tp, "allow_loopback_plaintext", False))
+        _adopt_insec = bool(getattr(
+            _adopt_tp, "allow_insecure_upstream_auth", False))
+    except Exception:
+        _adopt_loop = False
+        _adopt_insec = False
     generation = RuntimeGeneration(
         generation=(manager.generation if manager is not None
                     else int(getattr(getattr(handler, "config", None),
@@ -510,6 +539,8 @@ def adopt_handler_runtime(handler: Any, manager: Any = None,
         lifecycle_v2=bool(getattr(handler, "lifecycle_v2", False)),
         coordinator_execute=bool(
             getattr(handler, "coordinator_execute", False)),
+        transport_allow_loopback_plaintext=_adopt_loop,
+        transport_allow_insecure_auth=_adopt_insec,
         source="adopted",
     )
     return Runtime(generation=generation, manager=manager,

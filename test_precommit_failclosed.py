@@ -1,0 +1,435 @@
+"""P0-01 / P1-01: precommit fail-closed real-socket proof.
+
+Proves through the real gateway that no unclassified terminal outcome is
+recorded as completed work, and that split warmup placeholders are judged
+on bounded accumulated semantic state:
+
+- Fast and fragmented warmup stubs are withheld (503, never 200).
+- A stub delayed past the 1s stall grace is still suppressed.
+- A stalled unclassified prefix terminates pre-commit (no 200).
+- Precommit window exhaustion fails closed (no 200).
+- Best-effort opt-in alone restores slow-start forwarding (documented,
+  no stub-suppression guarantee in that mode).
+- A flowing multi-event stream still completes 200.
+- A long legitimate answer merely quoting a startup message is not
+  suppressed.
+
+Slow paths use real sockets with short, deterministic delays. Nothing
+here requires paid inference or production keys.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import threading
+import time
+import unittest
+from unittest import mock
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from verify._harness import running_upstream
+from test_gateway_integration_phase25 import (
+    CLIENT_SECRET,
+    GatewayFixture,
+    _AUTH,
+    _base_config,
+    _controllers_for,
+)
+
+from fi_gateway import GatewayHandler  # noqa: F401  (handler wiring check)
+from gateway.credentials.manager import CredentialManager
+
+
+UPSTREAM_SECRET = "upstream-secret-precommit-001"
+ENV = "freeinference"
+
+STUB_TEXT = "The model is warming up, please wait"
+
+
+def _chat_data(payload) -> bytes:
+    return b"data: " + json.dumps(payload).encode() + b"\n\n"
+
+
+def _fi_completed(text: str) -> bytes:
+    # FI-native terminal shape the gate classifies: a response.completed
+    # event whose output text carries the warmup phrase.
+    return (b'event: response.completed\ndata: ' + json.dumps({
+        "type": "response.completed",
+        "response": {"status": "completed", "output": [
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": text}]}],
+            "usage": {"input_tokens": 200000,
+                      "output_tokens": 20}}}).encode() + b"\n\n")
+
+
+def stub_terminal(text: str = STUB_TEXT) -> bytes:
+    return _fi_completed(text)
+
+
+def delta(text: str) -> bytes:
+    return _chat_data({"choices": [{"delta": {"content": text}}]})
+
+
+def terminal_only() -> bytes:
+    return _chat_data({"choices": [
+        {"delta": {}, "finish_reason": "stop"}]})
+
+
+def done_frame() -> bytes:
+    # OpenAI-family terminal marker: recognized for the chat endpoint,
+    # carrying no text of its own.
+    return b"data: [DONE]\n\n"
+
+
+def split_warmup_frames():
+    # Warmup text split across two independent SSE text-delta events
+    # plus a text-free terminal event (P1-01).
+    return (delta("The model is warming")
+            + delta(" up, please wait")
+            + done_frame())
+
+
+START_FRAME = b'event: message_start\ndata: {"type":"message_start"}\n\n'
+
+
+class PrecommitFailClosedTests(unittest.TestCase):
+    def _start(self, upstream, **config_overrides):
+        # Single-strike stub budget: the first withheld warmup ends the
+        # logical request as 503 (legacy parity), instead of spending
+        # the default multi-strike budget on retries.
+        config_overrides.setdefault("stub_retry_budget", 1)
+        config = _base_config(upstream.url, **_AUTH, **config_overrides)
+        controllers = _controllers_for(config, {ENV: upstream.url})
+        self.manager = CredentialManager()
+        self.record = self.manager.register(
+            ENV, ENV, UPSTREAM_SECRET, actor="op")
+        gateway = GatewayFixture(
+            config, controllers=controllers, manager=self.manager).start()
+        self.addCleanup(gateway.stop)
+        self.gateway = gateway
+        return gateway
+
+    def tearDown(self):
+        self.assertEqual(
+            self.manager.inflight_count(
+                self.record.credential_id, self.record.version), 0)
+
+    def _stream_body(self):
+        return json.dumps(
+            {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+             "stream": True}).encode()
+
+    # -- fast stubs: withheld, never 200 -----------------------------------
+
+    def _serve_script(self, bodies, delays=None):
+        delays = delays or {}
+        hits = []
+
+        def responder(hit, handler):
+            hits.append(time.monotonic())
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            for idx, chunk in enumerate(bodies):
+                wait = delays.get(idx, 0)
+                if wait:
+                    time.sleep(wait)
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
+            return None
+
+        return responder, hits
+
+    def test_stub_one_frame_withheld_never_200(self):
+        responder, _hits = self._serve_script([stub_terminal()])
+        with running_upstream(responder) as upstream:
+            gateway = self._start(upstream)
+            status, _, body = gateway.post(
+                "/v1/chat/completions", self._stream_body())
+            self.assertEqual(status, 503, body[:300])
+            self.assertNotIn(STUB_TEXT.encode(), body)
+
+    def test_stub_fragmented_across_reads_withheld(self):
+        full = stub_terminal()
+        responder, _hits = self._serve_script(
+            [full[:len(full) // 2], full[len(full) // 2:]],
+            delays={1: 0.2})
+        with running_upstream(responder) as upstream:
+            gateway = self._start(upstream)
+            status, _, body = gateway.post(
+                "/v1/chat/completions", self._stream_body())
+            self.assertEqual(status, 503, body[:300])
+            self.assertNotIn(STUB_TEXT.encode(), body)
+
+    # -- delayed stubs: the stall grace is not success evidence -----------
+
+    def test_stub_delayed_past_grace_still_suppressed(self):
+        responder, _hits = self._serve_script(
+            [stub_terminal()], delays={0: 1.5})
+        with running_upstream(responder) as upstream:
+            gateway = self._start(upstream)
+            status, _, body = gateway.post(
+                "/v1/chat/completions", self._stream_body())
+            # Nothing was withheld before the delay (first-byte domain:
+            # no 504), and the late stub is still classified + withheld.
+            self.assertEqual(status, 503, body[:300])
+            self.assertNotIn(STUB_TEXT.encode(), body)
+
+    def test_stub_delayed_several_seconds_still_suppressed(self):
+        responder, _hits = self._serve_script(
+            [stub_terminal()], delays={0: 3.0})
+        with running_upstream(responder) as upstream:
+            gateway = self._start(upstream)
+            status, _, body = gateway.post(
+                "/v1/chat/completions", self._stream_body())
+            self.assertEqual(status, 503, body[:300])
+            self.assertNotIn(STUB_TEXT.encode(), body)
+
+    # -- slow legitimate start: fail-closed default, best-effort opt-in ---
+
+    def _slow_genuine(self, hit, handler):
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.end_headers()
+        time.sleep(1.5)
+        handler.wfile.write(delta("hel"))
+        handler.wfile.flush()
+        handler.wfile.write(delta("lo "))
+        handler.wfile.flush()
+        handler.wfile.write(terminal_only())
+        handler.wfile.flush()
+        return None
+
+    def test_slow_first_token_patient_200(self):
+        # Nothing is withheld while the upstream is merely quiet, so
+        # the stall deadline does not fire: a slow first token is the
+        # transport's first-byte domain (patient), and the genuine
+        # completion relays 200 once it flows.
+        with running_upstream(self._slow_genuine) as upstream:
+            gateway = self._start(upstream)
+            status, _, body = gateway.post(
+                "/v1/chat/completions", self._stream_body())
+            self.assertEqual(status, 200, body[:300])
+            self.assertIn(b"hel", body)
+
+    def test_slow_first_token_best_effort_200(self):
+        with mock.patch.dict(
+                os.environ, {"FI_GW_PRECOMMIT_BEST_EFFORT": "1"}):
+            with running_upstream(self._slow_genuine) as upstream:
+                gateway = self._start(upstream)
+                status, _, body = gateway.post(
+                    "/v1/chat/completions", self._stream_body())
+                self.assertEqual(status, 200, body[:300])
+                self.assertIn(b"hel", body)
+
+    # -- flowing streams are unaffected ------------------------------------
+
+    def test_long_running_sse_progress_releases_200(self):
+        def flow(hit, handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            for piece in ("one ", "two ", "three ", "four "):
+                time.sleep(0.3)
+                handler.wfile.write(delta(piece))
+                handler.wfile.flush()
+            handler.wfile.write(terminal_only())
+            handler.wfile.flush()
+            return None
+
+        with running_upstream(flow) as upstream:
+            gateway = self._start(upstream)
+            status, _, body = gateway.post(
+                "/v1/chat/completions", self._stream_body())
+            self.assertEqual(status, 200, body[:300])
+            self.assertIn(b"three", body)
+
+    # -- unclassified stall + window exhaustion fail closed ----------------
+
+    def test_unclassified_stall_terminates_precommit(self):
+        def stall(hit, handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            handler.wfile.write(START_FRAME)
+            handler.wfile.flush()
+            time.sleep(4.0)
+            return None
+
+        with running_upstream(stall) as upstream:
+            gateway = self._start(upstream)
+            status, _, body = gateway.post(
+                "/v1/chat/completions", self._stream_body())
+            self.assertIn(status, (502, 503, 504), body[:300])
+            self.assertNotEqual(status, 200)
+
+    def test_window_exhaustion_fail_closed(self):
+        def flood(hit, handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            # One 70 KiB line with NO frame terminator: no complete
+            # frame, no progress, no terminal -- the byte ceiling must
+            # apply its explicit overflow policy, never success.
+            handler.wfile.write(b"data: " + b"x" * (70 * 1024))
+            handler.wfile.flush()
+            time.sleep(1.0)
+            return None
+
+        with running_upstream(flood) as upstream:
+            gateway = self._start(upstream)
+            status, _, body = gateway.post(
+                "/v1/chat/completions", self._stream_body())
+            self.assertIn(status, (502, 503, 504), body[:300])
+            self.assertNotEqual(status, 200)
+
+    # -- P1-01: split warmup vs quoted discussion --------------------------
+
+    def test_split_warmup_across_events_suppressed(self):
+        # Buffered intake: the whole body is available pre-commit, so
+        # the terminal (text-free) is judged on the bounded accumulated
+        # text of the independent delta events and withheld (503).
+        # NOTE (documented trade-off): on the *streaming* intake the
+        # first progress delta releases the stream live before the
+        # terminal arrives, so an incrementally-dripped warmup with
+        # early progress cannot be suppressed without also breaking
+        # legitimate streaming; the fuse/stub-budget and uncertain
+        # liability remain as backstops there.
+        body = split_warmup_frames()
+
+        def responder(hit, handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Content-Length", str(len(body)))
+            handler.end_headers()
+            handler.wfile.write(body)
+            handler.wfile.flush()
+            return None
+
+        with running_upstream(responder) as upstream:
+            gateway = self._start(upstream)
+            plain = json.dumps(
+                {"model": "m",
+                 "messages": [{"role": "user", "content": "hi"}]}).encode()
+            status, _, rbody = gateway.post(
+                "/v1/chat/completions", plain)
+            self.assertEqual(status, 503, rbody[:300])
+            # The stub *reason* is reported (typed failure evidence);
+            # the warmup *text* itself must never leak to the client.
+            self.assertNotIn(b"The model is warming", rbody)
+            self.assertNotIn(b"up, please wait", rbody)
+
+    def test_quoted_startup_discussion_not_suppressed(self):
+        essay = (
+            "You asked what the phrase 'the model is warming up, please "
+            "wait' means. It is a status line some providers emit while "
+            "capacity spins up. " * 12)
+        self.assertGreater(len(essay), 1000)
+        chunks = [delta(essay[i:i + 60])
+                  for i in range(0, len(essay), 60)]
+        body = b"".join(chunks) + terminal_only()
+
+        def responder(hit, handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            handler.wfile.write(body)
+            handler.wfile.flush()
+            return None
+
+        with running_upstream(responder) as upstream:
+            gateway = self._start(upstream)
+            status, _, rbody = gateway.post(
+                "/v1/chat/completions", self._stream_body())
+            # Long legitimate discussion quoting the phrase: progress
+            # releases the stream; the short-text stub rule stays out.
+            self.assertEqual(status, 200, rbody[:300])
+
+    # -- slow drip of a stub: deadline wins, never 200 ---------------------
+
+    def test_slow_drip_stub_never_200(self):
+        full = stub_terminal()
+
+        def drip(hit, handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            half = len(full) // 2
+            handler.wfile.write(full[:half])
+            handler.wfile.flush()
+            time.sleep(2.0)
+            handler.wfile.write(full[half:])
+            handler.wfile.flush()
+            return None
+
+        with running_upstream(drip) as upstream:
+            gateway = self._start(upstream)
+            status, _, body = gateway.post(
+                "/v1/chat/completions", self._stream_body())
+            # The stall deadline fired mid-drip with an unclassified
+            # prefix: terminated pre-commit (504-class), never 200.
+            self.assertIn(status, (502, 503, 504), body[:300])
+            self.assertNotEqual(status, 200)
+
+
+class AccumulatedContextRuleTests(unittest.TestCase):
+    """Unit proof for the bounded accumulated semantic state (P1-01)."""
+
+    def _config(self):
+        from gateway.config import GatewayConfig
+        return GatewayConfig(
+            upstream="http://127.0.0.1:1",
+            upstreams={})
+
+    def test_short_split_warmup_is_stub(self):
+        from gateway.streaming import classify_terminal_guard
+        held = (delta("The model is warming")
+                + delta(" up, please wait")
+                + done_frame())
+        from gateway.streaming import scan_precommit_window
+        terminal, _progress, _frames = scan_precommit_window(
+            held, endpoint="/v1/chat/completions")
+        self.assertIsNotNone(terminal)
+        verdict = classify_terminal_guard(
+            terminal, endpoint="/v1/chat/completions",
+            config=self._config(), input_tokens=10,
+            bridge=None, context_text=(
+                "The model is warming up, please wait"))
+        self.assertIsNotNone(verdict)
+        self.assertTrue(verdict.no_progress)
+        self.assertEqual(verdict.stub_reason, "model_warming")
+
+    def test_long_quoted_discussion_is_not_stub(self):
+        from gateway.streaming import classify_terminal_guard
+        essay = ("A long discussion quoting 'the model is warming up, "
+                 "please wait' at length. " * 40)
+        self.assertGreater(len(essay), 1000)
+        verdict = classify_terminal_guard(
+            done_frame(), endpoint="/v1/chat/completions",
+            config=self._config(), input_tokens=10,
+            bridge=None, context_text=essay)
+        self.assertIsNone(verdict)
+
+    def test_terminal_text_still_wins_over_context(self):
+        from gateway.streaming import classify_terminal_guard
+        self.assertIsNone(classify_terminal_guard(
+            done_frame(), endpoint="/v1/chat/completions",
+            config=self._config(), input_tokens=10,
+            bridge=None, context_text="genuine short answer"))
+
+    def test_accumulator_is_bounded(self):
+        from gateway.streaming import accumulated_output_text
+        big = b"".join(delta("word %d " % i) for i in range(500))
+        text = accumulated_output_text(big)
+        self.assertLessEqual(len(text), 1000)
+        self.assertIn("word 0", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

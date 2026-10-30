@@ -1905,6 +1905,18 @@ class RequestCoordinator:
                 config = freeze_config(config)
             except Exception:
                 pass
+        try:
+            from gateway.providers.base import (
+                snapshot_transport_policy_from_env as _snap_tp_legacy,
+            )
+            _legacy_tp = _snap_tp_legacy()
+            _legacy_loop = bool(getattr(
+                _legacy_tp, "allow_loopback_plaintext", False))
+            _legacy_insec = bool(getattr(
+                _legacy_tp, "allow_insecure_upstream_auth", False))
+        except Exception:
+            _legacy_loop = False
+            _legacy_insec = False
         return RuntimeGeneration(
             generation=getattr(config, "generation", 0) or 0,
             config=config,
@@ -1919,5 +1931,7 @@ class RequestCoordinator:
             operational_views=getattr(handler, "operational_views", None),
             health_service=getattr(handler, "health_service", None),
             shared_budget=None,
+            transport_allow_loopback_plaintext=_legacy_loop,
+            transport_allow_insecure_auth=_legacy_insec,
             source="legacy-handler",
         )

@@ -7,24 +7,235 @@ Owns no model router, spend ledger, or admission policy.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
+from enum import Enum
 from typing import Any, Dict, Optional, Tuple
 
 #: Administrative control-plane body ceiling. Deliberately far below the
 #: (potentially large) inference body limit.
 CONTROL_BODY_MAX_BYTES = 64 * 1024
 
-#: Precommit stall grace: a held SSE prefix that sees no further
-#: upstream chunk within this long is released live. Fast-complete
-#: bodies (stubs included) classify in milliseconds, so this only
-#: affects genuinely stalled slow-start streams, which would
-#: otherwise deadlock: the client waits for headers the gate will
-#: not send until more bytes arrive that the stalled upstream will
-#: not produce until the client reads. A stub dripped slower than
-#: this grace leaks as a live 200 (documented residual); the fuse,
-#: guard telemetry, and spend-uncertainty accounting still apply.
+#: Precommit stall grace: a held SSE prefix that sees no decisive
+#: classification within this long is FAILED CLOSED -- never released
+#: live. Fast-complete bodies (stubs included) classify in
+#: milliseconds, so this only affects genuinely stalled slow-start
+#: streams. Trade-off (acknowledged, enforced): no finite inspection
+#: period can guarantee classification of arbitrarily delayed or
+#: adversarially fragmented content while also guaranteeing immediate
+#: live forwarding. The gate therefore withholds headers until
+#: progress or a classified terminal, and a stall without sufficient
+#: progress evidence terminates with a typed upstream-incomplete /
+#: gateway-timeout outcome BEFORE headers commit. The fuse, guard
+#: telemetry, and spend-uncertainty accounting still apply, and
+#: execution evidence stays EXECUTED (a stall never proves the
+#: provider never ran).
+#:
+#: Legitimate slow streams remain supported through an explicit
+#: opt-in: ``FI_GW_PRECOMMIT_BEST_EFFORT=1`` restores best-effort
+#: early forwarding after the grace (documented as NOT guaranteeing
+#: stub suppression). The default (unset/``0``) is fail-closed.
 PRECOMMIT_HOLD_GRACE_S = 1.0
+
+
+class PrecommitPolicy(str, Enum):
+    """Explicit, typed precommit gate policy (P0-01)."""
+
+    HOLDING = "holding"
+    PROGRESS_CONFIRMED = "progress_confirmed"
+    STUB_REJECTED = "stub_rejected"
+    STALLED_UNCLASSIFIED = "stalled_unclassified"
+    COMMITTED = "committed"
+    CLOSED = "closed"
+
+
+def _precommit_best_effort_enabled() -> bool:
+    """Whether best-effort early forwarding is explicitly opted in.
+
+    Read live so tests can pin/unpin per case. Default fail-closed.
+    """
+    try:
+        return os.environ.get("FI_GW_PRECOMMIT_BEST_EFFORT", "0") == "1"
+    except Exception:
+        return False
+
+
+class PrecommitGate:
+    """Request-scoped precommit gate with synchronized state (P0-02).
+
+    The request's delivery executor is the SOLE owner of ``H.wfile``
+    and HTTP header writes. The watchdog thread NEVER writes: it only
+    transitions this gate to :data:`PrecommitPolicy.STALLED_UNCLASSIFIED`
+    and sets :attr:`stalled`. All buffer mutation, snapshot, verdict
+    publication, and terminal transitions happen under :attr:`lock`;
+    exactly one actor may transition into ``COMMITTED`` via
+    :meth:`try_commit`. The gate lock is NEVER held during a network
+    read or a downstream write: commit byte-copies are snapshotted
+    under the lock, then written outside it.
+
+    ``generation`` invalidates stale watchdog events: a fire carrying
+    an older generation is a no-op and can never touch a newer
+    attempt's window.
+    """
+
+    def __init__(self, *, window: int = 65536, generation: int = 0):
+        self.lock = threading.Lock()
+        self.policy = PrecommitPolicy.HOLDING
+        self.buffer = bytearray()
+        self.window = int(window or 65536)
+        self.generation = int(generation or 0)
+        self.stalled = threading.Event()
+        self.stall_reason = ""
+        self.overflow = False
+        self.verdict: Any = None
+        self.classification_error = ""
+        self.committed = False
+        self.closed = False
+        self.deadline = time.monotonic() + PRECOMMIT_HOLD_GRACE_S
+        self.best_effort = _precommit_best_effort_enabled()
+
+    def arm_deadline(self, grace_s: float = PRECOMMIT_HOLD_GRACE_S) -> None:
+        with self.lock:
+            if self.closed or self.committed:
+                return
+            self.deadline = time.monotonic() + max(
+                0.05, float(grace_s))
+
+    def signal_stall(
+        self, generation: int, reason: str = "precommit_stall_timeout"
+    ) -> bool:
+        """Watchdog-only transition: HOLDING -> STALLED_UNCLASSIFIED.
+
+        Never writes. Returns True when this call stalled the gate.
+        """
+        with self.lock:
+            if generation != self.generation:
+                return False
+            if self.closed or self.committed:
+                return False
+            if self.policy is not PrecommitPolicy.HOLDING:
+                return False
+            if not self.buffer:
+                # Nothing withheld: no commit exists to protect, and an
+                # idle upstream with zero bytes is the transport's
+                # first-byte timeout domain, not the gate's.
+                return False
+            if self.best_effort:
+                # Explicit opt-in: caller (request thread) may forward
+                # early; the watchdog itself still writes nothing.
+                return False
+            self.policy = PrecommitPolicy.STALLED_UNCLASSIFIED
+            self.stall_reason = reason
+            self.stalled.set()
+            return True
+
+    def signal_overflow(self) -> bool:
+        """Window-exhaustion without trustworthy classification.
+
+        Best-effort opt-in lets the request thread forward; otherwise
+        the gate stalls fail-closed with an explicit overflow reason.
+        Watchdog/thread-safe; never writes.
+        """
+        with self.lock:
+            if self.closed or self.committed:
+                return False
+            if self.policy is not PrecommitPolicy.HOLDING:
+                return False
+            if self.best_effort:
+                return False
+            self.policy = PrecommitPolicy.STALLED_UNCLASSIFIED
+            self.stall_reason = "precommit_window_overflow"
+            self.overflow = True
+            self.stalled.set()
+            return True
+
+    def append(self, chunk: bytes) -> Tuple[bytes, bool, str]:
+        """Append under lock; snapshot (bytes, stalled, reason)."""
+        with self.lock:
+            if chunk:
+                self.buffer.extend(chunk)
+            return (
+                bytes(self.buffer),
+                self.stalled.is_set(),
+                self.stall_reason,
+            )
+
+    def snapshot(self) -> bytes:
+        with self.lock:
+            return bytes(self.buffer)
+
+    def take_held(self) -> bytes:
+        """Drain the withheld window under lock (settle path only)."""
+        with self.lock:
+            held = bytes(self.buffer)
+            self.buffer.clear()
+            return held
+
+    def publish_verdict(self, verdict: Any) -> None:
+        with self.lock:
+            self.verdict = verdict
+
+    def try_commit(self, generation: int) -> bool:
+        """Exactly-once COMMITTED transition for the owning thread."""
+        with self.lock:
+            if generation != self.generation:
+                return False
+            if self.closed or self.committed:
+                return False
+            if self.policy is PrecommitPolicy.STALLED_UNCLASSIFIED:
+                return False
+            if self.policy is PrecommitPolicy.STUB_REJECTED:
+                return False
+            self.committed = True
+            self.policy = PrecommitPolicy.COMMITTED
+            return True
+
+    def rollback_commit(self, generation: int) -> None:
+        """Undo a try_commit whose downstream write failed (request thread).
+
+        Only the committing request thread calls this, synchronously
+        after its own failed commit, so no other actor can have
+        legitimately committed meanwhile. Restores HOLDING (or the
+        prior terminal state) so settle observes uncommitted truth.
+        """
+        with self.lock:
+            if generation != self.generation:
+                return
+            if not self.committed:
+                return
+            self.committed = False
+            if self.policy is PrecommitPolicy.COMMITTED:
+                self.policy = PrecommitPolicy.HOLDING
+
+    def mark_progress(self) -> None:
+        with self.lock:
+            if (
+                self.policy is PrecommitPolicy.HOLDING
+                and not self.committed
+                and not self.closed
+            ):
+                self.policy = PrecommitPolicy.PROGRESS_CONFIRMED
+
+    def mark_stub_rejected(self) -> None:
+        with self.lock:
+            if not self.committed and not self.closed:
+                self.policy = PrecommitPolicy.STUB_REJECTED
+
+    def close(self) -> None:
+        with self.lock:
+            self.closed = True
+            if (
+                self.policy is not PrecommitPolicy.COMMITTED
+                and self.policy is not PrecommitPolicy.STUB_REJECTED
+                and self.policy
+                is not PrecommitPolicy.STALLED_UNCLASSIFIED
+            ):
+                self.policy = PrecommitPolicy.CLOSED
+            self.stalled.set()
+
+    def is_stalled(self) -> bool:
+        return self.stalled.is_set()
 
 
 class ControlBodyError(ValueError):
@@ -665,10 +876,10 @@ def execute_coordinator_request(
             and "text/event-stream" in str(value).lower()
             for key, value in state["headers"].items())
         state["precommit_held"] = bytearray()
-        # A stale watchdog from a prior attempt must never commit
-        # headers for this one's fresh window: cancel it under the
-        # gate lock (a fire already past the check either fully
-        # precedes this reset or no-ops on the emptied window).
+        # A stale watchdog from a prior attempt must never touch this
+        # one's fresh window: the generation token invalidates it.
+        # Cancel the old timer; a fire already past the check carries
+        # the old generation and no-ops on the new gate.
         try:
             with state["gate_lock"]:
                 old_timer = state.get("precommit_timer")
@@ -676,6 +887,8 @@ def execute_coordinator_request(
                 state["precommit_disarmed"] = False
                 state["precommit_released"] = False
                 state["withheld_guard_verdict"] = None
+                state["precommit_error"] = ""
+                state["precommit_stall_reason"] = ""
             if old_timer is not None:
                 try:
                     old_timer.cancel()
@@ -684,6 +897,17 @@ def execute_coordinator_request(
         except Exception:
             state["precommit_released"] = False
             state["withheld_guard_verdict"] = None
+        try:
+            new_generation = int(state.get("precommit_generation", 0) or 0) + 1
+        except Exception:
+            new_generation = 1
+        state["precommit_generation"] = new_generation
+        try:
+            state["precommit_gate"] = PrecommitGate(
+                window=int(state.get("precommit_window") or 65536),
+                generation=new_generation)
+        except Exception:
+            state["precommit_gate"] = None
         if views is not None:
             ok = 200 <= status < 300
             _observe(
@@ -725,19 +949,46 @@ def execute_coordinator_request(
                 state["stream_view_id"], client, env)
 
     def _classify_terminal_event(event: bytes,
-                                   input_tokens: Any) -> Any:
-        # Coordinator-path terminal classifier (P0-01): the shared
-        # runaway-guard bridge when present, else the legacy inline
-        # fallback. Never raises; None means genuine progress.
+                                   input_tokens: Any,
+                                   held: bytes = b"") -> Any:
+        # Coordinator-path terminal classifier (P0-01/P0-03/P1-01): the
+        # shared runaway-guard bridge when present, else the legacy
+        # inline fallback. Never raises. ``None`` means positively
+        # LEGITIMATE genuine progress; a verdict with
+        # ``classification_error`` means the classifier itself is
+        # unavailable (fail-closed); ``no_progress`` means STUB or
+        # INCOMPLETE. Use ``guard_outcome_of`` at consumption sites.
+        # ``held`` carries the bounded accumulated window so a warmup
+        # placeholder split across independent SSE events is still
+        # judged on its accumulated text (P1-01).
         try:
-            from gateway.streaming import classify_terminal_guard
+            from gateway.streaming import (
+                accumulated_output_text,
+                classify_terminal_guard,
+            )
+            try:
+                context = accumulated_output_text(bytes(held or b""))
+            except Exception:
+                context = ""
             return classify_terminal_guard(
                 event, endpoint=(intent or ""),
                 config=getattr(H, "config", None),
                 input_tokens=input_tokens,
-                bridge=getattr(H, "guard_bridge", None))
-        except Exception:
-            return None
+                bridge=getattr(H, "guard_bridge", None),
+                context_text=context)
+        except Exception as exc:
+            try:
+                from gateway.streaming import TerminalGuardVerdict
+                return TerminalGuardVerdict(
+                    no_progress=True,
+                    classification_error=True,
+                    classification_error_reason=(
+                        "http_gate: %s: %s"
+                        % (type(exc).__name__, exc)),
+                    detector="http_gate",
+                    guard_reason="classifier failure")
+            except Exception:
+                return None
 
     def _gate_input_tokens() -> Any:
         # Prompt size for the guard: the request body's own estimate.
@@ -760,95 +1011,277 @@ def execute_coordinator_request(
             return "/v1/chat/completions"
         return ""
 
-    def _flush_precommit_held() -> None:
-        held = bytes(state["precommit_held"] or b"")
+    def _gate() -> Any:
+        gate = state.get("precommit_gate")
+        if gate is None:
+            try:
+                gate = PrecommitGate(
+                    window=int(state.get("precommit_window") or 65536),
+                    generation=int(
+                        state.get("precommit_generation", 0) or 0))
+            except Exception:
+                return None
+            state["precommit_gate"] = gate
+        return gate
+
+    def _take_and_redact_held() -> bytes:
+        # Request-thread only, phase 1 of the commit: snapshot held
+        # bytes under the gate lock, then redact OUTSIDE the lock
+        # (never hold the gate lock during a downstream write --
+        # redaction is pure compute with no wire IO). A redactor
+        # failure is a typed terminal failure: the gate closes, the
+        # error is recorded, and the caller must fail the attempt --
+        # bytes are never silently dropped while keeping a success
+        # outcome. Runs BEFORE headers commit so a redactor failure
+        # keeps pre-commit truth (5xx) instead of truncating a
+        # committed 200 stream.
+        gate = _gate()
+        if gate is not None:
+            held = gate.take_held()
+        else:
+            held = bytes(state["precommit_held"] or b"")
         state["precommit_held"] = bytearray()
         if not held:
-            return
+            return b""
         try:
             out = redactor.feed(held)
-        except Exception:
-            return
-        if out:
-            try:
-                H.wfile.write(out)
-            except (BrokenPipeError, ConnectionResetError,
-                    ConnectionAbortedError):
-                state["write_failed"] = True
-                state["downstream_disconnected"] = True
-                return
-            state["bytes_relayed"] += len(out)
-            state["bytes_committed"] += len(out)
-            state["streamed_raw"] = True
-            try:
-                # The held window relays at terminal time, so a
-                # mid-stream cancel only becomes visible here: the
-                # bytes just landed in wfile, which is exactly what
-                # disconnect probes observe. Record it so terminal
-                # telemetry treats the cancel as downstream, never
-                # as provider failure. Probing mid-request is
-                # timing-correct (the client is still waiting);
-                # settle-time probing is not.
-                if H._client_is_disconnected():
-                    state["downstream_disconnected"] = True
-            except Exception:
-                pass
-
-    def _release_precommit_live() -> bool:
-        # Idempotent locked release: commit headers + held bytes
-        # exactly once, from any sync gate path. Runs under
-        # gate_lock so the stall watchdog can never interleave a
-        # second commit. Post-release live writes need no lock:
-        # the one-shot watchdog no-ops once released. Returns True
-        # when this call performed the commit.
-        with state["gate_lock"]:
-            if state["precommit_released"]:
-                return False
-            state["precommit_released"] = True
-            try:
-                if not state["headers_sent"]:
-                    _send_downstream_headers(state["headers_status"])
-                _flush_precommit_held()
-            except Exception:
-                pass
-            return True
-
-    def _precommit_watchdog_fire() -> None:
-        # One-shot stall watchdog (daemon timer thread): release a
-        # still-held prefix so a stalled slow-start stream cannot
-        # deadlock the client. Requires a non-empty held window so
-        # a stale timer from a prior attempt can never commit
-        # headers for a request that has nothing withheld.
-        # Never writes once released or disarmed.
-        try:
-            with state["gate_lock"]:
-                if (state["precommit_released"]
-                        or state["precommit_disarmed"]
-                        or not bytes(
-                            state["precommit_held"] or b"")):
-                    return
-                state["precommit_released"] = True
+        except Exception as exc:
+            state["precommit_error"] = "redactor: %s: %s" % (
+                type(exc).__name__, exc)
+            if gate is not None:
                 try:
-                    if not state["headers_sent"]:
-                        _send_downstream_headers(
-                            state["headers_status"])
-                    _flush_precommit_held()
+                    gate.classification_error = str(
+                        state["precommit_error"])
                 except Exception:
                     pass
+            raise
+        return out or b""
+
+    def _write_precommit_redacted(out: bytes) -> None:
+        # Request-thread only, phase 2 of the commit: write already
+        # redacted bytes to the wire (headers must already be
+        # committed by the caller). Pure wire IO -- no redaction.
+        if not out:
+            return
+        try:
+            H.wfile.write(out)
+        except (BrokenPipeError, ConnectionResetError,
+                ConnectionAbortedError):
+            state["write_failed"] = True
+            state["downstream_disconnected"] = True
+            return
+        state["bytes_relayed"] += len(out)
+        state["bytes_committed"] += len(out)
+        state["streamed_raw"] = True
+        try:
+            if H._client_is_disconnected():
+                state["downstream_disconnected"] = True
+        except Exception:
+            pass
+
+    def _release_precommit_live() -> bool:
+        # Request-thread only commit: exactly-once COMMITTED via the
+        # gate's generation-checked try_commit, then redact (pure
+        # compute, no wire IO), then headers, then the redacted-bytes
+        # write -- all OUTSIDE the gate lock. The watchdog never calls
+        # this. Returns True when this call performed the commit.
+        # Redaction runs BEFORE headers commit so a redactor failure
+        # keeps pre-commit truth (settle fails closed with a 5xx);
+        # header or write errors roll the COMMITTED flag back where no
+        # headers were emitted, and propagate (typed) otherwise: the
+        # caller decides failover.
+        gate = _gate()
+        generation = int(state.get("precommit_generation", 0) or 0)
+        if gate is not None:
+            if not gate.try_commit(generation):
+                return False
+        else:
+            with state["gate_lock"]:
+                if state["precommit_released"]:
+                    return False
+                state["precommit_released"] = True
+        with state["gate_lock"]:
+            state["precommit_released"] = True
+        try:
+            redacted = _take_and_redact_held()
+        except Exception:
+            # No wire IO has happened: roll the COMMITTED flag back
+            # so settle observes uncommitted truth and fails closed.
+            if gate is not None:
+                try:
+                    gate.rollback_commit(generation)
+                except Exception:
+                    pass
+            with state["gate_lock"]:
+                state["precommit_released"] = bool(
+                    state.get("headers_sent"))
+            raise
+        opened_headers = not state["headers_sent"]
+        try:
+            if opened_headers:
+                _send_downstream_headers(state["headers_status"])
+            _write_precommit_redacted(redacted)
+        except Exception:
+            # Roll back only when headers never went out (send
+            # failure with headers_sent still False): nothing
+            # committed, so settle must observe uncommitted truth
+            # and fail closed. When headers ARE on the wire the
+            # commit stands -- wire truth wins -- and settle
+            # truncates + reports incomplete delivery.
+            if not state["headers_sent"]:
+                if gate is not None:
+                    try:
+                        gate.rollback_commit(generation)
+                    except Exception:
+                        pass
+                with state["gate_lock"]:
+                    state["precommit_released"] = False
+            raise
+        return True
+
+    def _pump_wait_tick() -> bool:
+        """Request-thread pump wait tick (0.25s granularity, P0-01/P0-02).
+
+        Runs on the request thread inside the pump's idle wait -- the
+        gate lock is never held across it, and all downstream writes
+        it triggers stay request-owned. Deterministic ordering: a
+        downstream disconnect observed here always wins over a
+        coincident stall deadline (disconnect is checked first).
+        Returns True to keep waiting, False to abort the pump as
+        cancelled (settle maps the abort: disconnect stays
+        disconnect; a pre-commit stall becomes a typed
+        upstream-incomplete BEFORE headers commit).
+        """
+        try:
+            if H._client_is_disconnected():
+                state["downstream_disconnected"] = True
+                state["precommit_error"] = "downstream_disconnected"
+                return False
+        except Exception as exc:
+            state["precommit_error"] = (
+                "disconnect_check: %s: %s"
+                % (type(exc).__name__, exc))
+            return False
+        gate = state.get("precommit_gate")
+        if gate is None:
+            return True
+        try:
+            if bool(state.get("precommit_released")) or bool(
+                    state.get("headers_sent")):
+                return True
+            if bool(getattr(gate, "committed", False)):
+                return True
+            held = gate.snapshot()
+        except Exception:
+            return True
+        if not held:
+            # Nothing withheld: an idle upstream with zero bytes is
+            # the transport's first-byte-timeout domain, not the
+            # gate's. Keep waiting.
+            return True
+        try:
+            deadline = float(getattr(gate, "deadline", 0.0) or 0.0)
+        except Exception:
+            deadline = 0.0
+        try:
+            stalled = bool(gate.is_stalled())
+        except Exception:
+            stalled = False
+        if not stalled and deadline and (
+                time.monotonic() < deadline):
+            return True
+        # Deadline reached without sufficient progress evidence.
+        # Best-effort opt-in alone may forward early (documented: no
+        # stub-suppression guarantee); the default fails closed.
+        try:
+            best_effort = bool(getattr(gate, "best_effort", False))
+        except Exception:
+            best_effort = False
+        if best_effort:
+            try:
+                _release_precommit_live()
+            except Exception as exc:
+                state["precommit_error"] = (
+                    "best_effort_commit: %s: %s"
+                    % (type(exc).__name__, exc))
+                return False
+            return True
+        try:
+            generation = int(
+                state.get("precommit_generation", 0) or 0)
+        except Exception:
+            generation = 0
+        try:
+            gate.signal_stall(
+                generation, "precommit_stall_timeout")
+        except Exception:
+            pass
+        try:
+            with state["gate_lock"]:
+                state["precommit_stall_reason"] = (
+                    "precommit_stall_timeout")
+        except Exception:
+            pass
+        return False
+
+    def _precommit_watchdog_fire(
+        _generation: int = 0, _gate: Any = None,
+    ) -> None:
+        # Watchdog thread: SIGNAL ONLY -- never writes H.wfile, never
+        # sends headers, never touches the redactor. Transitions the
+        # gate HOLDING -> STALLED_UNCLASSIFIED (fail-closed) so the
+        # request thread observes the deadline on its next chunk or at
+        # settle and terminates BEFORE committing headers. Stale
+        # generations no-op; disarmed/closed gates no-op.
+        try:
+            gate = _gate if _gate is not None else state.get(
+                "precommit_gate")
+            if gate is None:
+                return
+            try:
+                generation = int(_generation or 0)
+            except Exception:
+                generation = 0
+            if not generation:
+                try:
+                    generation = int(getattr(
+                        gate, "generation", 0) or 0)
+                except Exception:
+                    return
+            try:
+                gate.signal_stall(generation)
+            except Exception:
+                pass
+            try:
+                with state["gate_lock"]:
+                    if gate.is_stalled():
+                        state["precommit_stall_reason"] = str(
+                            getattr(gate, "stall_reason", "") or (
+                                "precommit_stall_timeout"))
+            except Exception:
+                pass
         except Exception:
             pass
 
     def _arm_precommit_watchdog() -> None:
-        # Arm the stall watchdog once per hold episode. The deadline
-        # runs from the first held chunk: a stream that keeps
-        # flowing keeps classifying/releasing through the normal
-        # paths, while a truly stalled prefix is bounded by the
-        # grace no matter how slowly later bytes dribble in.
+        # Arm the one-shot stall signal once per hold episode. The
+        # timer thread only flips the gate event; all writes stay on
+        # the request thread.
         try:
             if state.get("precommit_timer") is not None:
                 return
+            gate = _gate()
+            generation = int(
+                state.get("precommit_generation", 0) or 0)
+            if gate is not None:
+                try:
+                    gate.arm_deadline(PRECOMMIT_HOLD_GRACE_S)
+                except Exception:
+                    pass
             timer = threading.Timer(
-                PRECOMMIT_HOLD_GRACE_S, _precommit_watchdog_fire)
+                PRECOMMIT_HOLD_GRACE_S,
+                _precommit_watchdog_fire,
+                args=(generation, gate))
             timer.daemon = True
             state["precommit_timer"] = timer
             timer.start()
@@ -856,9 +1289,9 @@ def execute_coordinator_request(
             pass
 
     def _disarm_precommit_watchdog() -> None:
-        # Pin the gate once delivery starts settling: a racing fire
-        # either fully precedes (released: settle sees committed
-        # bytes) or fully follows (disarmed: the fire is a no-op).
+        # Pin the gate once delivery settles: cancel the pending
+        # timer and close the gate so a racing fire no-ops via its
+        # generation/closed check. Never writes.
         try:
             with state["gate_lock"]:
                 state["precommit_disarmed"] = True
@@ -872,6 +1305,45 @@ def execute_coordinator_request(
         except Exception:
             pass
 
+    def _fail_gate_closed(reason: str, verdict: Any = None) -> bool:
+        # Shared fail-closed terminal: record the typed reason and
+        # verdict, close the gate, cancel the pump (return False).
+        # Never commits headers; never relays held bytes. Delivery
+        # synthesizes the typed 504/502 pre-commit.
+        state["precommit_error"] = reason
+        with state["gate_lock"]:
+            state["precommit_stall_reason"] = reason
+            if verdict is not None:
+                state["withheld_guard_verdict"] = verdict
+        gate = state.get("precommit_gate")
+        if gate is not None:
+            try:
+                if verdict is not None:
+                    gate.publish_verdict(verdict)
+                    if bool(getattr(
+                            verdict, "no_progress", False)):
+                        gate.mark_stub_rejected()
+            except Exception:
+                pass
+            try:
+                if not bool(getattr(gate, "committed", False)):
+                    with gate.lock:
+                        if (gate.policy
+                                is not PrecommitPolicy
+                                .STALLED_UNCLASSIFIED):
+                            if verdict is not None:
+                                gate.policy = (
+                                    PrecommitPolicy.STUB_REJECTED)
+                            else:
+                                gate.policy = (
+                                    PrecommitPolicy
+                                    .STALLED_UNCLASSIFIED)
+                            gate.stall_reason = reason
+                            gate.stalled.set()
+            except Exception:
+                pass
+        return False
+
     def _on_chunk(chunk: bytes) -> Any:
         state["upstream_bytes"] += len(chunk)
         state["attempt_upstream_bytes"] += len(chunk)
@@ -881,77 +1353,194 @@ def execute_coordinator_request(
             return True
         if (not state["precommit_released"]
                 and state["upstream_is_sse"]):
-            # Bounded precommit window (P0-01): hold 2xx SSE bytes
-            # until a terminal event is fully buffered (classify it
-            # before any commitment), progress releases the stream,
-            # or the window fills (long streams relay live).
+            # Bounded fail-closed precommit window (P0-01/P0-02/P0-03):
+            # hold 2xx SSE bytes until a terminal event is fully
+            # buffered (classify before commitment) or genuine
+            # progress releases the stream. A stall deadline or the
+            # byte ceiling WITHOUT trustworthy classification fails
+            # closed (no commit). Best-effort opt-in alone may
+            # forward early, and then makes no stub-suppression claim.
+            gate = _gate()
             gate_endpoint = _gate_endpoint()
+            # Deterministic disconnect-vs-deadline ordering: observe
+            # the client first, so a disconnect racing the deadline
+            # records downstream (never a provider failure), while a
+            # live client with a fired deadline fails closed below.
             try:
                 if H._client_is_disconnected():
                     state["downstream_disconnected"] = True
                     return False
-                # The current chunk joins the held window first, so
-                # every path below (hold, flush+return, or the
-                # release fallback) accounts for it exactly once:
-                # flushed bytes already include it, held bytes keep
-                # it, and the normal relay below never re-sends it
-                # after a flush (each flush path returns here).
-                held = state["precommit_held"]
-                held.extend(chunk)
-                if len(held) > int(state["precommit_window"]):
-                    _release_precommit_live()
+            except Exception as exc:
+                return _fail_gate_closed(
+                    "disconnect_check: %s: %s"
+                    % (type(exc).__name__, exc))
+            # Append under the gate lock; snapshot outside IO.
+            try:
+                if gate is not None:
+                    held_bytes, stalled, stall_reason = gate.append(
+                        chunk)
+                else:
+                    held = state["precommit_held"]
+                    held.extend(chunk)
+                    held_bytes = bytes(held)
+                    stalled = False
+                    stall_reason = ""
+                state["precommit_held"] = bytearray(held_bytes)
+            except Exception as exc:
+                return _fail_gate_closed(
+                    "precommit_append: %s: %s"
+                    % (type(exc).__name__, exc))
+            # A fired stall deadline observed on this chunk fails
+            # closed BEFORE any classification or commit -- a timeout
+            # is never evidence of successful generation. Best-effort
+            # opt-in alone may still forward (documented, no stub
+            # guarantee).
+            if stalled:
+                if gate is not None and bool(getattr(
+                        gate, "best_effort", False)):
+                    try:
+                        _release_precommit_live()
+                    except Exception as exc:
+                        return _fail_gate_closed(
+                            "best_effort_commit: %s: %s"
+                            % (type(exc).__name__, exc))
                     return True
+                return _fail_gate_closed(
+                    stall_reason or "precommit_stall_timeout")
+            # Bounded memory: the byte ceiling never implicitly
+            # declares success. Without trustworthy classification it
+            # applies the explicit overflow policy (fail-closed unless
+            # best-effort opt-in).
+            try:
+                window = int(state["precommit_window"])
+            except Exception:
+                window = 65536
+            if len(held_bytes) > window:
+                if gate is not None and bool(getattr(
+                        gate, "best_effort", False)):
+                    try:
+                        _release_precommit_live()
+                    except Exception as exc:
+                        return _fail_gate_closed(
+                            "best_effort_overflow_commit: %s: %s"
+                            % (type(exc).__name__, exc))
+                    return True
+                if gate is not None:
+                    try:
+                        gate.signal_overflow()
+                    except Exception:
+                        pass
+                return _fail_gate_closed("precommit_window_overflow")
+            # Scan the held window OUTSIDE the gate lock (bounded CPU
+            # over bounded bytes; never a network read). A scan
+            # failure is CLASSIFICATION_ERROR: fail closed, never
+            # release, never treat as progress.
+            try:
                 from gateway.streaming import (
                     scan_precommit_window,
                 )
                 terminal_event, progress, frame_count = (
                     scan_precommit_window(
-                        bytes(held), endpoint=gate_endpoint))
-                if terminal_event is not None:
-                    verdict = _classify_terminal_event(
-                        terminal_event, _gate_input_tokens())
-                    if (verdict is not None and bool(
-                            getattr(verdict, "no_progress",
-                                    False))):
-                        # Withhold the stub: nothing committed, so
-                        # the coordinator may retry. Delivery
-                        # amends the cancelled result with this
-                        # verdict (evidence EXECUTED: headers
-                        # arrived, the upstream provably ran).
-                        with state["gate_lock"]:
-                            state["withheld_guard_verdict"] = verdict
-                            gate_open = bool(
-                                state["precommit_released"])
-                        if not gate_open:
-                            return False
-                        # The stall watchdog already committed the
-                        # prefix live: withholding is moot. Relay
-                        # this chunk and let delivery record the
-                        # verdict as telemetry; a post-commit 503
-                        # is impossible.
-                    _release_precommit_live()
+                        bytes(held_bytes), endpoint=gate_endpoint))
+            except Exception as exc:
+                try:
+                    from gateway.streaming import TerminalGuardVerdict
+                    verdict = TerminalGuardVerdict(
+                        no_progress=True,
+                        classification_error=True,
+                        classification_error_reason=(
+                            "scan: %s: %s"
+                            % (type(exc).__name__, exc)),
+                        detector="scan_precommit_window",
+                        guard_reason="precommit scan failure")
+                except Exception:
+                    verdict = None
+                return _fail_gate_closed(
+                    "precommit_scan_error", verdict)
+            if terminal_event is not None:
+                verdict = _classify_terminal_event(
+                    terminal_event, _gate_input_tokens(),
+                    held=bytes(held_bytes))
+                try:
+                    from gateway.streaming import guard_outcome_of
+                    outcome = guard_outcome_of(verdict)
+                except Exception:
+                    outcome = "classification_error"
+                if outcome in ("stub", "incomplete",
+                               "classification_error"):
+                    # Withhold: nothing committed, so the coordinator
+                    # may retry an uncommitted stub, while a
+                    # classification error is NOT retried as a clean
+                    # stub -- delivery maps it to a typed
+                    # upstream-incomplete (EXECUTED evidence: headers
+                    # arrived, the upstream provably ran; spend stays
+                    # uncertain liability, never proven non-execution).
+                    with state["gate_lock"]:
+                        state["withheld_guard_verdict"] = verdict
+                        gate_open = bool(
+                            state["precommit_released"])
+                    try:
+                        if gate is not None:
+                            gate.publish_verdict(verdict)
+                            gate.mark_stub_rejected()
+                    except Exception:
+                        pass
+                    if not gate_open:
+                        return False
+                    # Headers already committed (post-commit race):
+                    # wire truth wins -- relay this chunk, keep the
+                    # verdict as telemetry, close the connection and
+                    # report incomplete delivery downstream. A
+                    # post-commit 503 is impossible.
+                    try:
+                        if gate is not None and bool(getattr(
+                                gate, "committed", False)):
+                            pass
+                    except Exception:
+                        pass
                     return True
-                if progress or frame_count >= 2:
-                    # A flowing multi-event stream is real work in
-                    # flight (single-terminal placeholders are
-                    # classified above): release and relay live.
+                # Legitimate terminal (positively legitimate):
+                # commit exactly once.
+                try:
+                    if gate is not None:
+                        gate.mark_progress()
                     _release_precommit_live()
-                    return True
-                # Hold: headers uncommitted, nothing relayed; the
-                # pump still yields this chunk to the interpreter.
-                # Arm the stall watchdog so a quiet upstream cannot
-                # deadlock the client waiting for these headers.
+                except Exception as exc:
+                    return _fail_gate_closed(
+                        "precommit_commit: %s: %s"
+                        % (type(exc).__name__, exc))
+                return True
+            if progress or frame_count >= 2:
+                # A flowing multi-event stream is real work in flight
+                # (single-terminal placeholders are classified above):
+                # release and relay live.
+                try:
+                    if gate is not None:
+                        gate.mark_progress()
+                    _release_precommit_live()
+                except Exception as exc:
+                    return _fail_gate_closed(
+                        "precommit_commit: %s: %s"
+                        % (type(exc).__name__, exc))
+                return True
+            # Hold: headers uncommitted, nothing relayed; the pump
+            # still yields this chunk to the interpreter. Arm the
+            # stall watchdog so a quiet upstream cannot deadlock the
+            # client waiting for these headers.
                 _arm_precommit_watchdog()
                 return True
-            except Exception:
-                # The gate must never break the relay: flush what is
-                # held (it already includes this chunk) and yield
-                # without the second copy below.
-                try:
+            try:
+                if progress or frame_count >= 2:
+                    if gate is not None:
+                        gate.mark_progress()
                     _release_precommit_live()
-                except Exception:
-                    pass
+                    return True
+                _arm_precommit_watchdog()
                 return True
+            except Exception as exc:
+                return _fail_gate_closed(
+                    "precommit_commit: %s: %s"
+                    % (type(exc).__name__, exc))
         if not state["headers_sent"]:
             _send_downstream_headers(state["headers_status"])
         try:
@@ -1349,9 +1938,98 @@ def execute_coordinator_request(
                  result: Any) -> Any:
         state["attempt_no"] = attempt_number
         # The pump is done: pin the gate before settling. A racing
-        # watchdog fire either fully precedes (settle sees committed
-        # bytes) or fully follows (disarmed: the fire is a no-op).
+        # watchdog fire either fully precedes (settle sees the stall
+        # event) or fully follows (disarmed: the fire is a no-op).
         _disarm_precommit_watchdog()
+        # Fail-closed stall settle (P0-01): a fired deadline or an
+        # overflow/classifier/redactor failure observed pre-commit
+        # terminates with a typed upstream-incomplete outcome BEFORE
+        # headers commit -- never as success. Execution evidence stays
+        # EXECUTED (headers arrived, so the upstream provably ran);
+        # spend stays uncertain liability, never proven non-execution.
+        # Retry sees an uncommitted, explicitly rejected attempt (never
+        # an ambiguous possibly-executed one) via the attached verdict.
+        try:
+            _gate_obj = state.get("precommit_gate")
+            _stalled = bool(
+                getattr(_gate_obj, "stalled", None) is not None
+                and _gate_obj.is_stalled()) if _gate_obj is not None \
+                else False
+            _gate_reason = str(getattr(
+                _gate_obj, "stall_reason", "") or "") \
+                if _gate_obj is not None else ""
+            _merr = str(state.get("precommit_error") or "")
+            _withheld = state.get("withheld_guard_verdict")
+            _uncommitted = not bool(state.get("headers_sent"))
+            # Deterministic disconnect-vs-deadline ordering (P0-02.10):
+            # a downstream disconnect observed live always wins over a
+            # coincident stall signal. The disconnect path owns the
+            # outcome (no 504 synthesis, no stub amendment of a gone
+            # client); the stall signal stays as gate telemetry only.
+            # The live check runs here -- not just the cached flag --
+            # so a disconnect racing the deadline is still observed.
+            try:
+                _gone = bool(state.get("downstream_disconnected"))
+                if not _gone:
+                    _gone = bool(H._client_is_disconnected())
+            except Exception:
+                _gone = bool(state.get("downstream_disconnected"))
+            if _gone:
+                state["downstream_disconnected"] = True
+            if (not _gone) and (_stalled or _merr or (
+                    _withheld is not None and bool(getattr(
+                        _withheld, "classification_error",
+                        False)))) and _uncommitted:
+                if _withheld is None:
+                    try:
+                        from gateway.streaming import (
+                            TerminalGuardVerdict as _TGV,
+                        )
+                        _reason = (_merr or _gate_reason
+                                   or "precommit_stall_timeout")
+                        _withheld = _TGV(
+                            no_progress=True,
+                            classification_error=bool(_merr),
+                            classification_error_reason=_reason,
+                            detector="precommit_gate",
+                            guard_reason=_reason)
+                        state["withheld_guard_verdict"] = _withheld
+                    except Exception:
+                        _withheld = None
+                try:
+                    import dataclasses as _dc_stall
+                    from gateway.providers.base import (
+                        ProviderError, ProviderErrorKind,
+                    )
+                    from gateway.transport import OutcomeEvidence
+                    _msg = (_merr or _gate_reason
+                            or "precommit stall: upstream incomplete")
+                    # Sanitized: reason token only -- no prompt text,
+                    # secrets, or bodies.
+                    _safe_reason = "".join(
+                        ch for ch in str(_msg or "")
+                        if ch.isalnum() or ch in " _:.-")[:160]
+                    result = _dc_stall.replace(
+                        result,
+                        guard_verdict=(_withheld if _withheld
+                                      is not None else getattr(
+                                          result, "guard_verdict",
+                                          None)),
+                        error=ProviderError(
+                            kind=ProviderErrorKind.UPSTREAM_OUTAGE,
+                            message=(
+                                "upstream incomplete before commit "
+                                "(%s)" % (_safe_reason or
+                                          "precommit_stall")),
+                            status=int(
+                                getattr(result, "status", 0) or 0),
+                        ),
+                        evidence=OutcomeEvidence.EXECUTED,
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            pass
         try:
             from gateway.routing import retry_after_from_headers
             state["retry_after"] = retry_after_from_headers(
@@ -1375,8 +2053,28 @@ def execute_coordinator_request(
                     and not bool(getattr(
                         result, "terminal_incomplete", False))):
                 from gateway.streaming import scan_precommit_window
-                terminal_event, _progress = scan_precommit_window(
-                    held, endpoint=(intent or ""))
+                try:
+                    terminal_event, _progress = scan_precommit_window(
+                        held, endpoint=(intent or ""))
+                except Exception as exc:
+                    # Settle-time scan failure is CLASSIFICATION_ERROR:
+                    # fail closed (never commit held bytes as success).
+                    try:
+                        from gateway.streaming import (
+                            TerminalGuardVerdict as _TGV2,
+                        )
+                        verdict = _TGV2(
+                            no_progress=True,
+                            classification_error=True,
+                            classification_error_reason=(
+                                "scan: %s: %s"
+                                % (type(exc).__name__, exc)),
+                            detector="scan_precommit_window",
+                            guard_reason="precommit scan failure")
+                        state["withheld_guard_verdict"] = verdict
+                    except Exception:
+                        pass
+                    terminal_event = None
                 if terminal_event is not None:
                     input_tokens = _gate_input_tokens()
                     try:
@@ -1391,9 +2089,18 @@ def execute_coordinator_request(
                     except Exception:
                         pass
                     verdict = _classify_terminal_event(
-                        terminal_event, input_tokens)
-            if verdict is not None and bool(
-                    getattr(verdict, "no_progress", False)):
+                        terminal_event, input_tokens,
+                        held=bytes(held))
+            try:
+                _gone2 = bool(state.get("downstream_disconnected"))
+                if not _gone2:
+                    _gone2 = bool(H._client_is_disconnected())
+            except Exception:
+                _gone2 = bool(state.get("downstream_disconnected"))
+            if _gone2:
+                state["downstream_disconnected"] = True
+            if (verdict is not None and not _gone2 and bool(
+                    getattr(verdict, "no_progress", False))):
                 # AttemptResult is frozen: amend by copy. The
                 # coordinator consumes the returned object.
                 try:
@@ -1597,6 +2304,7 @@ def execute_coordinator_request(
         execute_attempt,
         on_headers=_report_headers,
         on_stream_chunk=_on_chunk,
+        on_wait_tick=_pump_wait_tick,
         max_body_bytes=H.config.max_body_size,
         # P0-01: buffered 2xx SSE bodies are classified pre-commit
         # (streamed bodies go through the _on_chunk precommit gate
@@ -1604,6 +2312,32 @@ def execute_coordinator_request(
         # the typed verdict attached for the coordinator.
         terminal_classifier=_classify_terminal_event,
     )
+    # P1-02: pin the generation-owned transport policy for the whole
+    # physical attempt sequence. The snapshot is frozen here (from the
+    # request's own generation when present, else the environment),
+    # so unrelated environment changes cannot silently alter plaintext
+    # permissions for in-flight requests. Unpinned at settle/exit.
+    _transport_pin_token = None
+    try:
+        from gateway.providers.base import (
+            TransportPolicySnapshot as _TPS,
+            pin_transport_policy as _pin_tp,
+        )
+        _gen_loop = bool(getattr(
+            generation, "transport_allow_loopback_plaintext", False))
+        _gen_insec = bool(getattr(
+            generation, "transport_allow_insecure_auth", False))
+        _has_gen_tp = (
+            hasattr(generation, "transport_allow_loopback_plaintext")
+            or hasattr(generation, "transport_allow_insecure_auth"))
+        if _has_gen_tp:
+            _transport_pin_token = _pin_tp(_TPS(
+                allow_loopback_plaintext=_gen_loop,
+                allow_insecure_upstream_auth=_gen_insec))
+        else:
+            _transport_pin_token = _pin_tp()
+    except Exception:
+        _transport_pin_token = None
     outcome = None
     try:
         outcome = coordinator.execute_logical_request(
@@ -1655,6 +2389,15 @@ def execute_coordinator_request(
                     H.config, "stub_retry_budget", 2) or 0)),
         )
     except Exception:
+        try:
+            from gateway.providers.base import (
+                unpin_transport_policy as _unpin_tp,
+            )
+            if _transport_pin_token is not None:
+                _unpin_tp(_transport_pin_token)
+                _transport_pin_token = None
+        except Exception:
+            pass
         # Mirror the legacy guard: only synthesize a 502 when nothing
         # was committed downstream; otherwise just close.
         if downstream_may_emit_status(state):
@@ -1673,6 +2416,15 @@ def execute_coordinator_request(
         log_entry.final_gateway_outcome = "gateway_error"
         raise
 
+    try:
+        from gateway.providers.base import (
+            unpin_transport_policy as _unpin_tp2,
+        )
+        if _transport_pin_token is not None:
+            _unpin_tp2(_transport_pin_token)
+            _transport_pin_token = None
+    except Exception:
+        pass
     result = outcome.result if outcome is not None else None
     status = int(getattr(result, "status", 0) or 0)
     category = _attempt_category(result) if result is not None else (

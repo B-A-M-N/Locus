@@ -90,6 +90,16 @@ class LiveStreamingTests(unittest.TestCase):
             self.assertEqual(upstream.hit_count(), 1)
 
     def test_downstream_disconnect_terminates_without_replay(self):
+        # Best-effort precommit forwarding is explicitly opted in here:
+        # this test's purpose is disconnect-without-replay (leases,
+        # no second dispatch, probe liveness), not stall suppression.
+        # The fail-closed default would withhold the unclassified
+        # message_start prefix until the stall deadline and terminate
+        # 504 pre-commit instead of relaying 200 + prefix promptly.
+        # P0-01.4 documents this trade-off; the opt-in selects the
+        # legitimate-slow-stream policy for this fixture only.
+        import os as _os
+        from unittest import mock as _mock
         release = threading.Event()
 
         def slow_responder(hit, handler):
@@ -103,30 +113,36 @@ class LiveStreamingTests(unittest.TestCase):
             handler.wfile.flush()
             return None
 
-        with running_upstream(slow_responder) as upstream:
-            gateway = self._start(upstream)
-            conn = http.client.HTTPConnection(
-                "127.0.0.1", gateway.port, timeout=10)
-            conn.request(
-                "POST", "/v1/chat/completions", body=self._stream_body(),
-                headers={"Content-Type": "application/json",
-                         "X-FI-Gateway-Credential": CLIENT_SECRET,
-                         "Accept": "text/event-stream"},
-            )
-            response = conn.getresponse()
-            self.assertEqual(response.status, 200)
-            first = response.read(len(EVENTS[0]))
-            self.assertEqual(first, EVENTS[0])
-            conn.close()  # downstream goes away mid-stream
-            release.set()
-            time.sleep(1.0)  # let the relay observe the disconnect
-            # The gateway is alive, the upstream saw exactly one dispatch
-            # (no replay of the half-delivered stream), leases balanced.
-            status, _, body = gateway.post(
-                "/v1/chat/completions",
-                json.dumps({"model": "m", "messages": []}).encode())
-            self.assertEqual(status, 200, body[:200])
-            self.assertEqual(upstream.hit_count(), 2)  # 1 stream + 1 probe
+        with _mock.patch.dict(
+                _os.environ, {"FI_GW_PRECOMMIT_BEST_EFFORT": "1"}):
+            with running_upstream(slow_responder) as upstream:
+                gateway = self._start(upstream)
+                conn = http.client.HTTPConnection(
+                    "127.0.0.1", gateway.port, timeout=10)
+                conn.request(
+                    "POST", "/v1/chat/completions",
+                    body=self._stream_body(),
+                    headers={"Content-Type": "application/json",
+                             "X-FI-Gateway-Credential": CLIENT_SECRET,
+                             "Accept": "text/event-stream"},
+                )
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                first = response.read(len(EVENTS[0]))
+                self.assertEqual(first, EVENTS[0])
+                conn.close()  # downstream goes away mid-stream
+                release.set()
+                time.sleep(1.0)  # let the relay observe the disconnect
+                # The gateway is alive, the upstream saw exactly one
+                # dispatch (no replay of the half-delivered stream),
+                # leases balanced.
+                status, _, body = gateway.post(
+                    "/v1/chat/completions",
+                    json.dumps(
+                        {"model": "m", "messages": []}).encode())
+                self.assertEqual(status, 200, body[:200])
+                self.assertEqual(
+                    upstream.hit_count(), 2)  # 1 stream + 1 probe
 
     def test_idle_upstream_fails_closed_with_one_dispatch(self):
         def stall(hit, handler):

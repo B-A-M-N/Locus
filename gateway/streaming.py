@@ -23,6 +23,15 @@ from gateway.transport import DownstreamClientDisconnected, _iter_read
 from gateway.usage import _cache_evidence
 
 
+class GuardOutcome(str):
+    """Typed guard result: never conflate unavailable with legitimate."""
+
+    LEGITIMATE = "legitimate"
+    STUB = "stub"
+    INCOMPLETE = "incomplete"
+    CLASSIFICATION_ERROR = "classification_error"
+
+
 @dataclass(frozen=True)
 class TerminalGuardVerdict:
     """Typed terminal guard verdict for one completed upstream attempt.
@@ -35,7 +44,12 @@ class TerminalGuardVerdict:
     the classified placeholder (``""`` for unclassified no-progress,
     which charges only the fuse tier); ``no_progress`` marks a
     withheld-or-failed non-progressing completion; ``tripped`` reports
-    the guard's independent runaway backstop.
+    the guard's independent runaway backstop. ``classification_error``
+    marks an unavailable classifier (bridge raised, fallback raised,
+    or the scan itself failed): fail-closed, never ``None``. ``None``
+    from :func:`classify_terminal_guard` means positively
+    :data:`GuardOutcome.LEGITIMATE` genuine progress -- never
+    classifier-unavailable. Use :func:`guard_outcome_of` to map.
     """
 
     stub_reason: str = ""
@@ -47,6 +61,24 @@ class TerminalGuardVerdict:
     tripped: bool = False
     retry: bool = False
     wasted_tokens: int = 0
+    classification_error: bool = False
+    classification_error_reason: str = ""
+
+
+def guard_outcome_of(
+    verdict: Optional["TerminalGuardVerdict"],
+) -> str:
+    """Map a classifier result to a typed :class:`GuardOutcome`."""
+    if verdict is None:
+        return GuardOutcome.LEGITIMATE
+    if bool(getattr(verdict, "classification_error", False)):
+        return GuardOutcome.CLASSIFICATION_ERROR
+    if bool(getattr(verdict, "no_progress", False)):
+        reason = str(getattr(verdict, "stub_reason", "") or "")
+        if reason:
+            return GuardOutcome.STUB
+        return GuardOutcome.INCOMPLETE
+    return GuardOutcome.LEGITIMATE
 
 
 class SSEFrameTooLarge(ValueError):
@@ -311,18 +343,25 @@ def _extract_output_text(payload: Any) -> str:
         direct = node.get("output_text")
         if isinstance(direct, str):
             texts.append(direct)
+        # Text-carrying blocks (``{"type": "text_delta", "text": ...}``,
+        # FI ``{"type": "output_text", "text": ...}``). The bridge reads
+        # these when present; the fallback must see the same text or a
+        # bridgeless deployment silently misses nested assistant
+        # output (and nested warmup placeholders).
+        value = node.get("text")
+        if isinstance(value, str) and value:
+            texts.append(value)
         for key in ("content", "output"):
             content = node.get(key)
             if isinstance(content, str) and content:
                 texts.append(content)
             if isinstance(content, list):
                 for block in content:
-                    if isinstance(block, dict):
-                        value = block.get("text")
-                        if isinstance(value, str):
-                            texts.append(value)
-                    elif isinstance(block, str):
-                        texts.append(block)
+                    # Recurse: message blocks nest their text under a
+                    # further ``content`` list (FI
+                    # ``output[].content[].text``); a shallow
+                    # ``block["text"]`` read alone misses it.
+                    walk(block, depth + 1)
         for key in ("delta", "message", "response", "choices", "items"):
             if key in node:
                 walk(node[key], depth + 1)
@@ -422,10 +461,7 @@ def _legacy_classify_terminal(event: bytes, endpoint: str,
     text = _extract_output_text(payload).strip()
     lowered = text.lower()
     if getattr(config, "stub_phrase_detection_enabled", True):
-        for phrase in ("the model is starting up", "model is starting up",
-                       "model is warming up", "warming up the model",
-                       "model is loading, please wait",
-                       "loading the model, please wait"):
+        for phrase in _STUB_PHRASES:
             if phrase in lowered:
                 return "model_warming"
     if not getattr(config, "stub_empty_detection_enabled", True):
@@ -435,10 +471,79 @@ def _legacy_classify_terminal(event: bytes, endpoint: str,
     return None
 
 
+#: Bound for accumulated precommit semantic state (P1-01): the gate
+#: never retains a whole completion, only this much recent assistant
+#: text when judging a terminal that carries no text of its own.
+ACCUMULATED_CONTEXT_CHARS = 1000
+
+
+def accumulated_output_text(held: bytes, *, endpoint: str = "",
+                            max_chars: int = ACCUMULATED_CONTEXT_CHARS
+                            ) -> str:
+    """Bounded assistant text across all complete held SSE frames.
+
+    Concatenates per-frame extracted output text (in order), capped at
+    ``max_chars`` characters. Incomplete tail bytes are ignored; the
+    accumulator never grows with the stream. Never raises.
+    """
+    try:
+        parts = []
+        total = 0
+        for frame in _iter_sse_events([bytes(held or b"")]):
+            try:
+                parsed = _parse_sse_event(frame)
+                payload = parsed.get("json")
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            try:
+                text = _extract_output_text(payload)
+            except Exception:
+                continue
+            if not text:
+                continue
+            if total >= max_chars:
+                break
+            piece = text[:max_chars - total]
+            parts.append(piece)
+            total += len(piece)
+        return "".join(parts)
+    except Exception:
+        return ""
+
+
+_STUB_PHRASES = ("the model is starting up", "model is starting up",
+                 "model is warming up", "warming up the model",
+                 "model is loading, please wait",
+                 "loading the model, please wait")
+
+
+def _accumulated_stub_reason(context_text: str) -> str:
+    """Stub-phrase match over accumulated precommit text (P1-01).
+
+    Applies only to SHORT accumulated text: a warmup placeholder is a
+    one-liner, while a legitimate response that quotes a startup
+    message runs longer. Returns ``"model_warming"`` or ``""``.
+    """
+    try:
+        lowered = (context_text or "").strip().lower()
+    except Exception:
+        return ""
+    if not lowered or len(lowered) > ACCUMULATED_CONTEXT_CHARS:
+        return ""
+    for phrase in _STUB_PHRASES:
+        if phrase in lowered:
+            return "model_warming"
+    return ""
+
+
 def classify_terminal_guard(event: bytes, *, endpoint: str = "",
                             config: Any = None,
                             input_tokens: Optional[int] = None,
-                            bridge: Any = None) -> Optional[TerminalGuardVerdict]:
+                            bridge: Any = None,
+                            context_text: Optional[str] = None
+                            ) -> Optional[TerminalGuardVerdict]:
     """Classify one terminal SSE event for the coordinator attempt loop.
 
     The shared runaway-guard bridge is authoritative when present
@@ -450,9 +555,20 @@ def classify_terminal_guard(event: bytes, *, endpoint: str = "",
     """
     try:
         if bridge is not None:
-            verdict = bridge.classify(
-                event, input_tokens=input_tokens, http_status=200,
-                endpoint=endpoint or "")
+            try:
+                verdict = bridge.classify(
+                    event, input_tokens=input_tokens, http_status=200,
+                    endpoint=endpoint or "")
+            except Exception as exc:
+                # Fail-closed: the bridge is unavailable for this
+                # event. A local-fallback attempt below may still
+                # classify; only when nothing reliable remains do we
+                # report CLASSIFICATION_ERROR (never None).
+                verdict = None
+                bridge_error: Optional[str] = "bridge: %s: %s" % (
+                    type(exc).__name__, exc)
+            else:
+                bridge_error = None
             if verdict is not None and bool(
                     getattr(verdict, "is_no_progress", False)):
                 return TerminalGuardVerdict(
@@ -472,26 +588,146 @@ def classify_terminal_guard(event: bytes, *, endpoint: str = "",
                     wasted_tokens=int(
                         getattr(verdict, "wasted_tokens", 0) or 0),
                 )
+            if verdict is not None:
+                # The bridge cleared this terminal for runaway patterns,
+                # but a TEXT-FREE terminal ([DONE], empty payload) carries
+                # no content for any content rule to judge -- including
+                # the bridge, which only ever saw this one frame. Apply
+                # the bounded accumulated stub-phrase check (P1-01)
+                # before reporting legitimate: a warmup placeholder
+                # split across independent SSE events is only visible
+                # in the accumulation. Terminals WITH their own text
+                # were already judged on that text; long accumulations
+                # merely quoting a startup message stay legitimate.
+                if (config is not None and context_text
+                        and getattr(config,
+                                    "stub_phrase_detection_enabled", True)):
+                    try:
+                        _own = _extract_output_text(
+                            _parse_sse_event(event).get("json"))
+                    except Exception:
+                        _own = ""
+                    if (_own or "").strip() in ("", "[DONE]"):
+                        try:
+                            _acc_reason = _accumulated_stub_reason(
+                                context_text)
+                        except Exception:
+                            _acc_reason = ""
+                        if _acc_reason:
+                            return TerminalGuardVerdict(
+                                stub_reason=_acc_reason,
+                                no_progress=True,
+                                detector="legacy_stub_classifier",
+                                guard_reason=(
+                                    "accumulated precommit text matches "
+                                    "stub phrase"))
+                return None
+            if bridge_error is not None:
+                # Bridge unavailable and produced no verdict: fall
+                # through to the validated local fallback when one is
+                # configured; otherwise report the error typed.
+                if config is None:
+                    return TerminalGuardVerdict(
+                        no_progress=True,
+                        classification_error=True,
+                        classification_error_reason=bridge_error,
+                        detector="guard_bridge",
+                        guard_reason=bridge_error)
+                # Fall through with bridge_error retained: the local
+                # rules below are authoritative when configured, and a
+                # local failure below reports both causes.
+            else:
+                if config is None:
+                    return None
+        elif config is None:
             return None
-        if config is None:
-            return None
+        else:
+            bridge_error = None
         tokens = int(input_tokens or 0)
-        reason = _legacy_classify_terminal(
-            event, endpoint or "", config, tokens)
+        try:
+            reason = _legacy_classify_terminal(
+                event, endpoint or "", config, tokens)
+        except Exception as exc:
+            chained = ("legacy: %s: %s" % (type(exc).__name__, exc))
+            if bridge_error:
+                chained = bridge_error + "; " + chained
+            return TerminalGuardVerdict(
+                no_progress=True,
+                classification_error=True,
+                classification_error_reason=chained,
+                detector="legacy_stub_classifier",
+                guard_reason=chained)
         if reason:
             return TerminalGuardVerdict(
                 stub_reason=reason, no_progress=True,
                 detector="legacy_stub_classifier",
                 guard_reason=reason)
-        if _legacy_non_progressing(event, config):
+        if (context_text
+                and getattr(config, "stub_phrase_detection_enabled", True)):
+            # P1-01: a warmup placeholder split across independent SSE
+            # events carries no text on its terminal frame, so the
+            # event-only rule above misses it. Judge the BOUNDED
+            # accumulated text instead -- but only when the terminal
+            # frame itself carries no output text (a terminal WITH its
+            # own genuine text was already judged above) and only for
+            # short accumulations (a long response merely quoting a
+            # startup message is legitimate discussion, not a stub).
+            try:
+                own_text = _extract_output_text(
+                    _parse_sse_event(event).get("json"))
+            except Exception:
+                own_text = ""
+            # A bare terminal marker ([DONE], empty payload) carries no
+            # output text of its own: judge the bounded accumulation.
+            if (own_text or "").strip() in ("", "[DONE]"):
+                try:
+                    accumulated_reason = _accumulated_stub_reason(
+                        context_text)
+                except Exception:
+                    accumulated_reason = ""
+                if accumulated_reason:
+                    return TerminalGuardVerdict(
+                        stub_reason=accumulated_reason,
+                        no_progress=True,
+                        detector="legacy_stub_classifier",
+                        guard_reason=(
+                            "accumulated precommit text matches stub "
+                            "phrase"))
+        try:
+            non_progressing = bool(_legacy_non_progressing(event, config))
+        except Exception as exc:
+            chained = ("legacy_no_progress: %s: %s"
+                       % (type(exc).__name__, exc))
+            if bridge_error:
+                chained = bridge_error + "; " + chained
+            return TerminalGuardVerdict(
+                no_progress=True,
+                classification_error=True,
+                classification_error_reason=chained,
+                detector="legacy_no_progress",
+                guard_reason=chained)
+        if non_progressing:
             # Unclassified no-progress shape: withhold the completion
             # but leave stub_reason empty so the fuse tier, not the
             # stub tier, is what bounds it (legacy parity).
             return TerminalGuardVerdict(
                 no_progress=True, detector="legacy_no_progress")
+        if bridge_error is not None:
+            # The bridge failed but every local rule reports genuine
+            # progress for this event: the local verdict is the
+            # reliable one, so report legitimate (None). The bridge
+            # failure is telemetry, not a block, when the fallback
+            # positively clears the event.
+            return None
         return None
-    except Exception:
-        return None
+    except Exception as exc:
+        return TerminalGuardVerdict(
+            no_progress=True,
+            classification_error=True,
+            classification_error_reason="classifier: %s: %s" % (
+                type(exc).__name__, exc),
+            detector="classifier",
+            guard_reason="classifier failure")
 
 
 def scan_precommit_window(held: bytes, endpoint: str = "") -> Tuple[Optional[bytes], bool, int]:

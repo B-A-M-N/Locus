@@ -1,0 +1,753 @@
+#!/usr/bin/env python3
+"""Installed-package smoke gate for FI Gateway (P1-04).
+
+Runs the INSTALLED ``gateway`` distribution (never the source checkout)
+against deterministic local fixtures -- loopback mock upstreams only, no
+paid inference, no production keys -- and exercises the integration
+surface whose wiring matters most:
+
+1. streaming SSE with genuine terminal completion -> 200
+2. FI warmup stub withheld, then a valid completion -> non-200 / 200
+3. slow-drip precommit timeout (fail-closed) + explicit best-effort opt-in
+4. managed credential selection + rotation
+5. enforced-budget (zero-quota) rejection with zero upstream dispatch
+6. retry following a 429 cooldown
+7. downstream disconnect (no escape, typed log, single dispatch)
+8. env/opt-in change with an in-flight request (generation pinning)
+
+Usage (from the repository root, after building the wheel)::
+
+    python3 -m pip wheel . --no-deps --no-build-isolation -w dist
+    python3 -m venv .venv-smoke
+    .venv-smoke/bin/pip install dist/fi_gateway_release-*.whl
+    .venv-smoke/bin/python ops/smoke_installed.py --wheel dist/<file>.whl
+
+Exit 0 only when every check passes. Prints one PASS/FAIL line per
+check plus a summary with the wheel hash and the imported gateway
+origin (which must be site-packages, never the checkout).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# The script directory (ops/) stays importable; the repository root must
+# NOT provide the gateway under test -- that would silently qualify the
+# checkout instead of the installed wheel.
+for _p in (os.getcwd(), REPO_ROOT):
+    while _p in sys.path:
+        sys.path.remove(_p)
+
+import gateway  # noqa: E402  (resolved after sys.path surgery above)
+
+
+def _fail(msg):
+    raise SystemExit("smoke_installed: " + msg)
+
+
+GW_FILE = os.path.abspath(gateway.__file__)
+SMOKE_VENV = os.path.join(REPO_ROOT, ".venv-smoke")
+if GW_FILE.startswith(REPO_ROOT + os.sep) and not GW_FILE.startswith(
+        SMOKE_VENV + os.sep):
+    _fail("imported gateway from the source checkout (%s); "
+          "run with the smoke venv python instead" % GW_FILE)
+
+from fi_gateway import GatewayHandler  # noqa: E402
+from gateway.guard import _RG_SOURCE  # noqa: E402
+from gateway.config import (  # noqa: E402
+    ClientCredential,
+    GatewayConfig,
+    RouteContext,
+)
+from gateway.admission import AdmissionController  # noqa: E402
+from gateway.credentials.manager import CredentialManager  # noqa: E402
+from gateway.credentials.store import MemoryCredentialStore  # noqa: E402
+from gateway.security import PrincipalResolver  # noqa: E402
+
+CLIENT_SECRET = "ci-secret-installed-smoke"
+UPSTREAM_SECRET = "upstream-secret-installed-smoke"
+
+RESULTS = []
+
+
+def check(name):
+    def deco(fn):
+        def run():
+            try:
+                detail = fn()
+            except AssertionError as exc:
+                RESULTS.append((name, False, "assert: %s" % exc))
+                print("FAIL %s: %s" % (name, exc), flush=True)
+                return None
+            except Exception as exc:
+                RESULTS.append((name, False, "%s: %s"
+                                % (type(exc).__name__, exc)))
+                print("FAIL %s: %s: %s"
+                      % (name, type(exc).__name__, exc), flush=True)
+                return None
+            RESULTS.append((name, True, detail or "ok"))
+            print("PASS %s: %s" % (name, detail or "ok"), flush=True)
+            return detail
+        return run
+    return deco
+
+
+def _expect(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+
+class MockUpstream:
+    """Programmable loopback upstream with a hit log (headers included)."""
+
+    def __init__(self):
+        self.hits = []
+        self._lock = threading.Lock()
+        self.responder = None
+        handler = self._handler()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.server.daemon_threads = True
+        self._thread = threading.Thread(
+            target=self.server.serve_forever, name="smoke-upstream",
+            daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d" % self.server.server_port
+
+    def _handler(self):
+        parent = self
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _handle(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                with parent._lock:
+                    parent.hits.append({
+                        "method": self.command,
+                        "path": self.path,
+                        "headers": {k.lower(): v
+                                    for k, v in self.headers.items()},
+                        "body": body,
+                    })
+                responder = parent.responder
+                if responder is not None:
+                    return responder(self)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_GET = _handle
+            do_POST = _handle
+            do_PUT = _handle
+
+        return _H
+
+    def hit_count(self):
+        with self._lock:
+            return len(self.hits)
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self._thread.join(timeout=5)
+
+
+def sse(*payloads):
+    out = b""
+    for payload in payloads:
+        out += b"data: " + payload + b"\n\n"
+    return out
+
+
+GENUINE_SSE = sse(
+    b'{"type":"message_start"}',
+    b'{"delta":{"text":"hello there"}}',
+    b'{"type":"message_stop"}',
+)
+
+FI_GENUINE_SSE = sse(
+    b'{"choices":[{"delta":{"content":"hello there"}}]}',
+    b'[DONE]',
+)
+
+FI_PREFIX = sse(
+    b'{"choices":[{"delta":{"content":"hello"}}]}',
+)
+
+STUB_BODY = (b"event: response.completed\ndata: " + json.dumps({
+    "type": "response.completed",
+    "response": {"status": "completed", "output": [
+        {"type": "message", "role": "assistant",
+         "content": [{"type": "output_text",
+                      "text": "The model is warming up, please wait"}]}],
+        "usage": {"input_tokens": 200000, "output_tokens": 20}},
+}).encode() + b"\n\n")
+
+
+def chunked(handler, chunks, delay=0.0, trailers=True):
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.send_header("Transfer-Encoding", "chunked")
+    handler.end_headers()
+    for chunk in chunks:
+        handler.wfile.write(("%X\r\n" % len(chunk)).encode() + chunk
+                            + b"\r\n")
+        handler.wfile.flush()
+        if delay:
+            time.sleep(delay)
+    if trailers:
+        handler.wfile.write(b"0\r\n\r\n")
+        handler.wfile.flush()
+
+
+class Gateway:
+    """Minimal installed-package gateway wiring (no test helpers)."""
+
+    ATTRS = (
+        "admission_controller", "admission_controllers", "config",
+        "environments", "log_file_handle", "principal_resolver",
+        "credential_manager", "model_router", "provider_adapter",
+        "adapter_terminal_detection", "lifecycle_v2",
+        "config_manager", "operational_audit_log",
+        "runtime", "accounting_service", "uncertain_attempts",
+    )
+
+    def __init__(self, upstream_url, manager=None, config=None,
+                 adapter=None):
+        self.upstream_url = upstream_url
+        self.manager = manager
+        self.adapter = adapter
+        self.config = config or GatewayConfig(
+            upstream=upstream_url,
+            provider_id="freeinference",
+            client_identity_mode="authenticated",
+            client_credentials=(
+                ClientCredential("ci", CLIENT_SECRET),),
+            max_retries_small=0,
+            retry_base_seconds=0.0,
+            retry_max_seconds=0.0,
+            retry_jitter=0.0,
+            retry_total_seconds=1.0,
+        )
+        route = RouteContext("freeinference", upstream_url, "/")
+        self.controllers = {
+            "freeinference": AdmissionController(
+                self.config, route=route, account="freeinference"),
+        }
+        self.log_path = os.path.join(
+            tempfile.mkdtemp(prefix="fi-smoke-"), "requests.jsonl")
+        self._log_file = open(self.log_path, "a", buffering=1)
+        self._saved = {n: getattr(GatewayHandler, n) for n in self.ATTRS}
+        handler = GatewayHandler
+        handler.config = self.config
+        handler.admission_controllers = self.controllers
+        handler.admission_controller = self.controllers["freeinference"]
+        handler.environments = {"freeinference": upstream_url}
+        handler.principal_resolver = PrincipalResolver(
+            permissions_by_client=self.config.client_permissions,
+            quotas_by_client=self.config.client_quotas,
+        )
+        handler.log_file_handle = self._log_file
+        handler.credential_manager = self.manager
+        handler.model_router = None
+        handler.provider_adapter = self.adapter
+        handler.lifecycle_v2 = False
+        handler.adapter_terminal_detection = False
+        handler.config_manager = None
+        handler.operational_audit_log = None
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.server.daemon_threads = True
+        self._thread = threading.Thread(
+            target=self.server.serve_forever, name="smoke-gateway",
+            daemon=True)
+        self._thread.start()
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d" % self.server.server_port
+
+    def post(self, path, body, headers=None, timeout=15.0):
+        merged = {"Content-Type": "application/json",
+                  "X-FI-Gateway-Credential": CLIENT_SECRET}
+        merged.update(headers or {})
+        req = urllib.request.Request(
+            self.url + path, data=body, headers=merged, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers or {}), exc.read()
+
+    def entries(self):
+        self._log_file.flush()
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh if line.strip()]
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self._thread.join(timeout=5)
+        for controller in self.controllers.values():
+            controller.close()
+        self._log_file.close()
+        for name, value in self._saved.items():
+            setattr(GatewayHandler, name, value)
+        try:
+            os.unlink(self.log_path)
+        except OSError:
+            pass
+
+
+STREAM_BODY = json.dumps(
+    {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+     "stream": True}).encode()
+CHAT_BODY = json.dumps(
+    {"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode()
+
+
+def _scrub_managed_env():
+    doomed = [n for n in os.environ
+              if n == "FI_GW_API_KEY"
+              or (n.startswith("FI_GW_") and n.endswith("_API_KEY"))]
+    saved = {n: os.environ[n] for n in doomed}
+    for n in doomed:
+        del os.environ[n]
+    return saved
+
+
+@check("1-streaming-sse-genuine")
+def check_streaming():
+    up = MockUpstream()
+    gw = None
+    try:
+        up.responder = lambda h: chunked(h, [GENUINE_SSE])
+        gw = Gateway(up.url)
+        status, _, body = gw.post("/v1/chat/completions", STREAM_BODY)
+        _expect(status == 200, "status %r body %r" % (status, body[:200]))
+        _expect(b"hello there" in body, "genuine text missing")
+        _expect(up.hit_count() == 1, "hits %d" % up.hit_count())
+        return "200 + terminal text, 1 dispatch"
+    finally:
+        if gw is not None:
+            gw.stop()
+        up.close()
+
+
+@check("2-stub-withheld-then-valid")
+def check_stub():
+    up = MockUpstream()
+    gw = None
+    try:
+        up.responder = lambda h: chunked(h, [STUB_BODY])
+        manager = CredentialManager(store=MemoryCredentialStore())
+        manager.register("freeinference", "freeinference",
+                         UPSTREAM_SECRET, actor="smoke")
+        config = GatewayConfig(
+            upstream=up.url,
+            provider_id="freeinference",
+            client_identity_mode="authenticated",
+            client_credentials=(
+                ClientCredential("ci", CLIENT_SECRET),),
+            max_retries_small=0,
+            retry_base_seconds=0.0,
+            retry_max_seconds=0.0,
+            retry_jitter=0.0,
+            retry_total_seconds=1.0,
+            stub_retry_budget=1,
+        )
+        gw = Gateway(up.url, manager=manager, config=config)
+        status, _, body = gw.post("/v1/chat/completions", STREAM_BODY)
+        _expect(status != 200,
+                "stub delivered as success: %r" % body[:200])
+        _expect(status == 503, "stub status %r" % status)
+        _expect(up.hit_count() == 1, "hits %d" % up.hit_count())
+        entries = gw.entries()
+        _expect(entries and "stub" in str(
+            entries[-1].get("final_gateway_outcome", "")),
+            "log outcome %r" % (entries[-1].get(
+                "final_gateway_outcome") if entries else None))
+        _expect(manager.inflight_count(
+            manager.select(
+                "freeinference", "freeinference").credential_id,
+            manager.select(
+                "freeinference", "freeinference").version) == 0,
+            "lease leaked on stub path")
+        up.responder = lambda h: chunked(h, [GENUINE_SSE])
+        status, _, body = gw.post("/v1/chat/completions", STREAM_BODY)
+        _expect(status == 200, "valid completion failed: %r" % status)
+        _expect(b"hello there" in body, "genuine text missing")
+        return "stub 503 then 200"
+    finally:
+        if gw is not None:
+            gw.stop()
+        up.close()
+
+
+@check("3a-slow-drip-timeout-fail-closed")
+def check_slow_drip():
+    up = MockUpstream()
+    gw = None
+    try:
+        def drip(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            piece = b'data: {"warming":true}\n\n'
+            handler.wfile.write(("%X\r\n" % len(piece)).encode()
+                                + piece + b"\r\n")
+            handler.wfile.flush()
+            time.sleep(4.0)
+        up.responder = drip
+        gw = Gateway(up.url)
+        status, _, body = gw.post(
+            "/v1/chat/completions", STREAM_BODY, timeout=20.0)
+        _expect(status != 200,
+                "slow drip delivered as success: %r" % body[:200])
+        _expect(status in (502, 503, 504), "status %r" % status)
+        entries = gw.entries()
+        _expect(entries and entries[-1].get("final_gateway_outcome")
+                != "success", "log claims success")
+        return "drip -> %s, never success" % status
+    finally:
+        if gw is not None:
+            gw.stop()
+        up.close()
+
+
+@check("3b-best-effort-opt-in-forwards-early")
+def check_best_effort():
+    saved = os.environ.get("FI_GW_PRECOMMIT_BEST_EFFORT")
+    os.environ["FI_GW_PRECOMMIT_BEST_EFFORT"] = "1"
+    up = MockUpstream()
+    gw = None
+    try:
+        up.responder = lambda h: chunked(
+            h, [GENUINE_SSE[:40], GENUINE_SSE[40:]], delay=0.7)
+        gw = Gateway(up.url)
+        status, _, body = gw.post(
+            "/v1/chat/completions", STREAM_BODY, timeout=20.0)
+        _expect(status == 200, "best-effort status %r" % status)
+        _expect(b"hello there" in body, "truncated body")
+        return "opt-in 200, full body"
+    finally:
+        if saved is None:
+            os.environ.pop("FI_GW_PRECOMMIT_BEST_EFFORT", None)
+        else:
+            os.environ["FI_GW_PRECOMMIT_BEST_EFFORT"] = saved
+        if gw is not None:
+            gw.stop()
+        up.close()
+
+
+@check("4-credential-selection-and-rotation")
+def check_credentials():
+    up = MockUpstream()
+    gw = None
+    try:
+        up.responder = lambda h: chunked(h, [GENUINE_SSE])
+        manager = CredentialManager(store=MemoryCredentialStore())
+        manager.register("freeinference", "freeinference",
+                         UPSTREAM_SECRET, actor="smoke")
+        gw = Gateway(up.url, manager=manager)
+        status, _, _ = gw.post("/v1/chat/completions", CHAT_BODY)
+        _expect(status == 200, "managed request: %r" % status)
+        _expect(up.hit_count() == 1, "hits %d" % up.hit_count())
+        auth = up.hits[0]["headers"].get("authorization", "")
+        _expect(bool(auth), "no upstream credential sent")
+        before = manager.select("freeinference", "freeinference")
+        outcome = manager.rotate("freeinference", "freeinference",
+                                 "smoke-rotated-secret", actor="smoke")
+        _expect(outcome is not None, "rotation returned nothing")
+        after = manager.select("freeinference", "freeinference")
+        _expect(after.version != before.version,
+                "version did not advance")
+        status, _, _ = gw.post("/v1/chat/completions", CHAT_BODY)
+        _expect(status == 200, "post-rotation request: %r" % status)
+        _expect(manager.inflight_count(after.credential_id,
+                                       after.version) == 0,
+                "lease leaked after rotation")
+        return "selected v%s, rotated to v%s" % (
+            before.version, after.version)
+    finally:
+        if gw is not None:
+            gw.stop()
+        up.close()
+
+
+@check("5-budget-rejection-zero-dispatch")
+def check_budget():
+    up = MockUpstream()
+    gw = None
+    try:
+        up.responder = lambda h: chunked(h, [GENUINE_SSE])
+        config = GatewayConfig(
+            upstream=up.url,
+            provider_id="freeinference",
+            client_identity_mode="authenticated",
+            client_credentials=(
+                ClientCredential("ci", CLIENT_SECRET),),
+            client_quotas={"ci": {"max_requests_per_minute": 1}},
+            max_retries_small=0,
+            retry_base_seconds=0.0,
+            retry_max_seconds=0.0,
+            retry_jitter=0.0,
+            retry_total_seconds=1.0,
+        )
+        gw = Gateway(up.url, config=config)
+        status, _, _ = gw.post("/v1/chat/completions", CHAT_BODY)
+        _expect(status == 200, "first request: %r" % status)
+        _expect(up.hit_count() == 1, "hits %d" % up.hit_count())
+        status, _, body = gw.post("/v1/chat/completions", CHAT_BODY)
+        _expect(status != 200, "over-budget admitted: %r" % status)
+        _expect(up.hit_count() == 1, "upstream dispatched %d"
+                % (up.hit_count() - 1))
+        return "quota 200 then rejected %s, 0 extra dispatches" % status
+    finally:
+        if gw is not None:
+            gw.stop()
+        up.close()
+
+
+@check("6-retry-after-429")
+def check_retry():
+    up = MockUpstream()
+    gw = None
+    try:
+        state = {"n": 0}
+
+        def responder(handler):
+            state["n"] += 1
+            if state["n"] == 1:
+                handler.send_response(429)
+                handler.send_header("Retry-After", "0")
+                handler.send_header("Content-Length", "2")
+                handler.end_headers()
+                handler.wfile.write(b"{}")
+                return None
+            return chunked(handler, [GENUINE_SSE])
+
+        up.responder = responder
+        config = GatewayConfig(
+            upstream=up.url,
+            provider_id="freeinference",
+            client_identity_mode="authenticated",
+            client_credentials=(
+                ClientCredential("ci", CLIENT_SECRET),),
+            max_retries_small=2,
+            retry_base_seconds=0.0,
+            retry_max_seconds=0.0,
+            retry_jitter=0.0,
+            retry_total_seconds=10.0,
+        )
+        gw = Gateway(up.url, config=config)
+        status, _, body = gw.post("/v1/chat/completions", CHAT_BODY,
+                                  timeout=20.0)
+        _expect(status == 200, "after-429 status %r" % status)
+        _expect(b"hello there" in body, "genuine text missing")
+        _expect(up.hit_count() == 2, "hits %d" % up.hit_count())
+        return "429 -> 200, 2 dispatches"
+    finally:
+        if gw is not None:
+            gw.stop()
+        up.close()
+
+
+@check("7-downstream-disconnect")
+def check_disconnect():
+    # Proven shape (mirrors the repo's disconnect test): best-effort
+    # commits 200 + a progress prefix, the client goes away
+    # mid-stream, and the gateway relays no second dispatch and stays
+    # alive. Best-effort is opted in for this fixture only.
+    saved = os.environ.get("FI_GW_PRECOMMIT_BEST_EFFORT")
+    os.environ["FI_GW_PRECOMMIT_BEST_EFFORT"] = "1"
+    up = MockUpstream()
+    gw = None
+    try:
+        release = threading.Event()
+
+        def slow(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            handler.wfile.write(
+                ("%X\r\n" % len(FI_PREFIX)).encode() + FI_PREFIX
+                + b"\r\n")
+            handler.wfile.flush()
+            release.wait(timeout=15)
+
+        up.responder = slow
+        gw = Gateway(up.url)
+        import http.client
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", gw.server.server_port, timeout=10)
+        conn.request(
+            "POST", "/v1/chat/completions", body=STREAM_BODY,
+            headers={"Content-Type": "application/json",
+                     "X-FI-Gateway-Credential": CLIENT_SECRET,
+                     "Accept": "text/event-stream"},
+        )
+        resp = conn.getresponse()
+        _expect(resp.status == 200, "prefix status %r" % resp.status)
+        first = resp.read(len(FI_PREFIX))
+        _expect(first == FI_PREFIX, "prefix %r" % first[:60])
+        conn.close()  # downstream goes away mid-stream
+        release.set()
+        time.sleep(1.0)
+        _expect(up.hit_count() == 1, "replayed: %d" % up.hit_count())
+        up.responder = lambda h: chunked(h, [GENUINE_SSE])
+        status, _, _ = gw.post("/v1/chat/completions", CHAT_BODY)
+        _expect(status == 200, "gateway wedged: %r" % status)
+        _expect(up.hit_count() == 2, "hits %d" % up.hit_count())
+        return "no replay, gateway alive"
+    finally:
+        if saved is None:
+            os.environ.pop("FI_GW_PRECOMMIT_BEST_EFFORT", None)
+        else:
+            os.environ["FI_GW_PRECOMMIT_BEST_EFFORT"] = saved
+        if gw is not None:
+            gw.stop()
+        up.close()
+
+
+@check("8-generation-pinning-across-env-change")
+def check_pinning():
+    # Adapter-bound gateway: the strict HTTPS-only FI adapter enforces
+    # the loopback-plaintext opt-in at dispatch. Revoking the opt-in
+    # mid-request must not disturb the in-flight attempt (its
+    # generation snapshot stays pinned), while a NEW request snapshots
+    # the denial and is refused with zero upstream contact.
+    from gateway.providers.freeinference import FreeInferenceAdapter
+    saved = os.environ.get("FI_GW_ALLOW_LOOPBACK_HTTP")
+    os.environ["FI_GW_ALLOW_LOOPBACK_HTTP"] = "1"
+    up = MockUpstream()
+    gw = None
+    try:
+        state = {"n": 0}
+
+        def responder(handler):
+            state["n"] += 1
+            if state["n"] == 1:
+                handler.send_response(429)
+                handler.send_header("Retry-After", "0")
+                handler.send_header("Content-Length", "2")
+                handler.end_headers()
+                handler.wfile.write(b"{}")
+                return None
+            return chunked(handler, [FI_GENUINE_SSE])
+
+        up.responder = responder
+        manager = CredentialManager(store=MemoryCredentialStore())
+        manager.register("freeinference", "freeinference",
+                         UPSTREAM_SECRET, actor="smoke")
+        config = GatewayConfig(
+            upstream=up.url,
+            provider_id="freeinference",
+            client_identity_mode="authenticated",
+            client_credentials=(
+                ClientCredential("ci", CLIENT_SECRET),),
+            max_retries_small=2,
+            retry_base_seconds=0.0,
+            retry_max_seconds=0.0,
+            retry_jitter=0.0,
+            retry_total_seconds=10.0,
+        )
+        gw = Gateway(up.url, manager=manager, config=config,
+                     adapter=FreeInferenceAdapter())
+        result = {}
+
+        def do_post():
+            try:
+                result["r"] = gw.post(
+                    "/v1/chat/completions", STREAM_BODY, timeout=20.0)
+            except Exception as exc:  # noqa: BLE001 -- record only
+                result["e"] = exc
+
+        worker = threading.Thread(target=do_post, daemon=True)
+        worker.start()
+        deadline = time.time() + 10.0
+        while state["n"] < 1 and time.time() < deadline:
+            time.sleep(0.05)
+        _expect(state["n"] >= 1, "first attempt never dispatched")
+        os.environ.pop("FI_GW_ALLOW_LOOPBACK_HTTP", None)
+        worker.join(timeout=20.0)
+        _expect("e" not in result, "in-flight failed: %r"
+                % result.get("e"))
+        status, _, body = result["r"]
+        _expect(status == 200, "in-flight status %r" % status)
+        _expect(b"hello there" in body, "truncated body")
+        _expect(up.hit_count() == 2, "hits %d" % up.hit_count())
+        status2, _, _ = gw.post("/v1/chat/completions", STREAM_BODY)
+        _expect(status2 != 200, "post-revoke admitted: %r" % status2)
+        _expect(up.hit_count() == 2, "revoked request dispatched")
+        return "in-flight 200 across revoke, new request %s" % status2
+    finally:
+        if saved is None:
+            os.environ.pop("FI_GW_ALLOW_LOOPBACK_HTTP", None)
+        else:
+            os.environ["FI_GW_ALLOW_LOOPBACK_HTTP"] = saved
+        if gw is not None:
+            gw.stop()
+        up.close()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--wheel", required=True)
+    args = parser.parse_args()
+    with open(args.wheel, "rb") as fh:
+        digest = hashlib.sha256(fh.read()).hexdigest()
+    saved_managed = _scrub_managed_env()
+    saved_loopback = os.environ.get("FI_GW_ALLOW_LOOPBACK_HTTP")
+    os.environ["FI_GW_ALLOW_LOOPBACK_HTTP"] = "1"
+    try:
+        check_streaming()
+        check_stub()
+        check_slow_drip()
+        check_best_effort()
+        check_credentials()
+        check_budget()
+        check_retry()
+        check_disconnect()
+        check_pinning()
+    finally:
+        for name, value in saved_managed.items():
+            os.environ[name] = value
+        if saved_loopback is None:
+            os.environ.pop("FI_GW_ALLOW_LOOPBACK_HTTP", None)
+        else:
+            os.environ["FI_GW_ALLOW_LOOPBACK_HTTP"] = saved_loopback
+    passed = sum(1 for _, ok, _ in RESULTS if ok)
+    failed = [(n, d) for n, ok, d in RESULTS if not ok]
+    print("----")
+    print("gateway origin: %s" % GW_FILE)
+    print("guard bridge: %s" % _RG_SOURCE)
+    print("wheel: %s" % os.path.basename(args.wheel))
+    print("wheel sha256: %s" % digest)
+    print("smoke: %d/%d PASS" % (passed, len(RESULTS)))
+    for name, detail in failed:
+        print("FAILED %s: %s" % (name, detail))
+    return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
