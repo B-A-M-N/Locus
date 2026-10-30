@@ -138,6 +138,15 @@ class FreeInferenceAdapter(FramedStreamAdapter):
         self.config = config or FIConfig()
         self.adaptive_signals = FIAdaptiveSignals()
 
+    def outbound_extra_headers(self) -> Dict[str, str]:
+        """Identify FI traffic on adapter and verbatim passthrough paths."""
+        configured = next(
+            (value for name, value in self.config.extra_default_headers.items()
+             if name.lower() == "user-agent"),
+            self.config.user_agent,
+        )
+        return {"User-Agent": configured}
+
     # -- capabilities -------------------------------------------------------
 
     def capabilities(self) -> ProviderCapabilities:
@@ -241,11 +250,9 @@ class FreeInferenceAdapter(FramedStreamAdapter):
         )
         headers["Content-Type"] = "application/json"
         headers["Accept-Encoding"] = "identity"
-        headers["User-Agent"] = self.config.user_agent
+        headers.update(self.outbound_extra_headers())
         for name, value in self.config.extra_default_headers.items():
-            if name.lower() == "user-agent":
-                headers["User-Agent"] = value
-            else:
+            if name.lower() != "user-agent":
                 headers.setdefault(name, value)
         return headers
 

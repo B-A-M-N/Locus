@@ -659,6 +659,9 @@ def execute_coordinator_request(
     # (their bytes go out untouched), so only provider-enforced bounds
     # may price them; translated generation requests get the priced
     # ceiling injected below so the provider enforces it.
+    provider_headers = (
+        adapter.outbound_extra_headers() if adapter is not None else {}
+    )
     verbatim = False
     if intent is None or adapter is None or payload is None:
         # P0-4: every non-translatable shape -- unmapped endpoint,
@@ -676,6 +679,7 @@ def execute_coordinator_request(
             client_headers=dict(H.headers.items()),
             body=body,
             stream=wants_stream,
+            provider_headers=provider_headers,
         )
     else:
         canonical = CanonicalRequest(

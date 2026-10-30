@@ -284,6 +284,46 @@ class TestCredentialSubstitutionImpossible(unittest.TestCase):
             adapter.build_request(canonical, target, foreign)
 
 
+class TestProviderOwnedPassthroughHeaders(unittest.TestCase):
+    def test_provider_headers_win_while_body_path_and_identity_are_preserved(self):
+        body = b'{"requests":[{"custom_id":"one"}]}'
+        canonical = passthrough_request(
+            method="POST",
+            url="https://upstream.example.test/v1/batches",
+            client_headers={
+                "Authorization": "Bearer client-token-001",
+                "User-Agent": "Python-urllib/3",
+                "Idempotency-Key": "orx-workunit-7-attempt-1",
+            },
+            body=body,
+            provider_headers={"User-Agent": "FI-Gateway/1.0 (BAMNLABS GATEWAY)"},
+        )
+        target = ProviderTarget(
+            base_url="https://upstream.example.test",
+            provider="freeinference",
+            account="internal",
+        )
+        credential = ProviderCredential(
+            secret="managed-fi-key-001",
+            provider="freeinference",
+            account="internal",
+        )
+
+        request = PassthroughAdapter().build_request(
+            canonical, target, credential,
+        )
+
+        self.assertEqual(request.method, "POST")
+        self.assertEqual(request.url, "https://upstream.example.test/v1/batches")
+        self.assertEqual(request.body, body)
+        self.assertEqual(
+            request.headers["User-Agent"],
+            "FI-Gateway/1.0 (BAMNLABS GATEWAY)",
+        )
+        self.assertEqual(request.headers["Idempotency-Key"], "orx-workunit-7-attempt-1")
+        self.assertEqual(request.headers["Authorization"], "Bearer managed-fi-key-001")
+
+
 class TestEmptySecretRefusedBeforeSocket(unittest.TestCase):
     """P0-02: an empty managed secret never satisfies a secret scheme.
 

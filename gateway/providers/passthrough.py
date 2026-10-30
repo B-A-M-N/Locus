@@ -8,6 +8,8 @@ forward-raw contract instead of falling back to ``_proxy``/``_forward``:
 * method, path, headers and body cross the boundary byte-for-byte
   (``build_outbound_headers`` hygiene still applies: gateway-control,
   hop-by-hop, cookie and duplicate-credential headers never cross);
+* provider-owned headers from the selected route adapter still apply
+  after client headers, even when the endpoint itself is unmapped;
 * the credential is the managed upstream secret when one is bound,
   else the client's own credential headers (pass-through mode);
 * redirects are refused, environment proxies are never inherited
@@ -60,6 +62,7 @@ EXTRA_METHOD = "passthrough_method"
 EXTRA_URL = "passthrough_url"
 EXTRA_BODY = "passthrough_body"
 EXTRA_CLIENT_HEADERS = "passthrough_client_headers"
+EXTRA_PROVIDER_HEADERS = "passthrough_provider_headers"
 
 
 class PassthroughAdapter(ProviderAdapter):
@@ -115,6 +118,7 @@ class PassthroughAdapter(ProviderAdapter):
         raw_body = extra.get(EXTRA_BODY, b"")
         body = bytes(raw_body) if isinstance(raw_body, (bytes, bytearray)) else b""
         client_headers = dict(extra.get(EXTRA_CLIENT_HEADERS, None) or {})
+        provider_headers = dict(extra.get(EXTRA_PROVIDER_HEADERS, None) or {})
         if not url:
             raise ValueError("passthrough requires an explicit upstream URL")
         # P0-08: the validated executable destination is authoritative.
@@ -172,6 +176,7 @@ class PassthroughAdapter(ProviderAdapter):
             # historical Bearer [REDACTED] (empty secret keeps the client
             # credential, which IS the upstream credential there).
             auth_scheme="bearer",
+            extra_headers=provider_headers,
         )
         return ProviderRequest(url=url, method=method, headers=headers, body=body)
 
@@ -303,6 +308,7 @@ def passthrough_request(
     client_headers: Mapping[str, str],
     body: bytes,
     stream: bool = False,
+    provider_headers: Mapping[str, str] | None = None,
 ) -> CanonicalRequest:
     """Build the canonical request carrying a verbatim wire image.
 
@@ -321,5 +327,6 @@ def passthrough_request(
             EXTRA_URL: url,
             EXTRA_BODY: bytes(body or b""),
             EXTRA_CLIENT_HEADERS: dict(client_headers or {}),
+            EXTRA_PROVIDER_HEADERS: dict(provider_headers or {}),
         },
     )
