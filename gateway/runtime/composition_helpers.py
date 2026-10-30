@@ -46,3 +46,20 @@ def shared_admission_policy_config(config: Any) -> Any:
     if per_client_limit == config.max_concurrent_per_client:
         return config
     return replace(config, max_concurrent_per_client=per_client_limit)
+
+
+def admission_policy_snapshot(controllers: Dict[str, AdmissionController]) -> dict:
+    """Serialize only installed numeric quota scopes for deployment receipts."""
+    return {
+        name: {
+            "environment_global": controller.config.max_concurrent_global,
+            "environment_client": controller.config.max_concurrent_per_client,
+            "model_initial": controller.config.max_concurrent_per_model,
+            "model_ceiling": controller.config.model_max_concurrent,
+            "shared_global": (controller.shared_budget.config.max_concurrent_global
+                              if controller.shared_budget is not None else None),
+            "shared_client": (controller.shared_budget.config.max_concurrent_per_client
+                              if controller.shared_budget is not None else None),
+        }
+        for name, controller in controllers.items()
+    }

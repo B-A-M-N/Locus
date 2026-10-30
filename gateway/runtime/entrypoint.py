@@ -2223,7 +2223,9 @@ def main():
     build_commit, code_identity = _startup_build_identity()
     GatewayHandler.build_commit = build_commit
     GatewayHandler.code_identity = code_identity
+    from gateway.runtime.composition_helpers import admission_policy_snapshot
     startup_record = {
+        "admission_limits": admission_policy_snapshot(_runtime.generation.controllers),
         "event": "gateway_startup",
         "deployed_commit": build_commit,
         "code_identity": code_identity,
