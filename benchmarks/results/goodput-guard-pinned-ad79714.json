@@ -1,0 +1,5922 @@
+{
+  "baseline": [
+    {
+      "admission_wait_ms": {
+        "p50": 0.109,
+        "p95": 0.109,
+        "p99": 0.109
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": null,
+            "p95": null,
+            "p99": null
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 0,
+          "completion_ms": {
+            "p50": null,
+            "p95": null,
+            "p99": null
+          },
+          "first_event_ms": {
+            "p50": null,
+            "p95": null,
+            "p99": null
+          },
+          "goodput_rps": 0.0,
+          "rejections": 0,
+          "requests": 0
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 0.109,
+            "p95": 0.109,
+            "p99": 0.109
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 1,
+          "completion_ms": {
+            "p50": 53.764,
+            "p95": 53.764,
+            "p99": 53.764
+          },
+          "first_event_ms": {
+            "p50": 53.196,
+            "p95": 53.196,
+            "p99": 53.196
+          },
+          "goodput_rps": 18.518,
+          "rejections": 0,
+          "requests": 1
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 0,
+        "muse": 1
+      },
+      "completed_terminal_sse": 1,
+      "completion_ms": {
+        "p50": 53.764,
+        "p95": 53.764,
+        "p99": 53.764
+      },
+      "concurrency": 1,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 4,
+        "shared_client_ceiling_matches_meta": false,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.054001,
+      "first_event_ms": {
+        "p50": 53.196,
+        "p95": 53.196,
+        "p99": 53.196
+      },
+      "goodput_rps": 18.518,
+      "observed_controller_peak_by_client": {
+        "muse": 1
+      },
+      "observed_controller_peak_by_model": {
+        "muse-qualification": 1
+      },
+      "observed_shared_global_peak": 1,
+      "peak_rss_bytes_sampled": 34402304,
+      "rejection_codes": {},
+      "rejection_reasons": {},
+      "rejection_scopes": {},
+      "rejection_statuses": {},
+      "rejections": 0,
+      "requests": 1,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.10945100075332448,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 53.764,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 53.196,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c1-n0",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 1,
+      "upstream_peak_by_client": {
+        "muse": 1
+      },
+      "upstream_peak_by_model": {
+        "muse-qualification": 1
+      },
+      "workload": "mixed"
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 0.177,
+        "p95": 0.187,
+        "p99": 0.188
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": 0.166,
+            "p95": 0.166,
+            "p99": 0.166
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 1,
+          "completion_ms": {
+            "p50": 72.073,
+            "p95": 72.073,
+            "p99": 72.073
+          },
+          "first_event_ms": {
+            "p50": 70.902,
+            "p95": 70.902,
+            "p99": 70.902
+          },
+          "goodput_rps": 13.852,
+          "rejections": 0,
+          "requests": 1
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 0.188,
+            "p95": 0.188,
+            "p99": 0.188
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 1,
+          "completion_ms": {
+            "p50": 71.94,
+            "p95": 71.94,
+            "p99": 71.94
+          },
+          "first_event_ms": {
+            "p50": 71.845,
+            "p95": 71.845,
+            "p99": 71.845
+          },
+          "goodput_rps": 13.852,
+          "rejections": 0,
+          "requests": 1
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 1,
+        "muse": 1
+      },
+      "completed_terminal_sse": 2,
+      "completion_ms": {
+        "p50": 72.006,
+        "p95": 72.066,
+        "p99": 72.072
+      },
+      "concurrency": 2,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 4,
+        "shared_client_ceiling_matches_meta": false,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.072193,
+      "first_event_ms": {
+        "p50": 71.374,
+        "p95": 71.798,
+        "p99": 71.836
+      },
+      "goodput_rps": 27.704,
+      "observed_controller_peak_by_client": {
+        "hermes": 1,
+        "muse": 1
+      },
+      "observed_controller_peak_by_model": {
+        "hermes-qualification": 1,
+        "muse-qualification": 1
+      },
+      "observed_shared_global_peak": 2,
+      "peak_rss_bytes_sampled": 43515904,
+      "rejection_codes": {},
+      "rejection_reasons": {},
+      "rejection_scopes": {},
+      "rejection_statuses": {},
+      "rejections": 0,
+      "requests": 2,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.16582999523961917,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 72.073,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 70.902,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c2-n1",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.18833400099538267,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 71.94,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 71.845,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c2-n0",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 2,
+      "upstream_peak_by_client": {
+        "hermes": 1,
+        "muse": 1
+      },
+      "upstream_peak_by_model": {
+        "hermes-qualification": 1,
+        "muse-qualification": 1
+      },
+      "workload": "mixed"
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 0.155,
+        "p95": 0.156,
+        "p99": 0.156
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": 0.155,
+            "p95": 0.156,
+            "p99": 0.156
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 2,
+          "completion_ms": {
+            "p50": 164.523,
+            "p95": 167.444,
+            "p99": 167.703
+          },
+          "first_event_ms": {
+            "p50": 162.562,
+            "p95": 165.488,
+            "p99": 165.748
+          },
+          "goodput_rps": 11.712,
+          "rejections": 0,
+          "requests": 2
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 0.126,
+            "p95": 0.153,
+            "p99": 0.155
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 2,
+          "completion_ms": {
+            "p50": 154.196,
+            "p95": 168.652,
+            "p99": 169.937
+          },
+          "first_event_ms": {
+            "p50": 153.457,
+            "p95": 167.684,
+            "p99": 168.949
+          },
+          "goodput_rps": 11.712,
+          "rejections": 0,
+          "requests": 2
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 2,
+        "muse": 2
+      },
+      "completed_terminal_sse": 4,
+      "completion_ms": {
+        "p50": 164.523,
+        "p95": 169.885,
+        "p99": 170.183
+      },
+      "concurrency": 4,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 4,
+        "shared_client_ceiling_matches_meta": false,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.170764,
+      "first_event_ms": {
+        "p50": 162.562,
+        "p95": 168.747,
+        "p99": 169.161
+      },
+      "goodput_rps": 23.424,
+      "observed_controller_peak_by_client": {
+        "hermes": 2,
+        "muse": 2
+      },
+      "observed_controller_peak_by_model": {
+        "hermes-qualification": 2,
+        "muse-qualification": 2
+      },
+      "observed_shared_global_peak": 4,
+      "peak_rss_bytes_sampled": 50548736,
+      "rejection_codes": {},
+      "rejection_reasons": {},
+      "rejection_scopes": {},
+      "rejection_statuses": {},
+      "rejections": 0,
+      "requests": 4,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.09560800390318036,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 138.133,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 137.648,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c4-n0",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.1541740057291463,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 161.278,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 159.311,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c4-n1",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.1557260038680397,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 167.768,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 165.813,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c4-n3",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.15577399608446285,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 170.258,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 169.265,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c4-n2",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 4,
+      "upstream_peak_by_client": {
+        "hermes": 2,
+        "muse": 2
+      },
+      "upstream_peak_by_model": {
+        "hermes-qualification": 2,
+        "muse-qualification": 2
+      },
+      "workload": "mixed"
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 0.156,
+        "p95": 0.247,
+        "p99": 0.262
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": 0.188,
+            "p95": 0.258,
+            "p99": 0.264
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 3,
+          "completion_ms": {
+            "p50": 220.951,
+            "p95": 228.114,
+            "p99": 228.751
+          },
+          "first_event_ms": {
+            "p50": 217.355,
+            "p95": 227.091,
+            "p99": 227.957
+          },
+          "goodput_rps": 12.917,
+          "rejections": 0,
+          "requests": 3
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 0.146,
+            "p95": 0.163,
+            "p99": 0.165
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 3,
+          "completion_ms": {
+            "p50": 225.044,
+            "p95": 231.187,
+            "p99": 231.733
+          },
+          "first_event_ms": {
+            "p50": 223.692,
+            "p95": 230.668,
+            "p99": 231.288
+          },
+          "goodput_rps": 12.917,
+          "rejections": 0,
+          "requests": 3
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 3,
+        "muse": 3
+      },
+      "completed_terminal_sse": 6,
+      "completion_ms": {
+        "p50": 224.634,
+        "p95": 231.13,
+        "p99": 231.722
+      },
+      "concurrency": 6,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 4,
+        "shared_client_ceiling_matches_meta": false,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.232246,
+      "first_event_ms": {
+        "p50": 223.5,
+        "p95": 230.626,
+        "p99": 231.28
+      },
+      "goodput_rps": 25.835,
+      "observed_controller_peak_by_client": {
+        "hermes": 3,
+        "muse": 3
+      },
+      "observed_controller_peak_by_model": {
+        "hermes-qualification": 3,
+        "muse-qualification": 3
+      },
+      "observed_shared_global_peak": 6,
+      "peak_rss_bytes_sampled": 52076544,
+      "rejection_codes": {},
+      "rejection_reasons": {},
+      "rejection_scopes": {},
+      "rejection_statuses": {},
+      "rejections": 0,
+      "requests": 6,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.18835400260286406,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 212.728,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 209.104,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c6-n3",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.265957998635713,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 220.951,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 217.355,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c6-n5",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.14647400530520827,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 224.223,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 223.692,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c6-n2",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.14410799485631287,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 225.044,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 223.308,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c6-n0",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.14273499982664362,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 228.91,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 228.173,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c6-n1",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.1653180006542243,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 231.87,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 231.443,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c6-n4",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 6,
+      "upstream_peak_by_client": {
+        "hermes": 3,
+        "muse": 3
+      },
+      "upstream_peak_by_model": {
+        "hermes-qualification": 3,
+        "muse-qualification": 3
+      },
+      "workload": "mixed"
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 0.531,
+        "p95": 1.679,
+        "p99": 1.757
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": 0.145,
+            "p95": 1.531,
+            "p99": 1.727
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 4,
+          "completion_ms": {
+            "p50": 206.903,
+            "p95": 220.891,
+            "p99": 221.59
+          },
+          "first_event_ms": {
+            "p50": 205.231,
+            "p95": 219.994,
+            "p99": 220.64
+          },
+          "goodput_rps": 18.0,
+          "rejections": 0,
+          "requests": 4
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 1.03,
+            "p95": 1.454,
+            "p99": 1.49
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 4,
+          "completion_ms": {
+            "p50": 192.354,
+            "p95": 212.985,
+            "p99": 214.386
+          },
+          "first_event_ms": {
+            "p50": 190.697,
+            "p95": 210.806,
+            "p99": 212.038
+          },
+          "goodput_rps": 18.0,
+          "rejections": 0,
+          "requests": 4
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 4,
+        "muse": 4
+      },
+      "completed_terminal_sse": 8,
+      "completion_ms": {
+        "p50": 200.466,
+        "p95": 219.725,
+        "p99": 221.357
+      },
+      "concurrency": 8,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 4,
+        "shared_client_ceiling_matches_meta": false,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.222226,
+      "first_event_ms": {
+        "p50": 198.56,
+        "p95": 218.918,
+        "p99": 220.424
+      },
+      "goodput_rps": 35.999,
+      "observed_controller_peak_by_client": {
+        "hermes": 4,
+        "muse": 4
+      },
+      "observed_controller_peak_by_model": {
+        "hermes-qualification": 4,
+        "muse-qualification": 4
+      },
+      "observed_shared_global_peak": 8,
+      "peak_rss_bytes_sampled": 57946112,
+      "rejection_codes": {},
+      "rejection_reasons": {},
+      "rejection_scopes": {},
+      "rejection_statuses": {},
+      "rejections": 0,
+      "requests": 8,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 1.498689001891762,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 177.249,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 174.11,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n0",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.8574919993407093,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 181.646,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 179.315,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n2",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 1.7760160044417717,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 196.123,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 194.217,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n7",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.14469699817709625,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 197.87,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 195.041,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n1",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.20501200197031721,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 203.063,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 202.078,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n4",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 1.203367006382905,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 214.736,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 212.346,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n6",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.09447200136492029,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 215.935,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 215.42,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n3",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.1453340009902604,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 221.765,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 220.801,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n5",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 8,
+      "upstream_peak_by_client": {
+        "hermes": 4,
+        "muse": 4
+      },
+      "upstream_peak_by_model": {
+        "hermes-qualification": 4,
+        "muse-qualification": 4
+      },
+      "workload": "mixed"
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 0.142,
+        "p95": 0.181,
+        "p99": 0.191
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": 0.145,
+            "p95": 0.184,
+            "p99": 0.192
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 4,
+          "completion_ms": {
+            "p50": 339.07,
+            "p95": 342.021,
+            "p99": 342.433
+          },
+          "first_event_ms": {
+            "p50": 337.852,
+            "p95": 340.348,
+            "p99": 340.698
+          },
+          "goodput_rps": 11.479,
+          "rejections": 2,
+          "requests": 6
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 0.141,
+            "p95": 0.171,
+            "p99": 0.171
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 4,
+          "completion_ms": {
+            "p50": 341.541,
+            "p95": 347.051,
+            "p99": 347.477
+          },
+          "first_event_ms": {
+            "p50": 340.724,
+            "p95": 346.422,
+            "p99": 346.848
+          },
+          "goodput_rps": 11.479,
+          "rejections": 2,
+          "requests": 6
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 6,
+        "muse": 6
+      },
+      "completed_terminal_sse": 8,
+      "completion_ms": {
+        "p50": 339.078,
+        "p95": 346.339,
+        "p99": 347.335
+      },
+      "concurrency": 12,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 4,
+        "shared_client_ceiling_matches_meta": false,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.348452,
+      "first_event_ms": {
+        "p50": 337.953,
+        "p95": 345.712,
+        "p99": 346.706
+      },
+      "goodput_rps": 22.959,
+      "observed_controller_peak_by_client": {
+        "hermes": 4,
+        "muse": 4
+      },
+      "observed_controller_peak_by_model": {
+        "hermes-qualification": 4,
+        "muse-qualification": 4
+      },
+      "observed_shared_global_peak": 8,
+      "peak_rss_bytes_sampled": 59817984,
+      "rejection_codes": {
+        "GATEWAY_AT_CAPACITY": 4
+      },
+      "rejection_reasons": {
+        "client_capacity": 4
+      },
+      "rejection_scopes": {
+        "": 4
+      },
+      "rejection_statuses": {
+        "503": 4
+      },
+      "rejections": 4,
+      "requests": 12,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 21.427,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c12-n4",
+          "response_bytes": 521,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 30.698,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c12-n9",
+          "response_bytes": 523,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 24.991,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c12-n3",
+          "response_bytes": 523,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 28.278,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c12-n8",
+          "response_bytes": 521,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.17102000128943473,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 320.878,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 320.411,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n0",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.193730003957171,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 323.073,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 322.788,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n1",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.16927999968174845,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 339.054,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 338.044,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n10",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.13801600289298221,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 339.102,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 337.841,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n11",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.15109100058907643,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 339.038,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 337.863,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n7",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.15460600116057321,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 342.536,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 340.786,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n5",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.13675799709744751,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 344.028,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 343.404,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n2",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.14568999904440716,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 347.584,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 346.955,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n6",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 8,
+      "upstream_peak_by_client": {
+        "hermes": 4,
+        "muse": 4
+      },
+      "upstream_peak_by_model": {
+        "hermes-qualification": 4,
+        "muse-qualification": 4
+      },
+      "workload": "mixed"
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 0.0,
+        "p95": 0.239,
+        "p99": 0.252
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.203,
+            "p99": 0.231
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 4,
+          "completion_ms": {
+            "p50": 373.193,
+            "p95": 413.537,
+            "p99": 416.631
+          },
+          "first_event_ms": {
+            "p50": 364.548,
+            "p95": 411.099,
+            "p99": 414.968
+          },
+          "goodput_rps": 9.563,
+          "rejections": 6,
+          "requests": 10
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 0.0,
+            "p95": 0.221,
+            "p99": 0.249
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 4,
+          "completion_ms": {
+            "p50": 390.975,
+            "p95": 409.304,
+            "p99": 409.596
+          },
+          "first_event_ms": {
+            "p50": 386.216,
+            "p95": 405.914,
+            "p99": 406.667
+          },
+          "goodput_rps": 9.563,
+          "rejections": 6,
+          "requests": 10
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 10,
+        "muse": 10
+      },
+      "completed_terminal_sse": 8,
+      "completion_ms": {
+        "p50": 383.166,
+        "p95": 414.697,
+        "p99": 416.863
+      },
+      "concurrency": 20,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 4,
+        "shared_client_ceiling_matches_meta": false,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.418299,
+      "first_event_ms": {
+        "p50": 377.77,
+        "p95": 412.757,
+        "p99": 415.299
+      },
+      "goodput_rps": 19.125,
+      "observed_controller_peak_by_client": {
+        "hermes": 4,
+        "muse": 4
+      },
+      "observed_controller_peak_by_model": {
+        "hermes-qualification": 4,
+        "muse-qualification": 4
+      },
+      "observed_shared_global_peak": 8,
+      "peak_rss_bytes_sampled": 61825024,
+      "rejection_codes": {
+        "GATEWAY_AT_CAPACITY": 12
+      },
+      "rejection_reasons": {
+        "client_capacity": 12
+      },
+      "rejection_scopes": {
+        "": 12
+      },
+      "rejection_statuses": {
+        "503": 12
+      },
+      "rejections": 12,
+      "requests": 20,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 19.579,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c20-n1",
+          "response_bytes": 523,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 36.058,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c20-n19",
+          "response_bytes": 524,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 40.478,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c20-n16",
+          "response_bytes": 522,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 41.402,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c20-n4",
+          "response_bytes": 521,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 41.955,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c20-n0",
+          "response_bytes": 521,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 49.574,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c20-n2",
+          "response_bytes": 521,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 53.805,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c20-n11",
+          "response_bytes": 524,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 64.242,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c20-n12",
+          "response_bytes": 522,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 60.558,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c20-n17",
+          "response_bytes": 524,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 69.461,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c20-n5",
+          "response_bytes": 523,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 72.753,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c20-n8",
+          "response_bytes": 521,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "",
+          "admission_wait_ms": 0.0,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 73.992,
+          "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+          "first_event_ms": null,
+          "gateway_error_code": "GATEWAY_AT_CAPACITY",
+          "rate_limit_scope": "",
+          "request_id": "r1-c20-n9",
+          "response_bytes": 523,
+          "retry_admission_reason": "client_capacity",
+          "status": 503,
+          "terminal_logged": null,
+          "terminal_valid": false
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.1164820059784688,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 345.508,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 337.123,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n7",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.23856599727878347,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 354.765,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 345.401,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n15",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.12199499906273559,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 357.337,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 352.907,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n14",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.2556320032454096,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 374.712,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 371.847,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n10",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.10486500104889274,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 391.621,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 383.694,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n13",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.15300600352929905,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 407.237,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 400.584,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n18",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.17815299361245707,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 409.669,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 406.855,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n6",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.15947600331855938,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 417.405,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 415.935,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n3",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 8,
+      "upstream_peak_by_client": {
+        "hermes": 4,
+        "muse": 4
+      },
+      "upstream_peak_by_model": {
+        "hermes-qualification": 4,
+        "muse-qualification": 4
+      },
+      "workload": "mixed"
+    }
+  ],
+  "baseline_commit": "02c3268a88bd8696a6754571b42eb1dc7ca8cdfe",
+  "baseline_repo": "/tmp/fi-gateway-jev-candidate",
+  "current": [
+    {
+      "admission_wait_ms": {
+        "p50": 0.16,
+        "p95": 0.16,
+        "p99": 0.16
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": null,
+            "p95": null,
+            "p99": null
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 0,
+          "completion_ms": {
+            "p50": null,
+            "p95": null,
+            "p99": null
+          },
+          "first_event_ms": {
+            "p50": null,
+            "p95": null,
+            "p99": null
+          },
+          "goodput_rps": 0.0,
+          "rejections": 0,
+          "requests": 0
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 0.16,
+            "p95": 0.16,
+            "p99": 0.16
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 1,
+          "completion_ms": {
+            "p50": 71.588,
+            "p95": 71.588,
+            "p99": 71.588
+          },
+          "first_event_ms": {
+            "p50": 70.055,
+            "p95": 70.055,
+            "p99": 70.055
+          },
+          "goodput_rps": 13.94,
+          "rejections": 0,
+          "requests": 1
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 0,
+        "muse": 1
+      },
+      "completed_terminal_sse": 1,
+      "completion_ms": {
+        "p50": 71.588,
+        "p95": 71.588,
+        "p99": 71.588
+      },
+      "concurrency": 1,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 16,
+        "shared_client_ceiling_matches_meta": true,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.071734,
+      "first_event_ms": {
+        "p50": 70.055,
+        "p95": 70.055,
+        "p99": 70.055
+      },
+      "goodput_rps": 13.94,
+      "observed_controller_peak_by_client": {
+        "muse": 1
+      },
+      "observed_controller_peak_by_model": {
+        "muse-qualification": 1
+      },
+      "observed_shared_global_peak": 1,
+      "peak_rss_bytes_sampled": 38678528,
+      "rejection_codes": {},
+      "rejection_reasons": {},
+      "rejection_scopes": {},
+      "rejection_statuses": {},
+      "rejections": 0,
+      "requests": 1,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.16001900075934827,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 71.588,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 70.055,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c1-n0",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 1,
+      "upstream_peak_by_client": {
+        "muse": 1
+      },
+      "upstream_peak_by_model": {
+        "muse-qualification": 1
+      },
+      "workload": "mixed"
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 0.183,
+        "p95": 0.193,
+        "p99": 0.194
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": 0.171,
+            "p95": 0.171,
+            "p99": 0.171
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 1,
+          "completion_ms": {
+            "p50": 79.164,
+            "p95": 79.164,
+            "p99": 79.164
+          },
+          "first_event_ms": {
+            "p50": 78.283,
+            "p95": 78.283,
+            "p99": 78.283
+          },
+          "goodput_rps": 12.161,
+          "rejections": 0,
+          "requests": 1
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 0.194,
+            "p95": 0.194,
+            "p99": 0.194
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 1,
+          "completion_ms": {
+            "p50": 82.156,
+            "p95": 82.156,
+            "p99": 82.156
+          },
+          "first_event_ms": {
+            "p50": 81.612,
+            "p95": 81.612,
+            "p99": 81.612
+          },
+          "goodput_rps": 12.161,
+          "rejections": 0,
+          "requests": 1
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 1,
+        "muse": 1
+      },
+      "completed_terminal_sse": 2,
+      "completion_ms": {
+        "p50": 80.66,
+        "p95": 82.006,
+        "p99": 82.126
+      },
+      "concurrency": 2,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 16,
+        "shared_client_ceiling_matches_meta": true,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.082232,
+      "first_event_ms": {
+        "p50": 79.947,
+        "p95": 81.446,
+        "p99": 81.579
+      },
+      "goodput_rps": 24.321,
+      "observed_controller_peak_by_client": {
+        "hermes": 1,
+        "muse": 1
+      },
+      "observed_controller_peak_by_model": {
+        "hermes-qualification": 1,
+        "muse-qualification": 1
+      },
+      "observed_shared_global_peak": 2,
+      "peak_rss_bytes_sampled": 48996352,
+      "rejection_codes": {},
+      "rejection_reasons": {},
+      "rejection_scopes": {},
+      "rejection_statuses": {},
+      "rejections": 0,
+      "requests": 2,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.1709889984340407,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 79.164,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 78.283,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c2-n1",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.194159998500254,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 82.156,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 81.612,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c2-n0",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 2,
+      "upstream_peak_by_client": {
+        "hermes": 1,
+        "muse": 1
+      },
+      "upstream_peak_by_model": {
+        "hermes-qualification": 1,
+        "muse-qualification": 1
+      },
+      "workload": "mixed"
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 0.163,
+        "p95": 0.169,
+        "p99": 0.169
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": 0.165,
+            "p95": 0.169,
+            "p99": 0.169
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 2,
+          "completion_ms": {
+            "p50": 155.28,
+            "p95": 156.107,
+            "p99": 156.181
+          },
+          "first_event_ms": {
+            "p50": 153.543,
+            "p95": 154.524,
+            "p99": 154.611
+          },
+          "goodput_rps": 12.754,
+          "rejections": 0,
+          "requests": 2
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 0.16,
+            "p95": 0.166,
+            "p99": 0.166
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 2,
+          "completion_ms": {
+            "p50": 140.464,
+            "p95": 143.741,
+            "p99": 144.032
+          },
+          "first_event_ms": {
+            "p50": 136.019,
+            "p95": 139.227,
+            "p99": 139.513
+          },
+          "goodput_rps": 12.754,
+          "rejections": 0,
+          "requests": 2
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 2,
+        "muse": 2
+      },
+      "completed_terminal_sse": 4,
+      "completion_ms": {
+        "p50": 149.233,
+        "p95": 155.923,
+        "p99": 156.144
+      },
+      "concurrency": 4,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 16,
+        "shared_client_ceiling_matches_meta": true,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.156813,
+      "first_event_ms": {
+        "p50": 146.019,
+        "p95": 154.306,
+        "p99": 154.568
+      },
+      "goodput_rps": 25.508,
+      "observed_controller_peak_by_client": {
+        "hermes": 2,
+        "muse": 2
+      },
+      "observed_controller_peak_by_model": {
+        "hermes-qualification": 2,
+        "muse-qualification": 2
+      },
+      "observed_shared_global_peak": 4,
+      "peak_rss_bytes_sampled": 51167232,
+      "rejection_codes": {},
+      "rejection_reasons": {},
+      "rejection_scopes": {},
+      "rejection_statuses": {},
+      "rejections": 0,
+      "requests": 4,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.15285400149878114,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 136.822,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 132.453,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c4-n2",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.16620699898339808,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 144.105,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 139.584,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c4-n0",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.1691029974608682,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 154.36,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 152.454,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c4-n3",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.16002399934222922,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 156.199,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 154.633,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c4-n1",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 4,
+      "upstream_peak_by_client": {
+        "hermes": 2,
+        "muse": 2
+      },
+      "upstream_peak_by_model": {
+        "hermes-qualification": 2,
+        "muse-qualification": 2
+      },
+      "workload": "mixed"
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 0.161,
+        "p95": 0.203,
+        "p99": 0.212
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": 0.155,
+            "p95": 0.169,
+            "p99": 0.171
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 3,
+          "completion_ms": {
+            "p50": 181.295,
+            "p95": 182.534,
+            "p99": 182.644
+          },
+          "first_event_ms": {
+            "p50": 179.919,
+            "p95": 181.249,
+            "p99": 181.367
+          },
+          "goodput_rps": 16.324,
+          "rejections": 0,
+          "requests": 3
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 0.164,
+            "p95": 0.209,
+            "p99": 0.213
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 3,
+          "completion_ms": {
+            "p50": 172.811,
+            "p95": 181.285,
+            "p99": 182.038
+          },
+          "first_event_ms": {
+            "p50": 170.795,
+            "p95": 178.903,
+            "p99": 179.624
+          },
+          "goodput_rps": 16.324,
+          "rejections": 0,
+          "requests": 3
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 3,
+        "muse": 3
+      },
+      "completed_terminal_sse": 6,
+      "completion_ms": {
+        "p50": 177.053,
+        "p95": 182.56,
+        "p99": 182.65
+      },
+      "concurrency": 6,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 16,
+        "shared_client_ceiling_matches_meta": true,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.183784,
+      "first_event_ms": {
+        "p50": 175.299,
+        "p95": 181.028,
+        "p99": 181.323
+      },
+      "goodput_rps": 32.647,
+      "observed_controller_peak_by_client": {
+        "hermes": 3,
+        "muse": 3
+      },
+      "observed_controller_peak_by_model": {
+        "hermes-qualification": 3,
+        "muse-qualification": 3
+      },
+      "observed_shared_global_peak": 6,
+      "peak_rss_bytes_sampled": 52940800,
+      "rejection_codes": {},
+      "rejection_reasons": {},
+      "rejection_scopes": {},
+      "rejection_statuses": {},
+      "rejections": 0,
+      "requests": 6,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.1644489966565743,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 148.216,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 147.987,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c6-n2",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.14606500189984217,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 157.923,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 156.358,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c6-n3",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.15703199460403994,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 172.811,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 170.795,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c6-n4",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.2141660006600432,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 182.226,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 179.804,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c6-n0",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.15451400395249948,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 181.295,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 179.919,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c6-n1",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.17089400353142992,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 182.672,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 181.397,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c6-n5",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 6,
+      "upstream_peak_by_client": {
+        "hermes": 3,
+        "muse": 3
+      },
+      "upstream_peak_by_model": {
+        "hermes-qualification": 3,
+        "muse-qualification": 3
+      },
+      "workload": "mixed"
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 0.146,
+        "p95": 0.173,
+        "p99": 0.174
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": 0.13,
+            "p95": 0.146,
+            "p99": 0.146
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 4,
+          "completion_ms": {
+            "p50": 411.031,
+            "p95": 419.556,
+            "p99": 419.868
+          },
+          "first_event_ms": {
+            "p50": 410.075,
+            "p95": 418.646,
+            "p99": 419.013
+          },
+          "goodput_rps": 9.514,
+          "rejections": 0,
+          "requests": 4
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 0.166,
+            "p95": 0.174,
+            "p99": 0.174
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 4,
+          "completion_ms": {
+            "p50": 388.15,
+            "p95": 408.656,
+            "p99": 410.31
+          },
+          "first_event_ms": {
+            "p50": 384.289,
+            "p95": 407.768,
+            "p99": 409.665
+          },
+          "goodput_rps": 9.514,
+          "rejections": 0,
+          "requests": 4
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 4,
+        "muse": 4
+      },
+      "completed_terminal_sse": 8,
+      "completion_ms": {
+        "p50": 400.827,
+        "p95": 419.036,
+        "p99": 419.764
+      },
+      "concurrency": 8,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 16,
+        "shared_client_ceiling_matches_meta": true,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.420433,
+      "first_event_ms": {
+        "p50": 399.218,
+        "p95": 418.034,
+        "p99": 418.891
+      },
+      "goodput_rps": 19.028,
+      "observed_controller_peak_by_client": {
+        "hermes": 4,
+        "muse": 4
+      },
+      "observed_controller_peak_by_model": {
+        "hermes-qualification": 4,
+        "muse-qualification": 4
+      },
+      "observed_shared_global_peak": 8,
+      "peak_rss_bytes_sampled": 59195392,
+      "rejection_codes": {},
+      "rejection_reasons": {},
+      "rejection_scopes": {},
+      "rejection_statuses": {},
+      "rejections": 0,
+      "requests": 8,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.171469000633806,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 378.658,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 374.246,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n0",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.17393799498677254,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 379.363,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 364.645,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n4",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.11518799874465913,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 385.898,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 376.704,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n5",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.16006700025172904,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 396.937,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 394.333,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n2",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.1460170024074614,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 404.716,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 404.103,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n3",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.14171500515658408,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 410.724,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 410.139,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n6",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.14504700084216893,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 417.345,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 416.046,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n7",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.10286500037182122,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 419.946,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 419.105,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c8-n1",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 8,
+      "upstream_peak_by_client": {
+        "hermes": 4,
+        "muse": 4
+      },
+      "upstream_peak_by_model": {
+        "hermes-qualification": 4,
+        "muse-qualification": 4
+      },
+      "workload": "mixed"
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 0.167,
+        "p95": 0.209,
+        "p99": 0.226
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": 0.174,
+            "p95": 0.22,
+            "p99": 0.228
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 6,
+          "completion_ms": {
+            "p50": 532.86,
+            "p95": 564.757,
+            "p99": 569.482
+          },
+          "first_event_ms": {
+            "p50": 522.092,
+            "p95": 561.038,
+            "p99": 567.16
+          },
+          "goodput_rps": 10.479,
+          "rejections": 0,
+          "requests": 6
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 0.142,
+            "p95": 0.172,
+            "p99": 0.172
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 6,
+          "completion_ms": {
+            "p50": 563.014,
+            "p95": 570.054,
+            "p99": 570.148
+          },
+          "first_event_ms": {
+            "p50": 558.502,
+            "p95": 566.83,
+            "p99": 567.601
+          },
+          "goodput_rps": 10.479,
+          "rejections": 0,
+          "requests": 6
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 6,
+        "muse": 6
+      },
+      "completed_terminal_sse": 12,
+      "completion_ms": {
+        "p50": 541.299,
+        "p95": 570.392,
+        "p99": 570.609
+      },
+      "concurrency": 12,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 16,
+        "shared_client_ceiling_matches_meta": true,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.572585,
+      "first_event_ms": {
+        "p50": 535.661,
+        "p95": 568.197,
+        "p99": 568.591
+      },
+      "goodput_rps": 20.958,
+      "observed_controller_peak_by_client": {
+        "hermes": 6,
+        "muse": 6
+      },
+      "observed_controller_peak_by_model": {
+        "hermes-qualification": 6,
+        "muse-qualification": 6
+      },
+      "observed_shared_global_peak": 12,
+      "peak_rss_bytes_sampled": 60993536,
+      "rejection_codes": {},
+      "rejection_reasons": {},
+      "rejection_scopes": {},
+      "rejection_statuses": {},
+      "rejections": 0,
+      "requests": 12,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.1640170012251474,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 518.688,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 495.192,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n1",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.10759500582935289,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 520.884,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 505.812,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n2",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.14302899944595993,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 525.731,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 519.288,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n8",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.16996900376398116,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 527.238,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 510.085,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n9",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.177802998223342,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 530.16,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 510.945,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n7",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.2301540007465519,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 535.559,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 533.239,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n3",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.09909200161928311,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 547.039,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 538.083,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n5",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.17220500012626871,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 556.758,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 553.568,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n10",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.17190200014738366,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 570.171,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 567.794,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n0",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.14017200010130182,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 569.269,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 563.436,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n6",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.14149900380289182,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 569.704,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 563.939,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n4",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.19141299708280712,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 570.663,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 568.69,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c12-n11",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 12,
+      "upstream_peak_by_client": {
+        "hermes": 6,
+        "muse": 6
+      },
+      "upstream_peak_by_model": {
+        "hermes-qualification": 6,
+        "muse-qualification": 6
+      },
+      "workload": "mixed"
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 0.171,
+        "p95": 316.19,
+        "p99": 385.347
+      },
+      "by_client": {
+        "hermes": {
+          "admission_wait_ms": {
+            "p50": 0.185,
+            "p95": 299.214,
+            "p99": 309.155
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 10,
+          "completion_ms": {
+            "p50": 524.495,
+            "p95": 617.762,
+            "p99": 621.983
+          },
+          "first_event_ms": {
+            "p50": 521.107,
+            "p95": 616.449,
+            "p99": 621.16
+          },
+          "goodput_rps": 16.028,
+          "rejections": 0,
+          "requests": 10
+        },
+        "muse": {
+          "admission_wait_ms": {
+            "p50": 0.161,
+            "p95": 357.128,
+            "p99": 393.534
+          },
+          "client_failures": 0,
+          "completed_terminal_sse": 10,
+          "completion_ms": {
+            "p50": 532.269,
+            "p95": 606.04,
+            "p99": 612.181
+          },
+          "first_event_ms": {
+            "p50": 528.225,
+            "p95": 605.126,
+            "p99": 611.106
+          },
+          "goodput_rps": 16.028,
+          "rejections": 0,
+          "requests": 10
+        }
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_le_8": true,
+        "shared_global_peak_le_24": true
+      },
+      "circuit_openings": 0,
+      "client_failures": 0,
+      "client_mix": {
+        "hermes": 10,
+        "muse": 10
+      },
+      "completed_terminal_sse": 20,
+      "completion_ms": {
+        "p50": 528.514,
+        "p95": 614.182,
+        "p99": 621.267
+      },
+      "concurrency": 20,
+      "controller_state": {
+        "active_upstream_at_completion": 0,
+        "health_state": "healthy",
+        "queued_at_completion": 0,
+        "shared_accounting_anomalies": 0,
+        "shared_gateway": {
+          "active": 0,
+          "limit": 24
+        }
+      },
+      "effective_policy": {
+        "admission_deadline_seconds": 3.0,
+        "base_max_concurrent_global": 24,
+        "base_max_concurrent_per_client": 4,
+        "local_max_concurrent_per_client": 16,
+        "per_client_queue_limit": 32,
+        "per_model_limit": 8,
+        "provider_environment": "meta",
+        "queue_limit": 64,
+        "retries": 0,
+        "scoped_max_concurrent_per_client": 16,
+        "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+        "shared_budget_max_per_client": 16,
+        "shared_client_ceiling_matches_meta": true,
+        "upstream": "loopback mock"
+      },
+      "elapsed_seconds": 0.623899,
+      "first_event_ms": {
+        "p50": 525.875,
+        "p95": 613.088,
+        "p99": 620.488
+      },
+      "goodput_rps": 32.056,
+      "observed_controller_peak_by_client": {
+        "hermes": 8,
+        "muse": 8
+      },
+      "observed_controller_peak_by_model": {
+        "hermes-qualification": 8,
+        "muse-qualification": 8
+      },
+      "observed_shared_global_peak": 16,
+      "peak_rss_bytes_sampled": 63250432,
+      "rejection_codes": {},
+      "rejection_reasons": {},
+      "rejection_scopes": {},
+      "rejection_statuses": {},
+      "rejections": 0,
+      "requests": 20,
+      "reservation_anomalies": 0,
+      "results": [
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.17467999714426696,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 350.194,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 345.474,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n16",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.17613099771551788,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 356.015,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 349.783,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n11",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.19303399312775582,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 386.394,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 380.938,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n5",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.09375000081490725,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 434.13,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 430.502,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n1",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.16523399972356856,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 443.184,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 433.54,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n3",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.17400899378117174,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 454.661,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 449.111,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n2",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.13855600263923407,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 507.972,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 493.615,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n4",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.1672689977567643,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 509.799,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 497.954,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n0",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.19718400290003046,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 515.481,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 509.6,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n13",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.15434200031450018,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 523.52,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 519.135,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n6",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.14506700244965032,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 533.508,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 533.454,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n19",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.22058500326238573,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 538.065,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 532.614,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n15",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.08436499774688855,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 541.017,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 537.314,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n12",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.07853999704821035,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 541.834,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 540.02,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n8",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.144322999403812,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 550.602,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 547.848,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n18",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 0.14527399616781622,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 560.789,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 558.493,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n9",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 301.50679699727334,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 596.659,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 595.989,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n14",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 284.026059001917,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 611.313,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 609.251,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n7",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 402.635812999506,
+          "client": "muse",
+          "client_error": "",
+          "completion_ms": 613.716,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 612.601,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n10",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        },
+        {
+          "admission_state": "admitted",
+          "admission_wait_ms": 311.64047199854394,
+          "client": "hermes",
+          "client_error": "",
+          "completion_ms": 623.038,
+          "final_gateway_outcome": "success",
+          "first_event_ms": 622.338,
+          "gateway_error_code": "",
+          "rate_limit_scope": "unknown",
+          "request_id": "r1-c20-n17",
+          "response_bytes": 140,
+          "retry_admission_reason": "",
+          "status": 200,
+          "terminal_logged": true,
+          "terminal_valid": true
+        }
+      ],
+      "run": 1,
+      "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+      "upstream_peak_active": 10,
+      "upstream_peak_by_client": {
+        "hermes": 5,
+        "muse": 5
+      },
+      "upstream_peak_by_model": {
+        "hermes-qualification": 5,
+        "muse-qualification": 5
+      },
+      "workload": "mixed"
+    }
+  ],
+  "current_commit": "ad79714fdf9ccbb9c833013fbf4f3a31fe0eecaf",
+  "current_repo": "/tmp/fi-gateway-streaming-backpressure",
+  "exact_burst": {
+    "baseline": [
+      {
+        "admission_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.308,
+          "p99": 0.331
+        },
+        "by_client": {
+          "hermes": {
+            "admission_wait_ms": {
+              "p50": 0.247,
+              "p95": 0.308,
+              "p99": 0.309
+            },
+            "client_failures": 0,
+            "completed_terminal_sse": 4,
+            "completion_ms": {
+              "p50": 427.091,
+              "p95": 437.314,
+              "p99": 437.992
+            },
+            "first_event_ms": {
+              "p50": 424.596,
+              "p95": 435.564,
+              "p99": 436.513
+            },
+            "goodput_rps": 9.108,
+            "rejections": 0,
+            "requests": 4
+          },
+          "muse": {
+            "admission_wait_ms": {
+              "p50": 0.0,
+              "p95": 0.167,
+              "p99": 0.303
+            },
+            "client_failures": 0,
+            "completed_terminal_sse": 4,
+            "completion_ms": {
+              "p50": 405.211,
+              "p95": 432.657,
+              "p99": 433.922
+            },
+            "first_event_ms": {
+              "p50": 400.452,
+              "p95": 428.775,
+              "p99": 430.406
+            },
+            "goodput_rps": 9.108,
+            "rejections": 16,
+            "requests": 20
+          }
+        },
+        "capacity_assertions": {
+          "per_client_reservation_peaks_le_limit": true,
+          "per_model_reservation_peaks_le_8": true,
+          "shared_global_peak_le_24": true
+        },
+        "circuit_openings": 0,
+        "client_failures": 0,
+        "client_mix": {
+          "hermes": 4,
+          "muse": 20
+        },
+        "completed_terminal_sse": 8,
+        "completion_ms": {
+          "p50": 422.686,
+          "p95": 436.789,
+          "p99": 437.887
+        },
+        "concurrency": 24,
+        "controller_state": {
+          "active_upstream_at_completion": 0,
+          "health_state": "healthy",
+          "queued_at_completion": 0,
+          "shared_accounting_anomalies": 0,
+          "shared_gateway": {
+            "active": 0,
+            "limit": 24
+          }
+        },
+        "effective_policy": {
+          "admission_deadline_seconds": 3.0,
+          "base_max_concurrent_global": 24,
+          "base_max_concurrent_per_client": 4,
+          "local_max_concurrent_per_client": 16,
+          "per_client_queue_limit": 32,
+          "per_model_limit": 8,
+          "provider_environment": "meta",
+          "queue_limit": 64,
+          "retries": 0,
+          "scoped_max_concurrent_per_client": 16,
+          "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+          "shared_budget_max_per_client": 4,
+          "shared_client_ceiling_matches_meta": false,
+          "upstream": "loopback mock"
+        },
+        "elapsed_seconds": 0.439192,
+        "first_event_ms": {
+          "p50": 418.784,
+          "p95": 434.672,
+          "p99": 436.334
+        },
+        "goodput_rps": 18.215,
+        "observed_controller_peak_by_client": {
+          "hermes": 4,
+          "muse": 4
+        },
+        "observed_controller_peak_by_model": {
+          "hermes-qualification": 4,
+          "muse-code": 4
+        },
+        "observed_shared_global_peak": 8,
+        "peak_rss_bytes_sampled": 63217664,
+        "rejection_codes": {
+          "GATEWAY_AT_CAPACITY": 16
+        },
+        "rejection_reasons": {
+          "client_capacity": 16
+        },
+        "rejection_scopes": {
+          "": 16
+        },
+        "rejection_statuses": {
+          "503": 16
+        },
+        "rejections": 16,
+        "requests": 24,
+        "reservation_anomalies": 0,
+        "results": [
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 19.857,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n12",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 23.961,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n13",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 26.353,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n17",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 31.381,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n0",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 41.973,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n11",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 51.894,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n14",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 52.283,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n10",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 55.555,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n2",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 57.964,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n16",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 80.747,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n8",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 85.936,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n6",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 86.929,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n7",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 87.817,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n9",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 94.821,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n19",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 89.346,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n18",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 105.394,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r1-muse-code20-hermes4-n4",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.1569579981151037,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 385.794,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 383.686,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n1",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.15781199908815324,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 386.727,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 381.131,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n3",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.19633900228654966,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 390.688,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 387.083,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n23",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.1347619981970638,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 421.677,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 420.35,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n21",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.33748900023056194,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 423.695,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 417.218,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n5",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.15116499707801268,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 434.238,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 430.814,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n15",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.30947800405556336,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 432.506,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 428.841,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n22",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.29801799973938614,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 438.162,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 436.75,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n20",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          }
+        ],
+        "run": 1,
+        "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+        "upstream_peak_active": 8,
+        "upstream_peak_by_client": {
+          "hermes": 4,
+          "muse": 4
+        },
+        "upstream_peak_by_model": {
+          "hermes-qualification": 4,
+          "muse-code": 4
+        },
+        "workload": "muse-code20-hermes4"
+      },
+      {
+        "admission_wait_ms": {
+          "p50": 0.0,
+          "p95": 0.199,
+          "p99": 0.223
+        },
+        "by_client": {
+          "hermes": {
+            "admission_wait_ms": {
+              "p50": 0.194,
+              "p95": 0.225,
+              "p99": 0.228
+            },
+            "client_failures": 0,
+            "completed_terminal_sse": 4,
+            "completion_ms": {
+              "p50": 380.01,
+              "p95": 389.074,
+              "p99": 389.708
+            },
+            "first_event_ms": {
+              "p50": 379.659,
+              "p95": 388.58,
+              "p99": 389.166
+            },
+            "goodput_rps": 10.247,
+            "rejections": 0,
+            "requests": 4
+          },
+          "muse": {
+            "admission_wait_ms": {
+              "p50": 0.0,
+              "p95": 0.165,
+              "p99": 0.17
+            },
+            "client_failures": 0,
+            "completed_terminal_sse": 4,
+            "completion_ms": {
+              "p50": 372.344,
+              "p95": 386.371,
+              "p99": 387.967
+            },
+            "first_event_ms": {
+              "p50": 369.248,
+              "p95": 384.762,
+              "p99": 386.754
+            },
+            "goodput_rps": 10.247,
+            "rejections": 16,
+            "requests": 20
+          }
+        },
+        "capacity_assertions": {
+          "per_client_reservation_peaks_le_limit": true,
+          "per_model_reservation_peaks_le_8": true,
+          "shared_global_peak_le_24": true
+        },
+        "circuit_openings": 0,
+        "client_failures": 0,
+        "client_mix": {
+          "hermes": 4,
+          "muse": 20
+        },
+        "completed_terminal_sse": 8,
+        "completion_ms": {
+          "p50": 375.252,
+          "p95": 389.342,
+          "p99": 389.762
+        },
+        "concurrency": 24,
+        "controller_state": {
+          "active_upstream_at_completion": 0,
+          "health_state": "healthy",
+          "queued_at_completion": 0,
+          "shared_accounting_anomalies": 0,
+          "shared_gateway": {
+            "active": 0,
+            "limit": 24
+          }
+        },
+        "effective_policy": {
+          "admission_deadline_seconds": 3.0,
+          "base_max_concurrent_global": 24,
+          "base_max_concurrent_per_client": 4,
+          "local_max_concurrent_per_client": 16,
+          "per_client_queue_limit": 32,
+          "per_model_limit": 8,
+          "provider_environment": "meta",
+          "queue_limit": 64,
+          "retries": 0,
+          "scoped_max_concurrent_per_client": 16,
+          "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+          "shared_budget_max_per_client": 4,
+          "shared_client_ceiling_matches_meta": false,
+          "upstream": "loopback mock"
+        },
+        "elapsed_seconds": 0.390348,
+        "first_event_ms": {
+          "p50": 372.774,
+          "p95": 388.592,
+          "p99": 389.169
+        },
+        "goodput_rps": 20.495,
+        "observed_controller_peak_by_client": {
+          "hermes": 4,
+          "muse": 4
+        },
+        "observed_controller_peak_by_model": {
+          "hermes-qualification": 4,
+          "muse-code": 4
+        },
+        "observed_shared_global_peak": 8,
+        "peak_rss_bytes_sampled": 64745472,
+        "rejection_codes": {
+          "GATEWAY_AT_CAPACITY": 16
+        },
+        "rejection_reasons": {
+          "client_capacity": 16
+        },
+        "rejection_scopes": {
+          "": 16
+        },
+        "rejection_statuses": {
+          "503": 16
+        },
+        "rejections": 16,
+        "requests": 24,
+        "reservation_anomalies": 0,
+        "results": [
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 11.733,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n2",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 12.847,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n3",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 26.055,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n12",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 26.37,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n17",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 28.026,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n11",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 27.253,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n4",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 36.95,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n16",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 37.677,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n8",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 42.629,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n5",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 45.066,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n15",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 47.674,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n9",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 56.019,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n18",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 67.211,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n6",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 70.701,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n14",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 68.895,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n10",
+            "response_bytes": 529,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "",
+            "admission_wait_ms": 0.0,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 73.752,
+            "final_gateway_outcome": "GATEWAY_AT_CAPACITY",
+            "first_event_ms": null,
+            "gateway_error_code": "GATEWAY_AT_CAPACITY",
+            "rate_limit_scope": "",
+            "request_id": "r2-muse-code20-hermes4-n7",
+            "response_bytes": 528,
+            "retry_admission_reason": "client_capacity",
+            "status": 503,
+            "terminal_logged": null,
+            "terminal_valid": false
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.17127599858213216,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 356.559,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 356.216,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n19",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.20032099564559758,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 363.498,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 359.641,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n23",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.16416599828517064,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 369.62,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 367.841,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n0",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.14047399599803612,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 375.067,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 370.655,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n1",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.16308099293382838,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 375.437,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 374.893,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n20",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.22919099865248427,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 384.582,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 384.425,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n21",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.08202699973480776,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 388.366,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 387.252,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n13",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.18861099670175463,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 389.867,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 389.313,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n22",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          }
+        ],
+        "run": 2,
+        "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+        "upstream_peak_active": 8,
+        "upstream_peak_by_client": {
+          "hermes": 4,
+          "muse": 4
+        },
+        "upstream_peak_by_model": {
+          "hermes-qualification": 4,
+          "muse-code": 4
+        },
+        "workload": "muse-code20-hermes4"
+      }
+    ],
+    "current": [
+      {
+        "admission_wait_ms": {
+          "p50": 176.864,
+          "p95": 520.394,
+          "p99": 529.796
+        },
+        "by_client": {
+          "hermes": {
+            "admission_wait_ms": {
+              "p50": 0.219,
+              "p95": 0.275,
+              "p99": 0.283
+            },
+            "client_failures": 0,
+            "completed_terminal_sse": 4,
+            "completion_ms": {
+              "p50": 409.289,
+              "p95": 420.353,
+              "p99": 421.611
+            },
+            "first_event_ms": {
+              "p50": 387.412,
+              "p95": 399.19,
+              "p99": 400.847
+            },
+            "goodput_rps": 5.784,
+            "rejections": 0,
+            "requests": 4
+          },
+          "muse": {
+            "admission_wait_ms": {
+              "p50": 369.085,
+              "p95": 521.268,
+              "p99": 530.269
+            },
+            "client_failures": 0,
+            "completed_terminal_sse": 20,
+            "completion_ms": {
+              "p50": 575.36,
+              "p95": 687.675,
+              "p99": 690.253
+            },
+            "first_event_ms": {
+              "p50": 569.794,
+              "p95": 686.412,
+              "p99": 689.294
+            },
+            "goodput_rps": 28.918,
+            "rejections": 0,
+            "requests": 20
+          }
+        },
+        "capacity_assertions": {
+          "per_client_reservation_peaks_le_limit": true,
+          "per_model_reservation_peaks_le_8": true,
+          "shared_global_peak_le_24": true
+        },
+        "circuit_openings": 0,
+        "client_failures": 0,
+        "client_mix": {
+          "hermes": 4,
+          "muse": 20
+        },
+        "completed_terminal_sse": 24,
+        "completion_ms": {
+          "p50": 432.015,
+          "p95": 686.019,
+          "p99": 690.117
+        },
+        "concurrency": 24,
+        "controller_state": {
+          "active_upstream_at_completion": 0,
+          "health_state": "healthy",
+          "queued_at_completion": 0,
+          "shared_accounting_anomalies": 0,
+          "shared_gateway": {
+            "active": 0,
+            "limit": 24
+          }
+        },
+        "effective_policy": {
+          "admission_deadline_seconds": 3.0,
+          "base_max_concurrent_global": 24,
+          "base_max_concurrent_per_client": 4,
+          "local_max_concurrent_per_client": 16,
+          "per_client_queue_limit": 32,
+          "per_model_limit": 8,
+          "provider_environment": "meta",
+          "queue_limit": 64,
+          "retries": 0,
+          "scoped_max_concurrent_per_client": 16,
+          "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+          "shared_budget_max_per_client": 16,
+          "shared_client_ceiling_matches_meta": true,
+          "upstream": "loopback mock"
+        },
+        "elapsed_seconds": 0.691609,
+        "first_event_ms": {
+          "p50": 422.778,
+          "p95": 684.864,
+          "p99": 689.142
+        },
+        "goodput_rps": 34.702,
+        "observed_controller_peak_by_client": {
+          "hermes": 4,
+          "muse": 8
+        },
+        "observed_controller_peak_by_model": {
+          "hermes-qualification": 4,
+          "muse-code": 8
+        },
+        "observed_shared_global_peak": 12,
+        "peak_rss_bytes_sampled": 64626688,
+        "rejection_codes": {},
+        "rejection_reasons": {},
+        "rejection_scopes": {},
+        "rejection_statuses": {},
+        "rejections": 0,
+        "requests": 24,
+        "reservation_anomalies": 0,
+        "results": [
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.1713620004011318,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 358.593,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 352.518,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n10",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.21583999478025362,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 399.23,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 352.394,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n21",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.2844949995051138,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 407.138,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 387.455,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n23",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.15206800162559375,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 408.925,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 385.378,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n1",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.22229799651540816,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 411.441,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 387.369,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n20",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.1543239995953627,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 414.74,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 387.078,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n18",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.16086999676190317,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 414.81,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 388.259,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n11",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.1724620015011169,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 414.906,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 388.414,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n6",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.13179500092519447,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 416.919,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 401.926,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n7",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.15267600247170776,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 421.533,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 401.052,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n3",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.15147600061027333,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 421.926,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 401.261,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n22",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.1423680005245842,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 423.989,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 408.664,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n15",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 353.4425870020641,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 440.042,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 436.892,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n13",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 384.2316860027495,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 572.54,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 569.364,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n14",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 380.36687600106234,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 578.18,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 570.224,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n19",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 369.70570999983465,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 593.249,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 593.0,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n5",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 376.15998499677517,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 597.562,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 597.067,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n0",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 386.9851249983185,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 604.816,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 602.739,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n4",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 375.1513969982625,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 603.913,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 600.32,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n2",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 368.46506599977147,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 615.106,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 613.991,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n9",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 384.833420997893,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 625.859,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 623.96,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n12",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 518.8023430018802,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 677.601,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 677.171,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n8",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 520.6754069949966,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 687.505,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 686.222,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n16",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 532.5197470010608,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 690.897,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 690.014,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r1-muse-code20-hermes4-n17",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          }
+        ],
+        "run": 1,
+        "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+        "upstream_peak_active": 12,
+        "upstream_peak_by_client": {
+          "hermes": 4,
+          "muse": 8
+        },
+        "upstream_peak_by_model": {
+          "hermes-qualification": 4,
+          "muse-code": 8
+        },
+        "workload": "muse-code20-hermes4"
+      },
+      {
+        "admission_wait_ms": {
+          "p50": 197.091,
+          "p95": 677.405,
+          "p99": 682.804
+        },
+        "by_client": {
+          "hermes": {
+            "admission_wait_ms": {
+              "p50": 0.203,
+              "p95": 0.283,
+              "p99": 0.291
+            },
+            "client_failures": 0,
+            "completed_terminal_sse": 4,
+            "completion_ms": {
+              "p50": 474.721,
+              "p95": 484.865,
+              "p99": 486.051
+            },
+            "first_event_ms": {
+              "p50": 427.209,
+              "p95": 441.172,
+              "p99": 441.678
+            },
+            "goodput_rps": 4.52,
+            "rejections": 0,
+            "requests": 4
+          },
+          "muse": {
+            "admission_wait_ms": {
+              "p50": 413.476,
+              "p95": 679.314,
+              "p99": 682.998
+            },
+            "client_failures": 0,
+            "completed_terminal_sse": 20,
+            "completion_ms": {
+              "p50": 738.8,
+              "p95": 878.827,
+              "p99": 882.098
+            },
+            "first_event_ms": {
+              "p50": 729.797,
+              "p95": 877.354,
+              "p99": 881.15
+            },
+            "goodput_rps": 22.601,
+            "rejections": 0,
+            "requests": 20
+          }
+        },
+        "capacity_assertions": {
+          "per_client_reservation_peaks_le_limit": true,
+          "per_model_reservation_peaks_le_8": true,
+          "shared_global_peak_le_24": true
+        },
+        "circuit_openings": 0,
+        "client_failures": 0,
+        "client_mix": {
+          "hermes": 4,
+          "muse": 20
+        },
+        "completed_terminal_sse": 24,
+        "completion_ms": {
+          "p50": 585.746,
+          "p95": 878.408,
+          "p99": 881.926
+        },
+        "concurrency": 24,
+        "controller_state": {
+          "active_upstream_at_completion": 0,
+          "health_state": "healthy",
+          "queued_at_completion": 0,
+          "shared_accounting_anomalies": 0,
+          "shared_gateway": {
+            "active": 0,
+            "limit": 24
+          }
+        },
+        "effective_policy": {
+          "admission_deadline_seconds": 3.0,
+          "base_max_concurrent_global": 24,
+          "base_max_concurrent_per_client": 4,
+          "local_max_concurrent_per_client": 16,
+          "per_client_queue_limit": 32,
+          "per_model_limit": 8,
+          "provider_environment": "meta",
+          "queue_limit": 64,
+          "retries": 0,
+          "scoped_max_concurrent_per_client": 16,
+          "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+          "shared_budget_max_per_client": 16,
+          "shared_client_ceiling_matches_meta": true,
+          "upstream": "loopback mock"
+        },
+        "elapsed_seconds": 0.884928,
+        "first_event_ms": {
+          "p50": 568.052,
+          "p95": 876.809,
+          "p99": 880.95
+        },
+        "goodput_rps": 27.121,
+        "observed_controller_peak_by_client": {
+          "hermes": 4,
+          "muse": 8
+        },
+        "observed_controller_peak_by_model": {
+          "hermes-qualification": 4,
+          "muse-code": 8
+        },
+        "observed_shared_global_peak": 12,
+        "peak_rss_bytes_sampled": 65212416,
+        "rejection_codes": {},
+        "rejection_reasons": {},
+        "rejection_scopes": {},
+        "rejection_statuses": {},
+        "rejections": 0,
+        "requests": 24,
+        "reservation_anomalies": 0,
+        "results": [
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.7495620011468418,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 440.081,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 377.559,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n9",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.2244120041723363,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 447.745,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 383.158,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n20",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.17762099741958082,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 457.166,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 397.914,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n3",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.16303399752359837,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 472.976,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 416.831,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n23",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.21573700360022485,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 472.514,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 416.04,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n13",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.10584000119706616,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 473.259,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 410.513,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n10",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.18088499928126112,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 473.482,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 442.672,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n7",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.29317400185391307,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 476.465,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 437.586,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n22",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.1711369986878708,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 484.771,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 442.449,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n18",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.18191699928138405,
+            "client": "hermes",
+            "client_error": "",
+            "completion_ms": 486.347,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 441.805,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n21",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.13135900371707976,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 487.014,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 446.543,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n1",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 0.197362998733297,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 492.953,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 461.256,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n2",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 393.43249599915,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 678.539,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 674.847,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n6",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 422.89839500153903,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 733.447,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 720.97,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n0",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 407.4590939999325,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 744.153,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 743.358,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n17",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 431.68565099767875,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 749.455,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 738.623,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n11",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 434.9516770016635,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 760.26,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 757.474,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n15",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 420.89572999975644,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 776.932,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 772.948,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n14",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 425.7922249962576,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 776.236,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 775.912,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n8",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 419.49308100447524,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 800.078,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 797.597,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n4",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 624.3477110037929,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 872.358,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 867.359,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n16",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 683.9183720003348,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 877.253,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 875.138,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n19",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 667.9567619939917,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 878.612,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 877.104,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n5",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          },
+          {
+            "admission_state": "admitted",
+            "admission_wait_ms": 679.0720999997575,
+            "client": "muse",
+            "client_error": "",
+            "completion_ms": 882.916,
+            "final_gateway_outcome": "success",
+            "first_event_ms": 882.099,
+            "gateway_error_code": "",
+            "rate_limit_scope": "unknown",
+            "request_id": "r2-muse-code20-hermes4-n12",
+            "response_bytes": 140,
+            "retry_admission_reason": "",
+            "status": 200,
+            "terminal_logged": true,
+            "terminal_valid": true
+          }
+        ],
+        "run": 2,
+        "runaway_guard_source": "checkout:/home/bamn/runaway_guard",
+        "upstream_peak_active": 12,
+        "upstream_peak_by_client": {
+          "hermes": 4,
+          "muse": 8
+        },
+        "upstream_peak_by_model": {
+          "hermes-qualification": 4,
+          "muse-code": 8
+        },
+        "workload": "muse-code20-hermes4"
+      }
+    ],
+    "workload": "20 simultaneous Muse client requests using model muse-code plus 4 concurrent Hermes requests"
+  },
+  "methodology": {
+    "clients": "authenticated Muse and Hermes credentials, alternated request-by-request and attributed separately",
+    "gateway": "actual GatewayHandler from --repo, served on loopback",
+    "goodput": "requests with HTTP 200 and both finish_reason=stop and [DONE], divided by barrier-to-last-client-completion seconds",
+    "limits": "base global=24, base client=4, META scoped/shared client=16, adaptive per-model initial=8 and absolute ceiling=8, queue=64, per-client queue=32, admission deadline=3s; production shared admission builder; retries disabled",
+    "memory": "sampled process RSS every 5ms during each wave; includes harness and gateway",
+    "provider": "deterministic loopback HTTP/SSE mock; 25ms first-event delay; three terminal-valid SSE frames",
+    "runaway_guard": "pinned shared checkout at /home/bamn/runaway_guard; per-wave discovery source recorded"
+  },
+  "runaway_guard_commit": "ee3969adc03e1ad3fae7c13876873615e42a7844",
+  "runaway_guard_home": "/home/bamn/runaway_guard",
+  "runs_per_concurrency_per_side": 1,
+  "shared_policy_assertions": {
+    "baseline_shared_ceiling_remains_base4": true,
+    "candidate_shared_ceiling_matches_meta": true
+  },
+  "timestamp_utc": "2026-10-30T18:02:55Z"
+}
