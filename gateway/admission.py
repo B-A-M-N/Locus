@@ -402,6 +402,9 @@ class SharedAdmissionBudget:
             "estimated_spend_usd_total": 0.0,
             "accounting_anomalies": 0,
             "last_rejection_reason": "",
+            # A weak reference keeps rotating wake order consistent across
+            # with_policy() views without retaining a controller after reload.
+            "wake_cursor_ref": None,
         }
         # --- Gateway-wide concurrency -----------------------------------
         self._gateway_active = 0
@@ -485,10 +488,26 @@ class SharedAdmissionBudget:
         populated queue from winning every shared-capacity release.
         """
         with self._lock:
+            registered = tuple(self._controllers)
+            cursor_ref = self._shared_counters.get("wake_cursor_ref")
+            cursor = cursor_ref() if cursor_ref is not None else None
+            if cursor in registered:
+                cursor_index = registered.index(cursor)
+                registered = (
+                    registered[cursor_index + 1:]
+                    + registered[:cursor_index + 1]
+                )
             controllers = tuple(
-                controller for controller in self._controllers
+                controller for controller in registered
                 if controller is not exclude
             )
+            if controllers:
+                # Advance from the first peer considered, not the last peer
+                # notified. All peers still receive a wake, but a continuously
+                # eligible first peer cannot monopolize every release.
+                self._shared_counters["wake_cursor_ref"] = weakref.ref(
+                    controllers[0]
+                )
         for controller in controllers:
             controller._wake_from_shared_release()
 
@@ -1964,6 +1983,11 @@ class AdmissionController:
                         diagnostic["rejection_reason"] = getattr(
                             entry, "_rejection_reason", "admission_timeout"
                         )
+                        if entry._admission_state == "timed_out":
+                            diagnostic.update({
+                                "retry_admission_reason": "admission_capacity",
+                                "retry_after_seconds": self._capacity_retry_after_seconds(),
+                            })
                     return False
                 if self._shutdown:
                     self._dequeue(entry)

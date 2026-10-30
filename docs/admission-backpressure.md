@@ -18,7 +18,8 @@ queue until their admission deadline. Expired and disconnected tickets are
 withdrawn under the controller lock before release callbacks select work; the
 same dequeue path releases the per-client queue slot exactly once. A release
 from a controller sharing the gateway budget gives peer controllers their first
-selection opportunity, then retries the releasing controller's own queue.
+selection opportunity in rotating order, then retries the releasing controller's
+own queue.
 Queue-full responses include a bounded `retry_after_seconds` hint and identify
 whether the gateway or the per-client queue bound was reached.
 

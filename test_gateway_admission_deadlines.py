@@ -174,7 +174,14 @@ class AdmissionDeadlineTests(unittest.TestCase):
         self.assertNotIn("waiter", waiter._client_queued)
         self.assertEqual(waiter._active_count, 0)
         self.assertEqual(budget.gateway_active, 0)
-        self.assertFalse(waiter.wait_for_admission(queued, timeout=0))
+        diagnostic = {}
+        self.assertFalse(waiter.wait_for_admission(
+            queued, timeout=0, result_diagnostic=diagnostic,
+        ))
+        self.assertEqual(diagnostic["rejection_reason"], "admission_timeout")
+        self.assertEqual(diagnostic["retry_admission_reason"], "admission_capacity")
+        self.assertGreaterEqual(diagnostic["retry_after_seconds"], 1)
+        self.assertLessEqual(diagnostic["retry_after_seconds"], 60)
 
     def test_cancelled_ticket_is_removed_before_shared_release_callback(self):
         cfg = config(max_concurrent_global=1)
@@ -228,6 +235,53 @@ class AdmissionDeadlineTests(unittest.TestCase):
         self.assertTrue(own_waiter.is_set())
         releasing.release("own", model="m", ticket=own_waiter)
         self.assertEqual(budget.gateway_active, 0)
+
+    def test_shared_release_rotation_gives_each_peer_a_turn_across_policy_views(self):
+        cfg = config(max_concurrent_global=1)
+        budget = SharedAdmissionBudget.from_config(cfg)
+        reload_view = budget.with_policy(cfg)
+        owner = AdmissionController(cfg, shared_budget=budget)
+        peers = [
+            AdmissionController(cfg, shared_budget=reload_view)
+            for _ in range(3)
+        ]
+        for controller in (owner, *peers):
+            budget.register_controller(controller)
+
+        active = owner.acquire("owner", model="m")
+        queued = [
+            controller.request_admission(f"peer-{i}", model="m", timeout=10)
+            for i, controller in enumerate(peers)
+        ]
+        for ticket in queued:
+            self.assertFalse(ticket.is_set())
+
+        served = []
+        releaser = owner
+        ticket_to_release = active
+        for _ in range(3):
+            releaser.release(
+                "owner" if releaser is owner else f"peer-{peers.index(releaser)}",
+                model="m", ticket=ticket_to_release,
+            )
+            ready = [
+                i for i, ticket in enumerate(queued)
+                if ticket.is_set() and i not in served
+            ]
+            self.assertEqual(len(ready), 1)
+            index = ready[0]
+            self.assertNotIn(index, served)
+            served.append(index)
+            releaser = peers[index]
+            ticket_to_release = queued[index]
+
+        releaser.release(
+            f"peer-{peers.index(releaser)}", model="m", ticket=ticket_to_release,
+        )
+        self.assertEqual(set(served), {0, 1, 2})
+        self.assertEqual(budget.gateway_active, 0)
+        self.assertEqual(reload_view.gateway_active, 0)
+        self.assertEqual(budget.accounting_anomalies, 0)
 
     def test_queue_full_has_bounded_retry_guidance_and_no_ticket_leak(self):
         cfg = config(max_concurrent_global=1, max_queue_size=1,
