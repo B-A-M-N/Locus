@@ -72,6 +72,15 @@ class TerminalGuardVerdict:
     suspect_reason: str = ""
 
 
+def is_local_precommit_failure(verdict: Any) -> bool:
+    """Unclassified gate failures provide no proof of a provider outage or stub."""
+    return verdict is not None and (
+        bool(getattr(verdict, "classification_error", False))
+        or (getattr(verdict, "detector", "") == "precommit_gate"
+            and not getattr(verdict, "stub_reason", ""))
+    )
+
+
 def guard_outcome_of(
     verdict: Optional["TerminalGuardVerdict"],
 ) -> str:

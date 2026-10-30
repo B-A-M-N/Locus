@@ -1582,6 +1582,14 @@ class RequestCoordinator:
                                 pass
                         except Exception:
                             pass
+                    from gateway.streaming import is_local_precommit_failure
+                    if not committed_now and is_local_precommit_failure(guard_verdict):
+                        logical.transition(RequestState.FAILED,
+                                           "local precommit failure; no replay")
+                        outcome, reason = (
+                            "failed", "GATEWAY_PRECOMMIT_FAILED: "
+                            "unclassified upstream completion; no replay")
+                        break
                     if committed_now:
                         # Committed output can never replay: terminal
                         # failure, spend already recorded above.

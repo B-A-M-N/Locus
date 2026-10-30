@@ -121,6 +121,10 @@ class PrecommitGate:
                 return False
             if self.policy is not PrecommitPolicy.HOLDING:
                 return False
+            if time.monotonic() < self.deadline:
+                # A cancelled watchdog may already be running when a fresh
+                # chunk rearms the deadline. Recheck under the gate lock.
+                return False
             if not self.buffer:
                 # Nothing withheld: no commit exists to protect, and an
                 # idle upstream with zero bytes is the transport's
@@ -1730,6 +1734,11 @@ def execute_coordinator_request(
         operation. Best-effort: an observation failure must never fail
         the request it observes. Returns True on upstream success.
         """
+        from gateway.streaming import is_local_precommit_failure
+        if is_local_precommit_failure(getattr(result, "guard_verdict", None)):
+            # The inspection failed locally, so neither completed goodput
+            # nor provider-health failure can be inferred from this attempt.
+            return False
         status = int(result.status or 0)
         upstream_ok = (result.error is None and 200 <= status < 300
                        and not result.terminal_incomplete)
@@ -1852,6 +1861,11 @@ def execute_coordinator_request(
         return {}
 
     def _controller_reports(result: Any) -> None:
+        from gateway.streaming import is_local_precommit_failure
+        if is_local_precommit_failure(getattr(result, "guard_verdict", None)):
+            # Local inspection terminated this stream. It establishes neither
+            # upstream transport failure nor a classified completed stub.
+            return
         status = int(result.status or 0)
         headers = dict(result.headers or {})
         if status == 429:
@@ -2990,6 +3004,23 @@ def execute_coordinator_request(
         log_entry.gateway_error_code = stub_code
         if not log_entry.error:
             log_entry.error = stub_message
+        _record_request_views()
+        return True
+    if terminal_reason.startswith("GATEWAY_PRECOMMIT_FAILED:"):
+        message = "gateway precommit inspection could not establish a safe response; upstream completion is unknown and the request was not replayed"
+        code = "GATEWAY_PRECOMMIT_FAILED"
+        _relay_buffered(504, json.dumps({
+            "error": message, "error_code": code,
+            "gateway_error_code": code, "model": route_model,
+            "upstream_status": status, "downstream_status": 504,
+        }).encode("utf-8"))
+        log_entry.http_status = log_entry.downstream_status = 504
+        log_entry.logical_status = 504
+        log_entry.gateway_error_code = code
+        log_entry.error = message
+        log_entry.failure_category = "gateway_precommit"
+        log_entry.upstream_outcome = "unknown"
+        log_entry.retry_decision = "precommit_unknown_no_replay"
         _record_request_views()
         return True
     log_entry.http_status = 0

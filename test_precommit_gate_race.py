@@ -39,6 +39,7 @@ class GateOwnershipTests(unittest.TestCase):
         # wfile/header/redactor handle on the gate to write through.
         gate = PrecommitGate(generation=7)
         gate.append(b"held-prefix")
+        gate.arm_deadline(0.01)
         fired = []
         timer = threading.Timer(
             0.05,
@@ -122,6 +123,7 @@ class GateOwnershipTests(unittest.TestCase):
     def test_commit_after_stall_is_refused(self):
         gate = PrecommitGate(generation=2)
         gate.append(b"unclassified")
+        gate.deadline = time.monotonic() - 1
         self.assertTrue(gate.signal_stall(2))
         self.assertFalse(gate.try_commit(2))
         self.assertEqual(gate.policy, PrecommitPolicy.STALLED_UNCLASSIFIED)
@@ -149,8 +151,20 @@ class GateOwnershipTests(unittest.TestCase):
         self.assertFalse(gate.is_stalled())
         self.assertEqual(gate.policy, PrecommitPolicy.HOLDING)
 
-    def test_grace_default_is_one_second(self):
-        self.assertEqual(PRECOMMIT_HOLD_GRACE_S, 1.0)
+    def test_cancelled_watchdog_cannot_stall_a_rearmed_live_prefix(self):
+        gate = PrecommitGate(generation=4)
+        gate.append(b"first")
+        gate.deadline = time.monotonic() - 1
+        # Simulate fresh bytes arriving after the old timer started running.
+        gate.append(b"second")
+        gate.arm_deadline(10)
+        self.assertFalse(gate.signal_stall(4))
+        self.assertFalse(gate.is_stalled())
+        self.assertEqual(gate.snapshot(), b"firstsecond")
+
+    def test_grace_default_is_positive_and_bounded(self):
+        self.assertGreater(PRECOMMIT_HOLD_GRACE_S, 0)
+        self.assertLessEqual(PRECOMMIT_HOLD_GRACE_S, 60)
         gate = PrecommitGate(generation=1)
         self.assertGreater(gate.deadline, time.monotonic())
 

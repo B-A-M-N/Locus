@@ -252,6 +252,7 @@ class PrecommitFailClosedTests(unittest.TestCase):
 
     # -- unclassified stall + window exhaustion fail closed ----------------
 
+    @mock.patch("gateway.runtime.http.PRECOMMIT_HOLD_GRACE_S", 0.05)
     def test_unclassified_stall_terminates_precommit(self):
         def stall(hit, handler):
             handler.send_response(200)
@@ -269,6 +270,35 @@ class PrecommitFailClosedTests(unittest.TestCase):
             self.assertIn(status, (502, 503, 504), body[:300])
             self.assertNotEqual(status, 200)
 
+    def test_local_gate_timeout_neither_replays_nor_opens_provider_circuit(self):
+        hits = []
+        def stalled_prefix(hit, handler):
+            hits.append(hit)
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            handler.wfile.write(START_FRAME)
+            handler.wfile.flush()
+            time.sleep(0.5)
+
+        with mock.patch("gateway.runtime.http.PRECOMMIT_HOLD_GRACE_S", 0.05):
+            with running_upstream(stalled_prefix) as upstream:
+                gateway = self._start(upstream, max_retries_small=4,
+                                      circuit_breaker_threshold=1)
+                status, _, body = gateway.post(
+                    "/v1/chat/completions", self._stream_body())
+                self.assertEqual(status, 504, body[:300])
+                self.assertEqual(json.loads(body)["error_code"],
+                                 "GATEWAY_PRECOMMIT_FAILED")
+                self.assertEqual(len(hits), 1, "unclassified execution must not replay")
+                controller = gateway.controllers[ENV]
+                state = controller.get_status()
+                self.assertEqual(state["total_transport_errors"], 0)
+                self.assertTrue(all(c["state"] == "CLOSED"
+                                    for c in state["circuits"]))
+                self.assertEqual(controller._active_count, 0)
+
+    @mock.patch("gateway.runtime.http.PRECOMMIT_WINDOW_BYTES", 64 * 1024)
     def test_window_exhaustion_fail_closed(self):
         def flood(hit, handler):
             handler.send_response(200)
