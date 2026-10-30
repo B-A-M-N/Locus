@@ -110,7 +110,9 @@ class SlowConsumerTests(unittest.TestCase):
                     client.sendall(request)
                     header_bytes = bytearray()
                     while b"\r\n\r\n" not in header_bytes:
-                        header_bytes.extend(client.recv(4096))
+                        chunk = client.recv(4096)
+                        self.assertTrue(chunk, "gateway closed before response headers")
+                        header_bytes.extend(chunk)
                     headers, body_already_read = bytes(header_bytes).split(
                         b"\r\n\r\n", 1)
                     self.assertIn(b"200", headers.split(b"\r\n", 1)[0])
