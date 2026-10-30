@@ -1462,7 +1462,9 @@ class TestMultiClientCoordination(unittest.TestCase):
         # The route circuit is now OPEN, so no new request is admitted until
         # its bounded HALF_OPEN probe window. The global health state remains
         # degraded for compatibility with the admission status view.
-        e1 = controller.acquire(client="claude", priority=0)
+        # The next provider probe is scheduled beyond this short request
+        # budget, so deadline-aware admission rejects immediately.
+        e1 = controller.acquire(client="claude", priority=0, timeout=0.1)
         self.assertIsNone(e1)
 
         # Client B should be blocked (concurrency limit)
