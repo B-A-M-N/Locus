@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Deterministic loopback SSE goodput qualification for the real gateway.
+
+Examples:
+  python3 benchmarks/benchmark_backpressure.py --repo . --output benchmarks/results/current.json
+  python3 benchmarks/benchmark_backpressure.py --compare /tmp/fi-gateway-jev-candidate
+
+Only stdlib networking is used. The mock provider never leaves 127.0.0.1.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+CONCURRENCIES = (1, 2, 4, 6, 8, 12, 20)
+RUNS = 5
+SECRETS = {"muse": "benchmark-muse-credential", "hermes": "benchmark-hermes-credential"}
+
+
+def load_harness(repo: Path):
+    # A comparison alternates source trees in one coordinator process. Remove
+    # imported gateway modules so the next case cannot reuse the previous tree.
+    for name in list(sys.modules):
+        if name == "fi_gateway" or name == "gateway" or name.startswith("gateway."):
+            del sys.modules[name]
+    sys.path.insert(0, str(repo))
+    spec = importlib.util.spec_from_file_location("_benchmark_harness", repo / "verify/_harness.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def percentile(values, pct):
+    if not values:
+        return None
+    ordered = sorted(values)
+    pos = (len(ordered) - 1) * pct / 100
+    lo, hi = int(pos), min(int(pos) + 1, len(ordered) - 1)
+    return round(ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo), 3)
+
+
+def summarize(values):
+    return {f"p{p}": percentile(values, p) for p in (50, 95, 99)}
+
+
+def make_config(GatewayConfig, ClientCredential, upstream_url):
+    grants = {name: ("traffic:use",) for name in SECRETS}
+    return GatewayConfig(
+        upstream=upstream_url,
+        provider_id="meta",
+        client_identity_mode="authenticated",
+        client_credentials=tuple(ClientCredential(name, secret) for name, secret in SECRETS.items()),
+        client_permissions=grants,
+        max_concurrent_global=24,
+        max_concurrent_per_client=4,
+        max_concurrent_per_model=8,
+        max_queue_size=64,
+        max_queued_per_client=32,
+        max_queue_wait_seconds=3.0,
+        max_inbound_connections=128,
+        max_retries_small=0,
+        retry_base_seconds=0,
+        retry_max_seconds=0,
+        retry_jitter=0,
+        retry_total_seconds=1,
+    )
+
+
+def make_sse_response(provider_metrics):
+  lock = threading.Lock()
+
+  def sse_response(hit, handler):
+    # Stable 25 ms header/first-event delay, then one content frame and terminal.
+    with lock:
+        provider_metrics["active"] += 1
+        provider_metrics["peak_active"] = max(provider_metrics["peak_active"], provider_metrics["active"])
+        provider_metrics["requests"] += 1
+    try:
+      time.sleep(0.025)
+      payloads = [
+        b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":null}]}\n\n',
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        b"data: [DONE]\n\n",
+      ]
+      handler.send_response(200)
+      handler.send_header("Content-Type", "text/event-stream")
+      handler.send_header("Cache-Control", "no-cache")
+      handler.send_header("Connection", "close")
+      handler.end_headers()
+      for item in payloads:
+        handler.wfile.write(item)
+        handler.wfile.flush()
+        time.sleep(0.003)
+      handler.close_connection = True
+      return None
+    finally:
+      with lock:
+        provider_metrics["active"] -= 1
+  return sse_response
+
+
+def configure_shared_gateway(harness, gateway, config):
+    """Replace the harness's standalone controller with the runtime builder."""
+    from gateway.admission import SharedAdmissionBudget
+    try:
+        from gateway.runtime.entrypoint import build_controllers
+    except ImportError:
+        from fi_gateway import build_controllers
+    try:
+        from gateway.runtime.composition_helpers import shared_admission_policy_config
+    except ImportError:
+        shared_admission_policy_config = None
+
+    for controller in gateway.controllers.values():
+        controller.close()
+    # The original source predates the scoped-ceiling correction. Retain its
+    # base=4 shared budget to make the original defect reproducible.
+    budget_config = shared_admission_policy_config(config) if shared_admission_policy_config else config
+    shared_budget = SharedAdmissionBudget.from_config(budget_config)
+    gateway.controllers = build_controllers(
+        config, shared_budget=shared_budget, account="benchmark-meta-account"
+    )
+    handler = gateway._GatewayHandler
+    handler.admission_controllers = gateway.controllers
+    handler.admission_controller = gateway.controllers[config.provider_id]
+    handler.environments = {name: controller.route.upstream_root
+                            for name, controller in gateway.controllers.items()}
+    return budget_config.max_concurrent_per_client
+
+
+def run_case(repo: Path, concurrency: int, run_no: int, mix=None, workload_name="mixed"):
+    harness = load_harness(repo)
+    from gateway.config import ClientCredential, GatewayConfig
+
+    provider_metrics = {"active": 0, "peak_active": 0, "requests": 0}
+    server_class = harness.ThreadingHTTPServer
+    old_queue_size = server_class.request_queue_size
+    # The stdlib default listen backlog is only 5; that creates client-side
+    # connection resets at a 20-client barrier before GatewayHandler runs.
+    server_class.request_queue_size = 128
+    with harness.pin_loopback_env(), harness.running_upstream(make_sse_response(provider_metrics)) as upstream:
+        config = make_config(GatewayConfig, ClientCredential, upstream.url)
+        env_override = {"FI_GW_META_MAX_PER_CLIENT": "16"}
+        with harness.pinned_env(env_override):
+          gateway_cm = harness.running_gateway(config)
+          gateway = gateway_cm.__enter__()
+          shared_client_ceiling = configure_shared_gateway(harness, gateway, config)
+          try:
+            jobs = []
+            if mix:
+                index = 0
+                for client, count in mix.items():
+                    model = "muse-code" if client == "muse" else "hermes-qualification"
+                    for _ in range(count):
+                        jobs.append((f"r{run_no}-{workload_name}-n{index}", client, model))
+                        index += 1
+            else:
+                for i in range(concurrency):
+                    client = "muse" if i % 2 == 0 else "hermes"
+                    model = "muse-qualification" if client == "muse" else "hermes-qualification"
+                    jobs.append((f"r{run_no}-c{concurrency}-n{i}", client, model))
+            barrier = threading.Barrier(len(jobs) + 1)
+            results = {}
+            result_lock = threading.Lock()
+            finished = threading.Event()
+            rss_samples = []
+
+            def sample_rss():
+                while not finished.is_set():
+                    try:
+                        with open("/proc/self/statm", "r", encoding="ascii") as f:
+                            pages = int(f.read().split()[1])
+                        rss_samples.append(pages * os.sysconf("SC_PAGE_SIZE"))
+                    except (OSError, ValueError, IndexError):
+                        pass
+                    time.sleep(0.005)
+
+            sampler = threading.Thread(target=sample_rss, daemon=True)
+            sampler.start()
+
+            def request(job):
+                request_id, client, model = job
+                body = json.dumps({"model": model, "messages": [], "stream": True}).encode()
+                req = urllib.request.Request(
+                    gateway.url + "/v1/chat/completions", data=body, method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-FI-Gateway-Credential": SECRETS[client],
+                        "X-Request-ID": request_id,
+                    },
+                )
+                barrier.wait()
+                started = time.monotonic()
+                first_event = None
+                content = bytearray()
+                status = 0
+                try:
+                    response = urllib.request.urlopen(req, timeout=12)
+                    status = response.status
+                    while True:
+                        # read1 returns currently available stream data instead
+                        # of waiting to fill the whole requested byte count.
+                        chunk = response.read1(256)
+                        if not chunk:
+                            break
+                        if first_event is None:
+                            first_event = (time.monotonic() - started) * 1000
+                        content.extend(chunk)
+                except urllib.error.HTTPError as exc:
+                    status = exc.code
+                    content.extend(exc.read())
+                except Exception as exc:
+                    content.extend(("CLIENT_ERROR:" + type(exc).__name__).encode())
+                elapsed = (time.monotonic() - started) * 1000
+                body_out = bytes(content)
+                has_done = b"[DONE]" in body_out
+                finish_stop = any(
+                    re.search(rb'"finish_reason"\s*:\s*"stop"', line)
+                    for line in body_out.splitlines()
+                )
+                item = {
+                    "request_id": request_id,
+                    "client": client,
+                    "status": status,
+                    "first_event_ms": round(first_event, 3) if first_event is not None else None,
+                    "completion_ms": round(elapsed, 3),
+                    "terminal_valid": status == 200 and has_done and finish_stop,
+                    "response_bytes": len(body_out),
+                    "client_error": next((piece.decode(errors="replace").split(":", 1)[1]
+                                           for piece in [body_out] if piece.startswith(b"CLIENT_ERROR:")), ""),
+                }
+                with result_lock:
+                    results[request_id] = item
+
+            threads = [threading.Thread(target=request, args=(job,), daemon=True) for job in jobs]
+            for thread in threads:
+                thread.start()
+            wave_started = time.monotonic()
+            barrier.wait()
+            for thread in threads:
+                thread.join(timeout=30)
+            wave_elapsed = time.monotonic() - wave_started
+            finished.set()
+            sampler.join(timeout=1)
+
+            log_entries = gateway.log_entries()
+            request_logs = {entry.get("incoming_request_id"): entry for entry in log_entries}
+            for item in results.values():
+                entry = request_logs.get(item["request_id"], {})
+                item["admission_wait_ms"] = entry.get("admission_wait_ms")
+                item["admission_state"] = entry.get("admission_state", "")
+                item["gateway_error_code"] = entry.get("gateway_error_code", "")
+                item["final_gateway_outcome"] = entry.get("final_gateway_outcome", "")
+                item["terminal_logged"] = entry.get("terminal_event_present")
+                item["rate_limit_scope"] = entry.get("rate_limit_scope", "")
+                item["retry_admission_reason"] = entry.get("retry_admission_reason", "")
+            valid = [x for x in results.values() if x["terminal_valid"]]
+            rejected = [x for x in results.values() if 400 <= x["status"] < 600]
+            client_failures = [x for x in results.values() if x["status"] == 0]
+            admission = [x["admission_wait_ms"] for x in results.values() if x.get("admission_wait_ms") is not None]
+            first = [x["first_event_ms"] for x in results.values() if x.get("first_event_ms") is not None]
+            completion = [x["completion_ms"] for x in valid]
+            statuses = [gateway.controllers[config.provider_id].get_status()]
+            shared_status = statuses[0].get("shared_budget") or {}
+            anomalies = sum(int(s.get("accounting_anomalies", 0)) for s in statuses)
+            anomalies += int(shared_status.get("accounting_anomalies", 0))
+            circuits = [c for s in statuses for c in s.get("circuits", [])]
+            circuit_openings = sum(int(c.get("open_count", 0)) for c in circuits)
+            by_client = {}
+            for client in SECRETS:
+                attributed = [x for x in results.values() if x["client"] == client]
+                client_completed = sum(1 for x in attributed if x["terminal_valid"])
+                by_client[client] = {
+                    "requests": len(attributed),
+                    "completed_terminal_sse": client_completed,
+                    "goodput_rps": round(client_completed / max(wave_elapsed, 1e-9), 3),
+                    "admission_wait_ms": summarize([x["admission_wait_ms"] for x in attributed if x.get("admission_wait_ms") is not None]),
+                    "first_event_ms": summarize([x["first_event_ms"] for x in attributed if x.get("first_event_ms") is not None]),
+                    "completion_ms": summarize([x["completion_ms"] for x in attributed if x["terminal_valid"]]),
+                    "rejections": sum(1 for x in attributed if 400 <= x["status"] < 600),
+                    "client_failures": sum(1 for x in attributed if x["status"] == 0),
+                }
+            return {
+                "concurrency": concurrency,
+                "run": run_no,
+                "workload": workload_name,
+                "client_mix": mix or {"muse": (concurrency + 1) // 2, "hermes": concurrency // 2},
+                "requests": len(jobs),
+                "completed_terminal_sse": len(valid),
+                "goodput_rps": round(len(valid) / max(wave_elapsed, 1e-9), 3),
+                "elapsed_seconds": round(wave_elapsed, 6),
+                "by_client": by_client,
+                "admission_wait_ms": summarize(admission),
+                "first_event_ms": summarize(first),
+                "completion_ms": summarize(completion),
+                "rejections": len(rejected),
+                "client_failures": len(client_failures),
+                "rejection_statuses": {str(code): sum(1 for x in rejected if x["status"] == code) for code in sorted({x["status"] for x in rejected})},
+                "rejection_codes": {code: sum(1 for x in rejected if x["gateway_error_code"] == code) for code in sorted({x["gateway_error_code"] for x in rejected})},
+                "rejection_scopes": {scope: sum(1 for x in rejected if x["rate_limit_scope"] == scope) for scope in sorted({x["rate_limit_scope"] for x in rejected})},
+                "rejection_reasons": {reason: sum(1 for x in rejected if x["retry_admission_reason"] == reason) for reason in sorted({x["retry_admission_reason"] for x in rejected})},
+                "circuit_openings": circuit_openings,
+                "reservation_anomalies": anomalies,
+                "peak_rss_bytes_sampled": max(rss_samples) if rss_samples else None,
+                "upstream_peak_active": provider_metrics["peak_active"],
+                "results": list(results.values()),
+                "controller_state": {
+                    "health_state": statuses[0].get("health_state"),
+                    "active_upstream_at_completion": statuses[0].get("active_upstream"),
+                    "queued_at_completion": statuses[0].get("queued"),
+                    "shared_gateway": (shared_status.get("gateway_wide") or {}),
+                    "shared_accounting_anomalies": shared_status.get("accounting_anomalies", 0),
+                },
+                "effective_policy": {
+                    "provider_environment": config.provider_id,
+                    "base_max_concurrent_global": config.max_concurrent_global,
+                    "base_max_concurrent_per_client": config.max_concurrent_per_client,
+                    "scoped_max_concurrent_per_client": 16,
+                    "scoped_setting": "FI_GW_META_MAX_PER_CLIENT=16",
+                    "shared_budget_max_per_client": shared_client_ceiling,
+                    "per_model_limit": config.max_concurrent_per_model,
+                    "queue_limit": config.max_queue_size,
+                    "per_client_queue_limit": config.max_queued_per_client,
+                    "admission_deadline_seconds": config.max_queue_wait_seconds,
+                    "retries": 0,
+                    "upstream": "loopback mock",
+                },
+            }
+          finally:
+            gateway_cm.__exit__(None, None, None)
+    server_class.request_queue_size = old_queue_size
+
+
+def run_matrix(repo: Path, concurrencies, runs, label):
+    out = []
+    for c in concurrencies:
+        for r in range(1, runs + 1):
+            print(f"[{label}] concurrency={c} run={r}/{runs}", flush=True)
+            out.append(run_case(repo, c, r))
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", default=".", help="gateway source tree to exercise")
+    parser.add_argument("--compare", help="run current and this baseline repo in alternating order")
+    parser.add_argument("--concurrencies", default=",".join(map(str, CONCURRENCIES)))
+    parser.add_argument("--runs", type=int, default=RUNS)
+    parser.add_argument("--output", help="write full JSON result here")
+    parser.add_argument("--label", default="current")
+    parser.add_argument("--exact-burst-runs", type=int, default=2,
+                        help="also qualify 20 Muse-code plus 4 Hermes requests per side")
+    args = parser.parse_args()
+    repo = Path(args.repo).resolve()
+    concurrencies = tuple(int(v) for v in args.concurrencies.split(","))
+    if args.compare:
+        baseline = Path(args.compare).resolve()
+        baseline_results, current_results = [], []
+        for c in concurrencies:
+            for r in range(1, args.runs + 1):
+                first_repo, first_label = (baseline, "baseline") if (r % 2) else (repo, "current")
+                second_repo, second_label = (repo, "current") if (r % 2) else (baseline, "baseline")
+                print(f"[{first_label}] concurrency={c} run={r}/{args.runs}", flush=True)
+                a = run_case(first_repo, c, r)
+                print(f"[{second_label}] concurrency={c} run={r}/{args.runs}", flush=True)
+                b = run_case(second_repo, c, r)
+                (baseline_results if first_label == "baseline" else current_results).append(a)
+                (baseline_results if second_label == "baseline" else current_results).append(b)
+        result = {"baseline_repo": str(baseline), "current_repo": str(repo), "runs_per_concurrency_per_side": args.runs,
+                  "baseline": baseline_results, "current": current_results}
+        exact_baseline, exact_current = [], []
+        for r in range(1, args.exact_burst_runs + 1):
+            first_repo, first_label = (baseline, "baseline") if r % 2 else (repo, "current")
+            second_repo, second_label = (repo, "current") if r % 2 else (baseline, "baseline")
+            print(f"[{first_label}] exact burst Muse20+Hermes4 run={r}/{args.exact_burst_runs}", flush=True)
+            a = run_case(first_repo, 24, r, mix={"muse": 20, "hermes": 4}, workload_name="muse-code20-hermes4")
+            print(f"[{second_label}] exact burst Muse20+Hermes4 run={r}/{args.exact_burst_runs}", flush=True)
+            b = run_case(second_repo, 24, r, mix={"muse": 20, "hermes": 4}, workload_name="muse-code20-hermes4")
+            (exact_baseline if first_label == "baseline" else exact_current).append(a)
+            (exact_baseline if second_label == "baseline" else exact_current).append(b)
+        result["exact_burst"] = {"baseline": exact_baseline, "current": exact_current,
+                                  "workload": "20 simultaneous Muse client requests using model muse-code plus 4 concurrent Hermes requests"}
+    else:
+        result = {"repo": str(repo), "runs_per_concurrency": args.runs,
+                  "results": run_matrix(repo, concurrencies, args.runs, args.label)}
+    result["timestamp_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    result["methodology"] = {
+        "provider": "deterministic loopback HTTP/SSE mock; 25ms first-event delay; three terminal-valid SSE frames",
+        "clients": "authenticated Muse and Hermes credentials, alternated request-by-request and attributed separately",
+        "gateway": "actual GatewayHandler from --repo, served on loopback",
+        "limits": "base global=24, base client=4, META scoped client=16, per-model=8, queue=64, per-client queue=32, admission deadline=3s; production shared admission builder; retries disabled",
+        "goodput": "requests with HTTP 200 and both finish_reason=stop and [DONE], divided by barrier-to-last-client-completion seconds",
+        "memory": "sampled process RSS every 5ms during each wave; includes harness and gateway",
+    }
+    encoded = json.dumps(result, indent=2, sort_keys=True)
+    if args.output:
+        output = Path(args.output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(encoded + "\n", encoding="utf-8")
+    print(encoded)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
