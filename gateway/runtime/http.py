@@ -159,11 +159,15 @@ class PrecommitGate:
             self.stalled.set()
             return True
 
-    def append(self, chunk: bytes) -> Tuple[bytes, bool, str]:
-        """Append under lock; snapshot (bytes, stalled, reason)."""
+    def append(self, chunk: bytes, *, grace_s: Optional[float] = None) -> Tuple[bytes, bool, str]:
+        """Publish bytes and optional liveness renewal in one lock transaction."""
         with self.lock:
             if chunk:
                 self.buffer.extend(chunk)
+                if (grace_s is not None and not self.closed
+                        and not self.committed
+                        and self.policy is PrecommitPolicy.HOLDING):
+                    self.deadline = time.monotonic() + max(0.05, float(grace_s))
             return (
                 bytes(self.buffer),
                 self.stalled.is_set(),
@@ -1479,7 +1483,7 @@ def execute_coordinator_request(
             try:
                 if gate is not None:
                     held_bytes, stalled, stall_reason = gate.append(
-                        chunk)
+                        chunk, grace_s=PRECOMMIT_HOLD_GRACE_S)
                 else:
                     held = state["precommit_held"]
                     held.extend(chunk)

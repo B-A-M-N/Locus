@@ -156,8 +156,7 @@ class GateOwnershipTests(unittest.TestCase):
         gate.append(b"first")
         gate.deadline = time.monotonic() - 1
         # Simulate fresh bytes arriving after the old timer started running.
-        gate.append(b"second")
-        gate.arm_deadline(10)
+        gate.append(b"second", grace_s=10)
         self.assertFalse(gate.signal_stall(4))
         self.assertFalse(gate.is_stalled())
         self.assertEqual(gate.snapshot(), b"firstsecond")
