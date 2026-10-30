@@ -618,6 +618,11 @@ def execute_coordinator_request(
         payload = json.loads(body.decode("utf-8")) if body else None
     except (ValueError, UnicodeDecodeError):
         payload = None
+    # Catalog requests have no JSON body, but their provider adapters own
+    # the correct upstream catalog path (which may differ from the gateway
+    # route prefix). Keep GET /v1/models on the translated adapter path.
+    if intent == "models" and method == "GET" and not body:
+        payload = {}
     if not isinstance(payload, dict):
         payload = None
 
