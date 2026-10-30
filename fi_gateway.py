@@ -1089,6 +1089,12 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         ):
             if segments[1] == "v1" or segments[1] == "anthropic":
                 return True
+            # Jev uses a typed, non-v1 Decisions endpoint. Keep this exact
+            # shape behind the same configured-environment routing checks as
+            # the versioned provider surfaces; resolve_route() strips the
+            # environment prefix and binds its adapter and credential.
+            if segments[1:] == ["api", "alpha", "decisions"]:
+                return True
         return False
 
     def _handle_status(self):

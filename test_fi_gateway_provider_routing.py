@@ -12,6 +12,7 @@ edge cases are unit-tested with handler doubles.
 """
 from __future__ import annotations
 
+import json
 import os
 import unittest
 from dataclasses import replace
@@ -406,6 +407,83 @@ class TestTwoProvidersOneProcess(ProviderRoutingTestCase):
                 self.assertNotEqual(
                     hit["headers"].get("authorization"), client_key)
                 self.assertNotIn(FI_KEY, str(hit["headers"]))
+
+    def test_jev_decisions_route_uses_openrouter_binding_and_managed_key(self):
+        correlation_id = "jev-correlation-synthetic-001"
+        response_shape = {
+            "id": "jev-response-synthetic-001",
+            "object": "decision",
+            "model": "typesafe/jev-latest",
+            "decisions": {"question-alpha": "choice-a"},
+        }
+
+        def respond(_hit, _handler):
+            import json
+
+            return (
+                200,
+                {
+                    "Content-Type": "application/json",
+                    "X-Request-ID": "openrouter-request-synthetic-001",
+                },
+                json.dumps(response_shape).encode("utf-8"),
+            )
+
+        with running_upstream() as primary, running_upstream(respond) as jev:
+            config = _routing_config(
+                "production", primary.url, jev.url,
+                {"production": "freeinference", "jev": "openrouter"},
+            )
+            config = replace(config, upstreams={"jev": jev.url})
+            manager = CredentialManager(store=MemoryCredentialStore())
+            manager.register("openrouter", "jev", OR_KEY)
+            harness = self._start(config, credential_manager=manager)
+            request_body = (
+                b'{"model":"typesafe/jev-latest","state":{"ticket":"S-3"},'
+                b'"questions":[{"id":"question-alpha","type":"choice",'
+                b'"choices":["choice-a","choice-b"]}]}'
+            )
+            status, _headers, body = _post(
+                harness,
+                "/jev/api/alpha/decisions",
+                body=request_body,
+                headers={"X-Client-Request-ID": correlation_id},
+            )
+
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), response_shape)
+            self.assertEqual(primary.hits.snapshot(), [])
+            hits = jev.hits.snapshot()
+            self.assertEqual(len(hits), 1)
+            hit = hits[0]
+            self.assertEqual(hit["method"], "POST")
+            self.assertEqual(hit["path"], "/api/alpha/decisions")
+            self.assertEqual(
+                hit["headers"].get("authorization"), "Bearer " + OR_KEY
+            )
+            self.assertEqual(
+                hit["headers"].get("x-client-request-id"), correlation_id
+            )
+            self.assertNotIn("x-fi-gateway-credential", hit["headers"])
+            forwarded = json.loads(hit["body"])
+            self.assertEqual(forwarded["model"], "typesafe/jev-latest")
+            self.assertEqual(list(forwarded["questions"]), ["question-alpha"])
+            self.assertEqual(
+                forwarded["questions"]["question-alpha"]["type"], "choice"
+            )
+
+            entries = harness.wait_for_log_entries(1)
+            self.assertEqual(len(entries), 1)
+            entry = entries[0]
+            self.assertEqual(
+                entry["incoming_request_id"], correlation_id
+            )
+            self.assertEqual(
+                entry["upstream_request_id"],
+                "openrouter-request-synthetic-001",
+            )
+            self.assertTrue(entry["logical_request_id"])
+            self.assertEqual(entry["request_id"], entry["logical_request_id"])
 
 
 class TestProviderScopeAuthorization(ProviderRoutingTestCase):
