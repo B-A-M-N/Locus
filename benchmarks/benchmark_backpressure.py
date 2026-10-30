@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -51,6 +52,16 @@ def percentile(values, pct):
 
 def summarize(values):
     return {f"p{p}": percentile(values, p) for p in (50, 95, 99)}
+
+
+def revision(repo: Path):
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
 
 
 def make_config(GatewayConfig, ClientCredential, upstream_url):
@@ -376,7 +387,9 @@ def main():
                 b = run_case(second_repo, c, r)
                 (baseline_results if first_label == "baseline" else current_results).append(a)
                 (baseline_results if second_label == "baseline" else current_results).append(b)
-        result = {"baseline_repo": str(baseline), "current_repo": str(repo), "runs_per_concurrency_per_side": args.runs,
+        result = {"baseline_repo": str(baseline), "baseline_commit": revision(baseline),
+                  "current_repo": str(repo), "current_commit": revision(repo),
+                  "runs_per_concurrency_per_side": args.runs,
                   "baseline": baseline_results, "current": current_results}
         exact_baseline, exact_current = [], []
         for r in range(1, args.exact_burst_runs + 1):
@@ -391,7 +404,7 @@ def main():
         result["exact_burst"] = {"baseline": exact_baseline, "current": exact_current,
                                   "workload": "20 simultaneous Muse client requests using model muse-code plus 4 concurrent Hermes requests"}
     else:
-        result = {"repo": str(repo), "runs_per_concurrency": args.runs,
+        result = {"repo": str(repo), "repo_commit": revision(repo), "runs_per_concurrency": args.runs,
                   "results": run_matrix(repo, concurrencies, args.runs, args.label)}
     result["timestamp_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     result["methodology"] = {
