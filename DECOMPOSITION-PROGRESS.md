@@ -21,7 +21,7 @@ table below is the pre-programme baseline.
 | Provider adapters | `gateway/providers/` | wired, opt-in via `GatewayHandler.provider_adapter` (own auth scheme and own stream terminal vocabulary) |
 | Model registry and routing | `gateway/models/`, `gateway/router/` | wired, opt-in via `GatewayHandler.model_router` |
 | Request lifecycle state machine | `gateway/lifecycle.py` | wired, opt-in via `FI_GW_LIFECYCLE_V2` (unknown upstream outcome becomes UNCERTAIN, never an automatic replay) |
-| Hierarchical admission | `gateway/admission.py` | wired, opt-in via `FI_GW_SHARED_ADMISSION=1` |
+| Hierarchical admission | `gateway/admission.py` | shared automatically across multi-route generations; optional for one route via `FI_GW_SHARED_ADMISSION=1` |
 | Cost accounting | `gateway/accounting/` | package complete; service built per generation, coordinator preflight/record/settle live behind `FI_GW_COORDINATOR_EXECUTE` |
 | Configuration snapshots | `gateway/config.py` | wired, opt-in via `GatewayHandler.config_manager` and `FI_GW_CONFIG_RELOAD` (admin reload action, SIGHUP, per-request generation pinning) |
 | Operational views | `gateway/observability/` | wired, opt-in via `GatewayHandler.operational_views` and `FI_GW_OPERATIONAL_VIEWS` (distinct liveness and readiness probes) |
@@ -75,7 +75,7 @@ not reproduce in the October 26 full-suite run.
 - Implemented the remaining audited request-boundary, streaming, telemetry,
   configuration, transport-status, priority-authentication, status-authentication,
   logging, and guard-availability fixes. See the focused tests in
-  `test_fi_gateway_integration.py`, `test_fi_stub_integration.py`,
+  `test_locus_gateway_integration.py`, `test_locus_stub_integration.py`,
   `test_environment_boundary_p0.py`, and the cache-state tests.
 - The last full run before removing the obsolete governor suite passed 217 tests
   and 34 subtests. The current full suite, after replacing the timing-sensitive
@@ -91,12 +91,12 @@ not reproduce in the October 26 full-suite run.
 
 ## Historical six-test failure snapshot (not the current suite state)
 
-1. `test_fi_gateway_integration.py::TestStreamingIntegrity::test_stream_diagnostic_callback_failure_does_not_break_read`
+1. `test_locus_gateway_integration.py::TestStreamingIntegrity::test_stream_diagnostic_callback_failure_does_not_break_read`
    — **Missing API, WIP.** `_iter_read()` has no `raw_chunk_observer` kwarg yet.
    Test was written ahead of the implementation. Not a regression.
-2. `test_fi_stub_integration.py::test_stub_reported_as_success_is_the_bug_we_are_fixing`
-3. `test_fi_stub_integration.py::test_repeated_stub_exhausts_bound_and_never_succeeds`
-4. `test_fi_stub_integration.py::test_stub_then_real_completion_succeeds`
+2. `test_locus_stub_integration.py::test_stub_reported_as_success_is_the_bug_we_are_fixing`
+3. `test_locus_stub_integration.py::test_repeated_stub_exhausts_bound_and_never_succeeds`
+4. `test_locus_stub_integration.py::test_stub_then_real_completion_succeeds`
    — **Live production defect (the one we're fixing).** Warmup stub is served as
    HTTP 200 with headers committed but body withheld (`interrupted_after_commit`).
    80 of 82 stub log records are http=200. Tests assert status must be 503.
@@ -277,7 +277,7 @@ exactly what the goal warns against.
   `_load_runaway_guard` used `here = dirname(abspath(__file__))`; from
   `gateway/guard.py` that resolves one level too deep and silently fails to find
   the `runaway_guard` package at `/home/bamn/runaway_guard/` (first 31 failures,
-  all in `test_fi_stub_runaway.py`). Anchored `here` to the repo root via
+  all in `test_locus_stub_runaway.py`). Anchored `here` to the repo root via
   `dirname(dirname(abspath(__file__)))` so discovery candidates resolve to the
   exact same paths as before. Documented inline.
 - **Re-export strategy.** Unconditional handles (`_RG`, `_GuardBridge`,
@@ -287,7 +287,7 @@ exactly what the goal warns against.
   when the optional `runaway_guard` package is absent. Identical on every reachable
   path (`_make_guard_bridge` returns early on `if _GuardBridge is None`).
 - guard.py: 81 lines. fi_gateway.py: 3131 -> 3084 lines.
-- Verification: `test_fi_stub_runaway.py` (the suite this touches) = **34 passed,
+- Verification: `test_locus_stub_runaway.py` (the suite this touches) = **34 passed,
   0 failed**. Full-suite failing set == baseline EXACTLY (empty NEW + empty FIXED
   diffs vs pre-guard baseline). Guard present in this env (GUARD_ENABLED=True,
   `_GuardBridge.__module__ == "runaway_guard.compat"`). All 6 gateway modules import
@@ -458,7 +458,7 @@ extraction 8. These are the gateway's OWN regression tests failing, i.e. the
 codebase's stated invariants are currently violated.
 
 ### P0 — Provider warmup STUB is streamed to the client as HTTP 200 success — FIXED 2026-10-26
-- Evidence (was CONFIRMED, now RESOLVED): 3 tests in test_fi_stub_integration.py
+- Evidence (was CONFIRMED, now RESOLVED): 3 tests in test_locus_stub_integration.py
   were failing; all 6 tests in that file now pass, deterministically (re-run 6/6).
   - test_stub_reported_as_success_is_the_bug_we_are_fixing — stub yielded 200,
     expected 503 GATEWAY_PROVIDER_STUB; warmup text leaked to client.

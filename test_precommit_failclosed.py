@@ -104,6 +104,10 @@ class PrecommitFailClosedTests(unittest.TestCase):
         # logical request as 503 (legacy parity), instead of spending
         # the default multi-strike budget on retries.
         config_overrides.setdefault("stub_retry_budget", 1)
+        # This suite exercises multi-second streaming/precommit behavior;
+        # keep its logical deadline above those scenarios. Short total-budget
+        # expiry is covered separately with an explicit one-second deadline.
+        config_overrides.setdefault("retry_total_seconds", 120)
         config = _base_config(upstream.url, **_AUTH, **config_overrides)
         controllers = _controllers_for(config, {ENV: upstream.url})
         self.manager = CredentialManager()
@@ -324,6 +328,46 @@ class PrecommitFailClosedTests(unittest.TestCase):
                 self.assertEqual(completed[-1]["downstream_status"], 504)
                 self.assertEqual(completed[-1]["upstream_outcome"], "unknown")
                 self.assertEqual(completed[-1]["physical_attempt_count"], 1)
+                self.assertFalse(completed[-1]["stream_diagnostics"]
+                                 ["response_start_validated"])
+
+    @mock.patch("gateway.runtime.http.PRECOMMIT_HOLD_GRACE_S", 0.05)
+    def test_valid_responses_start_releases_before_long_silent_generation(self):
+        created = (b"data: " + json.dumps({
+            "type": "response.created",
+            "response": {"id": "resp_slow", "status": "in_progress"},
+        }).encode() + b"\n\n")
+
+        def slow_but_started(_hit, handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            handler.wfile.write(created)
+            handler.wfile.flush()
+            # Longer than the local precommit grace. A validated Responses
+            # start must have committed the stream before this quiet period.
+            time.sleep(0.2)
+            handler.wfile.write(delta("A useful answer arrives."))
+            handler.wfile.write(done_frame())
+            handler.wfile.flush()
+
+        with running_upstream(slow_but_started) as upstream:
+            gateway = self._start(upstream)
+            status, _, body = gateway.post(
+                "/v1/chat/completions", self._stream_body())
+            self.assertEqual(status, 200, body[:300])
+            self.assertIn(b"response.created", body)
+            self.assertIn(b"A useful answer arrives.", body)
+            deadline = time.monotonic() + 5.0
+            completed = []
+            while time.monotonic() < deadline:
+                completed = [e for e in gateway.log_entries()
+                             if e.get("stream_diagnostics", {}).get(
+                                 "response_start_validated") is True]
+                if completed:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(completed, "validated Responses start not logged")
 
     @mock.patch("gateway.runtime.http.PRECOMMIT_WINDOW_BYTES", 64 * 1024)
     def test_window_exhaustion_fail_closed(self):
@@ -408,7 +452,7 @@ class PrecommitFailClosedTests(unittest.TestCase):
             # releases the stream; the short-text stub rule stays out.
             self.assertEqual(status, 200, rbody[:300])
 
-    # -- slow drip of a stub: deadline wins, never 200 ---------------------
+    # -- slow drip of a stub: terminal classification still withholds it ----
 
     def test_slow_drip_stub_never_200(self):
         full = stub_terminal()
@@ -544,6 +588,7 @@ class PrecommitScanCacheTests(unittest.TestCase):
 
     def _start(self, upstream, **config_overrides):
         config_overrides.setdefault("stub_retry_budget", 1)
+        config_overrides.setdefault("retry_total_seconds", 120)
         config = _base_config(upstream.url, **_AUTH, **config_overrides)
         controllers = _controllers_for(config, {ENV: upstream.url})
         self.manager = CredentialManager()

@@ -1,4 +1,4 @@
-"""FI gateway configuration, environment resolution, and route selection.
+"""Locus configuration, environment resolution, and route selection.
 
 Extracted from ``fi_gateway.py``. Owns the :class:`GatewayConfig` data model,
 per-environment resolution and overrides, request-path route resolution, and
@@ -167,8 +167,8 @@ def parse_provider_limits(raw: str) -> Dict[str, int]:
     malformed entry, an unknown name shape, a duplicate, or a negative
     value raises ``ValueError`` so a typo fails at startup instead of
     silently disabling a limit the operator believed was active.
-    Providers absent from the map are tracked but not independently
-    limited (existing behavior preserved).
+    Explicit entries set a provider ceiling. Multi-provider shared budgets
+    also derive a fair default ceiling for providers absent from the map.
     """
     limits: Dict[str, int] = {}
     for segment in (raw or "").split(","):
@@ -267,21 +267,26 @@ class GatewayConfig:
     #: The environment is selected ONLY by path prefix, never by request header
     #: or body, so a client cannot relabel a request into another environment.
     #: Each environment owns its own AdmissionController, so a 429, a degraded
-    #: 5xx streak, or an open circuit in one environment cannot throttle or open
-    #: circuits against another.
+    #: 5xx streak, or an open circuit in one environment cannot alter another
+    #: environment's route health. Multi-route generations still share the
+    #: gateway-wide concurrency budget.
     upstreams: Dict[str, str] = field(default_factory=dict)
     #: environment name -> provider name. The provider that owns the
     #: route's credential, auth scheme and terminal vocabulary.
     environment_providers: Dict[str, str] = field(default_factory=dict)
 
     # --- Concurrency ---
-    max_concurrent_global: int = 8
-    max_concurrent_per_client: int = 4
-    # FI is treated as one-request-at-a-time per model initially. The
-    # controller may grow this toward model_max_concurrent (or the global
-    # ceiling when that is zero) after stable upstream signals.
-    max_concurrent_per_model: int = 1
-    model_max_concurrent: int = 0
+    max_concurrent_global: int = 256
+    max_concurrent_per_client: int = 64
+    # Authenticated upstream identities share one bound even when a client
+    # fans requests across models or provider routes. Defaults to the same
+    # useful parallelism as one client, with an independent operator knob.
+    max_concurrent_per_credential: int = 64
+    # Start each model with room for parallel requests; the controller may
+    # grow this toward model_max_concurrent (or the global ceiling when that
+    # is zero) after stable upstream signals.
+    max_concurrent_per_model: int = 32
+    model_max_concurrent: int = 128
     degraded_max_concurrent: int = 2
     cooldown_max_concurrent: int = 1
 
@@ -425,12 +430,22 @@ class GatewayConfig:
     large_threshold: int = 128_000
     max_retries_small: int = 4
     max_retries_medium: int = 3
-    max_retries_large: int = 2
-    max_retries_very_large: int = 1
+    # Large prompts are expensive to replay and are the main source of retry
+    # amplification during gateway overload. Keep their default retry budget
+    # at zero; operators may raise it explicitly when their upstream supports
+    # safe, affordable replay.
+    max_retries_large: int = 0
+    max_retries_very_large: int = 0
     retry_base_seconds: float = 1.0
     retry_max_seconds: float = 30.0
     retry_jitter: float = 0.1
-    retry_total_seconds: float = 60.0
+    # One absolute logical-request budget, anchored before initial admission;
+    # it bounds initial queue time, each provider attempt, retry backoff, and
+    # retry re-admission rather than restarting after the first failure.
+    # Match the hard upstream lifecycle bound so long generations are not
+    # truncated by a retry-only budget. Retry count and each retry delay stay
+    # bounded independently.
+    retry_total_seconds: float = 600.0
 
     # --- Stub / warmup detection (provider semantic failures) ---
     # A provider may return a well-formed terminal event whose assistant output
@@ -493,6 +508,8 @@ class GatewayConfig:
 
     @classmethod
     def from_env(cls) -> "GatewayConfig":
+        from gateway.environment import normalize_gateway_environment
+        normalize_gateway_environment()
         return cls(
             port=int(os.environ.get("FI_GW_PORT", "18769")),
             bind=os.environ.get("FI_GW_BIND", "127.0.0.1"),
@@ -502,10 +519,12 @@ class GatewayConfig:
             environment_providers=parse_environment_providers(
                 os.environ.get("FI_GW_ENVIRONMENT_PROVIDERS", "")
             ),
-            max_concurrent_global=int(os.environ.get("FI_GW_MAX_CONCURRENT", "8")),
-            max_concurrent_per_client=int(os.environ.get("FI_GW_MAX_PER_CLIENT", "4")),
-            max_concurrent_per_model=int(os.environ.get("FI_GW_MAX_PER_MODEL", "1")),
-            model_max_concurrent=int(os.environ.get("FI_GW_MODEL_CEILING", "0")),
+            max_concurrent_global=int(os.environ.get("FI_GW_MAX_CONCURRENT", "256")),
+            max_concurrent_per_client=int(os.environ.get("FI_GW_MAX_PER_CLIENT", "64")),
+            max_concurrent_per_credential=int(os.environ.get(
+                "FI_GW_MAX_PER_CREDENTIAL", "64")),
+            max_concurrent_per_model=int(os.environ.get("FI_GW_MAX_PER_MODEL", "32")),
+            model_max_concurrent=int(os.environ.get("FI_GW_MODEL_CEILING", "128")),
             degraded_max_concurrent=int(os.environ.get("FI_GW_DEGRADED_MAX", "2")),
             # `FI_GW_COOLDOWN_MAX` historically meant the cooldown *duration* in
             # seconds (README). It must not also set concurrency: the two are
@@ -570,7 +589,12 @@ class GatewayConfig:
             retry_base_seconds=float(os.environ.get("FI_GW_RETRY_BASE", "1")),
             retry_max_seconds=float(os.environ.get("FI_GW_RETRY_MAX", "30")),
             retry_jitter=float(os.environ.get("FI_GW_RETRY_JITTER", "0.1")),
-            retry_total_seconds=float(os.environ.get("FI_GW_RETRY_TOTAL", "60")),
+            retry_total_seconds=float(os.environ.get("FI_GW_RETRY_TOTAL", "600")),
+            max_retries_small=int(os.environ.get("FI_GW_MAX_RETRIES_SMALL", "4")),
+            max_retries_medium=int(os.environ.get("FI_GW_MAX_RETRIES_MEDIUM", "3")),
+            max_retries_large=int(os.environ.get("FI_GW_MAX_RETRIES_LARGE", "0")),
+            max_retries_very_large=int(
+                os.environ.get("FI_GW_MAX_RETRIES_VERY_LARGE", "0")),
             max_body_size=int(os.environ.get("FI_GW_MAX_BODY", str(64 * 1024 * 1024))),
             default_max_output_tokens=int(
                 os.environ.get("FI_GW_DEFAULT_MAX_OUTPUT_TOKENS", "0")),
@@ -805,6 +829,8 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         raise ValueError("global concurrency must be positive")
     if config.max_concurrent_per_client <= 0:
         raise ValueError("per-client concurrency must be positive")
+    if config.max_concurrent_per_credential <= 0:
+        raise ValueError("per-credential concurrency must be positive")
     if config.max_queue_size < 0:
         raise ValueError("maximum queue size must not be negative")
     if config.max_body_size <= 0:

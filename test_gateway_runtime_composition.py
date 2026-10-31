@@ -1344,10 +1344,36 @@ def test_shared_budget_honors_largest_environment_client_override():
     assert generation.shared_budget.config.max_concurrent_global == 24
 
 
+def test_multi_route_generation_shares_global_budget_by_default():
+    saved = _with_env(
+        FI_GW_SHARED_ADMISSION=None,
+        FI_GW_ACCOUNTING_MODE="disabled",
+        FI_GW_REQUIRE_PRICING=None,
+    )
+    try:
+        config = _minimal_config(
+            max_concurrent_global=6,
+            upstreams={"meta": "http://127.0.0.1:10",
+                       "staging": "http://127.0.0.1:11"},
+        )
+        generation = build_generation(
+            config, generation_number=1, source="test")
+    finally:
+        _restore_env(saved)
+
+    budgets = {
+        id(controller.shared_budget)
+        for controller in generation.controllers.values()
+    }
+    assert generation.shared_budget is not None
+    assert len(budgets) == 1
+    assert generation.shared_budget.config.max_concurrent_global == 6
+
+
 def test_unsupported_method_diagnostic_drops_query_and_bounds_route():
     import unittest
 
-    with unittest.TestCase().assertLogs("fi_gateway", level="WARNING") as captured:
+    with unittest.TestCase().assertLogs("locus", level="WARNING") as captured:
         fi_gateway._log_unsupported_http_method(
             "OPTIONS", "/v1/batches?api_key=secret"
         )

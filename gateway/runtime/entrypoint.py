@@ -9,7 +9,7 @@ through this gateway.
 Architecture:
     Claude Code ──┐
     Codex ────────┤
-    OpenCode ─────┤──→ FI Gateway (127.0.0.1:18769) ──→ FreeInference
+    OpenCode ─────┤──→ Locus (127.0.0.1:18769) ─────────→ FreeInference
     other ────────┘
 
 The gateway provides:
@@ -221,7 +221,7 @@ from gateway.runtime.server import (
 from gateway.runtime import coordinator as _runtime_coordinator_mod
 from gateway.runtime import http as _runtime_http_mod
 
-logger = logging.getLogger("fi_gateway")
+logger = logging.getLogger("locus")
 
 
 def _log_unsupported_http_method(method: str, request_target: str) -> None:
@@ -611,7 +611,7 @@ WatchedLogFile = _RuntimeWatchedLogFile
 class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                    StreamResponseWriter, RequestIdentity,
                    ProviderHealthReporter, BaseHTTPRequestHandler):
-    """HTTP handler for the FI gateway."""
+    """HTTP handler for Locus."""
 
     # Class-level references (set by main())
     #: Primary upstream's controller, kept for backwards compatibility and
@@ -1231,6 +1231,32 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
                                     "A valid status credential is required.")
             return
         status = dict(self.admission_controller.get_status())
+        active_config = self._active_config()
+        # The dashboard needs an editable view of operational settings. Keep
+        # this an explicit allowlist so credentials and internal paths never
+        # enter the public status document.
+        setting_names = (
+            "max_concurrent_global", "max_concurrent_per_client",
+            "max_concurrent_per_credential",
+            "max_concurrent_per_model", "model_max_concurrent",
+            "max_queue_wait_seconds", "circuit_breaker_threshold",
+            "max_retries_small", "max_retries_medium",
+            "max_retries_large", "max_retries_very_large",
+            "provider_limits",
+        )
+        status["settings"] = {
+            name: (dict(getattr(active_config, name))
+                   if name == "provider_limits" else getattr(active_config, name))
+            for name in setting_names
+        }
+        status["provider_ids"] = sorted({
+            str(getattr(controller, "shared_provider_id",
+                        getattr(controller, "_provider_id", "")))
+            for controller in (self.admission_controllers or {}).values()
+            if getattr(controller, "shared_provider_id",
+                       getattr(controller, "_provider_id", ""))
+        })
+        status["generation"] = getattr(active_config, "generation", 0)
         status["telemetry_logging_degraded"] = bool(self.log_degraded)
         try:
             _receipt = dict(
@@ -1633,6 +1659,7 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
             body,
             est_tokens,
             incoming_request_id,
+            client=client,
         )
         size_bucket = classify_request_size(est_tokens, self.config)
         priority = self._request_priority(body, client)
@@ -1693,6 +1720,52 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         log_entry.circuit_id = route.circuit_id
         log_entry.circuit_state = route.state
 
+        # Retrying the same large body after an upstream timeout or 5xx must
+        # not make the gateway repeat the expensive dispatch. The controller
+        # shares this bounded cooldown across caller identities so changing a
+        # client label cannot bypass it.
+        duplicate_retry_after = self._ctl().large_request_retry_after(
+            client, log_entry.request_fingerprint)
+        if duplicate_retry_after > 0:
+            message = (
+                "an identical large request recently failed upstream; "
+                "retry after the advertised cooldown or revise the request"
+            )
+            log_entry.http_status = 503
+            log_entry.downstream_status = 503
+            log_entry.gateway_error_code = "GATEWAY_REPEAT_FAILURE_BACKOFF"
+            log_entry.failure_category = "gateway_capacity"
+            log_entry.final_gateway_outcome = "repeat_failure_backoff"
+            log_entry.admission_state = "rejected"
+            log_entry.downstream_outcome = "rejected"
+            log_entry.error = message
+            log_entry.retry_admission_reason = "repeated_large_request_failure"
+            response_body = json.dumps({
+                "error": message,
+                "error_code": "GATEWAY_REPEAT_FAILURE_BACKOFF",
+                "gateway_error_code": "GATEWAY_REPEAT_FAILURE_BACKOFF",
+                "model": route_model,
+                "request_fingerprint": log_entry.request_fingerprint,
+                "retry_after_seconds": duplicate_retry_after,
+            }).encode("utf-8")
+            try:
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", str(duplicate_retry_after))
+                for key, value in self._gateway_response_headers(route_model, 1).items():
+                    self.send_header(key, value)
+                self.send_header("Connection", "close")
+                self.send_header("Content-Length", str(len(response_body)))
+                self.end_headers()
+                self.wfile.write(response_body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                log_entry.cancellation_cause = "client_disconnected"
+                log_entry.downstream_outcome = "disconnected"
+            finally:
+                self.close_connection = True
+                self._complete_request_log(log_entry)
+            return
+
         # Admission runs through the coordinator: the controller ticket
         # is acquired here (after routing, before any credential is held)
         # and a denial arrives as a typed rejection with the exact legacy
@@ -1700,6 +1773,8 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         # the rejection fields; only the call site moved.
         admission_result: Dict[str, Any] = {}
         admission_budget = self._effective_queue_wait_seconds()
+        _credential_identity, _credential_selection = (
+            _coordinator.select_credential_for_admission(_plan))
         _admission = _coordinator.acquire_admission(
             _plan,
             client=client,
@@ -1708,6 +1783,7 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
             timeout_s=admission_budget,
             log_entry=log_entry,
             result_diagnostic=admission_result,
+            credential_identity=_credential_identity,
         )
         if _admission[0] != "admitted":
             _rejection = _admission[1]
@@ -1839,7 +1915,8 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
             try:
                 _credential_binding = _coordinator.acquire_credential(
                     _plan, request_resources,
-                    allow_passthrough=_credential_policy)
+                    allow_passthrough=_credential_policy,
+                    selected_credential=_credential_selection)
             except ManagedCredentialUnavailable as exc:
                 # Typed local failure: record the gateway error, send
                 # it, then settle (release holder, close scope,
@@ -2092,6 +2169,19 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         """Finalize once, including requests rejected or cancelled in the queue."""
         if entry.timestamp_completed:
             return
+        ctl = self._ctl()
+        if entry.request_fingerprint:
+            if 200 <= int(entry.downstream_status or 0) < 300:
+                ctl.clear_large_request_failure(
+                    entry.client, entry.request_fingerprint)
+            elif (
+                entry.request_size_bucket in {"large", "very-large"}
+                and int(entry.physical_attempt_count or 0) > 0
+                and int(entry.downstream_status or 0) in {502, 503, 504}
+                and entry.gateway_error_code != "GATEWAY_REPEAT_FAILURE_BACKOFF"
+            ):
+                ctl.record_large_request_failure(
+                    entry.client, entry.request_fingerprint)
         entry.monotonic_completed = time.monotonic()
         entry.timestamp_completed = time.time()
         entry.duration_ms = max(
@@ -2232,6 +2322,25 @@ def _stop_receipt(already: bool, drained: bool,
             "grace_seconds": grace}
 
 
+def default_request_log_path(home: Optional[str] = None,
+                             repo_root: Optional[str] = None) -> str:
+    """Choose the Locus log path while retaining an existing FI log in place."""
+    home = os.path.expanduser("~") if home is None else home
+    repo_root = (
+        os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))
+        if repo_root is None else repo_root)
+    legacy_candidates = (
+        os.path.join(repo_root, "fi-gateway-log.jsonl"),
+        os.path.join(home, ".fi-gateway", "gateway-requests.jsonl"),
+    )
+    for candidate in legacy_candidates:
+        if os.path.exists(candidate):
+            return candidate
+    return os.path.join(
+        home, ".local", "state", "locus", "gateway-requests.jsonl")
+
+
 def main():
     parser = argparse.ArgumentParser(description="FreeInference local gateway")
     parser.add_argument("--port", type=int, default=None)
@@ -2264,9 +2373,8 @@ def main():
     if args.log_file is not None:
         config.log_file = args.log_file
     if not config.log_file:
-        config.log_file = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "fi-gateway-log.jsonl"
-        )
+        config.log_file = default_request_log_path()
+        os.makedirs(os.path.dirname(config.log_file), mode=0o700, exist_ok=True)
     # C2-03: remember how this process was configured so a SIGHUP reload
     # rebuilds from the same source (see gateway.runtime.composition).
     from gateway.runtime.composition import (
@@ -2439,7 +2547,7 @@ def main():
         max_workers=config.max_inbound_connections,
         header_timeout=config.request_header_timeout,
     )
-    print(f"FI Gateway listening on {config.bind}:{config.port}")
+    print(f"Locus listening on {config.bind}:{config.port}")
     print(f"Upstream: {config.upstream}")
     print(f"Log: {config.log_file}")
     print(f"Status: http://{config.bind}:{config.port}/__fi_gateway_status")

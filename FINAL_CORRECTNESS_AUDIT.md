@@ -13,7 +13,7 @@
 
 | # | Test | Disposition |
 |---|---|---|
-| P0-01 (1–4) | `test_fi_stub_integration.py` 4 stub/fuse cases | PASS — `gateway/`-only guard verdict path; no `fi_gateway.py` additions |
+| P0-01 (1–4) | `test_locus_stub_integration.py` 4 stub/fuse cases | PASS — `gateway/`-only guard verdict path; no `fi_gateway.py` additions |
 | P0-02 (5–6) | `TestMetaAuth` / openrouter-NIM missing-secret bearer | PASS — strict auth, zero upstream calls |
 | P0-03 | estimated-vs-authoritative settlement | PASS — estimate/actual evidence split in accounting |
 | P0-04 | concurrent recovery fail-open | PASS — serialized recovery, degraded fence held |
@@ -408,7 +408,7 @@ observed (counter only, unbounded by design).
 
 - Focused six + security file: **127 passed**
   (`test_precommit_semantic_stream/failclosed/gate_race/guard_errors`,
-  `test_fi_stub_integration/runaway`, `test_security_integration`).
+  `test_locus_stub_integration/runaway`, `test_security_integration`).
 - Full pytest: **1534 passed, 1 skipped, 137 subtests, 0 failed**
   (331.68 s, `python3 -m pytest -q -p no:cacheprovider`).
 - `verify/run_all.py`: **11/11 PASS** (final tree).

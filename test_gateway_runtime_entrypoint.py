@@ -334,3 +334,23 @@ class TestReloadSourceProvenance:
             else:
                 GatewayHandler.startup_config_source = previous
         assert candidate.upstream == "http://env-only:9"
+
+
+class TestDefaultRequestLogPath:
+    def test_default_log_uses_locus_state_and_preserves_existing_legacy_files(self, tmp_path):
+        from gateway.runtime.entrypoint import default_request_log_path
+
+        home = tmp_path / "home"
+        repo = tmp_path / "repo"
+        new_path = home / ".local" / "state" / "locus" / "gateway-requests.jsonl"
+        assert default_request_log_path(str(home), str(repo)) == str(new_path)
+
+        old_path = home / ".fi-gateway" / "gateway-requests.jsonl"
+        old_path.parent.mkdir(parents=True)
+        old_path.write_text("legacy\n", encoding="utf-8")
+        assert default_request_log_path(str(home), str(repo)) == str(old_path)
+
+        old_repo_log = repo / "fi-gateway-log.jsonl"
+        old_repo_log.parent.mkdir(parents=True)
+        old_repo_log.write_text("older legacy\n", encoding="utf-8")
+        assert default_request_log_path(str(home), str(repo)) == str(old_repo_log)

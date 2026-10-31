@@ -13,6 +13,7 @@ from __future__ import annotations
 import random
 import threading
 import unittest
+from unittest.mock import patch
 
 from gateway.config import GatewayConfig
 from gateway.lifecycle import (
@@ -457,7 +458,26 @@ class TestRetrySafetyPolicy(unittest.TestCase):
         req.complete_attempt(attempt, status=503, outcome_category="upstream_5xx")
         decision = req.evaluate_retry(attempt, idempotent=False)
         self.assertEqual(decision.action, RetryDecision.RETRY_REFUSED)
-        self.assertIn("non-idempotent", decision.reason)
+        self.assertIn("proven not to have executed", decision.reason)
+
+    def test_non_idempotent_operation_retries_proven_not_sent(self):
+        req = self._dispatched()
+        attempt = req.begin_attempt()
+        req.complete_attempt(
+            attempt, status=0, outcome_category="connection",
+            execution_outcome=ExecutionOutcome.NOT_SENT)
+        decision = req.evaluate_retry(attempt, idempotent=False)
+        self.assertEqual(decision.action, RetryDecision.RETRY_ALLOWED)
+
+    def test_non_idempotent_unknown_outcome_is_uncertain_even_in_legacy_mode(self):
+        req = self._dispatched()
+        attempt = req.begin_attempt()
+        req.complete_attempt(
+            attempt, status=0, outcome_category="transport",
+            execution_outcome=ExecutionOutcome.UNKNOWN)
+        decision = req.evaluate_retry(
+            attempt, idempotent=False, retry_unknown=True)
+        self.assertEqual(decision.action, RetryDecision.UNCERTAIN_OUTCOME)
 
     def test_policy_never_refuses(self):
         req = self._dispatched()
@@ -567,11 +587,22 @@ class TestExistingHelperRegressions(unittest.TestCase):
         self.assertEqual(
             max_retries_for_size("small", config), config.max_retries_small
         )
+        self.assertEqual(max_retries_for_size("large", config), 0)
+        self.assertEqual(max_retries_for_size("very-large", config), 0)
         self.assertEqual(classify_request_kind(b"not json"), "unknown")
         self.assertEqual(classify_request_kind(b"{}", "p0"), "primary")
         self.assertEqual(kind_to_priority("primary"), 0)
         self.assertEqual(kind_to_priority("classifier"), 2)
         self.assertEqual(kind_to_priority("mystery"), 1)
+
+    def test_large_retry_budgets_are_configurable_from_environment(self):
+        with patch.dict("os.environ", {
+            "FI_GW_MAX_RETRIES_LARGE": "1",
+            "FI_GW_MAX_RETRIES_VERY_LARGE": "2",
+        }, clear=True):
+            config = GatewayConfig.from_env()
+        self.assertEqual(config.max_retries_large, 1)
+        self.assertEqual(config.max_retries_very_large, 2)
 
 
 if __name__ == "__main__":

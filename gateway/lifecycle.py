@@ -578,7 +578,8 @@ class LogicalRequest:
             committed = self._output_committed
             attempts_so_far = len(self._attempts)
 
-        if outcome is ExecutionOutcome.UNKNOWN and not retry_unknown:
+        if outcome is ExecutionOutcome.UNKNOWN and (
+                not retry_unknown or not idempotent):
             return RetryDecision(
                 RetryDecision.UNCERTAIN_OUTCOME,
                 "execution outcome unknown: must not be treated as unexecuted; "
@@ -595,11 +596,13 @@ class LogicalRequest:
                 RetryDecision.RETRY_REFUSED,
                 f"logical request already terminal ({state.name})",
             )
-        if not idempotent:
+        proven_not_executed = outcome in (
+            ExecutionOutcome.NOT_SENT, ExecutionOutcome.NOT_EXECUTED)
+        if not idempotent and not proven_not_executed:
             return RetryDecision(
                 RetryDecision.RETRY_REFUSED,
-                "operation semantics: non-idempotent operations are never "
-                "auto-retried",
+                "operation semantics: non-idempotent operations may only "
+                "retry when this attempt is proven not to have executed",
             )
         if policy == "never":
             return RetryDecision(

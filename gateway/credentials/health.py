@@ -119,9 +119,17 @@ class CredentialHealthRegistry:
         entry = self._states.get(identity)
         if entry is None:
             entry = {"state": UNKNOWN, "reason": "", "reset_hint": "",
-                     "updated_at": 0.0, "not_before": 0.0}
+                     "updated_at": 0.0, "not_before": 0.0,
+                     "credential_version": None}
             self._states[identity] = entry
         return entry
+
+    @staticmethod
+    def _versioned_identity(identity: str,
+                            credential_version: Optional[object]) -> str:
+        if credential_version is None or str(credential_version) == "":
+            return identity
+        return "%s#credential-version=%s" % (identity, credential_version)
 
     # -- durable snapshot -------------------------------------------------
 
@@ -148,6 +156,8 @@ class CredentialHealthRegistry:
                       "updated_at": entry["updated_at"],
                       "not_before": entry["not_before"],
                       "wall_not_before": 0.0}
+            if entry.get("credential_version") is not None:
+                record["credential_version"] = entry["credential_version"]
             if (entry["state"] in _TRANSIENT_STATES
                     and entry["not_before"] > 0.0):
                 record["wall_not_before"] = (
@@ -341,6 +351,13 @@ class CredentialHealthRegistry:
                     "reset_hint": str(record.get("reset_hint", ""))[:200],
                     "updated_at": now_mono,
                     "not_before": not_before,
+                    # Snapshots written before version scoping omit this
+                    # field. Such exclusions remain identity-wide because
+                    # their original credential version is unknowable.
+                    "credential_version": (
+                        str(record["credential_version"])
+                        if record.get("credential_version") is not None
+                        else None),
                 }
                 loaded += 1
             self._applied_rev = max(self._applied_rev, file_rev)
@@ -348,36 +365,48 @@ class CredentialHealthRegistry:
         return loaded, None
 
     def mark_exhausted(self, identity: str, reason: str = "",
-                       reset_hint: str = "") -> None:
+                       reset_hint: str = "",
+                       credential_version: Optional[object] = None) -> None:
         """Record provider-confirmed quota exhaustion. Sticky."""
         if not identity:
             return
+        state_identity = self._versioned_identity(identity, credential_version)
         with self._lock:
             self._rev += 1
-            entry = self._entry(identity)
+            entry = self._entry(state_identity)
             entry.update(state=QUOTA_EXHAUSTED, reason=reason[:200],
                          reset_hint=reset_hint[:200],
-                         updated_at=self._clock(), not_before=0.0)
+                         updated_at=self._clock(), not_before=0.0,
+                         credential_version=(
+                             str(credential_version)
+                             if credential_version is not None else None))
 
         self._persist()
 
-    def mark_auth_failed(self, identity: str, reason: str = "") -> None:
+    def mark_auth_failed(self, identity: str, reason: str = "",
+                         credential_version: Optional[object] = None) -> None:
         """Record provider-confirmed credential rejection. Sticky."""
         if not identity:
             return
+        state_identity = self._versioned_identity(identity, credential_version)
         with self._lock:
             self._rev += 1
-            entry = self._entry(identity)
+            entry = self._entry(state_identity)
             entry.update(state=AUTH_FAILED, reason=reason[:200],
                          reset_hint="", updated_at=self._clock(),
-                         not_before=0.0)
+                         not_before=0.0,
+                         credential_version=(
+                             str(credential_version)
+                             if credential_version is not None else None))
 
         self._persist()
     def mark_rate_limited(self, identity: str,
-                          retry_after_s: float = 60.0) -> None:
+                          retry_after_s: float = 60.0,
+                          credential_version: Optional[object] = None) -> None:
         """Record a cooldown. Expires automatically; never sticky."""
         if not identity:
             return
+        state_identity = self._versioned_identity(identity, credential_version)
         try:
             delay = max(1.0, float(retry_after_s))
         except (TypeError, ValueError):
@@ -385,15 +414,19 @@ class CredentialHealthRegistry:
         now = self._clock()
         with self._lock:
             self._rev += 1
-            entry = self._entry(identity)
+            entry = self._entry(state_identity)
             if entry["state"] in _BLOCKING_STATES:
                 return
             entry.update(state=RATE_LIMITED, reason="provider rate limit",
-                         updated_at=now, not_before=now + delay)
+                         updated_at=now, not_before=now + delay,
+                         credential_version=(
+                             str(credential_version)
+                             if credential_version is not None else None))
         self._persist()
 
     def note_success(self, identity: str,
-                     observed_at: Optional[float] = None) -> bool:
+                     observed_at: Optional[float] = None,
+                     credential_version: Optional[object] = None) -> bool:
         """A successful dispatch clears transient limits, never sticky ones.
 
         ``observed_at`` is the monotonic timestamp the successful
@@ -405,10 +438,11 @@ class CredentialHealthRegistry:
         """
         if not identity:
             return False
+        state_identity = self._versioned_identity(identity, credential_version)
         observed = self._clock() if observed_at is None else observed_at
         with self._lock:
             self._rev += 1
-            entry = self._states.get(identity)
+            entry = self._states.get(state_identity)
             if entry is None or entry["state"] not in _TRANSIENT_STATES:
                 return False
             if observed < entry.get("updated_at", 0.0):
@@ -446,7 +480,9 @@ class CredentialHealthRegistry:
         self._persist()
         return True
 
-    def dispatchable(self, identity: str) -> "tuple[bool, str, str]":
+    def dispatchable(self, identity: str,
+                     credential_version: Optional[object] = None
+                     ) -> "tuple[bool, str, str]":
         """Whether a new dispatch may use this identity.
 
         Returns ``(ok, state, detail)``. Unknown identities are
@@ -456,7 +492,29 @@ class CredentialHealthRegistry:
             return True, UNKNOWN, "no credential identity recorded"
         now = self._clock()
         with self._lock:
-            entry = self._states.get(identity)
+            state_identity = self._versioned_identity(
+                identity, credential_version)
+            entry = self._states.get(state_identity)
+            # Old snapshots and pre-version-aware callers use the stable
+            # credential id as key. Preserve those exclusions for every
+            # version because their original version cannot be recovered.
+            if entry is None and state_identity != identity:
+                entry = self._states.get(identity)
+            if entry is None and credential_version is None:
+                # Version-agnostic diagnostic/legacy callers ask whether
+                # this logical credential is healthy at all. A block on
+                # any persisted version remains visible to that query.
+                prefix = identity + "#credential-version="
+                version_entries = [
+                    value for key, value in self._states.items()
+                    if key.startswith(prefix)
+                ]
+                blocking = next((value for value in version_entries
+                                 if value["state"] in _BLOCKING_STATES), None)
+                if blocking is not None:
+                    entry = blocking
+                elif version_entries:
+                    entry = version_entries[-1]
             if entry is None:
                 return True, UNKNOWN, "unobserved identity"
             state = entry["state"]
@@ -476,7 +534,9 @@ class CredentialHealthRegistry:
                                "reason": entry["reason"],
                                "reset_hint": entry["reset_hint"],
                                "updated_at": entry["updated_at"],
-                               "not_before": entry["not_before"]}
+                               "not_before": entry["not_before"],
+                               "credential_version": entry.get(
+                                   "credential_version")}
                     for identity, entry in self._states.items()}
 
     def reset(self) -> None:

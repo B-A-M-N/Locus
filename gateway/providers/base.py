@@ -50,6 +50,7 @@ from gateway.security.headers import (
     GATEWAY_HEADER_PREFIX,
     HOP_BY_HOP_HEADERS,
 )
+from gateway.routing import join_upstream_url
 from gateway.transport import classify_transport_failure
 
 
@@ -560,37 +561,6 @@ def resolve_outbound_credential_headers(
         extra_headers=dict(extra_headers or {}) or None,
         managed_route=managed_route,
     )
-
-
-# ---------------------------------------------------------------------------
-# URL joining
-# ---------------------------------------------------------------------------
-
-
-def join_upstream_url(base: str, path: str) -> str:
-    """Join a base URL and an endpoint path without duplicating a version root.
-
-    P0-08: the executable destination is validated at construction --
-    non-HTTP(S) schemes, credential-bearing bases, and absolute-URL
-    paths (a URL-substitution attempt) raise instead of concatenating.
-    """
-    from urllib.parse import urlsplit as _urlsplit
-
-    import re as _re
-
-    base = (base or "").rstrip("/")
-    if not base:
-        raise ValueError("upstream base URL must not be empty")
-    _parsed_base = _urlsplit(base)
-    if _parsed_base.scheme not in {"http", "https"} or not _parsed_base.hostname:
-        raise ValueError("upstream base URL must be an HTTP(S) URL with a hostname")
-    if _parsed_base.username is not None or _parsed_base.password is not None:
-        raise ValueError("credential-bearing upstream URLs are not allowed")
-    if _re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", path or ""):
-        raise ValueError("upstream path must not be an absolute URL")
-    if path.startswith("/v1/") and (base.endswith("/v1") or base.endswith("/v1/")):
-        path = path[len("/v1"):]
-    return base + path
 
 
 # ---------------------------------------------------------------------------
@@ -1258,6 +1228,24 @@ class ProviderAdapter(ABC):
             )
             exc.close()
             return execution
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            # The isolated urllib path is the production default. Preserve
+            # bounded, content-free transport facts here so the attempt and
+            # request logs can distinguish timeout/reset classes without
+            # recording exception text, URLs, headers, or credentials.
+            diagnostic = classify_transport_failure(
+                getattr(exc, "reason", exc), phase="unknown", reused=False)
+            if isinstance(exc, urllib.error.URLError):
+                try:
+                    exc._gw_transport_diagnostic = diagnostic
+                except (AttributeError, TypeError):
+                    wrapped = urllib.error.URLError(exc.reason)
+                    wrapped._gw_transport_diagnostic = diagnostic
+                    raise wrapped from exc
+                raise
+            wrapped = urllib.error.URLError(exc)
+            wrapped._gw_transport_diagnostic = diagnostic
+            raise wrapped from exc
         headers_map = {str(k).lower(): str(v) for k, v in response.headers.items()}
         if 300 <= int(getattr(response, "status", 0) or 0) < 400:
             # Same refusal on the non-error path: no Location survives

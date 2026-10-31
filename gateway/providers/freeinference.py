@@ -124,7 +124,7 @@ class FIConfig:
     large_prompt_tokens: int = 32_000
     # The generic urllib User-Agent is rejected by the FreeInference edge
     # (Cloudflare 1010). Identify this provider client explicitly instead.
-    user_agent: str = "FI-Gateway/1.0 (BAMNLABS GATEWAY)"
+    user_agent: str = "Locus/1.0 (BAMNLABS GATEWAY)"
     extra_default_headers: Mapping[str, str] = field(default_factory=dict)
 
 

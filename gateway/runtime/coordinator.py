@@ -671,7 +671,8 @@ class RequestCoordinator:
 
     def acquire_credential(self, plan: RequestPlan,
                            resources: RequestResources,
-                           allow_passthrough: Any = None) -> Any:
+                           allow_passthrough: Any = None,
+                           selected_credential: Any = None) -> Any:
         """Atomically lease the plan's executable credential into scope.
 
         Uses the EXECUTABLE target (``plan.target``) when routing has
@@ -746,15 +747,78 @@ class RequestCoordinator:
                         "%r, failing closed: %s" % (
                             environment, type(exc).__name__)) from exc
                 pass
-        binding = resolve_credential_binding(
-            manager,
-            provider,
-            account,
-            environment,
-            getattr(getattr(generation, "config", None),
-                    "provider_id", ""),
-            allow_passthrough=allow_passthrough,
-        )
+        if manager is not None:
+            from gateway.credentials.resolution import CredentialBinding
+            select = getattr(manager, "select", None)
+            lease_selected = getattr(manager, "_lease_for_selection", None)
+            if not callable(select) or not callable(lease_selected):
+                # Compatibility for credential-manager implementations that
+                # expose only the established atomic lease_for_target API.
+                # The live CredentialManager supports selection/revalidation;
+                # this path also keeps explicit passthrough policy intact.
+                binding = resolve_credential_binding(
+                    manager, provider, account, environment,
+                    getattr(getattr(generation, "config", None),
+                            "provider_id", ""),
+                    allow_passthrough=allow_passthrough,
+                )
+            else:
+                if selected_credential is None:
+                    # Direct coordinator callers (for example administrative
+                    # probes) may not have an admission step. Select now; the
+                    # request path passes its pre-admission selection explicitly
+                    # and revalidates that exact version after waiting.
+                    selected_credential = select(provider, account)
+                if selected_credential is None:
+                    # Preserve the configured passthrough policy when no
+                    # managed credential is assignable; normal production
+                    # requests still fail closed unless explicitly enabled.
+                    binding = resolve_credential_binding(
+                        manager, provider, account, environment,
+                        getattr(getattr(generation, "config", None),
+                                "provider_id", ""),
+                        allow_passthrough=allow_passthrough,
+                    )
+                else:
+                    lease = lease_selected(selected_credential)
+                    if lease is None:
+                        raise ManagedCredentialUnavailable(
+                            "selected credential changed or became unavailable while "
+                            "waiting for admission"
+                        )
+                    identity = selected_credential.credential_id
+                    try:
+                        _ok, _state, _detail = default_registry().dispatchable(
+                            identity,
+                            credential_version=selected_credential.version)
+                    except Exception:
+                        lease.release()
+                        raise ManagedCredentialUnavailable(
+                            "credential health could not be checked"
+                        )
+                    if not _ok:
+                        lease.release()
+                        raise ManagedCredentialUnavailable(
+                            f"credential {identity} is {_state}: {_detail}"
+                        )
+                    try:
+                        secret = lease.secret().reveal()
+                    except Exception:
+                        lease.release()
+                        raise
+                    binding = CredentialBinding(
+                        mode="managed", lease=lease, secret=secret,
+                        credential_health_identity=identity)
+        else:
+            binding = resolve_credential_binding(
+                manager,
+                provider,
+                account,
+                environment,
+                getattr(getattr(generation, "config", None),
+                        "provider_id", ""),
+                allow_passthrough=allow_passthrough,
+            )
         if binding.lease is not None:
             try:
                 resources.register_lease(binding.lease)
@@ -765,6 +829,37 @@ class RequestCoordinator:
                 binding.lease.release()
                 raise
         return binding
+
+    def select_credential_for_admission(self, plan: RequestPlan) -> tuple[str, Any]:
+        """Select a stable credential identity without acquiring a lease.
+
+        This runs before admission so queued requests own no secret or lease.
+        The returned managed record is only a nonsecret selection token; the
+        exact version is revalidated and leased after admission.
+        """
+        from gateway.credentials.resolution import (
+            credential_identity_for, route_account_identity,
+        )
+        generation = plan.generation
+        route = getattr(plan, "route", None)
+        environment = getattr(route, "environment", "") or ""
+        target = getattr(plan, "target", None)
+        if target is not None and getattr(target, "provider", ""):
+            provider = target.provider
+            account = (getattr(target, "account", "")
+                       or route_account_identity(environment))
+        else:
+            provider = (getattr(plan, "route_provider", "")
+                        or getattr(plan, "target_provider", ""))
+            account = route_account_identity(environment)
+        manager = getattr(generation, "credential_manager", None)
+        if manager is not None:
+            record = manager.select(provider, account)
+            return (getattr(record, "credential_id", "") if record else "",
+                    record)
+        provider_id = getattr(getattr(generation, "config", None),
+                              "provider_id", "")
+        return credential_identity_for(environment, provider_id), None
 
     def bind_executable_plan(self, plan: RequestPlan, body: bytes,
                              raw_model: Any, route_model: str,
@@ -827,7 +922,8 @@ class RequestCoordinator:
     def acquire_admission(self, plan: RequestPlan, *, client: str,
                           priority: int, route_model: str,
                           timeout_s: float, log_entry: Any = None,
-                          result_diagnostic: Any = None) -> Any:
+                          result_diagnostic: Any = None,
+                          credential_identity: str = "") -> Any:
         """Admit the request through the generation's controller.
 
         Returns ``("admitted", event)`` on success, ``("disconnected",
@@ -857,13 +953,24 @@ class RequestCoordinator:
             controller = None
         budget = getattr(controller, "shared_budget", None) \
             if controller is not None else None
+        target = getattr(plan, "target", None)
+        target_provider = getattr(target, "provider", "") or None
+        target_account = getattr(target, "account", "") or None
+        target_model = (
+            getattr(target, "model_id", "")
+            or getattr(plan, "target_model", "")
+            or route_model
+        )
         if budget is not None:
             try:
                 logical = budget.begin_logical_request(
                     client,
-                    provider=getattr(controller, "_provider_id", ""),
-                    model=route_model,
-                    account=getattr(controller, "account", ""),
+                    provider=(target_provider or getattr(
+                        controller, "shared_provider_id",
+                        getattr(controller, "_provider_id", ""))),
+                    model=target_model,
+                    account=(target_account or getattr(
+                        controller, "account", "")),
                 )
             except Exception:
                 logical = None
@@ -884,15 +991,17 @@ class RequestCoordinator:
                 diagnostic.update(result_diagnostic)
                 return ("rejected", map_admission_rejection(
                     diagnostic, controller.get_status()))
+        admission_kwargs = {
+            "timeout": timeout_s,
+            "result_diagnostic": result_diagnostic,
+            "logical": logical,
+            "provider": target_provider,
+            "account": target_account,
+        }
+        if credential_identity:
+            admission_kwargs["credential"] = credential_identity
         event = handler._admit_request(
-            log_entry,
-            client,
-            priority,
-            route_model,
-            timeout=timeout_s,
-            result_diagnostic=result_diagnostic,
-            logical=logical,
-        )
+            log_entry, client, priority, target_model, **admission_kwargs)
         if event is not None:
             try:
                 event._logical_ticket = logical
@@ -935,6 +1044,9 @@ class RequestCoordinator:
             self.client = client
             self.route_model = route_model
             self.priority = priority
+            self.provider: Optional[str] = None
+            self.account: Optional[str] = None
+            self.credential_identity = ""
             self.ticket: Any = None
             self.released = True
             # Request-owned logical-request ticket (one RPM unit per
@@ -975,6 +1087,10 @@ class RequestCoordinator:
                 carried = None
             if carried is not None:
                 self.logical_ticket = carried
+            self.provider = getattr(ticket, "_budget_provider", None)
+            self.account = getattr(ticket, "_budget_account", None)
+            self.credential_identity = getattr(
+                ticket, "_budget_credential", "")
 
         def release(self, *, cancelled: bool = False) -> None:
             """Release the held ticket (idempotent, fail-closed).
@@ -1045,7 +1161,10 @@ class RequestCoordinator:
                 self.route_model, timeout=timeout_s, attempt=attempt,
                 wait_for_cooldown=wait_for_cooldown,
                 result_diagnostic=result_diagnostic,
-                logical=self.logical_ticket)
+                logical=self.logical_ticket,
+                provider=self.provider,
+                account=self.account,
+                credential=self.credential_identity)
             if event is not None:
                 self.ticket = event
                 self.priority = self.RETRY_PRIORITY
@@ -1058,7 +1177,8 @@ class RequestCoordinator:
     # retry budget (retrying is pointless). Mirrors the legacy
     # _proxy() mapping exactly.
     _CAPACITY_REASONS = frozenset({
-        "admission_capacity", "model_capacity", "provider_circuit_open",
+        "admission_capacity", "model_capacity", "credential_capacity",
+        "provider_circuit_open",
     })
 
     # Legacy per-attempt retry_decision vocabulary for abandoned
@@ -1410,10 +1530,22 @@ class RequestCoordinator:
         # request (fuse-only no-progress verdicts charge only the
         # guard's own backstop, never this counter -- legacy parity).
         stub_strikes = 0
-        # Remaining-budget anchor for re-admission waits: set on the
-        # first retry from retry_total_seconds (legacy anchors the
-        # deadline when retries begin, not at request accept).
-        retry_deadline_s: Any = None
+        # One monotonic budget covers queue time, the first provider attempt,
+        # backoff, re-admission, and later attempts. The handler records the
+        # logical request start before admission; direct coordinator callers
+        # start the same budget here.
+        request_started_s = time.monotonic()
+        if log_entry is not None:
+            try:
+                recorded_start = float(
+                    getattr(log_entry, "monotonic_started", 0.0) or 0.0)
+                if recorded_start > 0:
+                    request_started_s = recorded_start
+            except (TypeError, ValueError):
+                pass
+        retry_deadline_s: Any = (
+            request_started_s + retry_total_seconds
+            if retry_total_seconds > 0 else None)
         attempt_ids: list = []
         # Provenance for the terminal settlement: money may have moved
         # only when an attempt's evidence is not proven non-dispatch.
@@ -1443,6 +1575,11 @@ class RequestCoordinator:
                 if logical.cancellation_requested:
                     logical.cancel("cancellation requested")
                     outcome, reason = "cancelled", "cancellation requested"
+                    break
+                if (retry_deadline_s is not None
+                        and time.monotonic() >= retry_deadline_s):
+                    outcome = "failed"
+                    reason = "end-to-end request budget expired before dispatch"
                     break
                 try:
                     physical = logical.begin_attempt()
@@ -1520,7 +1657,9 @@ class RequestCoordinator:
                         from gateway.credentials.health import (
                             default_registry as _health_registry)
                         _ck_ok, _ck_state, _ck_detail = (
-                            _health_registry().dispatchable(_cred_id))
+                            _health_registry().dispatchable(
+                                _cred_id,
+                                credential_version=credential_version or None))
                     except Exception:
                         _ck_ok, _ck_state, _ck_detail = True, "", ""
                     if not _ck_ok:
@@ -1559,6 +1698,19 @@ class RequestCoordinator:
                             pass
                         outcome = "failed"
                         break
+                attempt_timeout = timeout
+                if retry_deadline_s is not None:
+                    remaining_s = retry_deadline_s - time.monotonic()
+                    if remaining_s <= 0:
+                        logical.complete_attempt(
+                            physical, status=0,
+                            outcome_category="request_deadline",
+                            execution_outcome=ExecutionOutcome.NOT_SENT)
+                        outcome = "failed"
+                        reason = (
+                            "end-to-end request budget expired before dispatch")
+                        break
+                    attempt_timeout = min(float(timeout), remaining_s)
                 self.note_attempt_dispatch(
                     plan, attempt_id=attempt_id,
                     # P0-02: the marker must cite the reservation that
@@ -1577,7 +1729,8 @@ class RequestCoordinator:
                         request=request,
                         credential=credential,
                         required_features=features,
-                        timeout=timeout,
+                        timeout=attempt_timeout,
+                        deadline_monotonic=retry_deadline_s,
                         max_body_bytes=max_body_bytes,
                         max_stream_bytes=max_stream_bytes,
                         adapter_terminal_detection=adapter_terminal_detection,
@@ -1715,11 +1868,15 @@ class RequestCoordinator:
                             if _err_kind == "quota_exhausted":
                                 _registry.mark_exhausted(
                                     _identity,
-                                    "provider reported quota exhaustion")
+                                    "provider reported quota exhaustion",
+                                    credential_version=(
+                                        credential_version or None))
                             elif _err_kind == "auth_failure":
                                 _registry.mark_auth_failed(
                                     _identity,
-                                    "provider rejected the credential")
+                                    "provider rejected the credential",
+                                    credential_version=(
+                                        credential_version or None))
                             elif _err_kind == "rate_limited":
                                 _retry_after = 60.0
                                 try:
@@ -1729,12 +1886,16 @@ class RequestCoordinator:
                                 except (TypeError, ValueError):
                                     _retry_after = 60.0
                                 _registry.mark_rate_limited(
-                                    _identity, retry_after_s=_retry_after)
+                                    _identity, retry_after_s=_retry_after,
+                                    credential_version=(
+                                        credential_version or None))
                             elif succeeded:
                                 _registry.note_success(
                                     _identity,
                                     observed_at=getattr(
-                                        physical, "started_at", None))
+                                        physical, "started_at", None),
+                                    credential_version=(
+                                        credential_version or None))
                 except Exception:
                     pass
                 try:
@@ -1841,6 +2002,7 @@ class RequestCoordinator:
                     outcome, reason = (
                         "failed", "UPSTREAM_RESPONSE_INCOMPLETE: " + reason)
                     break
+                stub_reason = ""
                 guard_verdict = getattr(result, "guard_verdict", None)
                 if (guard_verdict is not None and bool(
                         getattr(guard_verdict, "no_progress", False))):
@@ -2016,6 +2178,31 @@ class RequestCoordinator:
                     max_attempts=max_attempts,
                     lifecycle_v2=lifecycle_v2,
                 )
+                if stub_reason and verdict == "refuse":
+                    # A no-progress completion is a classified provider
+                    # response even when large-request retry policy is zero.
+                    # Surface it as a gateway stub failure instead of
+                    # collapsing it into the generic upstream-transport 502.
+                    try:
+                        logical.transition(
+                            RequestState.FAILED,
+                            "provider stub retry refused by request policy")
+                    except Exception:
+                        pass
+                    if log_entry is not None:
+                        try:
+                            log_entry.retry_decision = "stub_retry_refused"
+                            log_entry.failure_category = "provider_stub"
+                            log_entry.final_gateway_outcome = "provider_stub"
+                        except Exception:
+                            pass
+                    outcome, reason = (
+                        "failed",
+                        "GATEWAY_PROVIDER_STUB: provider returned %s; "
+                        "retry is unavailable for this request"
+                        % stub_reason,
+                    )
+                    break
                 if verdict == "retry":
                     # P0-03: money is cumulative across physical
                     # attempts. Reconcile attempt N (actuals are already
@@ -2076,9 +2263,6 @@ class RequestCoordinator:
                     # ticket is released BEFORE any wait and re-admitted
                     # after -- at most one ticket per logical request.
                     if admission is not None:
-                        if retry_deadline_s is None and retry_total_seconds:
-                            retry_deadline_s = (
-                                time.monotonic() + retry_total_seconds)
                         abandoned = self._reenter_for_retry(
                             logical=logical,
                             physical_number=physical.number,
@@ -2115,6 +2299,10 @@ class RequestCoordinator:
                     if retry_wait is not None:
                         wait_s = (retry_wait(physical.number, _decision)
                                   if callable(retry_wait) else retry_wait)
+                        if retry_deadline_s is not None:
+                            remaining_s = max(
+                                0.0, retry_deadline_s - time.monotonic())
+                            wait_s = min(float(wait_s or 0.0), remaining_s)
                         if wait_s and wait_s > 0:
                             time.sleep(wait_s)
                     continue

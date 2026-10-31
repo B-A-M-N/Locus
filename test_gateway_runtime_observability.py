@@ -34,6 +34,7 @@ from test_gateway_integration_phase25 import (
 
 from fi_gateway import GatewayHandler
 from gateway.credentials.manager import CredentialManager
+from gateway.config import ClientCredential
 from gateway.observability.health import (
     HealthService,
     seed_provider_health,
@@ -59,7 +60,9 @@ def echo_responder(hit, handler):
 
 class LiveTelemetryTests(unittest.TestCase):
     def _start(self, upstream, **config_overrides):
-        config = _base_config(upstream.url, **_AUTH, **config_overrides)
+        auth = dict(_AUTH)
+        auth.update(config_overrides)
+        config = _base_config(upstream.url, **auth)
         controllers = _controllers_for(config, {ENV: upstream.url})
         manager = CredentialManager()
         manager.register(ENV, ENV, UPSTREAM_SECRET, actor="op")
@@ -105,6 +108,39 @@ class LiveTelemetryTests(unittest.TestCase):
             self.assertEqual(row["errors"], 0)
             self.assertEqual(row["accepted"], 0)
 
+    def test_repeated_large_failure_is_suppressed_across_clients(self):
+        hits = []
+
+        def failing_upstream(_hit, _handler):
+            hits.append(1)
+            body = b'{"error":{"message":"temporary upstream failure"}}'
+            return (504, {"Content-Type": "application/json",
+                          "Content-Length": str(len(body))}, body)
+
+        credentials = (
+            ClientCredential("ci", CLIENT_SECRET),
+            ClientCredential("other", "other-client-secret"),
+        )
+        with running_upstream(failing_upstream) as upstream:
+            gateway = self._start(
+                upstream, client_credentials=credentials,
+                max_retries_large=0, max_retries_very_large=0,
+            )
+            payload = json.dumps({
+                "model": "m",
+                "messages": [{"role": "user", "content": "x" * 500_000}],
+            }).encode()
+            status, _headers, _body = gateway.post(
+                "/v1/chat/completions", payload)
+            self.assertEqual(status, 504)
+            status, headers, body = gateway.post(
+                "/v1/chat/completions", payload,
+                headers={"X-FI-Gateway-Credential": "other-client-secret"},
+            )
+            self.assertEqual(status, 503, body[:300])
+            self.assertEqual(headers.get("retry-after"), "60")
+            self.assertEqual(len(hits), 1)
+
     def test_truncated_200_is_an_error_never_a_success(self):
         partial = b'{"id":"x","content":"half'
 
@@ -133,7 +169,7 @@ class LiveTelemetryTests(unittest.TestCase):
             self.assertEqual(row["requests"], 1)
             self.assertEqual(row["errors"], 1)
 
-    def test_two_attempts_two_records_one_logical_request(self):
+    def test_unknown_dispatch_is_recorded_once_without_replay(self):
         def flaky(hit, handler):
             if hit["index"] == 0:
                 handler.close_connection = True
@@ -151,12 +187,12 @@ class LiveTelemetryTests(unittest.TestCase):
                 gateway,
                 {"model": "m", "messages": [{"role": "user",
                                              "content": "hi"}]})
-            self.assertEqual(status, 200, body[:300])
-            self.assertEqual(upstream.hit_count(), 2)
+            self.assertEqual(status, 504, body[:300])
+            self.assertEqual(upstream.hit_count(), 1)
             row = self._provider_row()
-            # Two physical attempts, one of them an error, under one
-            # downstream request.
-            self.assertEqual(row["requests"], 2)
+            # The connection failed after dispatch with no proof that the
+            # provider did not execute; retain one uncertain attempt.
+            self.assertEqual(row["requests"], 1)
             self.assertEqual(row["errors"], 1)
             # The log write lands in settle after delivery; poll for the
             # expected content instead of asserting a first read, which
@@ -171,18 +207,13 @@ class LiveTelemetryTests(unittest.TestCase):
                 if entries:
                     break
                 time.sleep(0.05)
-            # One record for the logical request, carrying both physical
-            # attempts with distinct identities.
+            # One logical record, with one uncertain physical attempt.
             self.assertEqual(len(entries), 1)
             entry = entries[0]
-            self.assertEqual(entry.get("downstream_status"), 200)
-            self.assertEqual(entry.get("physical_attempt_count"), 2)
+            self.assertEqual(entry.get("downstream_status"), 504)
+            self.assertEqual(entry.get("physical_attempt_count"), 1)
             attempts = entry.get("physical_attempts", [])
-            self.assertEqual(len(attempts), 2)
-            self.assertEqual(
-                sorted(a.get("attempt", 0) for a in attempts), [1, 2])
-            request_ids = {a.get("request_id") for a in attempts}
-            self.assertEqual(len(request_ids), 2)
+            self.assertEqual(len(attempts), 1)
 
     def test_configured_provider_unverified_until_live_outcome(self):
         with running_upstream(echo_responder) as upstream:

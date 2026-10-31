@@ -155,15 +155,16 @@ class CoordinatorDecideTests(unittest.TestCase):
         verdict, _ = self.coordinator.decide_after_failure(logical, attempt)
         self.assertEqual(verdict, "refuse")
 
-    def test_non_idempotent_operation_is_never_retried(self):
+    def test_non_idempotent_operation_retries_when_proven_not_sent(self):
         logical = LogicalRequest()
         attempt = drive_to_admitted(logical)
         logical.complete_attempt(
             attempt, status=0, outcome_category="connection",
             execution_outcome=ExecutionOutcome.NOT_SENT)
-        verdict, _ = self.coordinator.decide_after_failure(
+        verdict, decision = self.coordinator.decide_after_failure(
             logical, attempt, idempotent=False)
-        self.assertEqual(verdict, "refuse")
+        self.assertEqual(verdict, "retry")
+        self.assertEqual(decision.action, RetryDecision.RETRY_ALLOWED)
 
     def test_exhausted_budget_refuses(self):
         logical = LogicalRequest()

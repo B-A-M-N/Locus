@@ -203,7 +203,8 @@ class ManifestTests(unittest.TestCase):
         self.setuptools = self.manifest["tool"]["setuptools"]
 
     def test_manifest_parses_and_declares_metadata(self):
-        self.assertEqual(self.project["name"], "fi-gateway-release")
+        self.assertEqual(self.project["name"], "locus-gateway")
+        self.assertIn("locus", self.project.get("scripts", {}))
         self.assertTrue(self.project["version"])
         self.assertTrue(self.project["requires-python"])
         self.assertEqual(self.project["readme"], "README.md")

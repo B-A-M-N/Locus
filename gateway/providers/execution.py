@@ -14,13 +14,16 @@ positive proof of non-dispatch; UNKNOWN whenever transmission cannot be
 excluded). It implements no model-selection, credential, pricing or
 retry policy.
 
-Not yet the live path: ``fi_gateway._forward`` still drives production
-traffic until this boundary reproduces its behavior under qualification.
+This is the physical-attempt boundary used by the live Locus request path;
+``gateway.runtime.coordinator`` owns its retry and lifecycle decisions.
 """
 
 from __future__ import annotations
 
 import json
+import socket
+import threading
+import time
 import urllib.error
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional, Tuple
@@ -44,6 +47,7 @@ from gateway.transport import (
     OutcomeEvidence,
     _iter_bytes,
     classify_url_error_reason,
+    classify_transport_failure,
     transport_diagnostic_suffix,
 )
 
@@ -106,6 +110,9 @@ class AttemptResult:
     # a disable-then-enable sequence cannot masquerade as continuous
     # enablement. Zero when route administration is not in play.
     route_disable_generation: int = 0
+    # Content-free failure facts from the adapter's transport boundary.
+    # Values are allowlisted by phase/category/reused; never exception text.
+    transport_diagnostic: Mapping[str, Any] = field(default_factory=dict)
 
 
 def execute_attempt(
@@ -116,6 +123,7 @@ def execute_attempt(
     credential: ProviderCredential,
     required_features: Iterable[str] = (),
     timeout: float = 60.0,
+    deadline_monotonic: Optional[float] = None,
     max_body_bytes: Optional[int] = None,
     max_stream_events: int = 65536,
     max_stream_bytes: Optional[int] = None,
@@ -125,6 +133,7 @@ def execute_attempt(
     adapter_terminal_detection: bool = False,
     terminal_classifier: Any = None,
     on_wait_tick: Any = None,
+    on_deadline: Any = None,
 ) -> AttemptResult:
     """Run one physical attempt through the adapter and normalize it.
 
@@ -185,6 +194,23 @@ def execute_attempt(
     except urllib.error.URLError as exc:
         reason = getattr(exc, "reason", exc)
         evidence = classify_url_error_reason(reason)
+        diagnostic = getattr(exc, "_gw_transport_diagnostic", None)
+        if not isinstance(diagnostic, Mapping):
+            diagnostic = classify_transport_failure(
+                reason, phase="unknown", reused=False)
+        phase = str(diagnostic.get("phase", "unknown"))
+        if phase not in {"connect_tls", "response_headers", "mid_body"}:
+            phase = "unknown"
+        category = str(diagnostic.get("category", "unknown"))
+        if category not in {
+                "dns", "refused", "timeout", "tls", "transport_reset",
+                "http_protocol", "unknown"}:
+            category = "unknown"
+        safe_diagnostic = {
+            "phase": phase,
+            "category": category,
+            "reused": bool(diagnostic.get("reused", False)),
+        }
         return AttemptResult(
             adapter_name=adapter.name,
             target=target,
@@ -194,6 +220,7 @@ def execute_attempt(
                 message="upstream dispatch failed: %s" % (reason,),
             ),
             evidence=evidence,
+            transport_diagnostic=safe_diagnostic,
         )
     except PreDispatchValidationError as exc:
         # Proven pre-dispatch refusal inside send(): no socket was opened,
@@ -246,6 +273,57 @@ def execute_attempt(
             ),
             evidence=OutcomeEvidence.UNKNOWN,
         )
+    deadline_timer = None
+
+    def cancel_deadline_timer() -> None:
+        if deadline_timer is not None:
+            deadline_timer.cancel()
+
+    def finish_response(factory):
+        try:
+            return factory()
+        finally:
+            cancel_deadline_timer()
+
+    if response.stream is not None and deadline_monotonic is not None:
+        remaining_s = deadline_monotonic - time.monotonic()
+        if remaining_s <= 0:
+            _close_response_stream(response, execution)
+            return AttemptResult(
+                adapter_name=adapter.name,
+                target=target,
+                request=provider_request,
+                status=response.status,
+                headers=dict(response.headers or {}),
+                error=ProviderError(
+                    kind=ProviderErrorKind.UPSTREAM_OUTAGE,
+                    message="end-to-end request deadline exceeded",
+                    status=response.status,
+                ),
+                terminal_incomplete=True,
+                evidence=OutcomeEvidence.UNKNOWN,
+            )
+
+        def abort_expired_response():
+            if on_deadline is not None:
+                try:
+                    on_deadline()
+                except Exception:
+                    pass
+            raw = getattr(response, "stream", None)
+            try:
+                from gateway.transport import _transport_socket
+                upstream_socket = _transport_socket(raw)
+                if upstream_socket is not None:
+                    upstream_socket.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            _close_response_stream(response, execution)
+
+        deadline_timer = threading.Timer(
+            remaining_s, abort_expired_response)
+        deadline_timer.daemon = True
+        deadline_timer.start()
     # A missing limit is not an unlimited limit: resolve None to the
     # finite policy default so neither path can grow without a ceiling.
     body_bound = (DEFAULT_MAX_RESPONSE_BYTES if max_body_bytes is None
@@ -260,13 +338,14 @@ def execute_attempt(
             # upstream handle first so a telemetry fault cannot leak
             # the socket, then let the fault propagate loudly.
             _close_response_stream(response, execution)
+            cancel_deadline_timer()
             raise
     if response.stream is None:
-        return _finish_buffered(
+        return finish_response(lambda: _finish_buffered(
             adapter, target, provider_request, request, credential,
             response, execution, body_bound,
             terminal_classifier=terminal_classifier,
-        )
+        ))
     # SSE terminal semantics follow the RESPONSE, not the request
     # flag: an SSE-speaking upstream on a non-stream request still
     # needs terminal detection (legacy `_forward` parity), or its
@@ -289,22 +368,22 @@ def execute_attempt(
         except (TypeError, ValueError):
             known_length = -1
         if 0 <= known_length <= body_bound:
-            return _finish_buffered(
+            return finish_response(lambda: _finish_buffered(
                 adapter, target, provider_request, request, credential,
                 response, execution, body_bound,
                 terminal_classifier=terminal_classifier,
-            )
+            ))
         if known_length > body_bound:
             # Declared finite length over the body bound: receive
             # (bounded) then refuse with the oversize verdict. The
             # stream path below enforces stream_bound, not the body
             # policy, so without this a declared-oversize body would
             # stream past its policy ceiling without a verdict.
-            return _finish_buffered(
+            return finish_response(lambda: _finish_buffered(
                 adapter, target, provider_request, request, credential,
                 response, execution, body_bound,
                 terminal_classifier=terminal_classifier,
-            )
+            ))
     endpoint = str(getattr(request, "endpoint", "") or "")
     if endpoint == "messages":
         legacy_endpoint = "/v1/messages"
@@ -312,7 +391,7 @@ def execute_attempt(
         legacy_endpoint = "/v1/chat/completions"
     else:
         legacy_endpoint = ""
-    return _finish_stream(
+    return finish_response(lambda: _finish_stream(
         adapter, target, provider_request, response, execution,
         max_stream_events, stream_bound,
         on_stream_chunk=on_stream_chunk,
@@ -320,7 +399,7 @@ def execute_attempt(
         legacy_endpoint=legacy_endpoint,
         expect_terminal=expect_terminal,
         on_wait_tick=on_wait_tick,
-    )
+    ))
 
 
 def _finish_buffered(adapter: Any, target: ProviderTarget,
@@ -355,7 +434,9 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
                 % (len(body), max_body_bytes),
                 status=response.status,
             ),
-            evidence=OutcomeEvidence.EXECUTED,
+            evidence=(OutcomeEvidence.NOT_EXECUTED
+                      if response.status == 429
+                      else OutcomeEvidence.EXECUTED),
         )
     # Content-Length completeness: a response that declares a finite
     # length but delivers fewer (or more) bytes truncated mid-body --
@@ -383,7 +464,9 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
                 status=response.status,
             ),
             terminal_incomplete=True,
-            evidence=OutcomeEvidence.EXECUTED,
+            evidence=(OutcomeEvidence.NOT_EXECUTED
+                      if response.status == 429
+                      else OutcomeEvidence.EXECUTED),
         )
     buffered = ProviderResponse(
         status=response.status,
@@ -455,7 +538,13 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
         body=body,
         error=error,
         usage=usage,
-        evidence=OutcomeEvidence.EXECUTED,
+        # An upstream HTTP 429 is an explicit rejection before inference
+        # execution, so one bounded Retry-After retry is safe even for a
+        # normally non-idempotent generation POST. Other received statuses
+        # remain execution-uncertain and require idempotent semantics.
+        evidence=(OutcomeEvidence.NOT_EXECUTED
+                  if response.status == 429
+                  else OutcomeEvidence.EXECUTED),
         guard_verdict=guard_verdict,
     )
 
@@ -1194,10 +1283,11 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
         terminal_incomplete=terminal_incomplete,
         error=error,
         usage=usage,
-        evidence=OutcomeEvidence.EXECUTED
+        evidence=(OutcomeEvidence.NOT_EXECUTED
+        if response.status == 429 else OutcomeEvidence.EXECUTED
         if (explicit_incomplete_terminal
             or (not terminal_incomplete and error is None))
-        else OutcomeEvidence.UNKNOWN,
+        else OutcomeEvidence.UNKNOWN),
     )
 
 

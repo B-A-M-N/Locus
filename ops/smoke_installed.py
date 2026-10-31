@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Installed-package smoke gate for FI Gateway (P1-04).
+"""Installed-package smoke gate for Locus (P1-04).
 
 Runs the INSTALLED ``gateway`` distribution (never the source checkout)
 against deterministic local fixtures -- loopback mock upstreams only, no
@@ -19,7 +19,7 @@ Usage (from the repository root, after building the wheel)::
 
     python3 -m pip wheel . --no-deps --no-build-isolation -w dist
     python3 -m venv .venv-smoke
-    .venv-smoke/bin/pip install dist/fi_gateway_release-*.whl
+    .venv-smoke/bin/pip install dist/locus_gateway-*.whl
     .venv-smoke/bin/python ops/smoke_installed.py --wheel dist/<file>.whl
 
 Exit 0 only when every check passes. Prints one PASS/FAIL line per

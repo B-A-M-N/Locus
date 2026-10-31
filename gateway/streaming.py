@@ -945,6 +945,9 @@ class IncrementalStreamEvidence:
         self.terminal_seen = False
         self.terminal_kind = ""
         self.terminal_incomplete = False
+        # A structurally valid Responses start is a safe point to let a
+        # long-running generation begin streaming; it is not completion.
+        self.responses_started = False
         self.error_seen = False
         self.error_message = ""
         self.heartbeats = 0
@@ -1172,6 +1175,8 @@ class IncrementalStreamEvidence:
         except Exception:
             return
         payload = parsed.get("json")
+        if _sse_is_responses_start(frame):
+            self.responses_started = True
         # Protocol vocabulary only: arbitrary provider strings must never
         # become log fields, even when a malformed type contains content.
         known_types = {
@@ -1592,6 +1597,7 @@ class IncrementalStreamEvidence:
             self.terminal_seen = False
             self.terminal_kind = ""
             self.terminal_incomplete = False
+            self.responses_started = False
             self.error_seen = False
             self.error_message = ""
             self.heartbeats = 0

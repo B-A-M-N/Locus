@@ -1,42 +1,23 @@
-# Locus — product naming decision and compatibility plan
+# Locus naming and compatibility
 
-Decision (2026-10-30): the gateway product is named **Locus**.
-"FI gateway" / "FI-gateway" remain as legacy identifiers until a
-separately qualified migration. Nothing below renames code, paths,
-environment variables, headers, or service units.
+Decision (2026-10-30): **Locus** is the gateway product and canonical name
+for new package installs, CLI use, documentation, environment variables, and
+new state directories.
 
-## What "Locus" names
+## Compatibility kept during migration
 
-- The product: the local multi-client, multi-provider inference
-  gateway in this repository.
-- Future artifacts: release tags, receipts, status output, and user
-  documentation may carry "Locus" as the product name.
+- The Python `gateway/` package and `fi_gateway.py` import remain supported.
+- `fi-gateway` remains a CLI alias for `locus`.
+- `FI_GW_*` and `FI_GATEWAY_*` variables remain accepted. `LOCUS_*` takes
+  precedence when both forms are present.
+- Existing `~/.fi-gateway` and `~/.local/state/fi-gateway` state stays in
+  place and is reused when present. New state uses `~/.local/state/locus`.
+- The service unit, health/status route names, wire headers, keyring IDs,
+  client labels, and third-party SeqPass application identifiers remain
+  unchanged until a separate client-by-client wire migration is qualified.
 
-## What stays unchanged (compatibility freeze)
+## Rollout boundary
 
-Until a qualified migration is planned, executed, and deployed by
-the operator, ALL of the following keep their exact current values:
-
-- Runtime state: `~/.fi-gateway/`; source checkout: `/home/bamn/Locus`;
-  service unit: `fi-gateway.service`; port 18769.
-- Environment prefix: `FI_GW_*` (including `FI_GW_JEV_ENABLED` and
-  any future control flags).
-- Wire headers: `X-FI-Local-Client`, `X-FI-Gateway-Credential`.
-- Python package: `gateway/`, request log and receipt field names.
-- Deployment lock, rollback, and qualification procedure.
-
-Rationale: clients (Muse, Hermes, HarvardCodex, Jeverb, OpenCode),
-launchers, and the live service all key on these strings. Renaming
-any of them is a flag-day cutover, not a cleanup, and must not ride
-along with correctness fixes.
-
-## Migration requirements (separate workstream, not started)
-
-1. Dual-accept window: the gateway accepts old and new env/header
-   names; receipts record which form each client used.
-2. Client-by-client cutover with per-client verification.
-3. Removal of legacy names only after zero legacy-form traffic for a
-   full operator-defined observation window.
-4. Frozen release + isolated qualification, same as any deploy.
-
-No migration work begins without explicit operator authorization.
+The repository implementation and tests can use Locus names now. A live
+service cutover still requires a frozen release, isolated qualification, and
+the deployment lock procedure. No live process is restarted by this change.

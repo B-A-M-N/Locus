@@ -434,7 +434,8 @@ def resolve_credential_binding(
         record = lease.record
         identity = getattr(record, "credential_id", "") or (
             "managed:%s/%s" % (provider, account))
-        ok, state, detail = health.dispatchable(identity)
+        ok, state, detail = health.dispatchable(
+            identity, credential_version=getattr(record, "version", None))
     except Exception as exc:
         # Health-lookup FAILURE (not an unobserved identity, which
         # returns (True, UNKNOWN) above): the lease was acquired but

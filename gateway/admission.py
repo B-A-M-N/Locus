@@ -1,4 +1,4 @@
-"""Admission control for the FI gateway: concurrency, fairness, cooldowns,
+"""Admission control for Locus: concurrency, fairness, cooldowns,
 circuit breakers, and adaptive capacity.
 
 Extracted byte-exact from ``fi_gateway.py`` (``AdmissionController`` and its
@@ -392,6 +392,8 @@ class SharedAdmissionBudget:
     #: Mapping attributes shared by reference across policy views.
     _SHARED_MAPPINGS = (
         "_active_by_provider",
+        "_credential_lru",
+        "_active_by_credential",
         "_account_lru",
         "_active_by_account",
         "_client_lru",
@@ -425,6 +427,8 @@ class SharedAdmissionBudget:
         self._gateway_active = 0
         # --- Per-dimension tracked state (bounded, LRU-evicted) ---------
         self._active_by_provider: "OrderedDict[str, int]" = OrderedDict()
+        self._credential_lru: "OrderedDict[str, None]" = OrderedDict()
+        self._active_by_credential: Dict[str, int] = {}
         #: Per-account active reservations. Same LRU-over-idle discipline as
         #: the provider/model dicts; the account identity is supplied by the
         #: caller (integration wave) from the router/model registry.
@@ -544,6 +548,28 @@ class SharedAdmissionBudget:
     def _account_key(account: str) -> str:
         return _bounded_budget_identity_key(account or "__no_account__")
 
+    @classmethod
+    def _credential_key(cls, provider: str, account: str,
+                        credential: str) -> str:
+        """Bounded credential scope; logical ID deliberately omits version."""
+        return cls._SCOPE_SEP.join((
+            cls._scoped_segment(cls._provider_key(provider)),
+            cls._scoped_segment(cls._account_key(account)),
+            cls._scoped_segment(_bounded_budget_identity_key(
+                credential or "__unknown_credential__")),
+        ))
+
+    def _touch_credential(self, key: str) -> None:
+        self._credential_lru.pop(key, None)
+        self._credential_lru[key] = None
+        while len(self._credential_lru) > MAX_BUDGET_TRACKED_CLIENTS:
+            victim = next((k for k in self._credential_lru
+                           if self._active_by_credential.get(k, 0) == 0), None)
+            if victim is None:
+                break
+            self._credential_lru.pop(victim, None)
+            self._active_by_credential.pop(victim, None)
+
     #: Separator for qualified capacity keys. Segments are stripped of
     #: the separator before joining, so qualification is injective:
     #: distinct scope tuples never share a counter.
@@ -571,18 +597,9 @@ class SharedAdmissionBudget:
     @classmethod
     def _scoped_client_key(cls, provider: str, account: str,
                            client: str) -> str:
-        """Client capacity key qualified by (provider, account, client).
-
-        One local caller's allowance is route-specific: Meta and Jev
-        calls from the same principal must not consume each other's
-        allowance, and per-client RPM windows (until the logical-request
-        split lands) are measured in the same scope.
-        """
-        return cls._SCOPE_SEP.join((
-            cls._scoped_segment(cls._provider_key(provider)),
-            cls._scoped_segment(cls._account_key(account)),
-            cls._scoped_segment(cls._client_key(client)),
-        ))
+        """Compatibility alias; shared client allowances are gateway-wide."""
+        del provider, account
+        return cls._client_key(client)
 
     # ---- eviction (never discards a live reservation) ------------------
 
@@ -669,7 +686,7 @@ class SharedAdmissionBudget:
             self._account_lru.pop(victim, None)
 
     def probe(self, client: str, provider: str = "", model: str = "",
-              account: str = "") -> str:
+              account: str = "", credential: str = "") -> str:
         """Check whether a reservation would succeed.
 
         Returns "" when a reservation would succeed, otherwise the rejection
@@ -682,13 +699,15 @@ class SharedAdmissionBudget:
         resets that field to "".
         """
         with self._lock:
-            reason = self._probe_locked(client, provider, model, account)
+            reason = self._probe_locked(client, provider, model, account,
+                                       credential=credential)
             self._last_rejection_reason = reason
             return reason
 
     def _probe_locked(self, client: str, provider: str, model: str,
                       account: str = "",
-                      skip_rpm_count: bool = False) -> str:
+                      skip_rpm_count: bool = False,
+                      credential: str = "") -> str:
         if self._gateway_active >= self.config.max_concurrent_global:
             return "gateway_capacity"
         provider_key = self._provider_key(provider)
@@ -701,12 +720,11 @@ class SharedAdmissionBudget:
         # so one identity cannot consume another scope's allowance.
         quota_key = self._client_key(client)
         client_limit = self._client_limit_locked(quota_key)
-        scoped_client = self._scoped_client_key(provider, account, client)
-        if self._active_by_client.get(scoped_client, 0) >= client_limit:
+        if self._active_by_client.get(quota_key, 0) >= client_limit:
             return "client_capacity"
         rpm = self._client_rpm_limit_locked(quota_key)
         if rpm and not skip_rpm_count and self._client_rpm_count_locked(
-                scoped_client) >= rpm:
+                quota_key) >= rpm:
             return "client_rate_limit"
         # Spend is global per client identity: one wallet across routes.
         if self._client_over_spend_locked(quota_key):
@@ -716,6 +734,15 @@ class SharedAdmissionBudget:
         if account_limit > 0 and self._active_by_account.get(
                 account_key, 0) >= account_limit:
             return "account_capacity"
+        if credential:
+            credential_key = self._credential_key(
+                provider, account, credential)
+            credential_limit = max(1, int(getattr(
+                self.config, "max_concurrent_per_credential",
+                self.config.max_concurrent_per_client) or
+                self.config.max_concurrent_per_client))
+            if self._active_by_credential.get(credential_key, 0) >= credential_limit:
+                return "credential_capacity"
         return ""
 
     def _provider_limit_locked(self, provider_key: str) -> int:
@@ -799,11 +826,13 @@ class SharedAdmissionBudget:
         "client_rate_limit": "client",
         "client_spend_limit": "client",
         "account_capacity": "account",
+        "credential_capacity": "provider_credential",
     }
 
     def decide(self, client: str, provider: str = "", model: str = "",
                account: str = "",
-               logical: Optional["LogicalRequestTicket"] = None
+               logical: Optional["LogicalRequestTicket"] = None,
+               credential: str = ""
                ) -> "AdmissionDecision":
         """Atomically attempt every applicable budget level, or none.
 
@@ -829,14 +858,19 @@ class SharedAdmissionBudget:
         RPM unit; threading tickets through the coordinator retry path
         is the follow-on that retires that legacy behavior.
         """
-        client_key = self._scoped_client_key(provider, account, client)
+        # Client fairness is gateway-wide: routing one client to several
+        # environments must not multiply its shared concurrency allowance.
+        client_key = self._client_key(client)
         provider_key = self._provider_key(provider)
         account_key = self._account_key(account)
         model_key = self._scoped_model_key(provider, account, model)
+        credential_key = (self._credential_key(provider, account, credential)
+                          if credential else "")
         with self._lock:
             reason = self._probe_locked(
                 client, provider, model, account,
-                skip_rpm_count=logical is not None)
+                skip_rpm_count=logical is not None,
+                credential=credential)
             if reason:
                 self._last_rejection_reason = reason
                 return AdmissionDecision(
@@ -871,6 +905,11 @@ class SharedAdmissionBudget:
                 # The marker is recorded BEFORE the touch helper so
                 # that a raising helper still unwinds the counter.
                 self._touch_account(account_key)
+                if credential_key:
+                    self._active_by_credential[credential_key] = (
+                        self._active_by_credential.get(credential_key, 0) + 1)
+                    taken.add("credential")
+                    self._touch_credential(credential_key)
                 if logical is not None:
                     # The logical request consumed its one RPM unit at
                     # begin time; this physical attempt only observes.
@@ -927,6 +966,9 @@ class SharedAdmissionBudget:
                             self._client_rpm.pop(client_key, None)
                 if "account" in taken:
                     self._rollback_counter(self._active_by_account, account_key)
+                if "credential" in taken:
+                    self._rollback_counter(self._active_by_credential,
+                                           credential_key)
                 if "client" in taken:
                     self._rollback_counter(self._active_by_client, client_key)
                 if "provider" in taken:
@@ -947,13 +989,15 @@ class SharedAdmissionBudget:
                 provider_key=provider_key,
                 account_key=account_key,
                 model_key=model_key,
+                credential_key=credential_key,
             )
             self._last_rejection_reason = ""
             return AdmissionDecision(reservation=reservation)
 
     def reserve(self, client: str, provider: str = "", model: str = "",
                 account: str = "",
-                logical: Optional["LogicalRequestTicket"] = None
+                logical: Optional["LogicalRequestTicket"] = None,
+                credential: str = ""
                 ) -> Optional["SharedReservation"]:
         """Compatibility wrapper around :meth:`decide`.
 
@@ -965,7 +1009,7 @@ class SharedAdmissionBudget:
         """
         return self.decide(
             client, provider, model, account=account,
-            logical=logical).reservation
+            logical=logical, credential=credential).reservation
 
     #: Last refusal reason observed by :meth:`decide` ("" after a success).
     #: Best-effort process-wide diagnostic only: concurrent denials for
@@ -999,10 +1043,14 @@ class SharedAdmissionBudget:
             self._gateway_active = max(0, self._gateway_active - 1)
             for index, key in enumerate((
                     reservation.model_key, reservation.client_key,
-                    reservation.account_key, reservation.provider_key)):
+                    reservation.account_key, reservation.provider_key,
+                    reservation.credential_key)):
                 table = (self._active_by_model, self._active_by_client,
                          self._active_by_account,
-                         self._active_by_provider)[index]
+                         self._active_by_provider,
+                         self._active_by_credential)[index]
+                if not key:
+                    continue
                 count = table.get(key, 0)
                 if count > 1:
                     table[key] = count - 1
@@ -1025,15 +1073,12 @@ class SharedAdmissionBudget:
         attempts (retries) it makes. Returns a ticket, or ``None`` when a
         configured per-client rate-limit or spend quota refuses it.
 
-        Quota/limit lookups use the bare client name (one grant applies to
-        every scope that name appears in, exactly like the shared probe);
-        the RPM sliding window uses the provider/account-qualified scope
-        (the same key ``decide`` counts and checks), so a ticketed attempt
-        and its begin record the same unit. Spend stays global per client
-        identity: the ticket keeps the bare client key for the wallet.
+        Quota/limit lookups and the RPM sliding window use the bare client
+        identity across routes, so one client cannot multiply its allowance
+        by switching provider/account. Spend is global per client as well.
         """
         quota_key = self._client_key(client)
-        window_key = self._scoped_client_key(provider, account, client)
+        window_key = quota_key
         with self._lock:
             rpm = self._client_rpm_limit_locked(quota_key)
             if rpm and self._client_rpm_count_locked(window_key) >= rpm:
@@ -1116,6 +1161,12 @@ class SharedAdmissionBudget:
                 "active_by_client": dict(self._active_by_client),
                 "active_by_account": dict(self._active_by_account),
                 "active_by_model": dict(self._active_by_model),
+                # Credential keys are intentionally not returned: even
+                # stable IDs are identity data and must not leak in metrics.
+                "active_credential_scopes": sum(
+                    1 for count in self._active_by_credential.values()
+                    if count
+                ),
                 "tracked_clients": len(self._client_lru),
                 "tracked_accounts": len(self._account_lru),
                 "tracked_models": len(self._model_lru),
@@ -1143,6 +1194,8 @@ class SharedAdmissionBudget:
                         "by the caller from RouteTarget.account / "
                         "ModelSpec.account."
                     ),
+                    "credential": "enforced per selected logical credential; "
+                                  "rotated versions share one scope",
                     "model_route": "tracked; enforced per-model ceilings "
                                    "remain in AdmissionController",
                 },
@@ -1201,14 +1254,15 @@ class SharedReservation:
     """
 
     __slots__ = ("client_key", "provider_key", "account_key", "model_key",
-                 "_released")
+                 "credential_key", "_released")
 
     def __init__(self, client_key: str, provider_key: str, model_key: str,
-                 account_key: str = ""):
+                 account_key: str = "", credential_key: str = ""):
         self.client_key = client_key
         self.provider_key = provider_key
         self.account_key = account_key
         self.model_key = model_key
+        self.credential_key = credential_key
         self._released = False
 
     def __repr__(self) -> str:  # pragma: no cover - diagnostics only
@@ -1824,7 +1878,8 @@ class AdmissionController:
 
     def record_large_request(self, method: str, path: str, model: str, body: bytes,
                              estimated_tokens: int,
-                             incoming_request_id: str = "") -> Dict[str, Any]:
+                             incoming_request_id: str = "",
+                             client: str = "") -> Dict[str, Any]:
         """Correlate repeated large submissions with a process-keyed fingerprint."""
         if estimated_tokens < self.config.small_threshold:
             return {}
@@ -1833,6 +1888,7 @@ class AdmissionController:
             self._request_fingerprint_key, material, hashlib.sha256
         ).hexdigest()[:20]
         now = self._clock()
+        state_key = self._large_request_state_key(client, fingerprint)
         with self._condition:
             stale = [
                 key for key, entry in self._recent_large_requests.items()
@@ -1840,7 +1896,7 @@ class AdmissionController:
             ]
             for key in stale:
                 self._recent_large_requests.pop(key, None)
-            prior = self._recent_large_requests.pop(fingerprint, None)
+            prior = self._recent_large_requests.pop(state_key, None)
             if prior is None:
                 count = 1
                 previous_seconds = -1.0
@@ -1849,11 +1905,13 @@ class AdmissionController:
                 count = int(prior["count"]) + 1
                 previous_seconds = max(0.0, now - float(prior["last_seen"]))
                 first_seen = float(prior["first_seen"])
-            self._recent_large_requests[fingerprint] = {
+            state = dict(prior or {})
+            state.update({
                 "count": count,
                 "first_seen": first_seen,
                 "last_seen": now,
-            }
+            })
+            self._recent_large_requests[state_key] = state
             while len(self._recent_large_requests) > 512:
                 self._recent_large_requests.popitem(last=False)
             self._last_large_request_diagnostic = {
@@ -1873,15 +1931,86 @@ class AdmissionController:
                 "previous_request_seconds_ago": previous_seconds,
             }
 
-    def _can_admit(self, client: str, priority: int, model: str = "") -> bool:
+    @staticmethod
+    def _large_request_state_key(client: str, fingerprint: str) -> str:
+        """Share failed-request cooldown across clients to prevent fan-out.
+
+        The fingerprint is an HMAC of method, route, model, and exact body,
+        keyed by a random process secret. A different caller label must not
+        bypass suppression for the same repeatedly failing large request.
+        """
+        del client  # Identity is deliberately not a bypass for duplicate work.
+        return str(fingerprint)
+
+    def large_request_retry_after(self, client: str, fingerprint: str) -> int:
+        """Return remaining duplicate-failure cooldown, or zero when clear."""
+        if not fingerprint:
+            return 0
+        now = self._clock()
+        key = self._large_request_state_key(client, fingerprint)
+        with self._condition:
+            state = self._recent_large_requests.get(key)
+            if state is None:
+                return 0
+            retry_at = float(state.get("retry_not_before", 0.0) or 0.0)
+            return max(0, int(math.ceil(retry_at - now)))
+
+    def record_large_request_failure(self, client: str, fingerprint: str) -> None:
+        """Back off repeated large requests after an upstream 5xx/timeout.
+
+        The cooldown is shared across clients for the process-keyed request
+        fingerprint. Exponential growth is bounded at five minutes, so a
+        client retry storm stops consuming upstream capacity while a later
+        deliberate retry remains possible.
+        """
+        if not fingerprint:
+            return
+        key = self._large_request_state_key(client, fingerprint)
+        now = self._clock()
+        with self._condition:
+            state = self._recent_large_requests.get(key)
+            if state is None:
+                return
+            failures = int(state.get("consecutive_failures", 0)) + 1
+            delay = min(300, 60 * (2 ** min(failures - 1, 3)))
+            state["consecutive_failures"] = failures
+            state["last_failure_at"] = now
+            state["retry_not_before"] = now + delay
+
+    def clear_large_request_failure(self, client: str, fingerprint: str) -> None:
+        """Clear the failure backoff after a successful large request."""
+        if not fingerprint:
+            return
+        key = self._large_request_state_key(client, fingerprint)
+        with self._condition:
+            state = self._recent_large_requests.get(key)
+            if state is not None:
+                state.pop("consecutive_failures", None)
+                state.pop("last_failure_at", None)
+                state.pop("retry_not_before", None)
+
+    def _can_admit(self, client: str, priority: int, model: str = "",
+                   entry: Any = None) -> bool:
         reason = self._admission_failure_reason(client, priority, model)
         if reason:
             self._last_rejection_reason = reason
             return False
         if self.shared_budget is not None:
+            provider = getattr(
+                entry, "_budget_provider",
+                getattr(self, "shared_provider_id", self._provider_id),
+            ) if entry is not None else getattr(
+                self, "shared_provider_id", self._provider_id)
+            account = getattr(
+                entry, "_budget_account", self.account
+            ) if entry is not None else self.account
+            budget_model = getattr(
+                entry, "_budget_model", model
+            ) if entry is not None else model
             shared_reason = self.shared_budget.probe(
-                client, self._provider_id, self._model_key(model),
-                account=self.account,
+                client, provider, budget_model, account=account,
+                credential=getattr(entry, "_budget_credential", "")
+                if entry is not None else "",
             )
             if shared_reason:
                 self._last_rejection_reason = shared_reason
@@ -1950,6 +2079,9 @@ class AdmissionController:
                           wait_for_cooldown: bool = False,
                           result_diagnostic: Optional[Dict[str, Any]] = None,
                           logical: Any = None,
+                          provider: Optional[str] = None,
+                          account: Optional[str] = None,
+                          credential: Optional[str] = None,
                           ) -> Optional[threading.Event]:
         """Reserve a slot or enqueue a cancellable admission ticket.
 
@@ -1974,6 +2106,15 @@ class AdmissionController:
         entry._client = client
         entry._priority = priority
         entry._model = model
+        # The validated executable target can differ from the inbound route
+        # controller. Carry its identities on the ticket so immediate probes,
+        # queued wakeups, and the final atomic reservation all use one scope.
+        entry._budget_provider = (
+            provider if provider else
+            getattr(self, "shared_provider_id", self._provider_id))
+        entry._budget_account = account if account else self.account
+        entry._budget_credential = credential or ""
+        entry._budget_model = model
         entry._recovery_probe = False
         entry._admission_timeout = max(0.0, timeout)
         entry._cancel_check = None
@@ -2012,8 +2153,11 @@ class AdmissionController:
             initial_reason = self._admission_failure_reason(client, priority, model)
             if self.shared_budget is not None:
                 shared_reason = self.shared_budget.probe(
-                    client, self._provider_id, self._model_key(model),
-                    account=self.account,
+                    client,
+                    entry._budget_provider,
+                    entry._budget_model,
+                    account=entry._budget_account,
+                    credential=entry._budget_credential,
                 )
                 if shared_reason in {"client_rate_limit", "client_spend_limit"}:
                     return reject(shared_reason, {
@@ -2037,9 +2181,9 @@ class AdmissionController:
             # fair turn.
             eligible_queued = [
                 item for item in self._queue
-                if self._can_admit(item[1], item[2], item[3])
+                if self._can_admit(item[1], item[2], item[3], item[0])
             ]
-            can_admit_now = self._can_admit(client, priority, model)
+            can_admit_now = self._can_admit(client, priority, model, entry)
             queued_priority = min((item[2] for item in eligible_queued), default=None)
             if (
                 can_admit_now
@@ -2263,8 +2407,23 @@ class AdmissionController:
                         getattr(entry, "_priority", 1),
                         getattr(entry, "_model", ""),
                     )
+                    if self.shared_budget is not None:
+                        shared_reason = self.shared_budget.probe(
+                            getattr(entry, "_client", ""),
+                            getattr(entry, "_budget_provider", self._provider_id),
+                            getattr(entry, "_budget_model",
+                                    getattr(entry, "_model", "")),
+                            account=getattr(entry, "_budget_account", self.account),
+                            credential=getattr(entry, "_budget_credential", ""),
+                        )
+                        if shared_reason == "credential_capacity":
+                            capacity_reason = shared_reason
+                            if diagnostic is not None:
+                                diagnostic["retry_capacity_scope"] = (
+                                    "provider_credential")
                     if capacity_reason in {
                         "admission_capacity", "model_capacity",
+                        "credential_capacity",
                     }:
                         if diagnostic is not None:
                             diagnostic.update({
@@ -2302,12 +2461,15 @@ class AdmissionController:
 
     def acquire(self, client: str, priority: int = 1, timeout: float = 120.0,
                 model: str = "", wait_for_cooldown: bool = False,
-                result_diagnostic: Optional[Dict[str, Any]] = None) -> Optional[threading.Event]:
+                result_diagnostic: Optional[Dict[str, Any]] = None,
+                provider: Optional[str] = None,
+                account: Optional[str] = None) -> Optional[threading.Event]:
         """Request admission and wait, preserving the original blocking API."""
         entry = self.request_admission(
             client=client, priority=priority, timeout=timeout, model=model,
             wait_for_cooldown=wait_for_cooldown,
             result_diagnostic=result_diagnostic,
+            provider=provider, account=account,
         )
         if entry is None:
             return None
@@ -2327,10 +2489,21 @@ class AdmissionController:
         # callers fall back to the queue path instead of over-admitting.
         shared_reservation = None
         if self.shared_budget is not None:
+            provider = getattr(
+                entry, "_budget_provider",
+                getattr(self, "shared_provider_id", self._provider_id),
+            ) if entry is not None else getattr(
+                self, "shared_provider_id", self._provider_id)
+            account = getattr(
+                entry, "_budget_account", self.account
+            ) if entry is not None else self.account
+            budget_model = getattr(
+                entry, "_budget_model", model
+            ) if entry is not None else model
             decision = self.shared_budget.decide(
-                client, self._provider_id, self._model_key(model),
-                account=self.account,
+                client, provider, budget_model, account=account,
                 logical=getattr(entry, "_logical_ticket", None),
+                credential=getattr(entry, "_budget_credential", ""),
             )
             shared_reservation = decision.reservation
             if shared_reservation is None:
@@ -2483,7 +2656,7 @@ class AdmissionController:
         # that class so one busy terminal cannot monopolize the model queue.
         eligible = [
             (i, item) for i, item in enumerate(self._queue)
-            if self._can_admit(item[1], item[2], item[3])
+            if self._can_admit(item[1], item[2], item[3], item[0])
         ]
         if not eligible:
             return
@@ -3208,6 +3381,9 @@ class AdmissionCoordinator:
                        attempt: int = 1, wait_for_cooldown: bool = False,
                        result_diagnostic: Optional[Dict[str, Any]] = None,
                        logical: Any = None,
+                       provider: Optional[str] = None,
+                       account: Optional[str] = None,
+                       credential: Optional[str] = None,
                        ) -> Optional[threading.Event]:
         """Queue, log, wait, and withdraw admission if the caller disconnects.
 
@@ -3228,6 +3404,9 @@ class AdmissionCoordinator:
             wait_for_cooldown=wait_for_cooldown,
             result_diagnostic=result_diagnostic,
             logical=logical,
+            provider=provider,
+            account=account,
+            credential=credential,
         )
         if ticket is None:
             return None
@@ -3249,7 +3428,8 @@ class AdmissionCoordinator:
                 entry.admission_state = ticket._admission_state
             if result_diagnostic is not None:
                 entry.retry_admission_reason = result_diagnostic.get(
-                    "rejection_reason", "")
+                    "retry_admission_reason",
+                    result_diagnostic.get("rejection_reason", ""))
             return None
 
         # The ticket can win the release/disconnect race. Account for the

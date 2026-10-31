@@ -95,6 +95,7 @@ def _base_config(upstream_url, *, upstreams=None, **overrides):
     config = GatewayConfig(
         upstream=upstream_url,
         upstreams=dict(upstreams or {}),
+        max_concurrent_global=8,
         max_retries_small=0,
         retry_base_seconds=0,
         retry_max_seconds=0,

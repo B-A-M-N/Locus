@@ -42,6 +42,23 @@ from gateway.providers import (
 )
 from gateway.providers.freeinference import FreeInferenceAdapter
 from gateway.providers.registry import DEFAULT_PROVIDER
+from gateway.providers.base import join_upstream_url as base_join_upstream_url
+from gateway.routing import join_upstream_url as routing_join_upstream_url
+
+
+class TestURLJoining(unittest.TestCase):
+    def test_one_routing_owner_preserves_provider_root_compatibility(self):
+        self.assertIs(base_join_upstream_url, routing_join_upstream_url)
+        self.assertEqual(
+            routing_join_upstream_url("https://api.example/v1", "/v1/chat"),
+            "https://api.example/v1/chat")
+        self.assertEqual(
+            routing_join_upstream_url(
+                "https://api.example/anthropic", "/anthropic/v1/messages"),
+            "https://api.example/anthropic/v1/messages")
+        with self.assertRaises(ValueError):
+            routing_join_upstream_url(
+                "https://api.example/v1", "https://evil.example")
 
 def _header_ci(headers, name):
     """Case-insensitive header lookup.
@@ -224,7 +241,7 @@ class TestRequestBuilding(unittest.TestCase):
         self.assertEqual(openai_req.headers["Authorization"], "Bearer sk-test-secret")
         self.assertEqual(
             openai_req.headers["User-Agent"],
-            "FI-Gateway/1.0 (BAMNLABS GATEWAY)",
+            "Locus/1.0 (BAMNLABS GATEWAY)",
         )
         anthropic_req = adapter.build_request(
             chat_request(endpoint="messages"), TARGET, CREDENTIAL
@@ -233,7 +250,7 @@ class TestRequestBuilding(unittest.TestCase):
         self.assertEqual(anthropic_req.headers["Authorization"], "Bearer sk-test-secret")
         self.assertEqual(
             anthropic_req.headers["User-Agent"],
-            "FI-Gateway/1.0 (BAMNLABS GATEWAY)",
+            "Locus/1.0 (BAMNLABS GATEWAY)",
         )
 
     def test_freeinference_models_get_request(self):
@@ -246,7 +263,7 @@ class TestRequestBuilding(unittest.TestCase):
         self.assertEqual(req.body, b"")
         self.assertEqual(
             req.headers["User-Agent"],
-            "FI-Gateway/1.0 (BAMNLABS GATEWAY)",
+            "Locus/1.0 (BAMNLABS GATEWAY)",
         )
 
 
@@ -874,7 +891,7 @@ class TestRegistry(unittest.TestCase):
         # and shared instance is stable
         self.assertIs(get("freeinference"), get("freeinference"))
 
-    def test_fi_adaptive_signals_are_per_instance(self):
+    def test_locus_adaptive_signals_are_per_instance(self):
         first = create("freeinference")
         second = create("freeinference")
         first.adaptive_signals.edge_rejection = True

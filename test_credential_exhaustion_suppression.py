@@ -109,6 +109,48 @@ def test_quota_exhaustion_blocks_only_the_affected_key():
     assert calls["b"] == 1
 
 
+def test_rotation_version_is_not_blocked_by_old_version_exhaustion():
+    """Sticky provider feedback belongs to the exact leased key version."""
+    tag = uuid.uuid4().hex[:8]
+    credential_id = "managed-rotating-%s" % tag
+    calls = {"v1": 0, "v2": 0}
+
+    def old_version(**_kwargs):
+        calls["v1"] += 1
+        return _quota_hit()
+
+    registry = default_registry()
+    first = _run(_plan(), old_version, credential_id=credential_id,
+                 credential_version="1")
+    assert first.status == "failed"
+    assert calls["v1"] == 1
+    assert registry.dispatchable(
+        credential_id, credential_version="1")[0] is False
+    assert registry.dispatchable(
+        credential_id, credential_version="2")[0] is True
+
+    def new_version(**_kwargs):
+        calls["v2"] += 1
+        return _ok()
+
+    promoted = _run(_plan(), new_version, credential_id=credential_id,
+                    credential_version="2")
+    assert promoted.status == "completed"
+    assert calls == {"v1": 1, "v2": 1}
+    assert registry.dispatchable(
+        credential_id, credential_version="2")[0] is True
+
+    # The old sticky result remains attached to v1, including after v2 has
+    # succeeded; a stale in-flight v1 attempt cannot poison or clear v2.
+    blocked = _run(_plan(), new_version, credential_id=credential_id,
+                   credential_version="1")
+    assert blocked.status == "failed"
+    assert blocked.result.evidence == OutcomeEvidence.NOT_SENT
+    assert calls == {"v1": 1, "v2": 1}
+    assert registry.dispatchable(
+        credential_id, credential_version="2")[0] is True
+
+
 def _auth_hit():
     return AttemptResult(
         adapter_name="fake-adapter",

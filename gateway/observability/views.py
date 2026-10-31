@@ -1,4 +1,4 @@
-"""Operational observability views for the FI gateway.
+"""Operational observability views for Locus.
 
 Work package J: keep the existing JSONL logging and status endpoint, and
 add SEPARATE, independently queryable operational views:

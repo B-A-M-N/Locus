@@ -64,6 +64,41 @@ class ShutdownTests(unittest.TestCase):
         _serve(server)
         return server
 
+    def test_worker_saturation_queues_bounded_connections_without_reset(self):
+        _SlowHandler.hold.clear()
+        server = BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0), _SlowHandler, max_workers=1,
+            header_timeout=5.0)
+        _serve(server)
+        self.assertGreaterEqual(server.request_queue_size, 128)
+        outcomes = []
+
+        def client():
+            try:
+                outcomes.append(("ok", _get(server.server_port)))
+            except Exception as exc:  # noqa: BLE001 -- recorded, asserted
+                outcomes.append(("error", type(exc).__name__))
+
+        first = threading.Thread(target=client, daemon=True)
+        second = threading.Thread(target=client, daemon=True)
+        first.start()
+        self.assertTrue(_SlowHandler.started.wait(5.0))
+        second.start()
+        # The second TCP connection waits in the bounded listener backlog;
+        # it must not be reset just because the sole request worker is busy.
+        time.sleep(0.05)
+        self.assertEqual(server.active_requests, 1)
+        _SlowHandler.hold.set()
+        first.join(5.0)
+        second.join(5.0)
+        try:
+            self.assertFalse(first.is_alive())
+            self.assertFalse(second.is_alive())
+            self.assertEqual(outcomes, [("ok", (200, b"ok"))] * 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_shutdown_drains_inflight_then_closes_ledger(self):
         server = self._server()
         port = server.server_address[1]

@@ -62,7 +62,7 @@ def test_real_handler_rejects_options_and_delete_safely(caplog):
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), GatewayHandler)
     server_thread = _serve(server)
-    caplog.set_level(logging.WARNING, logger="fi_gateway")
+    caplog.set_level(logging.WARNING, logger="locus")
     try:
         requests = (
             b"OPTIONS /v1/models?api_key=query-secret HTTP/1.1\r\n"

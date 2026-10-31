@@ -78,9 +78,11 @@ class ControlHandlers:
 
 
 def default_socket_path() -> str:
-    """Control socket path: env override or ~/.fi-gateway/control.sock."""
+    """Control socket path: override, existing legacy path, or Locus state."""
     override = (os.environ.get("FI_GW_CONTROL_SOCKET", "") or "").strip()
     if override:
         return override
-    return os.path.join(
-        os.path.expanduser("~"), ".fi-gateway", "control.sock")
+    legacy = os.path.join(os.path.expanduser("~"), ".fi-gateway", "control.sock")
+    if os.path.exists(os.path.dirname(legacy)):
+        return legacy
+    return os.path.join(os.path.expanduser("~"), ".local", "state", "locus", "control.sock")

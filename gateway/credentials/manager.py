@@ -576,6 +576,33 @@ class CredentialManager:
             lease._secret = secret
             return lease
 
+    def _lease_for_selection(
+        self, selected: CredentialRecord, *, now: float | None = None,
+    ) -> CredentialLease | None:
+        """Lease exactly the previously selected credential generation.
+
+        The caller may queue between selection and lease acquisition, so
+        this revalidates that the same logical credential and version are
+        still the current assignable choice. It never silently substitutes a
+        newly rotated key after admission was charged to the old identity.
+        """
+        now = self._now() if now is None else now
+        with self._lock:
+            current = self._select_locked(selected.provider, selected.account, now)
+            if current is None or (
+                current.credential_id != selected.credential_id
+                or current.version != selected.version
+            ):
+                return None
+            lease = CredentialLease(self, current)
+            try:
+                secret = self._store.get_secret(current.secret_ref)
+            except Exception:
+                lease.release()
+                raise
+            lease._secret = secret
+            return lease
+
     # -- record access (Principal composition) -------------------------------
 
     def get_record(

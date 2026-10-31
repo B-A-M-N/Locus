@@ -169,6 +169,7 @@ class GatewayFixture:
             for name in (
                 "admission_controller", "admission_controllers", "config",
                 "environments", "log_file_handle", "principal_resolver",
+                "environment_adapters",
                 "credential_manager", "model_router", "provider_adapter",
                 "adapter_terminal_detection", "lifecycle_v2",
                 "config_manager", "operational_audit_log",
@@ -247,6 +248,7 @@ def _base_config(upstream_url, *, upstreams=None, **overrides):
     config = GatewayConfig(
         upstream=upstream_url,
         upstreams=dict(upstreams or {}),
+        max_concurrent_global=8,
         max_retries_small=0,
         retry_base_seconds=0,
         retry_max_seconds=0,
@@ -1151,33 +1153,26 @@ class Phase25IntegrationTestCase(unittest.TestCase):
             self.addCleanup(setattr, GatewayHandler, "lifecycle_v2", False)
         return gateway
 
-    def test_b3_off_transport_failure_retries_as_today(self):
-        # OPT-IN NEGATIVE: with the switch OFF a post-send transport failure
-        # is retried exactly as today (multiple hits reach the upstream).
+    def test_b3_off_non_idempotent_unknown_still_never_replays(self):
+        # Even the legacy unknown-retry flag cannot authorize replay of a
+        # billable inference POST with an unobserved execution outcome.
         gateway = self._lifecycle_transport_case(v2_on=False, exc_kind="reset")
         status, _h, _b = gateway.post(
             "/v1/chat/completions", b'{"model":"code-fast","messages":[]}'
         )
-        self.assertIn(status, (502, 503))
-        # Multiple physical attempts were made (the legacy replay behaviour).
-        deadline = time.time() + 5
-        hits = []
+        self.assertEqual(status, 504)
+        self.assertIn(b"UPSTREAM_OUTCOME_UNCERTAIN", _b)
+        deadline = time.time() + 2
+        entries = []
         while time.time() < deadline:
-            hits = gateway.log_entries()
-            hits = [e for e in hits if "event_type" not in e]
-            if hits and hits[-1].get("physical_attempt_count", 0) >= 1:
-                if not any(
-                    e.get("physical_attempt_count", 0) >= 2 for e in hits
-                ) and time.time() < deadline - 0.2:
-                    time.sleep(0.2)
-                    continue
+            entries = [e for e in gateway.log_entries()
+                       if "event_type" not in e]
+            if entries:
                 break
             time.sleep(0.2)
-        entries = [e for e in hits if "event_type" not in e]
         self.assertTrue(entries, "no logical log entry settled")
-        final = entries[-1]
-        self.assertGreaterEqual(final["physical_attempt_count"], 2,
-                                "switch OFF: legacy replay did not happen")
+        self.assertEqual(entries[-1]["physical_attempt_count"], 1)
+        self.assertEqual(entries[-1]["retry_decision"], "uncertain_outcome")
 
     def test_b3_on_unknown_outcome_is_uncertain_and_never_replayed(self):
         # With the switch ON, a post-send transport failure is UNCERTAIN:
@@ -1215,6 +1210,29 @@ class Phase25IntegrationTestCase(unittest.TestCase):
         )
         self.assertEqual(status, 502)
         self.assertNotIn(b"UPSTREAM_OUTCOME_UNCERTAIN", body)
+
+    def test_billable_inference_post_does_not_retry_upstream_503(self):
+        hits = []
+
+        def busy_provider(_hit, _handler):
+            hits.append(1)
+            body = b'{"error":{"message":"busy"}}'
+            return (503, {"Content-Type": "application/json",
+                          "Content-Length": str(len(body))}, body)
+
+        with running_upstream(busy_provider) as upstream:
+            config = _base_config(
+                upstream.url, max_retries_small=3, retry_total_seconds=5,
+                **_AUTH)
+            gateway = self.start_gateway(
+                config, controllers=_controllers_for(
+                    config, {"freeinference": upstream.url}))
+            status, _headers, _body = gateway.post(
+                "/v1/chat/completions",
+                b'{"model":"code-fast","messages":[]}')
+        self.assertEqual(status, 503)
+        self.assertEqual(len(hits), 1,
+                         "billable POST replayed after upstream response")
 
     # -- B4: operational views + distinct liveness/readiness -----------------
 

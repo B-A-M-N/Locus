@@ -237,7 +237,7 @@ class LivePathLeaseTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        from test_fi_gateway_integration import MockUpstreamHandler
+        from test_locus_gateway_integration import MockUpstreamHandler
 
         cls.upstream = HTTPServer(("127.0.0.1", 0), MockUpstreamHandler)
         cls.upstream_port = cls.upstream.server_address[1]
@@ -250,7 +250,7 @@ class LivePathLeaseTests(unittest.TestCase):
         cls.upstream.shutdown()
 
     def setUp(self):
-        from test_fi_gateway_integration import MockUpstreamHandler
+        from test_locus_gateway_integration import MockUpstreamHandler
 
         MockUpstreamHandler.status_code = 200
         MockUpstreamHandler.request_count = 0
@@ -382,7 +382,7 @@ class LivePathLeaseTests(unittest.TestCase):
     def test_router_denial_holds_no_lease_and_no_upstream_call(self):
         # Model routing failure returns before admission (and therefore
         # before acquisition). The old pre-validation acquire() leaked here.
-        from test_fi_gateway_integration import MockUpstreamHandler
+        from test_locus_gateway_integration import MockUpstreamHandler
         from gateway.router import NotPermittedError
 
         class DenyRouter:
@@ -428,7 +428,7 @@ class LivePathLeaseTests(unittest.TestCase):
             "model": "test-model",
             "messages": [{"role": "user", "content": "ping"}],
         }).encode()
-        from test_fi_gateway_integration import MockUpstreamHandler
+        from test_locus_gateway_integration import MockUpstreamHandler
 
         def baseline():
             active = 0

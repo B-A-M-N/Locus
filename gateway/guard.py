@@ -9,7 +9,7 @@ without a cycle.
 The two *usage* helpers that translate ``GatewayConfig`` into guard objects
 (``_guard_budget`` and ``_make_guard_bridge``) deliberately stay in ``fi_gateway``:
 they read the re-exported handles from the gateway module namespace, which is the
-contract the ``test_fi_stub_runaway`` characterization suite monkeypatches.
+contract the ``test_locus_stub_runaway`` characterization suite monkeypatches.
 
 Discovery order for the shared guard:
   1. ``RUNAWAY_GUARD_HOME`` (explicit override)

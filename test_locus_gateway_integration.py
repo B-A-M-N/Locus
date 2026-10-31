@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-test_fi_gateway_integration.py — Integration tests for the FI gateway.
+test_locus_gateway_integration.py — integration tests for the Locus gateway.
 
 Tests multi-client coordination, 429 sharing, 5xx degradation,
 fair queueing, and request amplification prevention.
@@ -994,6 +994,9 @@ class TestGatewayOperationalBoundaries(unittest.TestCase):
             _authorize_control_endpoint = (
                 GatewayHandler._authorize_control_endpoint)
 
+            def _active_config(self):
+                return config
+
             def _send_client_error(self, status, code, _message):
                 self.responses.append((status, code))
 
@@ -1330,7 +1333,7 @@ class TestMultiClientCoordination(unittest.TestCase):
             server.shutdown()
             controller.close()
 
-    def test_gateway_owns_retry_and_exposes_attempt_metadata(self):
+    def test_received_503_is_not_replayed_for_inference_post(self):
         MockUpstreamHandler.status_sequence = [503, 200]
         config = GatewayConfig(
             upstream=f"http://127.0.0.1:{self.upstream_port}",
@@ -1359,17 +1362,15 @@ class TestMultiClientCoordination(unittest.TestCase):
                 method="POST",
                 headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
             )
-            with urllib.request.urlopen(request, timeout=2) as response:
-                self.assertEqual(response.status, 200)
-                self.assertEqual(response.headers["X-FI-Gateway-Attempt"], "2")
-                self.assertEqual(response.headers["X-FI-Gateway-Retry-Count"], "1")
-                response.read()
-            self.assertEqual(MockUpstreamHandler.request_count, 2)
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(request, timeout=2)
+            self.assertEqual(raised.exception.code, 503)
+            self.assertEqual(MockUpstreamHandler.request_count, 1)
         finally:
             server.shutdown()
             controller.close()
 
-    def test_gateway_retries_truncated_response_before_committing_headers(self):
+    def test_truncated_200_is_uncertain_and_not_replayed(self):
         MockUpstreamHandler.truncate_sequence = [True, False]
         config = GatewayConfig(
             upstream=f"http://127.0.0.1:{self.upstream_port}",
@@ -1398,12 +1399,12 @@ class TestMultiClientCoordination(unittest.TestCase):
                 method="POST",
                 headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
             )
-            with urllib.request.urlopen(request, timeout=2) as response:
-                self.assertEqual(response.status, 200)
-                self.assertEqual(response.headers["X-FI-Gateway-Attempt"], "2")
-                payload = json.loads(response.read())
-            self.assertEqual(payload["id"], "msg_test")
-            self.assertEqual(MockUpstreamHandler.request_count, 2)
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(request, timeout=2)
+            self.assertEqual(raised.exception.code, 502)
+            self.assertIn(b"UPSTREAM_TRANSPORT_ERROR",
+                          raised.exception.read())
+            self.assertEqual(MockUpstreamHandler.request_count, 1)
             self.assertEqual(controller.get_status()["total_transport_errors"], 1)
         finally:
             server.shutdown()
@@ -1944,6 +1945,47 @@ class TestRateLimitCooldownState(unittest.TestCase):
             self.assertEqual(status["last_large_request"]["incoming_request_id"], "request-2")
             self.assertNotIn("private prompt content", json.dumps(status["last_large_request"]))
             self.assertNotIn("body", status["last_large_request"])
+        finally:
+            controller.close()
+
+    def test_failed_large_request_cooldown_is_shared_bounded_and_cleared(self):
+        now = [100.0]
+        controller = AdmissionController(
+            GatewayConfig(small_threshold=1), clock=lambda: now[0]
+        )
+        body = json.dumps({"model": "glm", "input": "x" * 80_000}).encode()
+        try:
+            diagnostic = controller.record_large_request(
+                "POST", "/v1/responses", "glm", body, 50_000,
+                client="muse-code",
+            )
+            fingerprint = diagnostic["fingerprint"]
+            controller.record_large_request_failure("muse-code", fingerprint)
+            self.assertEqual(
+                controller.large_request_retry_after("muse-code", fingerprint),
+                60,
+            )
+            # A second client cannot bypass a cooldown for the exact same
+            # failed request body by changing its caller identity.
+            self.assertEqual(
+                controller.large_request_retry_after("hermes-c", fingerprint),
+                60,
+            )
+            now[0] += 60
+            self.assertEqual(
+                controller.large_request_retry_after("muse-code", fingerprint),
+                0,
+            )
+            controller.record_large_request_failure("hermes-c", fingerprint)
+            self.assertEqual(
+                controller.large_request_retry_after("muse-code", fingerprint),
+                120,
+            )
+            controller.clear_large_request_failure("muse-code", fingerprint)
+            self.assertEqual(
+                controller.large_request_retry_after("hermes-c", fingerprint),
+                0,
+            )
         finally:
             controller.close()
 

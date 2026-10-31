@@ -17,7 +17,7 @@ the *contract between the two* rather than re-testing the classifiers:
 Behavioural coverage of the classifiers themselves (false-positive guards,
 incident replay, fuse bounds) lives in runaway_guard/tests/.
 
-Run:  python3 -m pytest test_fi_stub_runaway.py -q
+Run:  python3 -m pytest test_locus_stub_runaway.py -q
 """
 
 import inspect
@@ -327,7 +327,7 @@ class TestGatewayTelemetry:
         gateway subprocess: the stub must be rejected AND the guard
         disposition must be observable in the logical + physical logs.
         """
-        from test_fi_stub_integration import (
+        from test_locus_stub_integration import (
             Gateway,
             MockUpstream,
             big_request,
@@ -416,15 +416,9 @@ class TestGatewayCodeShape:
         src = inspect.getsource(fi.GatewayHandler._proxy)
         assert src.count("_new_guard_bridge(") == 1
 
-    def test_stub_then_real_advances_guard_and_succeeds_live(self, tmp_path):
-        """Live replacement: real work after a stub proves guard progress.
-
-        The success path must deliver the guard's completion/progress
-        events: the stub attempt is recorded with its verdict, the retry
-        is admitted, and the real attempt completes with no stub/fuse
-        markers. A guard left tripped by the stub would 503 here.
-        """
-        from test_fi_stub_integration import (
+    def test_completed_stub_is_not_replayed_live(self, tmp_path):
+        """A completed warmup response cannot trigger a second POST replay."""
+        from test_locus_stub_integration import (
             Gateway,
             MockUpstream,
             big_request,
@@ -438,26 +432,16 @@ class TestGatewayCodeShape:
                     up.port, log) as gw:
             status, body = gw.post(big_request())
             calls = up.requests
-        assert status == 200, f"recovery must return 200, got {status}"
-        assert calls == 2, f"expected exactly one retry, got {calls}"
-        assert b"Applied the fix" in body
+        assert status == 503, f"expected typed terminal stub, got {status}"
+        assert calls == 1, f"completed inference was replayed: {calls}"
+        assert b"GATEWAY_PROVIDER_STUB" in body
+        assert b"Applied the fix" not in body
         entries = read_log(log)
-        assert any(e.get("final_gateway_outcome") == "success"
-                   for e in entries), "no successful attempt recorded"
+        assert any(e.get("stub_reason") for e in entries)
         flat = [a for e in entries
                 for a in (e.get("physical_attempts") or [])]
         assert any(a.get("guard_disposition") for a in flat), (
             "the stub attempt must have been seen by the guard")
-        # The logical entry retains the stub as recovery provenance, but
-        # the attempt that delivered real work must carry no stub
-        # markers: success advanced past the guard instead of tripping it.
-        assert any(not a.get("error") and not a.get("stub_reason")
-                   for a in flat), (
-            "no clean successful physical attempt recorded")
-        for e in entries:
-            if e.get("final_gateway_outcome") == "success":
-                assert e.get("fuse_tripped") is not True, (
-                    "real work must not trip the fuse")
 
     def test_no_reference_to_removed_fuse(self):
         src = inspect.getsource(fi)

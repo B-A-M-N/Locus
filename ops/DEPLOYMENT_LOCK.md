@@ -19,7 +19,7 @@ to test its changes.
   release/artifact ID, config fingerprint, dependency revision, PID.
   The running commit must match the qualified release before traffic.
 
-## Current qualification state
+## Last qualified release (historical)
 
 - Frozen source: `/home/bamn/Locus`, branch `feat/security-principal`,
   commit `ec473e60f946956616200c0afe5073468fd415aa`.
@@ -34,6 +34,42 @@ to test its changes.
   opt-in and remains disabled in the current service configuration.
 - The installed launcher now targets `/home/bamn/Locus` and explicitly
   allows the intended Jev/OpenRouter shared credential identity pair.
+
+## Current Locus candidate
+
+The `locus-rc-20261031-2` artifact below is a frozen snapshot of the earlier
+tree. Subsequent retry-safety, request-budget, provider-cap, and streaming-test
+changes make it stale for deployment. Rebuild and requalify a new candidate
+before any cutover; the working tree remains uncommitted and undeployed.
+
+- Source checkout: `/home/bamn/Locus`, branch `feat/security-principal`,
+  base commit `c73cb967129b05d0a012c1a17cef6d2acebae02d`.
+- Frozen candidate: [`release-candidates/locus-rc-20261031-2`](../release-candidates/locus-rc-20261031-2/QUALIFICATION.md).
+- The source archive SHA-256 is
+  `9c034bf638f12ab8669154523230b9e720666f11556c8532f9c9ccdce579f098`.
+  Two independent gateway wheel builds matched at
+  `67d811cc409da5ea00cb2fc597bf3661d6f79d380b78d43dbfd15e552cee567d`.
+  Two builds of the pinned `runaway_guard` dependency matched at
+  `18feece8ca760c673c2b4b3338cec583853dbb1e5ddc93851784608365e6225e`.
+- Candidate verification: full source suite 1,820 passed / 1 skipped / 179
+  subtests; `verify/run_all.py` 11/11; installed package smoke 9/9; installed
+  CLI startup receipt and clean shutdown passed. Mixed-provider 256-caller burst
+  and five-minute 128-caller soak completed against loopback mocks. High-load
+  p95 latency worsened and does not establish the cap as optimal; see the
+  qualification record and `capacity-summary.json`.
+- Recent Meta errors were gateway precommit 504s after upstream HTTP 200, not
+  Meta HTTP 504s. The live request logs report source identity
+  `83fa2065f066e5c3d0a9e048c8203eee82904a7acbcb1ae100d32a031d5b8b8c`; the
+  candidate identity is
+  `2ea8a4aebc184d1bd484911c4cd7e86572b2ea11a2db57e36c13a1ce7958ac73`.
+  Candidate fixes are not active until a controlled restart. No FI staging
+  request was made.
+- Production request logs served the local 504 diagnosis, remain ignored and
+  untracked, and were excluded from the source archive. No production service,
+  credentials, state, or shared branch was changed.
+  The current service remains the rollback point. Candidate activation still
+  requires a separately approved, observable cutover after operator-managed
+  environment review.
 
 Do not restart production from an uncommitted tree. Freeze, commit, qualify,
 then perform one controlled deployment.

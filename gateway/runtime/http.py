@@ -832,6 +832,7 @@ def execute_coordinator_request(
     est_tokens: int,
     size_bucket: str,
     admission_holder: Any = None,
+    idempotent: bool = False,
 ) -> Any:
     """Run one logical request through the coordinator (HTTP effects here).
 
@@ -1985,6 +1986,17 @@ def execute_coordinator_request(
                 if ev is not None and int(
                         getattr(ev, "tool_calls", 0) or 0) > 0:
                     release = True
+                elif (ev is not None
+                      and bool(getattr(ev, "responses_started", False))
+                      and not bool(getattr(ev, "matched", False))):
+                    # A fully validated response.created (response id plus
+                    # in_progress status) means the provider accepted and
+                    # started this long-running generation. Commit the
+                    # stream so the local precommit grace cannot turn a
+                    # healthy silent generation into HTTP 504. This flag
+                    # never marks completion, and a matched warmup phrase
+                    # still stays withheld for terminal classification.
+                    release = True
                 elif progress and ev is not None and bool(
                         ev.exonerated()):
                     release = True
@@ -2959,6 +2971,31 @@ def execute_coordinator_request(
                     getattr(result, "route_disable_generation", 0)
                     or 0),
             }
+            transport_diagnostic = getattr(
+                result, "transport_diagnostic", None)
+            if isinstance(transport_diagnostic, dict):
+                # The execution boundary already allowlists these values;
+                # validate again before persistence so no exception detail
+                # can enter request logs through a custom adapter.
+                phase = str(transport_diagnostic.get("phase", "unknown"))
+                if phase not in {
+                        "connect_tls", "response_headers", "mid_body",
+                        "unknown"}:
+                    phase = "unknown"
+                category = str(
+                    transport_diagnostic.get("category", "unknown"))
+                if category not in {
+                        "dns", "refused", "timeout", "tls",
+                        "transport_reset", "http_protocol", "unknown"}:
+                    category = "unknown"
+                record["transport_diagnostic"] = {
+                    "phase": phase,
+                    "category": category,
+                    "reused": bool(
+                        transport_diagnostic.get("reused", False)),
+                }
+                if category == "timeout":
+                    log_entry.timeout_phase = phase
             record.update(_usage_provenance_fields(result))
             try:
                 guard_verdict = getattr(result, "guard_verdict", None)
@@ -3033,6 +3070,12 @@ def execute_coordinator_request(
             getattr(evidence, "events_seen", 0) or 0)
         log_entry.stream_diagnostics["tool_event_count"] = int(
             getattr(evidence, "tool_calls", 0) or 0)
+        # Record only the validated-start predicate, never the provider's
+        # response ID or event payload. This distinguishes a start event
+        # that actually released precommit from a similarly named but
+        # malformed event when diagnosing upstream-200/precommit failures.
+        log_entry.stream_diagnostics["response_start_validated"] = bool(
+            getattr(evidence, "responses_started", False))
         last_chunk = float(state.get("last_stream_chunk_monotonic", 0.0) or 0.0)
         log_entry.stream_diagnostics["last_chunk_age_ms"] = (
             max(0.0, time.monotonic() - last_chunk) * 1000 if last_chunk else None)
@@ -3042,6 +3085,11 @@ def execute_coordinator_request(
                 log_entry.stream_diagnostics["gate_transitions"] = list(gate.transitions)
                 log_entry.stream_diagnostics["gate_policy"] = gate.policy.value
         return result
+
+    def _request_deadline_expired() -> None:
+        # Called by the execution timer when an active upstream body crosses
+        # the same absolute budget enforced by coordinator admission/retries.
+        state["request_deadline_exceeded"] = True
 
     import functools
 
@@ -3057,6 +3105,7 @@ def execute_coordinator_request(
         # above); a non-progressing verdict fails the attempt with
         # the typed verdict attached for the coordinator.
         terminal_classifier=_classify_terminal_event,
+        on_deadline=_request_deadline_expired,
     )
     # P1-02: pin the generation-owned transport policy for the whole
     # physical attempt sequence. The snapshot is frozen here (from the
@@ -3127,7 +3176,10 @@ def execute_coordinator_request(
             timeout=timeout,
             cancel_check=_cancel_requested,
             policy="default",
-            idempotent=True,
+            # Inference POSTs are billable and non-idempotent. They may be
+            # replayed only when transport/provider evidence proves the
+            # previous attempt was not sent or not executed.
+            idempotent=bool(idempotent),
             provider_supports_retry=True,
             execute=bound_execute,
             # Legacy passes the 0-based attempt index and the failed
@@ -3486,7 +3538,10 @@ def execute_coordinator_request(
         # observed: never replay, answer 504 with the legacy
         # UPSTREAM_OUTCOME_UNCERTAIN contract (mirrors the deleted
         # loop's _lifecycle_finalize_uncertain log fields + body).
-        wire_status = 504
+        committed = not downstream_may_emit_status(state)
+        wire_status = (
+            int(state.get("headers_status", 0) or 0)
+            if committed else 504)
         error_body = json.dumps({
             "error": (
                 "the upstream connection failed after the request was "
@@ -3495,20 +3550,20 @@ def execute_coordinator_request(
             ),
             "error_code": "UPSTREAM_OUTCOME_UNCERTAIN",
             "model": route_model,
-            "upstream_status": 0,
+            "upstream_status": status,
             "downstream_status": wire_status,
         }).encode("utf-8")
-        if not downstream_may_emit_status(state):
-            # Committed wire, truncated SSE upstream: the 504 body
-            # below cannot go out (no second status), but the stream
-            # must still not present as a clean completion -- append
-            # the interruption marker first.
+        if committed:
+            # The wire already carries its committed status. Finish it as
+            # an incomplete stream; a synthetic second 504 is impossible.
             _append_sse_truncation_marker()
-        _relay_buffered(wire_status, error_body)
+            H.close_connection = True
+        else:
+            _relay_buffered(wire_status, error_body)
         log_entry.http_status = wire_status
         log_entry.downstream_status = wire_status
         log_entry.logical_status = wire_status
-        log_entry.upstream_status = 0
+        log_entry.upstream_status = status
         log_entry.gateway_error_code = "UPSTREAM_OUTCOME_UNCERTAIN"
         log_entry.error = (
             result.error.message if result is not None
@@ -3518,6 +3573,10 @@ def execute_coordinator_request(
         log_entry.upstream_outcome = "unknown"
         log_entry.final_gateway_outcome = "uncertain_outcome"
         log_entry.downstream_bytes = state["bytes_relayed"]
+        if committed:
+            log_entry.downstream_outcome = "incomplete"
+            if state.get("request_deadline_exceeded"):
+                log_entry.cancellation_cause = "request_deadline"
         if state["downstream_disconnected"]:
             # The attempt went uncertain because the relay observed
             # the client go away mid-stream (not because the upstream

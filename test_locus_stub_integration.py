@@ -18,7 +18,7 @@ Scenarios pinned here:
 5. cache=0 + legitimate work -> normal completion
 
 The gateway is started on a spare port with a mock upstream; no live service is
-touched. Run:  python3 -m pytest test_fi_stub_integration.py -q
+touched. Run:  python3 -m pytest test_locus_stub_integration.py -q
 """
 
 import json
@@ -128,6 +128,10 @@ class Gateway:
             # stops these tests; the backstop has its own dedicated test.
             "FI_GW_FUSE_BACKSTOP_TOKENS": "50000000",
             "FI_GW_FUSE_WASTED_TOKENS": "100000000",
+            # Retry caps for large requests now default to zero in
+            # production. These scenarios explicitly exercise retry behavior.
+            "FI_GW_MAX_RETRIES_LARGE": "2",
+            "FI_GW_MAX_RETRIES_VERY_LARGE": "2",
         })
         env.update(extra_env or {})
         self.proc = None
@@ -331,21 +335,20 @@ def test_repeated_stub_exhausts_bound_and_never_succeeds():
     assert all("stub_text" not in entry for entry in entries)
 
 
-def test_stub_then_real_completion_succeeds():
-    """Recovery path: a warmup stub followed by real work must return 200."""
+def test_completed_stub_is_not_replayed_for_inference_post():
+    """A completed but unhelpful response is terminal for a billable POST."""
     log = "/tmp/fi_it_recover.jsonl"
     if os.path.exists(log):
         os.remove(log)
     with MockUpstream([completed_stub(), completed_real()]) as up, Gateway(up.port, log) as gw:
         status, body = gw.post(big_request())
-    assert up.requests == 2, f"expected exactly one retry, got {up.requests}"
-    assert status == 200, f"recovery must return 200, got {status}: {body[:300]}"
-    assert b"Applied the fix" in body
-    assert REAL_WARMUP_TEXT.encode() not in body, \
-        "stub text must not appear in a successful response"
+    assert up.requests == 1, f"uncertain billable generation was replayed: {up.requests}"
+    assert status == 503, f"expected typed terminal stub, got {status}: {body[:300]}"
+    assert b"GATEWAY_PROVIDER_STUB" in body
+    assert b"Applied the fix" not in body
+    assert REAL_WARMUP_TEXT.encode() not in body, "stub text leaked to the client"
     entries = read_log(log)
-    assert any(e.get("final_gateway_outcome") == "success" for e in entries), \
-        f"no successful attempt recorded: {[e.get('final_gateway_outcome') for e in entries]}"
+    assert any(e.get("stub_reason") for e in entries)
 
 
 def test_large_prompt_short_real_answer_succeeds():
@@ -388,11 +391,11 @@ def test_cache_zero_with_legitimate_work_succeeds():
         assert not e.get("stub_reason"), f"uncached real work misclassified: {e}"
 
 
-def test_fuse_backstop_is_independent_of_classifier():
+def test_nonprogressing_completion_is_typed_without_replay():
     """
-    Backstop tier: an unrecognised non-progressing pattern (here a repeating
-    unknown string that is NOT a known warmup phrase but yields no work) must
-    still be bounded by the wasted-token fuse.
+    A no-output completion is typed and returned once. Since inference POSTs
+    are non-idempotent, the gateway does not repeat it to accumulate fuse
+    strikes or spend more provider quota.
     """
     log = "/tmp/fi_it_fuse.jsonl"
     if os.path.exists(log):
@@ -404,9 +407,8 @@ def test_fuse_backstop_is_independent_of_classifier():
             {"type": "message", "role": "assistant", "content": []}],
             "usage": {"input_tokens": 300000, "output_tokens": 0}},
     })
-    # Disable both classifier tiers so the fuse is the only remaining control.
-    # The prompt is ~514k estimated tokens, so a 1M backstop trips on the
-    # second wasted attempt.
+    # Disable phrase matching; the structural no-output classifier remains
+    # a terminal typed failure and the request is never replayed.
     with MockUpstream([looping]) as up, Gateway(
             up.port, log,
             extra_env={"FI_GW_STUB_DETECT": "0",
@@ -414,8 +416,7 @@ def test_fuse_backstop_is_independent_of_classifier():
         status, body = gw.post(big_request())
         calls = up.requests
     assert status == 503, f"fuse must bound unclassified loop, got {status}"
-    assert b"GATEWAY_RUNAWAY_NO_PROGRESS" in body
-    assert calls <= 8, f"backstop allowed too many attempts: {calls}"
+    assert b"GATEWAY_PROVIDER_STUB" in body
+    assert calls == 1, f"non-idempotent inference was replayed: {calls}"
     entries = read_log(log)
-    assert any(e.get("fuse_tripped") for e in entries), \
-        "expected the fuse to be the component that stopped the loop"
+    assert not any(e.get("fuse_tripped") for e in entries)

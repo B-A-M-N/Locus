@@ -92,7 +92,7 @@ that owns the behaviour:
 | P1-10 — a successful attempt counted twice in provider metrics | `gateway/observability/views.py` | **DONE** — `record_provider_result(..., attempt_id=..., phase=...)` is idempotent per attempt; `phase="headers"` counts an accepted-but-not-completed attempt separately from a success; `provider_health_view()` now exposes `requests` / `errors` / `accepted` |
 | P1-04 — router disagreed with the gateway's scope semantics | `gateway/security/authorization.py` + `gateway/router/resolver.py` | **DONE** — one shared policy (`authorize_scope`, `allows_*_scope`, `scope_family_present`); a scope family with no grants is unrestricted, an explicit grant is always enforced |
 | P0-02 — credential lease could leak on early returns | `gateway/credentials/manager.py` | **PARTIAL** — `CredentialLease` exists and is self-acquiring with an idempotent release, and `CredentialManager`'s public API is unchanged. **Not yet wired into the request path**: the handler still calls `acquire()`/`release()` directly, so the leak on early returns is still live |
-| Test defect — self-contradictory provider-isolation assertions | `test_fi_gateway_provider_routing.py` | **DONE** — each destination is now checked against the *opposite* provider's key |
+| Test defect — self-contradictory provider-isolation assertions | `test_locus_gateway_provider_routing.py` | **DONE** — each destination is now checked against the *opposite* provider's key |
 | Test defect — `provider_health_view()` omitted the counters it recorded | `gateway/observability/views.py` + the test | **DONE** |
 
 ### 1.4 Two integration errors found and fixed during extraction

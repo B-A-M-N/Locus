@@ -29,6 +29,73 @@ def config(**overrides):
 
 
 class AdmissionDeadlineTests(unittest.TestCase):
+    def test_shared_policy_scopes_provider_caps_by_provider_not_route_alias(self):
+        cfg = config(
+            max_concurrent_global=8,
+            upstreams={"production": "https://fi.invalid",
+                       "staging": "https://stage.invalid"},
+            environment_providers={
+                "freeinference": "freeinference",
+                "production": "openrouter",
+                "staging": "openrouter",
+            },
+        )
+        policy = shared_admission_policy_config(cfg)
+        controllers = build_controllers_for_config(cfg)
+        self.assertEqual(policy.provider_limits["openrouter"], 7)
+        self.assertEqual(
+            controllers["production"].shared_provider_id, "openrouter")
+        self.assertEqual(
+            controllers["staging"].shared_provider_id, "openrouter")
+
+    def test_shared_policy_reserves_capacity_for_each_distinct_provider(self):
+        cfg = config(
+            max_concurrent_global=8,
+            upstreams={"meta": "https://meta.invalid",
+                       "hermes": "https://hermes.invalid"},
+            environment_providers={
+                "freeinference": "freeinference",
+                "meta": "meta",
+                "hermes": "anthropic",
+            },
+        )
+        policy = shared_admission_policy_config(cfg)
+        self.assertEqual(policy.provider_limits["freeinference"], 6)
+        self.assertEqual(policy.provider_limits["meta"], 6)
+        self.assertEqual(policy.provider_limits["anthropic"], 6)
+
+    def test_saturated_provider_leaves_a_slot_for_another_provider(self):
+        cfg = config(
+            provider_id="meta",
+            max_concurrent_global=4,
+            max_concurrent_per_client=4,
+            max_concurrent_per_model=4,
+            upstreams={"hermes": "https://hermes.invalid"},
+            environment_providers={"meta": "meta", "hermes": "anthropic"},
+        )
+        controllers = build_controllers_for_config(cfg)
+        budget = SharedAdmissionBudget.from_config(
+            shared_admission_policy_config(cfg))
+        for controller in controllers.values():
+            controller.shared_budget = budget
+            budget.register_controller(controller)
+        meta_tickets = [
+            controllers["meta"].acquire(f"c{i}", model=f"m{i}")
+            for i in range(3)
+        ]
+        self.assertTrue(all(meta_tickets))
+        self.assertIsNone(
+            controllers["meta"].acquire("c4", model="m4", timeout=0))
+        # The fourth gateway slot remains usable by the independent provider.
+        hermes_ticket = controllers["hermes"].acquire(
+            "other", model="m", timeout=0)
+        self.assertIsNotNone(hermes_ticket)
+        controllers["hermes"].release("other", model="m", ticket=hermes_ticket)
+        for i, ticket in enumerate(meta_tickets):
+            controllers["meta"].release(f"c{i}", model=f"m{i}", ticket=ticket)
+        self.assertEqual(budget.gateway_active, 0)
+        self.assertEqual(budget.accounting_anomalies, 0)
+
     def test_scoped_max16_shared_budget_preserves_local_caps_and_global24(self):
         import os
 
@@ -69,9 +136,8 @@ class AdmissionDeadlineTests(unittest.TestCase):
                     "same-client", model=f"h{i}", ticket=ticket,
                 )
 
-            # Client allowance is route-specific: the meta scope holds
-            # 12 of its own 16, so a 13th meta request is admitted even
-            # though the same label also holds hermes slots.
+            # The shared client allowance is global across routes: the
+            # meta and Hermes calls consume the same 16-slot budget.
             tickets = []
             for i in range(12):
                 tickets.append(controllers["meta"].acquire(
@@ -81,26 +147,12 @@ class AdmissionDeadlineTests(unittest.TestCase):
                     "same-client", model=f"x{i}"))
             self.assertTrue(all(tickets))
             self.assertEqual(budget.gateway_active, 16)
-            over = controllers["meta"].acquire(
-                "same-client", model="m-over", timeout=0)
-            self.assertIsNotNone(over)
-            tickets.append(over)
-            # Fill the meta scope to its own 16; a 17th meta request is
-            # refused against the meta scope.
-            for i in range(3):
-                tickets.append(controllers["meta"].acquire(
-                    "same-client", model=f"m-fill{i}"))
-            self.assertEqual(budget.gateway_active, 20)
+            self.assertEqual(budget.gateway_active, 16)
             self.assertIsNone(controllers["meta"].acquire(
                 "same-client", model="m-denied", timeout=0))
             for i, ticket in enumerate(tickets[:12]):
                 controllers["meta"].release(
                     "same-client", model=f"m{i}", ticket=ticket)
-            controllers["meta"].release(
-                "same-client", model="m-over", ticket=tickets[16])
-            for i, ticket in enumerate(tickets[17:20]):
-                controllers["meta"].release(
-                    "same-client", model=f"m-fill{i}", ticket=ticket)
             for i, ticket in enumerate(tickets[12:16]):
                 controllers["hermes"].release(
                     "same-client", model=f"x{i}", ticket=ticket)

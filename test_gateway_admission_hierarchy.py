@@ -835,20 +835,19 @@ class TestAdmissionDecisionAtomicity(SharedBudgetTestBase):
         budget.release(first.reservation)
         budget.release(second.reservation)
 
-    def test_same_client_allowance_is_route_specific(self):
+    def test_same_client_allowance_is_gateway_wide(self):
         budget = self.budget(make_config(max_concurrent_per_client=1))
         on_meta = budget.decide("muse-code", "meta", "muse-spark")
         self.assertIsNotNone(on_meta.reservation)
-        # Same principal on a different route gets its own allowance.
+        # A second route cannot multiply the same principal's allowance.
         on_jev = budget.decide("muse-code", "openrouter", "jev")
-        self.assertIsNotNone(on_jev.reservation)
-        # But the Meta route itself is now full for that principal.
+        self.assertIsNone(on_jev.reservation)
+        self.assertEqual(on_jev.rejection_reason, "client_capacity")
         denied = budget.decide("muse-code", "meta", "muse-spark")
         self.assertIsNone(denied.reservation)
         self.assertEqual(denied.rejection_reason, "client_capacity")
         self.assertEqual(denied.rejection_scope, "client")
         budget.release(on_meta.reservation)
-        budget.release(on_jev.reservation)
 
     def test_provider_limit_enforced_per_provider(self):
         config = make_config(max_concurrent_global=8)
@@ -992,17 +991,16 @@ class TestProductionLogicalRPMWiring(SharedBudgetTestBase):
             result_diagnostic={}, logical=None)
         self.assertIsNone(refused)
 
-    def test_scopes_isolate_providers(self):
+    def test_client_rpm_is_global_across_providers(self):
         budget = self.budget(_rpm_config(
             client_quotas={"alice": {"max_requests_per_minute": 1}}))
         first = budget.begin_logical_request(
             "alice", provider="prov-a", model="m", account="")
         self.assertIsNotNone(first)
-        # Same client on another provider scope is unaffected.
+        # One configured client quota applies across provider routes.
         other = budget.begin_logical_request(
             "alice", provider="prov-b", model="m", account="")
-        self.assertIsNotNone(other)
-        # ...while the first scope is exhausted.
+        self.assertIsNone(other)
         again = budget.begin_logical_request(
             "alice", provider="prov-a", model="m", account="")
         self.assertIsNone(again)

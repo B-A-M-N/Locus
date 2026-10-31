@@ -20,6 +20,14 @@ def _enabled(value: str) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _default_store_directory() -> Path:
+    """Use Locus state by default, preserving an existing FI store in place."""
+    legacy = Path.home() / ".local" / "state" / "fi-gateway" / "credentials"
+    if legacy.exists():
+        return legacy
+    return Path.home() / ".local" / "state" / "locus" / "credentials"
+
+
 def _configured_settings_key() -> tuple | None:
     """Effective durable-manager settings, or None when disabled.
 
@@ -33,9 +41,7 @@ def _configured_settings_key() -> tuple | None:
     if not _enabled(os.environ.get(ENABLE_ENV, "")):
         return None
     configured = os.environ.get(STORE_DIR_ENV, "").strip()
-    directory = str(Path(configured).expanduser() if configured else (
-        Path.home() / ".local" / "state" / "fi-gateway" / "credentials"
-    ))
+    directory = str(Path(configured).expanduser() if configured else _default_store_directory())
     backend = os.environ.get(SECRET_BACKEND_ENV, "auto").strip().lower() or "auto"
     master_key = bool(os.environ.get(MASTER_KEY_ENV, ""))
     return ("v1", directory, backend, master_key)
@@ -61,9 +67,7 @@ def credential_manager_from_env(previous: CredentialManager | None = None):
         return previous
 
     configured = os.environ.get(STORE_DIR_ENV, "").strip()
-    directory = Path(configured).expanduser() if configured else (
-        Path.home() / ".local" / "state" / "fi-gateway" / "credentials"
-    )
+    directory = Path(configured).expanduser() if configured else _default_store_directory()
     if not directory.is_absolute():
         raise ValueError(f"{STORE_DIR_ENV} must be an absolute path")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)

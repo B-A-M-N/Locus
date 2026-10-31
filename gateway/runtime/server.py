@@ -45,9 +45,16 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address, handler_class, *, max_workers: int,
                  header_timeout: float = 15.0):
         import threading
+        # Keep accepted socket backlog bounded but large enough to absorb a
+        # short burst while the fixed worker pool drains. The stdlib default
+        # backlog of five caused connection resets before gateway admission
+        # could apply its own queue and deadline policy.
+        worker_limit = max(1, int(max_workers))
+        self.request_queue_size = max(128, min(2048, worker_limit * 2))
         self._worker_slots = threading.BoundedSemaphore(
-            max(1, int(max_workers)))
+            worker_limit)
         self._header_timeout = max(0.1, float(header_timeout))
+        self._stopping = threading.Event()
         self._active_lock = threading.Lock()
         self._active_requests = 0
         super().__init__(server_address, handler_class)
@@ -59,7 +66,16 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             return self._active_requests
 
     def process_request(self, request, client_address):
-        if not self._worker_slots.acquire(blocking=False):
+        # Do not create unbounded request threads or immediately reset a
+        # burst of otherwise healthy clients. The serve loop waits in short,
+        # interruptible slices for a worker; excess sockets stay in the
+        # kernel's bounded listen backlog until capacity opens.
+        acquired = False
+        while not self._stopping.is_set():
+            if self._worker_slots.acquire(timeout=0.1):
+                acquired = True
+                break
+        if not acquired:
             request.close()
             return
         with self._active_lock:
@@ -72,6 +88,13 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 self._active_requests -= 1
             self._worker_slots.release()
             raise
+
+    def shutdown(self):
+        # Wake a serve loop waiting for a worker slot before asking the
+        # stdlib loop to stop. Active workers remain daemonized and are
+        # drained by shutdown_runtime's existing bounded lifecycle.
+        self._stopping.set()
+        return super().shutdown()
 
     def process_request_thread(self, request, client_address):
         try:

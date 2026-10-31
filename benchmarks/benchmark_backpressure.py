@@ -22,9 +22,23 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-CONCURRENCIES = (1, 2, 4, 6, 8, 12, 20)
+CONCURRENCIES = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 RUNS = 2
-SECRETS = {"muse": "benchmark-muse-credential", "hermes": "benchmark-hermes-credential"}
+SECRETS = {
+    "muse": "benchmark-muse-credential",
+    "hermes": "benchmark-hermes-credential",
+    "harvardcodex": "benchmark-harvardcodex-credential",
+    "codex": "benchmark-codex-credential",
+}
+
+
+def model_for_client(client):
+    return {
+        "muse": "muse-qualification",
+        "hermes": "hermes-qualification",
+        "harvardcodex": "harvardcodex-qualification",
+        "codex": "codex-qualification",
+    }[client]
 
 
 def load_harness(repo: Path):
@@ -65,7 +79,9 @@ def revision(repo: Path):
         return "unknown"
 
 
-def make_config(GatewayConfig, ClientCredential, upstream_url):
+def make_config(GatewayConfig, ClientCredential, upstream_url, *,
+                global_limit=256, client_limit=64, model_initial=32,
+                model_ceiling=128):
     grants = {name: ("traffic:use",) for name in SECRETS}
     return GatewayConfig(
         upstream=upstream_url,
@@ -73,10 +89,10 @@ def make_config(GatewayConfig, ClientCredential, upstream_url):
         client_identity_mode="authenticated",
         client_credentials=tuple(ClientCredential(name, secret) for name, secret in SECRETS.items()),
         client_permissions=grants,
-        max_concurrent_global=24,
-        max_concurrent_per_client=4,
-        max_concurrent_per_model=8,
-        model_max_concurrent=8,
+        max_concurrent_global=global_limit,
+        max_concurrent_per_client=client_limit,
+        max_concurrent_per_model=model_initial,
+        model_max_concurrent=model_ceiling,
         max_queue_size=64,
         max_queued_per_client=32,
         max_queue_wait_seconds=3.0,
@@ -99,7 +115,8 @@ def make_sse_response(provider_metrics):
         model = str(request.get("model", "unknown"))
     except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
         model = "unknown"
-    client = "muse" if model.startswith("muse-") else "hermes" if model.startswith("hermes-") else "unknown"
+    client = next((name for name in SECRETS if model.startswith(name + "-")),
+                  "unknown")
     with lock:
         provider_metrics["active"] += 1
         provider_metrics["peak_active"] = max(provider_metrics["peak_active"], provider_metrics["active"])
@@ -168,18 +185,26 @@ def configure_shared_gateway(harness, gateway, config):
 
 
 def run_case(repo: Path, concurrency: int, run_no: int, mix=None,
-             workload_name="mixed", meta_client_limit=4):
+             workload_name="mixed", meta_client_limit=64,
+             global_limit=256, client_limit=64, model_initial=32,
+             model_ceiling=128):
     harness = load_harness(repo)
     from gateway.config import ClientCredential, GatewayConfig
 
     provider_metrics = {"active": 0, "peak_active": 0, "requests": 0}
     server_class = harness.ThreadingHTTPServer
     old_queue_size = server_class.request_queue_size
-    # The stdlib default listen backlog is only 5; that creates client-side
-    # connection resets at a 20-client barrier before GatewayHandler runs.
-    server_class.request_queue_size = 128
+    # The stdlib default listen backlog is only 5; a larger barrier can then
+    # reset client connections before GatewayHandler runs. Keep it above the
+    # largest qualified wave so this measures gateway admission and goodput.
+    server_class.request_queue_size = 512
     with harness.pin_loopback_env(), harness.running_upstream(make_sse_response(provider_metrics)) as upstream:
-        config = make_config(GatewayConfig, ClientCredential, upstream.url)
+        config = make_config(
+            GatewayConfig, ClientCredential, upstream.url,
+            global_limit=global_limit,
+            client_limit=client_limit,
+            model_initial=model_initial,
+            model_ceiling=model_ceiling)
         env_override = {"FI_GW_META_MAX_PER_CLIENT": str(meta_client_limit)}
         with harness.pinned_env(env_override):
           gateway_cm = harness.running_gateway(config)
@@ -198,14 +223,14 @@ def run_case(repo: Path, concurrency: int, run_no: int, mix=None,
             if mix:
                 index = 0
                 for client, count in mix.items():
-                    model = "muse-code" if client == "muse" else "hermes-qualification"
+                    model = "muse-code" if client == "muse" else model_for_client(client)
                     for _ in range(count):
                         jobs.append((f"r{run_no}-{workload_name}-n{index}", client, model))
                         index += 1
             else:
                 for i in range(concurrency):
-                    client = "muse" if i % 2 == 0 else "hermes"
-                    model = "muse-qualification" if client == "muse" else "hermes-qualification"
+                    client = tuple(SECRETS)[i % len(SECRETS)]
+                    model = model_for_client(client)
                     jobs.append((f"r{run_no}-c{concurrency}-n{i}", client, model))
             barrier = threading.Barrier(len(jobs) + 1)
             results = {}
@@ -344,8 +369,8 @@ def run_case(repo: Path, concurrency: int, run_no: int, mix=None,
                 observed_client_peaks[client] = max(observed_client_peaks.get(client, 0), active)
             observed_global_peak = max(provider_metrics["peak_active"], capacity_samples["shared_global_peak"])
             capacity_assertions = {
-                "shared_global_peak_le_24": observed_global_peak <= config.max_concurrent_global,
-                "per_model_reservation_peaks_le_8": all(v <= config.model_max_concurrent for v in observed_model_peaks.values()),
+                "shared_global_peak_within_limit": observed_global_peak <= config.max_concurrent_global,
+                "per_model_reservation_peaks_within_limit": all(v <= config.model_max_concurrent for v in observed_model_peaks.values()),
                 "per_client_reservation_peaks_le_limit": all(v <= meta_client_limit for k, v in observed_client_peaks.items() if k != "unknown"),
             }
             if not all(capacity_assertions.values()):
@@ -369,7 +394,11 @@ def run_case(repo: Path, concurrency: int, run_no: int, mix=None,
                 "run": run_no,
                 "workload": workload_name,
                 "runaway_guard_source": guard_source,
-                "client_mix": mix or {"muse": (concurrency + 1) // 2, "hermes": concurrency // 2},
+                "client_mix": mix or {
+                    client: sum(1 for i in range(concurrency)
+                                if tuple(SECRETS)[i % len(SECRETS)] == client)
+                    for client in SECRETS
+                },
                 "requests": len(jobs),
                 "completed_terminal_sse": len(valid),
                 "goodput_rps": round(len(valid) / max(wave_elapsed, 1e-9), 3),
@@ -411,6 +440,7 @@ def run_case(repo: Path, concurrency: int, run_no: int, mix=None,
                     "shared_budget_max_per_client": shared_client_ceiling,
                     "local_max_concurrent_per_client": local_client_ceiling,
                     "per_model_limit": config.max_concurrent_per_model,
+                    "model_ceiling": config.model_max_concurrent,
                     "queue_limit": config.max_queue_size,
                     "per_client_queue_limit": config.max_queued_per_client,
                     "admission_deadline_seconds": config.max_queue_wait_seconds,
@@ -424,12 +454,16 @@ def run_case(repo: Path, concurrency: int, run_no: int, mix=None,
     server_class.request_queue_size = old_queue_size
 
 
-def run_matrix(repo: Path, concurrencies, runs, label):
+def run_matrix(repo: Path, concurrencies, runs, label, *, global_limit,
+               client_limit, model_initial, model_ceiling, meta_client_limit):
     out = []
     for c in concurrencies:
         for r in range(1, runs + 1):
             print(f"[{label}] concurrency={c} run={r}/{runs}", flush=True)
-            out.append(run_case(repo, c, r))
+            out.append(run_case(
+                repo, c, r, meta_client_limit=meta_client_limit,
+                global_limit=global_limit, client_limit=client_limit,
+                model_initial=model_initial, model_ceiling=model_ceiling))
     return out
 
 
@@ -443,8 +477,16 @@ def main():
     parser.add_argument("--label", default="current")
     parser.add_argument("--exact-burst-runs", type=int, default=2,
                         help="also qualify 20 Muse-code plus 4 Hermes requests per side")
-    parser.add_argument("--meta-client-limit", type=int, default=16,
+    parser.add_argument("--meta-client-limit", type=int, default=64,
                         help="effective Meta and shared per-client concurrency limit")
+    parser.add_argument("--global-limit", type=int, default=256,
+                        help="hard gateway-wide concurrency ceiling")
+    parser.add_argument("--client-limit", type=int, default=64,
+                        help="base per-client concurrency before Meta override")
+    parser.add_argument("--model-initial", type=int, default=32,
+                        help="initial per-model concurrency")
+    parser.add_argument("--model-ceiling", type=int, default=128,
+                        help="adaptive per-model concurrency ceiling")
     parser.add_argument("--runaway-guard-home", default="/home/bamn/runaway_guard",
                         help="shared runaway guard checkout pinned for both source trees")
     args = parser.parse_args()
@@ -462,9 +504,13 @@ def main():
                 first_repo, first_label = (baseline, "baseline") if (r % 2) else (repo, "current")
                 second_repo, second_label = (repo, "current") if (r % 2) else (baseline, "baseline")
                 print(f"[{first_label}] concurrency={c} run={r}/{args.runs}", flush=True)
-                a = run_case(first_repo, c, r, meta_client_limit=args.meta_client_limit)
+                a = run_case(first_repo, c, r, meta_client_limit=args.meta_client_limit,
+                             global_limit=args.global_limit, client_limit=args.client_limit,
+                             model_initial=args.model_initial, model_ceiling=args.model_ceiling)
                 print(f"[{second_label}] concurrency={c} run={r}/{args.runs}", flush=True)
-                b = run_case(second_repo, c, r, meta_client_limit=args.meta_client_limit)
+                b = run_case(second_repo, c, r, meta_client_limit=args.meta_client_limit,
+                             global_limit=args.global_limit, client_limit=args.client_limit,
+                             model_initial=args.model_initial, model_ceiling=args.model_ceiling)
                 (baseline_results if first_label == "baseline" else current_results).append(a)
                 (baseline_results if second_label == "baseline" else current_results).append(b)
         result = {"baseline_repo": str(baseline), "baseline_commit": revision(baseline),
@@ -478,9 +524,9 @@ def main():
             first_repo, first_label = (baseline, "baseline") if r % 2 else (repo, "current")
             second_repo, second_label = (repo, "current") if r % 2 else (baseline, "baseline")
             print(f"[{first_label}] exact burst Muse20+Hermes4 run={r}/{args.exact_burst_runs}", flush=True)
-            a = run_case(first_repo, 24, r, mix={"muse": 20, "hermes": 4}, workload_name="muse-code20-hermes4", meta_client_limit=args.meta_client_limit)
+            a = run_case(first_repo, 24, r, mix={"muse": 20, "hermes": 4}, workload_name="muse-code20-hermes4", meta_client_limit=args.meta_client_limit, global_limit=args.global_limit, client_limit=args.client_limit, model_initial=args.model_initial, model_ceiling=args.model_ceiling)
             print(f"[{second_label}] exact burst Muse20+Hermes4 run={r}/{args.exact_burst_runs}", flush=True)
-            b = run_case(second_repo, 24, r, mix={"muse": 20, "hermes": 4}, workload_name="muse-code20-hermes4", meta_client_limit=args.meta_client_limit)
+            b = run_case(second_repo, 24, r, mix={"muse": 20, "hermes": 4}, workload_name="muse-code20-hermes4", meta_client_limit=args.meta_client_limit, global_limit=args.global_limit, client_limit=args.client_limit, model_initial=args.model_initial, model_ceiling=args.model_ceiling)
             (exact_baseline if first_label == "baseline" else exact_current).append(a)
             (exact_baseline if second_label == "baseline" else exact_current).append(b)
         result["exact_burst"] = {"baseline": exact_baseline, "current": exact_current,
@@ -504,14 +550,27 @@ def main():
                   "runaway_guard_home": str(guard_home),
                   "runaway_guard_commit": revision(guard_home),
                   "runs_per_concurrency": args.runs,
-                  "results": run_matrix(repo, concurrencies, args.runs, args.label)}
+                  "limits": {
+                      "global": args.global_limit,
+                      "client": args.client_limit,
+                      "meta_client": args.meta_client_limit,
+                      "model_initial": args.model_initial,
+                      "model_ceiling": args.model_ceiling,
+                  },
+                  "results": run_matrix(
+                      repo, concurrencies, args.runs, args.label,
+                      global_limit=args.global_limit,
+                      client_limit=args.client_limit,
+                      model_initial=args.model_initial,
+                      model_ceiling=args.model_ceiling,
+                      meta_client_limit=args.meta_client_limit)}
     result["timestamp_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     result["methodology"] = {
         "provider": "deterministic loopback HTTP/SSE mock; 25ms first-event delay; three terminal-valid SSE frames",
-        "clients": "authenticated Muse and Hermes credentials, alternated request-by-request and attributed separately",
+        "clients": "four synthetic authenticated clients with Muse, Hermes, HarvardCodex and Codex request shapes; attributed separately",
         "runaway_guard": f"pinned shared checkout at {guard_home}; per-wave discovery source recorded",
         "gateway": "actual GatewayHandler from --repo, served on loopback",
-        "limits": f"base global=24, base client=4, META scoped/shared client={args.meta_client_limit}, adaptive per-model initial=8 and absolute ceiling=8, queue=64, per-client queue=32, admission deadline=3s; production shared admission builder; retries disabled",
+        "limits": f"base global={args.global_limit}, base client={args.client_limit}, META scoped/shared client={args.meta_client_limit}, adaptive per-model initial={args.model_initial} and absolute ceiling={args.model_ceiling}, queue=64, per-client queue=32, admission deadline=3s; production shared admission builder; retries disabled",
         "goodput": "requests with HTTP 200 and both finish_reason=stop and [DONE], divided by barrier-to-last-client-completion seconds",
         "memory": "sampled process RSS every 5ms during each wave; includes harness and gateway",
     }

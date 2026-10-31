@@ -30,7 +30,7 @@ from gateway.security.identity import (
     ClientIdentityError,
     _validate_client_label,
 )
-from test_fi_gateway_provider_routing import ProviderRoutingTestCase
+from test_locus_gateway_provider_routing import ProviderRoutingTestCase
 from gateway.security.auth import PrincipalResolver, QuotaExceeded
 from gateway.security import credential_fingerprint
 from verify._harness import http_request, running_upstream

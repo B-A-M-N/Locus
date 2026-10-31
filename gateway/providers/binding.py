@@ -19,7 +19,7 @@ from gateway.config import provider_for_environment, resolve_environments
 from gateway.providers.base import UnknownProviderError
 from gateway.providers.registry import get
 
-logger = logging.getLogger("fi_gateway")
+logger = logging.getLogger("locus")
 
 __all__ = [
     "LEGACY_PASSTHROUGH_ENV_VAR",

@@ -212,7 +212,7 @@ def rebuild_runtime_bindings(config: Any, *, previous: Any = None) -> dict:
             if candidate is not None:
                 shared_budget = candidate
                 break
-    if shared_budget is None and _shared_admission_requested():
+    if shared_budget is None and _shared_admission_requested(config):
         from gateway.admission import SharedAdmissionBudget
 
         shared_budget = SharedAdmissionBudget.from_config(
@@ -394,7 +394,7 @@ def build_generation(
         provider_bindings = _compile_declared_provider_bindings(config)
 
         shared_budget = getattr(previous, "shared_budget", None)
-        if _shared_admission_requested():
+        if _shared_admission_requested(config):
             shared_policy = shared_admission_policy_config(config)
             if shared_budget is None:
                 from gateway.admission import SharedAdmissionBudget
@@ -676,10 +676,26 @@ def _build_principal_resolver(config: Any) -> Any:
     )
 
 
-def _shared_admission_requested() -> bool:
-    return os.environ.get("FI_GW_SHARED_ADMISSION", "").strip().lower() in (
+def _shared_admission_requested(config: Any = None) -> bool:
+    """Use one gateway budget whenever a generation serves multiple routes.
+
+    The environment switch remains an opt-in for a single-route deployment.
+    Multi-route generations always share the configured global ceiling; a
+    per-environment copy silently multiplies the advertised gateway limit.
+    """
+    if os.environ.get("FI_GW_SHARED_ADMISSION", "").strip().lower() in (
         "1", "true", "yes", "on",
-    )
+    ):
+        return True
+    if config is not None:
+        try:
+            from gateway.config import resolve_environments
+            return len(resolve_environments(config)) > 1
+        except Exception:
+            # Candidate validation reports malformed route configuration;
+            # do not invent a multi-route topology here.
+            return False
+    return False
 
 
 def _operational_views_requested() -> bool:

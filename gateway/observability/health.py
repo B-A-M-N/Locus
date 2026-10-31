@@ -1,4 +1,4 @@
-"""Process liveness vs serving readiness for the FI gateway.
+"""Process liveness vs serving readiness for Locus.
 
 The two questions are deliberately distinct:
 

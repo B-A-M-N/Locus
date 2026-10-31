@@ -1,14 +1,15 @@
 # Admission backpressure and quota scopes
 
 Admission uses each environment's local controller together with an optional
-shared gateway budget. The global limit remains `max_concurrent_global` (24 in
-the current deployment configuration); a scoped client override does not raise
-or remove it.
+shared gateway budget. The configured default global limit is
+`max_concurrent_global` (64); it is the hard aggregate ceiling, while provider
+limits can reserve independent capacity beneath it. A scoped client override
+does not raise or remove the gateway ceiling.
 
 When shared admission is enabled, `shared_admission_policy_config()` sets the
 shared per-client ceiling to the maximum of the base value and all configured
 environment-scoped per-client values. This allows a scoped grant such as Meta
-16 to exceed a base client value of 4 across environments. Each environment's
+16 to exceed a base client value across environments. Each environment's
 local controller still enforces its own effective global, per-client, and
 adaptive per-model caps, so the shared ceiling is an additional cross-controller
 budget and does not grant an environment more local capacity.

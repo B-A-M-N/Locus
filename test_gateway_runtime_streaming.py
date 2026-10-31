@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import threading
 import time
 import unittest
@@ -68,6 +69,8 @@ class LiveStreamingTests(unittest.TestCase):
         return gateway
 
     def tearDown(self):
+        if not hasattr(self, "manager"):
+            return
         self.assertEqual(
             self.manager.inflight_count(
                 self.record.credential_id, self.record.version), 0)
@@ -88,6 +91,115 @@ class LiveStreamingTests(unittest.TestCase):
             for event in EVENTS:
                 self.assertIn(event, body)
             self.assertEqual(upstream.hit_count(), 1)
+
+    def test_slow_provider_stream_does_not_stall_other_provider(self):
+        """A held SSE on FI must not block OpenRouter's independent slot."""
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        from gateway.admission import SharedAdmissionBudget
+        from gateway.credentials.manager import MemoryCredentialStore
+        from gateway.providers.binding import bind_provider_adapters
+        from gateway.runtime.composition_helpers import (
+            build_controllers_for_config, shared_admission_policy_config,
+        )
+
+        slow_started = threading.Event()
+        release_slow = threading.Event()
+
+        def slow_provider(_hit, handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            handler.wfile.write(
+                b'data: {"choices":[{"delta":{"content":"slow"}}]}\n\n')
+            handler.wfile.flush()
+            slow_started.set()
+            release_slow.wait(timeout=8)
+            handler.wfile.write(
+                b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                b'data: [DONE]\n\n')
+            handler.wfile.flush()
+            return None
+
+        fast_body = json.dumps({
+            "choices": [{"message": {"role": "assistant", "content": "fast"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+        }).encode()
+
+        def fast_provider(_hit, _handler):
+            return (200, {"Content-Type": "application/json",
+                          "Content-Length": str(len(fast_body))}, fast_body)
+
+        with running_upstream(slow_provider) as slow_upstream, \
+                running_upstream(fast_provider) as fast_upstream, \
+                mock.patch.dict(os.environ, {
+                    "FI_GW_PROVIDER_ADAPTER": "",
+                    "FI_GW_SHARED_ADMISSION": "1",
+                    "FI_GW_PRECOMMIT_BEST_EFFORT": "1",
+                    "FI_GW_ALLOW_LOOPBACK_HTTP": "1",
+                }):
+            config = _base_config(
+                slow_upstream.url,
+                upstreams={"openrouter": fast_upstream.url},
+                **_AUTH,
+                max_concurrent_global=2,
+                provider_limits={"freeinference": 1, "openrouter": 1},
+                environment_providers={
+                    "freeinference": "freeinference",
+                    "openrouter": "openrouter",
+                },
+            )
+            controllers = build_controllers_for_config(config)
+            budget = SharedAdmissionBudget.from_config(
+                shared_admission_policy_config(config))
+            for controller in controllers.values():
+                controller.shared_budget = budget
+                budget.register_controller(controller)
+            manager = CredentialManager(store=MemoryCredentialStore())
+            self.record = manager.register(
+                "freeinference", "freeinference", "slow-provider-key")
+            self.fast_record = manager.register(
+                "openrouter", "openrouter", "fast-provider-key")
+            # Keep the shared class teardown assertion active for this
+            # multi-provider case as well.
+            self.manager = manager
+            gateway = GatewayFixture(
+                config, controllers=controllers, manager=manager).start()
+            self.addCleanup(gateway.stop)
+            bind_provider_adapters(GatewayHandler, config)
+
+            slow_payload = self._stream_body()
+            fast_payload = json.dumps({
+                "model": "m", "messages": [{"role": "user", "content": "hi"}],
+            }).encode()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                slow_future = pool.submit(
+                    gateway.post, "/v1/chat/completions", slow_payload,
+                    {"Accept": "text/event-stream"}, 8.0)
+                if not slow_started.wait(timeout=3):
+                    status, _headers, body = slow_future.result(timeout=6)
+                    self.fail(
+                        "slow provider never entered its stream: "
+                        "status=%s body=%r" % (status, body[:500]))
+                fast_future = pool.submit(
+                    gateway.post, "/openrouter/v1/chat/completions",
+                    fast_payload, None, 3.0)
+                fast_status, _headers, fast_response = fast_future.result(timeout=3)
+                self.assertEqual(fast_status, 200, fast_response[:300])
+                self.assertFalse(slow_future.done(),
+                                 "slow stream should still hold its provider slot")
+                release_slow.set()
+                slow_status, _slow_headers, slow_response = slow_future.result(timeout=5)
+                self.assertEqual(slow_status, 200, slow_response[:300])
+            self.assertEqual(slow_upstream.hit_count(), 1)
+            self.assertEqual(fast_upstream.hit_count(), 1)
+            for controller in controllers.values():
+                self.assertEqual(controller.get_status()["active_upstream"], 0)
+            for record in (self.record, self.fast_record):
+                self.assertEqual(manager.inflight_count(
+                    record.credential_id, record.version), 0)
 
     def test_downstream_disconnect_terminates_without_replay(self):
         # Best-effort precommit forwarding is explicitly opted in here:

@@ -531,9 +531,9 @@ class SemanticGatewayTests(unittest.TestCase):
             self.assertEqual(status, 200, body[:300])
             self.assertIn(b"tool_calls", body)
 
-    # -- §1.8: retry after a rejected warmup uses fresh attempt state -------
+    # -- §1.8: completed warmup is not replayed for a non-idempotent POST --
 
-    def test_retry_after_rejected_warmup_succeeds(self):
+    def test_completed_warmup_is_not_replayed(self):
         hits = []
 
         def responder(hit, handler):
@@ -549,10 +549,10 @@ class SemanticGatewayTests(unittest.TestCase):
         with running_upstream(responder) as upstream:
             gateway = self._start(upstream, stub_retry_budget=2, max_retries_small=3)
             status, _, body = self._post(gateway)
-            self.assertEqual(status, 200, body[:300])
-            self.assertIn(b"genuine answer after retry", body)
+            self.assertEqual(status, 503, body[:300])
+            self.assertIn(b"GATEWAY_PROVIDER_STUB", body)
             self.assertNotIn(b"warming up", body)
-            self.assertEqual(upstream.hit_count(), 2)
+            self.assertEqual(upstream.hit_count(), 1)
 
     # -- §3: short quoted mention is no longer suppressed ---------------------
 

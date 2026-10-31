@@ -7,6 +7,7 @@ budget, and budget settlement on every exit path.
 """
 
 from types import SimpleNamespace
+import time
 
 import pytest
 
@@ -316,6 +317,67 @@ def test_non_idempotent_never_replays():
     assert outcome.status == "failed"
     assert outcome.attempts == 1
     assert len(calls) == 1
+
+
+def test_non_idempotent_replays_only_after_proven_not_sent():
+    calls = []
+
+    def execute(**kw):
+        calls.append(1)
+        return _err(0, ProviderErrorKind.UPSTREAM_OUTAGE,
+                    evidence=OutcomeEvidence.NOT_SENT)
+
+    outcome = _run(_plan(), execute, idempotent=False, max_attempts=2)
+    assert outcome.status == "failed"
+    assert outcome.attempts == 2
+    assert len(calls) == 2
+
+
+def test_total_request_budget_clamps_first_attempt_timeout():
+    seen_timeouts = []
+
+    def execute(timeout, **kw):
+        seen_timeouts.append(timeout)
+        return _ok()
+
+    outcome = _run(_plan(), execute, timeout=10,
+                   retry_total_seconds=0.1)
+    assert outcome.status == "completed"
+    assert len(seen_timeouts) == 1
+    assert 0 < seen_timeouts[0] <= 0.1
+
+
+def test_first_attempt_time_counts_against_total_retry_budget():
+    calls = []
+
+    def execute(**kw):
+        calls.append(1)
+        time.sleep(0.04)
+        return _err(0, ProviderErrorKind.UPSTREAM_OUTAGE,
+                    evidence=OutcomeEvidence.NOT_SENT)
+
+    outcome = _run(_plan(), execute, idempotent=False, max_attempts=3,
+                   retry_total_seconds=0.02, retry_wait=0)
+    assert outcome.status == "failed"
+    assert outcome.attempts == 1
+    assert len(calls) == 1
+
+
+def test_pre_admission_time_counts_against_total_request_budget():
+    calls = []
+    expired_start = SimpleNamespace(
+        monotonic_started=time.monotonic() - 0.1)
+
+    def execute(**kw):
+        calls.append(1)
+        return _ok()
+
+    outcome = _run(
+        _plan(), execute, retry_total_seconds=0.02,
+        log_entry=expired_start)
+    assert outcome.status == "failed"
+    assert outcome.attempts == 0
+    assert not calls
 
 
 def test_cancel_before_next_attempt_stops_loop():

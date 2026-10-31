@@ -783,7 +783,7 @@ class TestStartupBinding(ProviderRoutingTestCase):
         )
         GatewayHandler.config = config
         try:
-            with self.assertLogs("fi_gateway", level="WARNING"):
+            with self.assertLogs("locus", level="WARNING"):
                 _bind_provider_adapter_from_env()
             # Only the REGISTERED provider gets an adapter; the unregistered
             # one keeps legacy behaviour and is logged, not fatal.

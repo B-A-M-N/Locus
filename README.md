@@ -1,4 +1,4 @@
-# FI Gateway — Local FreeInference Account Traffic Governor
+# Locus — Local FreeInference Account Traffic Governor
 
 A localhost HTTP gateway that coordinates all local AI client traffic to
 FreeInference. Every physical FI request from this machine passes through
@@ -9,7 +9,7 @@ Code, Codex, OpenCode, and other OpenAI/Anthropic-compatible clients.
 
 ```
 Claude Code ──┐
-Codex ────────┤──→ FI Gateway (127.0.0.1:18769) ──→ FreeInference
+Codex ────────┤──→ Locus (127.0.0.1:18769) ──→ FreeInference
 OpenCode ─────┘
 ```
 
@@ -46,14 +46,14 @@ OpenCode ─────┘
 The Jev route accepts the typed Jev request schema and forwards to
 `/api/alpha/decisions` using the OpenRouter adapter. Configure the `jev`
 environment with provider `openrouter`; its managed OpenRouter credential is
-scoped to `FI_GW_JEV_API_KEY`. Gateway client identity is separate from that
+scoped to `LOCUS_JEV_API_KEY`. Gateway client identity is separate from that
 upstream credential.
 
 ## Quick start
 
 ```bash
 # Start the gateway
-python3 fi_gateway.py --port 18769 --upstream https://freeinference.org
+locus --port 18769 --upstream https://freeinference.org  # or: python3 fi_gateway.py ...
 
 # Check health
 curl http://127.0.0.1:18769/__fi_gateway_health
@@ -64,53 +64,94 @@ curl http://127.0.0.1:18769/__fi_gateway_status | python3 -m json.tool
 
 ## Configuration
 
-All settings via environment variables (prefix `FI_GW_`):
+All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` and `FI_GATEWAY_*` names remain supported as deprecated aliases; when both are set, `LOCUS_*` wins.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `FI_GW_PORT` | 18769 | Listen port |
-| `FI_GW_BIND` | 127.0.0.1 | Bind address (loopback only) |
-| `FI_GW_UPSTREAM` | https://freeinference.org | FI base URL |
-| `FI_GW_PROVIDER_ID` | freeinference | Non-secret provider identity |
-| `FI_GW_API_KEY` | (unset) | Primary upstream API key; when set, replaces client auth on forwarded requests |
-| `FI_GW_STAGING_API_KEY` | (unset) | Staging upstream API key; when set, replaces client auth on `/staging/...` requests |
-| `FI_GW_CREDENTIAL_MANAGER` | 0 | Enable durable provider/account credential selection and the local SeqPass recipient |
-| `FI_GW_CREDENTIAL_STORE_DIR` | `~/.local/state/fi-gateway/credentials` | Private durable credential metadata and encrypted-file store directory |
-| `FI_GW_CREDENTIAL_SECRET_BACKEND` | auto | `auto`, `keyring`, or `encrypted-file`; plaintext and memory backends are refused by the live runtime |
-| `FI_GW_CREDENTIAL_SOCKET` | (unset) | Optional recipient-only Unix socket for SeqPass credential handoffs |
-| `FI_GW_CREDENTIAL_UIDS` | (unset) | Comma-separated kernel-authenticated UIDs allowed to submit local credential handoffs |
-| `FI_GW_MAX_INBOUND_CONNECTIONS` | 128 | Maximum concurrent inbound request workers, including pre-admission uploads |
-| `FI_GW_REQUEST_HEADER_TIMEOUT` | 15 | Aggregate request-line and header deadline in seconds |
-| `FI_GW_REQUEST_BODY_TIMEOUT` | 120 | Aggregate upload deadline in seconds |
-| `FI_GW_MAX_SSE_EVENT_SIZE` | 1048576 | Maximum buffered SSE event size in bytes |
-| `FI_GW_SSE_READ_SIZE` | 16384 | Upstream streaming read size; maximum 16384 bytes |
-| `FI_GW_MAX_USAGE_JSON_BYTES` | 4194304 | Maximum response JSON retained for usage extraction |
-| `FI_GW_CLIENT_IDENTITY_MODE` | cooperative | `cooperative` (self-declared local labels) or `authenticated` (gateway credential required) |
-| `FI_GW_CLIENT_CREDENTIALS` | (unset) | Comma-separated `name:secret` pairs; REQUIRED when identity mode is `authenticated` |
-| `FI_GW_CLIENT_PERMISSIONS` | (empty) | Per-client permission grants, format `name:perm,perm;other:perm` |
-| `FI_GW_CLIENT_QUOTAS` | (empty) | Per-client quotas, format `name:key=value;other:key=value` |
-| `FI_GW_PRIORITY_CLIENTS` | (empty) | Authenticated client names allowed to assert request priority |
-| `FI_GW_STATUS_API_KEY` | (unset) | Separate credential required by status endpoint when any environment uses authenticated identity |
-| `FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH` | 0 | Explicitly permit sending an upstream key to a remote HTTP endpoint |
-| `FI_GW_ALLOW_LOOPBACK_HTTP` | 0 | Explicitly permit cleartext HTTP to loopback upstreams through strict HTTPS-only adapters (local test/sidecar fixtures) |
-| `FI_GW_MAX_CONCURRENT` | 8 | Max global concurrent requests |
-| `FI_GW_MAX_PER_CLIENT` | 4 | Max concurrent per client |
-| `FI_GW_MAX_PER_MODEL` | 1 | Initial concurrent requests per model |
-| `FI_GW_MAX_QUEUE_WAIT` | 25 | Queue wait seconds; values above 25 are capped |
-| `FI_GW_MODEL_CEILING` | 0 | Adaptive per-model ceiling; 0 uses global max |
-| `FI_GW_CB_THRESHOLD` | 3 | qualifying failures in the sliding window to open a route |
-| `FI_GW_CB_WINDOW` | 10 | Circuit failure window in seconds |
-| `FI_GW_CB_RECOVERY` | 30 | Base OPEN cooldown before a probe |
-| `FI_GW_CB_MAX_RECOVERY` | 300 | Maximum bounded recovery backoff |
-| `FI_GW_CB_PROBE_MAX` | 1 | Maximum concurrent HALF_OPEN probes |
-| `FI_GW_COOLDOWN_BASE` | 5 | Base cooldown seconds after 429 |
-| `FI_GW_COOLDOWN_MAX` | 120 | Max cooldown seconds |
-| `FI_GW_429_STREAK_RESET` | 300 | Idle seconds before a new 429 starts a fresh cooldown streak |
-| `FI_GW_RETRY_BASE` | 1 | Initial gateway retry backoff seconds |
-| `FI_GW_RETRY_MAX` | 30 | Maximum gateway retry backoff seconds |
-| `FI_GW_RETRY_JITTER` | 0.1 | Retry backoff jitter ratio |
-| `FI_GW_LOG_FILE` | (auto) | Path to JSONL request log |
-| `FI_GW_LOG_ENABLED` | 1 | Enable request logging |
+| `LOCUS_PORT` | 18769 | Listen port |
+| `LOCUS_BIND` | 127.0.0.1 | Bind address (loopback only) |
+| `LOCUS_UPSTREAM` | https://freeinference.org | FI base URL |
+| `LOCUS_PROVIDER_ID` | freeinference | Non-secret provider identity |
+| `LOCUS_API_KEY` | (unset) | Primary upstream API key; when set, replaces client auth on forwarded requests |
+| `LOCUS_STAGING_API_KEY` | (unset) | Staging upstream API key; when set, replaces client auth on `/staging/...` requests |
+| `LOCUS_CREDENTIAL_MANAGER` | 0 | Enable durable provider/account credential selection and the local SeqPass recipient |
+| `LOCUS_CREDENTIAL_STORE_DIR` | `~/.local/state/locus/credentials` | Private durable credential metadata and encrypted-file store directory |
+| `LOCUS_CREDENTIAL_SECRET_BACKEND` | auto | `auto`, `keyring`, or `encrypted-file`; plaintext and memory backends are refused by the live runtime |
+| `LOCUS_CREDENTIAL_SOCKET` | (unset) | Optional recipient-only Unix socket for SeqPass credential handoffs |
+| `LOCUS_CREDENTIAL_UIDS` | (unset) | Comma-separated kernel-authenticated UIDs allowed to submit local credential handoffs |
+| `LOCUS_MAX_INBOUND_CONNECTIONS` | 128 | Bounded inbound workers; additional connections wait in a bounded listen backlog |
+| `LOCUS_REQUEST_HEADER_TIMEOUT` | 15 | Aggregate request-line and header deadline in seconds |
+| `LOCUS_REQUEST_BODY_TIMEOUT` | 120 | Aggregate upload deadline in seconds |
+| `LOCUS_MAX_SSE_EVENT_SIZE` | 1048576 | Maximum buffered SSE event size in bytes |
+| `LOCUS_SSE_READ_SIZE` | 16384 | Upstream streaming read size; maximum 16384 bytes |
+| `LOCUS_MAX_USAGE_JSON_BYTES` | 4194304 | Maximum response JSON retained for usage extraction |
+| `LOCUS_CLIENT_IDENTITY_MODE` | cooperative | `cooperative` (self-declared local labels) or `authenticated` (gateway credential required) |
+| `LOCUS_CLIENT_CREDENTIALS` | (unset) | Comma-separated `name:secret` pairs; REQUIRED when identity mode is `authenticated` |
+| `LOCUS_CLIENT_PERMISSIONS` | (empty) | Per-client permission grants, format `name:perm,perm;other:perm` |
+| `LOCUS_CLIENT_QUOTAS` | (empty) | Per-client quotas, format `name:key=value;other:key=value` |
+| `LOCUS_PRIORITY_CLIENTS` | (empty) | Authenticated client names allowed to assert request priority |
+| `LOCUS_STATUS_API_KEY` | (unset) | Separate credential required by status endpoint when any environment uses authenticated identity |
+| `LOCUS_ALLOW_INSECURE_UPSTREAM_AUTH` | 0 | Explicitly permit sending an upstream key to a remote HTTP endpoint |
+| `LOCUS_ALLOW_LOOPBACK_HTTP` | 0 | Explicitly permit cleartext HTTP to loopback upstreams through strict HTTPS-only adapters (local test/sidecar fixtures) |
+| `LOCUS_MAX_CONCURRENT` | 256 | Hard gateway-wide concurrent request ceiling |
+| `LOCUS_MAX_PER_CLIENT` | 64 | Max concurrent per client |
+| `LOCUS_MAX_PER_CREDENTIAL` | 64 | Max concurrent requests using one upstream credential |
+| `LOCUS_MAX_PER_MODEL` | 32 | Initial concurrent requests per model |
+| `LOCUS_PROVIDER_LIMITS` | `freeinference=96,meta_model_api=96,openrouter=64` | Independent per-provider ceilings; 0 disables that provider-specific cap while the global ceiling still applies |
+| `LOCUS_MAX_QUEUE_WAIT` | 25 | Queue wait seconds; values above 25 are capped |
+| `LOCUS_MODEL_CEILING` | 128 | Adaptive per-model ceiling; bounded by provider and gateway capacity |
+| `LOCUS_CB_THRESHOLD` | 3 | qualifying failures in the sliding window to open a route |
+| `LOCUS_CB_WINDOW` | 10 | Circuit failure window in seconds |
+| `LOCUS_CB_RECOVERY` | 30 | Base OPEN cooldown before a probe |
+| `LOCUS_CB_MAX_RECOVERY` | 300 | Maximum bounded recovery backoff |
+| `LOCUS_CB_PROBE_MAX` | 1 | Maximum concurrent HALF_OPEN probes |
+| `LOCUS_COOLDOWN_BASE` | 5 | Base cooldown seconds after 429 |
+| `LOCUS_COOLDOWN_MAX` | 120 | Max cooldown seconds |
+| `LOCUS_429_STREAK_RESET` | 300 | Idle seconds before a new 429 starts a fresh cooldown streak |
+| `LOCUS_RETRY_BASE` | 1 | Initial gateway retry backoff seconds |
+| `LOCUS_RETRY_MAX` | 30 | Maximum gateway retry backoff seconds |
+| `LOCUS_RETRY_JITTER` | 0.1 | Retry backoff jitter ratio |
+| `LOCUS_RETRY_TOTAL` | 600 | Absolute logical-request budget in seconds, including admission, provider attempts, backoff, and retry admission; matches the default upstream lifecycle bound |
+| `LOCUS_MAX_RETRIES_SMALL` | 4 | Internal retry budget below 16k estimated input tokens |
+| `LOCUS_MAX_RETRIES_MEDIUM` | 3 | Internal retry budget from 16k to 64k estimated input tokens |
+| `LOCUS_MAX_RETRIES_LARGE` | 0 | Internal retry budget from 64k to 128k estimated input tokens |
+| `LOCUS_MAX_RETRIES_VERY_LARGE` | 0 | Internal retry budget at or above 128k estimated input tokens |
+| `LOCUS_LOG_FILE` | (auto) | Reuses an existing legacy log path when present; otherwise writes under `~/.local/state/locus/` |
+| `LOCUS_LOG_ENABLED` | 1 | Enable request logging |
+
+Inference `POST` calls are treated as non-idempotent. Locus replays one only
+when transport or provider evidence proves the previous attempt was never sent
+or executed; an upstream 429/5xx is returned with its `Retry-After` metadata
+instead of triggering another potentially billable generation. `LOCUS_RETRY_TOTAL`
+covers admission, the first attempt, backoff, and retry admission.
+
+## Operations dashboard
+
+Install the package and start the dashboard in another terminal:
+
+```bash
+locus-dashboard --gateway http://127.0.0.1:18769 --port 18800
+```
+
+Open `http://127.0.0.1:18800`. The dashboard polls the gateway status
+endpoint every five seconds and shows request activity, route and model
+capacity, errors, and available cost data. Its Settings page applies the
+supported admission and retry controls through authenticated hot reload;
+the gateway must have `LOCUS_CONFIG_RELOAD` enabled. The launcher stores a
+separate mode-0600 status key; the dashboard discovers that key automatically
+from the gateway state directory. The
+dashboard binds to loopback only and accepts only a loopback gateway URL.
+
+For dashboard development, install the checkout in editable mode and launch
+with `--dev`:
+
+```bash
+python -m pip install -e .
+locus-dashboard --dev --gateway http://127.0.0.1:18769 --port 18800
+```
+
+Edits to `gateway/dashboard.html` reload in the open browser automatically;
+gateway metrics continue refreshing every five seconds.
 
 The JSONL writer detects rename-and-create log rotation and reopens the new
 file. Configure retention with the host's log rotation policy. If logging is
@@ -122,7 +163,7 @@ runtime write failures emit one warning and set
 
 #### Identity modes
 
-`FI_GW_CLIENT_IDENTITY_MODE` selects how the gateway decides who is calling.
+`LOCUS_CLIENT_IDENTITY_MODE` selects how the gateway decides who is calling.
 
 - **`cooperative` (default)** — the client must send a stable
   `X-FI-Local-Client` label on every inference request. The gateway rejects a
@@ -130,10 +171,10 @@ runtime write failures emit one warning and set
   protocol, not the application using it. There is no authentication: the
   label separates fairness buckets among cooperating local clients, and a
   caller can change it per request. Do not use labels to evade limits. The gateway refuses
-  any non-loopback bind address (`FI_GW_BIND` accepts only `127.0.0.1`,
+  any non-loopback bind address (`LOCUS_BIND` accepts only `127.0.0.1`,
   `::1`, and `localhost`), so this mode is only reachable locally.
 - **`authenticated`** — the client MUST present `X-FI-Gateway-Credential`
-  matching one of the `FI_GW_CLIENT_CREDENTIALS` secrets. The identity is the
+  matching one of the `LOCUS_CLIENT_CREDENTIALS` secrets. The identity is the
   credential's configured name, not the caller's label. A missing or invalid
   credential is rejected with 401 **before the request body is read**, so an
   unauthenticated caller cannot make the gateway buffer a large body.
@@ -141,7 +182,7 @@ runtime write failures emit one warning and set
 
 #### Permissions
 
-Per-client grants come from `FI_GW_CLIENT_PERMISSIONS`
+Per-client grants come from `LOCUS_CLIENT_PERMISSIONS`
 (`name:perm,perm;other:perm`). A grant list describes **RESTRICTIONS, not an
 allowlist**: a scope family with no grants is unrestricted, and a family is
 enforced only when the client holds at least one grant in it. A client granted
@@ -150,12 +191,12 @@ only `traffic:use` may therefore use any configured provider, account
 
 **REPLACE RULE: for an authenticated client, a configured grant list REPLACES
 the default permission set — and the default set is just `traffic:use`. If
-you configure `FI_GW_CLIENT_PERMISSIONS` for a client, you MUST include
+you configure `LOCUS_CLIENT_PERMISSIONS` for a client, you MUST include
 `traffic:use` explicitly, or that client gets 403 on every inference request.**
 
 ```bash
 # Correct: keep traffic access and pin the client to one environment
-FI_GW_CLIENT_PERMISSIONS="ci:traffic:use,account:freeinference"
+LOCUS_CLIENT_PERMISSIONS="ci:traffic:use,account:freeinference"
 ```
 
 Permission names accepted by the configuration (unknown names fail at
@@ -182,8 +223,8 @@ configured secondary such as `staging` for `/staging/v1/...`). The
 **Caveat: per-client permission and quota grants apply to `authenticated`
 identities only.** A cooperative identity always receives the default
 permission and quota profile, because a self-declared label cannot be trusted
-to identify a client. In `cooperative` mode, `FI_GW_CLIENT_PERMISSIONS` and
-`FI_GW_CLIENT_QUOTAS` have no effect. To restrict clients, use
+to identify a client. In `cooperative` mode, `LOCUS_CLIENT_PERMISSIONS` and
+`LOCUS_CLIENT_QUOTAS` have no effect. To restrict clients, use
 `authenticated` mode.
 
 Like the provider and account families, a client holding no `model:` grant is
@@ -209,7 +250,7 @@ receives the client's original model value unchanged. The denial is the same
 
 #### Quotas
 
-Per-client quotas come from `FI_GW_CLIENT_QUOTAS`
+Per-client quotas come from `LOCUS_CLIENT_QUOTAS`
 (`name:max_requests_per_minute=10;other:max_concurrent_requests=2`). Accepted
 keys (unknown keys and negative values fail at startup): integer keys
 `max_concurrent_requests`, `max_requests_per_minute`,
@@ -251,7 +292,7 @@ accepted (so an operator's configuration does not fail at startup) but grant
 nothing today: the gateway exposes no credential-management or
 configuration-reload endpoint yet. `diagnostics:read` in particular is not a
 gap: the status endpoint is gated by its own separate credential
-(`FI_GW_STATUS_API_KEY`, compared with `hmac.compare_digest`), not by the
+(`LOCUS_STATUS_API_KEY`, compared with `hmac.compare_digest`), not by the
 permission, and it fails closed — with no status key configured, the status
 endpoint returns 401 even for a legitimate operator. The permission name is
 reserved for a future authorization model; today's control is the separate
@@ -269,7 +310,7 @@ above). The remaining keys — `max_concurrent_requests`,
 Principal, but the live request path does not read them yet. In particular
 `max_concurrent_requests` is NOT enforced by the admission controller's
 per-client in-flight limit: that limit is a separate global configuration
-knob (`FI_GW_MAX_PER_CLIENT` / `max_concurrent_per_client`), not a per-client
+knob (`LOCUS_MAX_PER_CLIENT` / `max_concurrent_per_client`), not a per-client
 quota.
 
 #### Bounded internal state
@@ -340,7 +381,7 @@ Crossing the boundary, when the client sends them: `Accept`,
 
 `Authorization` / `X-Api-Key` from the client are preserved ONLY when the
 gateway has no managed upstream key (pass-through mode) — there they ARE the
-upstream credential. When a managed key is configured (`FI_GW_API_KEY` or a
+upstream credential. When a managed key is configured (`LOCUS_API_KEY` or a
 per-environment key), the gateway injects
 `Authorization: Bearer <managed key>` and the client's auth header does NOT
 reach the upstream.
@@ -354,7 +395,7 @@ upstream responses.
 
 **What is redacted** (value-based, not name-based):
 
-- the managed upstream credential the request actually used (`FI_GW_API_KEY`
+- the managed upstream credential the request actually used (`LOCUS_API_KEY`
   or the per-environment key);
 - in pass-through mode (no managed key configured), the client's own
   `Authorization` / `X-Api-Key` values AND their scheme-stripped credential
@@ -449,7 +490,7 @@ client's origin. Other upstream headers (`content-type`, `retry-after`,
 
 `cooperative` mode is unchanged and remains the default, so an existing
 deployment needs no change. Switching to `authenticated` mode requires
-setting `FI_GW_CLIENT_CREDENTIALS` (a missing credential set fails at
+setting `LOCUS_CLIENT_CREDENTIALS` (a missing credential set fails at
 startup, never at first request) and re-pointing clients at the gateway
 credential header `X-FI-Gateway-Credential`.
 
@@ -498,11 +539,11 @@ Secret-store backends, in auto-selection order
 
 1. OS keyring (`KeyringSecretStore`);
 2. Fernet-encrypted file store (`EncryptedFileSecretStore`, master key from
-   the `FI_GATEWAY_CREDENTIALS_MASTER_KEY` environment variable or the
+   the `LOCUS_CREDENTIALS_MASTER_KEY` environment variable or the
    keyring entry `fi-gateway-credentials` / `master-key`);
 3. an opt-in plaintext file at mode `0600` (`PlaintextSecretStore`), refused
    unless explicitly enabled via `allow_plaintext=True` or the
-   `FI_GATEWAY_ALLOW_PLAINTEXT_SECRETS` environment variable, and never part
+   `LOCUS_ALLOW_PLAINTEXT_SECRETS` environment variable, and never part
    of the auto-selection order. It is a clearly-labelled last resort.
 
 The SQLite metadata store (`SqliteMetadataStore`, `credentials.sqlite3`)
@@ -531,18 +572,18 @@ Enable the durable credential manager and recipient socket under the gateway
 service identity:
 
 ```bash
-export FI_GW_CREDENTIAL_MANAGER=1
-export FI_GW_CREDENTIAL_STORE_DIR=/var/lib/fi-gateway/credentials
-export FI_GW_CREDENTIAL_SECRET_BACKEND=keyring
-export FI_GW_CREDENTIAL_SOCKET=/run/fi-gateway/credentials.sock
-export FI_GW_CREDENTIAL_UIDS=3002
+export LOCUS_CREDENTIAL_MANAGER=1
+export LOCUS_CREDENTIAL_STORE_DIR=/var/lib/fi-gateway/credentials
+export LOCUS_CREDENTIAL_SECRET_BACKEND=keyring
+export LOCUS_CREDENTIAL_SOCKET=/run/fi-gateway/credentials.sock
+export LOCUS_CREDENTIAL_UIDS=3002
 ```
 
 The store directory is private (mode `0700`); SQLite metadata and encrypted
 files are owner-only. `auto` prefers the OS keyring and then the existing
 encrypted-file backend. Plaintext storage is refused. The socket is mode
 `0600`; run the SeqPass recipient (ticket redemption or capsule import) as a
-gateway service UID listed in `FI_GW_CREDENTIAL_UIDS`. The peer UID is checked
+gateway service UID listed in `LOCUS_CREDENTIAL_UIDS`. The peer UID is checked
 using kernel-provided Unix socket credentials before any request body is read.
 Create the socket parent directory first and keep it writable only by the
 gateway service.
@@ -561,7 +602,7 @@ usermod -aG seqpass-recipients fi-gateway
 
 Restart the gateway service after changing group membership. The gateway UID
 must be pinned in SeqPass as the destination's `--expect-uid`, be the only UID
-used by the recipient command, and appear in `FI_GW_CREDENTIAL_UIDS`.
+used by the recipient command, and appear in `LOCUS_CREDENTIAL_UIDS`.
 
 Register the SeqPass destination with the exact gateway provider and route
 account. Provider is the configured upstream adapter ID; account is the
@@ -602,7 +643,7 @@ sudo -u fi-gateway seqpass recipient handoff \
 ```
 
 The broker's recipient socket must allow UID `3002` (`--recipient-uid 3002`),
-and the gateway socket must allow the same UID (`FI_GW_CREDENTIAL_UIDS=3002`).
+and the gateway socket must allow the same UID (`LOCUS_CREDENTIAL_UIDS=3002`).
 The gateway service account needs access to the SeqPass recipient socket but
 not the agent or admin socket. The journal directory must be private to that
 recipient identity. Ticket redemption rechecks current authorization before
@@ -659,7 +700,7 @@ feature requested only through a near-native body key (`tools`,
 > `adapter.terminal_result`, so the runaway-guard terminal-stub suppression
 > still sees the exact frame it suppresses.
 >
-> Operator switch: `FI_GW_PROVIDER_ADAPTER` names the adapter to bind, looked
+> Operator switch: `LOCUS_PROVIDER_ADAPTER` names the adapter to bind, looked
 > up through `gateway/providers/registry.py`. Unset or empty, the adapter stays
 > `None` and adapter-owned terminal detection stays off, so the gateway is
 > byte-for-byte unchanged. A known name binds the registry adapter and turns
@@ -677,25 +718,25 @@ Two additional OpenAI-compatible adapters ship in `gateway/providers/`:
   Business/Enterprise: `https://eu.openrouter.ai/api/v1`); the adapter
   normalizes any base (bare host, host+`/api`, or host+`/api/v1`) onto the
   versioned base, with `POST <base>/chat/completions` and `GET <base>/models`.
-  Auth: `Authorization: Bearer <key>` (`FI_GW_OPENROUTER_API_KEY` for an
+  Auth: `Authorization: Bearer <key>` (`LOCUS_OPENROUTER_API_KEY` for an
   environment named `openrouter`). OPTIONAL leaderboard attribution headers
   `HTTP-Referer` and `X-OpenRouter-Title` are read ONLY from the adapter
-  configuration via `FI_GW_OPENROUTER_HTTP_REFERER` and
-  `FI_GW_OPENROUTER_TITLE` — a client can never assert its own leaderboard
+  configuration via `LOCUS_OPENROUTER_HTTP_REFERER` and
+  `LOCUS_OPENROUTER_TITLE` — a client can never assert its own leaderboard
   identity, and an empty config value means the header is not sent at all.
 - **`nvidia_nim.py`** (`NvidiaNimAdapter`) — NVIDIA NIM's OpenAI-compatible
   surface (base `https://integrate.api.nvidia.com/v1`, bearer auth via
-  `FI_GW_NIM_API_KEY` for an environment named `nim`).
+  `LOCUS_NIM_API_KEY` for an environment named `nim`).
 
 Both adapters register in `gateway/providers/registry.py` (names
 `openrouter` and `nvidia_nim`, with aliases `open_router`, `nim`,
 `nvidia-nim`, `nvidia`). To route an environment to one of them, bind it
-with `FI_GW_ENVIRONMENT_PROVIDERS` — a comma-separated
+with `LOCUS_ENVIRONMENT_PROVIDERS` — a comma-separated
 `name=provider` table, e.g.:
 
 ```
-FI_GW_UPSTREAMS=openrouter=https://openrouter.ai/api
-FI_GW_ENVIRONMENT_PROVIDERS=freeinference=freeinference,openrouter=openrouter
+LOCUS_UPSTREAMS=openrouter=https://openrouter.ai/api
+LOCUS_ENVIRONMENT_PROVIDERS=freeinference=freeinference,openrouter=openrouter
 ```
 
 When the binding table is non-empty it must be COMPLETE: every configured
@@ -759,7 +800,7 @@ changing a pinned selection (`SelectionPinned`).
   silently treated as success or failure.
 
 > Integration status: **wired into the live request path, opt-in.** With
-> `FI_GW_LIFECYCLE_V2` unset, the existing retry branches are the executed code
+> `LOCUS_LIFECYCLE_V2` unset, the existing retry branches are the executed code
 > path and nothing changes. With the switch on, one `LogicalRequest` owns the
 > logical request's transitions and `begin_attempt()` runs per physical
 > attempt; an attempt whose upstream execution outcome is unknown is recorded
@@ -797,12 +838,15 @@ Bounded model-state cardinality AND key length
 | `MAX_BUDGET_TRACKED_MODELS` | 512 | model-keyed state entries |
 | `MAX_BUDGET_CLIENT_KEY_LENGTH` | 128 | client identity key length (longer keys are hashed) |
 
-> Integration status: **wired into the live request path, opt-in.** Setting
-> `FI_GW_SHARED_ADMISSION=1` builds one `SharedAdmissionBudget` from the
-> gateway configuration and opts EVERY environment controller into it, so two
+> Integration status: **wired into the live request path.** Multi-route
+> generations automatically share one `SharedAdmissionBudget`, so two
 > environments configured for eight requests can no longer collectively admit
-> more than eight. The default keeps the previous per-controller
-> `max_concurrent_global` behaviour exactly.
+> more than eight. `LOCUS_SHARED_ADMISSION=1` also enables the shared budget in
+> a single-route deployment. A single route without that setting keeps its
+> existing per-controller behavior. With multiple provider identities, the
+> shared policy reserves at least one gateway slot for each other provider by
+> deriving a ceiling of `global_limit - (provider_count - 1)`; an explicit
+> lower `LOCUS_PROVIDER_LIMITS` value tightens that provider's ceiling.
 
 ## Usage, cost and budgets
 
@@ -845,7 +889,7 @@ The config file format supported by `build_config_from_file` is TOML
 
 Unknown tables and unknown keys are rejected loudly. Precedence: a key
 present in the file OVERRIDES the environment; keys absent from the file fall
-back to `FI_GW_*` environment variables and their defaults, so a deployment
+back to `LOCUS_*` environment variables and their defaults, so a deployment
 with no config file behaves exactly as before.
 
 Secret fields hold REFERENCES, never literal values. The accepted schemes
@@ -865,7 +909,7 @@ previous valid generation active.
 > attribute `GatewayHandler.config_manager` (default `None`) installs a
 > validated candidate snapshot atomically, and each accepted request pins ONE
 > generation for its whole lifetime, so an in-flight request never mixes
-> configuration generations. The opt-in switch `FI_GW_CONFIG_RELOAD` enables the
+> configuration generations. The opt-in switch `LOCUS_CONFIG_RELOAD` enables the
 > authenticated administrative action `POST /__fi_gateway_reload` (401 without the
 > status credential, 400 with a rejected candidate that leaves the previous valid
 > generation active and unchanged, 200 with the new generation on success) and a
@@ -997,9 +1041,9 @@ The status endpoint returns:
 }
 ```
 
-If any environment uses `FI_GW_CLIENT_IDENTITY_MODE=authenticated`, status
+If any environment uses `LOCUS_CLIENT_IDENTITY_MODE=authenticated`, status
 requests must also send `X-FI-Gateway-Status-Key` with the separate
-`FI_GW_STATUS_API_KEY`. Client credentials cannot read status diagnostics.
+`LOCUS_STATUS_API_KEY`. Client credentials cannot read status diagnostics.
 
 Every proxied response also carries non-invasive gateway headers so compatible
 clients can observe control-plane decisions without depending on gateway JSON:
@@ -1112,7 +1156,7 @@ shared guard disabled.
 ## Adaptive model capacity
 
 Each model begins at one in-flight upstream request. Stable successful responses
-can add one slot at a time until `FI_GW_MODEL_CEILING`; 429s, 5xx responses,
+can add one slot at a time until `LOCUS_MODEL_CEILING`; 429s, 5xx responses,
 provider-route exhaustion, and sustained latency pressure contract that model's
 limit. Paused models retain queued work and recover through a single controlled
 probe before increasing concurrency again.
@@ -1123,20 +1167,24 @@ probe before increasing concurrency again.
   FI credential is used from other devices, only FI's own rate limits apply.
 - **Retry ownership is local** — clients should disable their own redundant
   retry loops where possible. The gateway bounds retries for each request size
-  and reports final upstream errors unchanged.
+  and reports final upstream errors unchanged. Large requests default to zero
+  internal retries. After a large request fails upstream with a 5xx/timeout,
+  an identical retry from any client receives a 503 with `Retry-After` instead
+  of consuming upstream capacity; the cooldown grows to a five-minute maximum
+  and clears after a successful request.
 - **No throttle on failed authentication attempts** — a client credential can
   be guessed without rate limiting. A failed attempt has no identity to
   rate-limit, because the credential did not resolve. This matters for a
   central deployment.
 - **Environment-level identity-mode override disables the security model** —
-  `FI_GW_<ENV>_CLIENT_IDENTITY_MODE=cooperative` silently disables BOTH
+  `LOCUS_<ENV>_CLIENT_IDENTITY_MODE=cooperative` silently disables BOTH
   authentication AND all per-client permission scopes for that environment.
   It is operator-controlled, but a single environment override can turn off
   the security model for that environment.
 - **Secrets shorter than 8 characters are not redacted** from upstream
   responses (see [Upstream secret redaction](#upstream-secret-redaction)).
 - **A client secret containing a comma cannot be configured** —
-  `FI_GW_CLIENT_CREDENTIALS` is parsed by splitting on `,`, so such a secret
+  `LOCUS_CLIENT_CREDENTIALS` is parsed by splitting on `,`, so such a secret
   fails startup with a message about "name:secret pairs" that does not
   mention the comma.
 - **A missing managed upstream credential falls back to pass-through client

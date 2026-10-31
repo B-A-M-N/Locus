@@ -24,7 +24,14 @@ def build_controllers_for_config(config: Any) -> Dict[str, AdmissionController]:
         overrides = environment_overrides(name, config)
         environment_config = replace(config, **overrides) if overrides else config
         _validate_environment_config(environment_config, name)
-        controllers[name] = AdmissionController(environment_config, route=route)
+        controller = AdmissionController(environment_config, route=route)
+        # Environment names are route aliases, not provider identities.
+        # Shared budgets and provider ceilings must combine aliases such as
+        # production/staging or Jev/OpenRouter when they use one provider.
+        controller.shared_provider_id = (
+            config.environment_providers.get(name, config.provider_id) or name)
+        controller.account = name
+        controllers[name] = controller
     return controllers
 
 
@@ -43,9 +50,40 @@ def shared_admission_policy_config(config: Any) -> Any:
             per_client_limit,
             int(scoped.get("max_concurrent_per_client", per_client_limit)),
         )
-    if per_client_limit == config.max_concurrent_per_client:
+    provider_limits = dict(config.provider_limits or {})
+    environments = resolve_environments(config)
+    provider_by_environment = {
+        name: (config.environment_providers.get(name, config.provider_id) or name)
+        for name in environments
+    }
+    providers = set(provider_by_environment.values())
+    if len(providers) > 1:
+        # Hold at least one gateway slot per other configured provider when a
+        # provider is saturated. The global budget remains the hard ceiling;
+        # explicit tighter provider limits continue to win.
+        global_limit = max(1, int(config.max_concurrent_global))
+        fair_provider_limit = max(1, global_limit - (len(providers) - 1))
+        for provider in providers:
+            aliases = [
+                environment for environment, resolved in
+                provider_by_environment.items() if resolved == provider
+            ]
+            explicit = [
+                int(provider_limits[name])
+                for name in (provider, *aliases)
+                if name in provider_limits and int(provider_limits[name]) > 0
+            ]
+            provider_limits[provider] = min(
+                [fair_provider_limit, *explicit]) if explicit else fair_provider_limit
+
+    if (per_client_limit == config.max_concurrent_per_client
+            and provider_limits == dict(config.provider_limits or {})):
         return config
-    return replace(config, max_concurrent_per_client=per_client_limit)
+    return replace(
+        config,
+        max_concurrent_per_client=per_client_limit,
+        provider_limits=provider_limits,
+    )
 
 
 EFFECTIVE_CONFIG_MANIFEST_VERSION = 1
@@ -124,6 +162,8 @@ def effective_config_manifest(config: Any,
                 config, "max_concurrent_global", None),
             "max_concurrent_per_client": getattr(
                 config, "max_concurrent_per_client", None),
+            "max_concurrent_per_credential": getattr(
+                config, "max_concurrent_per_credential", None),
             "max_concurrent_per_model": getattr(
                 config, "max_concurrent_per_model", None),
             "model_max_concurrent": getattr(
@@ -243,12 +283,18 @@ def admission_policy_snapshot(controllers: Dict[str, AdmissionController]) -> di
         name: {
             "environment_global": controller.config.max_concurrent_global,
             "environment_client": controller.config.max_concurrent_per_client,
+            "environment_credential": getattr(
+                controller.config, "max_concurrent_per_credential", None),
             "model_initial": controller.config.max_concurrent_per_model,
             "model_ceiling": controller.config.model_max_concurrent,
             "shared_global": (controller.shared_budget.config.max_concurrent_global
                               if controller.shared_budget is not None else None),
             "shared_client": (controller.shared_budget.config.max_concurrent_per_client
                               if controller.shared_budget is not None else None),
+            "shared_credential": (getattr(
+                controller.shared_budget.config,
+                "max_concurrent_per_credential", None)
+                if controller.shared_budget is not None else None),
         }
         for name, controller in controllers.items()
     }

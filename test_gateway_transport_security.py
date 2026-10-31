@@ -296,7 +296,7 @@ class TestProviderOwnedPassthroughHeaders(unittest.TestCase):
                 "Idempotency-Key": "orx-workunit-7-attempt-1",
             },
             body=body,
-            provider_headers={"User-Agent": "FI-Gateway/1.0 (BAMNLABS GATEWAY)"},
+            provider_headers={"User-Agent": "Locus/1.0 (BAMNLABS GATEWAY)"},
         )
         target = ProviderTarget(
             base_url="https://upstream.example.test",
@@ -318,7 +318,7 @@ class TestProviderOwnedPassthroughHeaders(unittest.TestCase):
         self.assertEqual(request.body, body)
         self.assertEqual(
             request.headers["User-Agent"],
-            "FI-Gateway/1.0 (BAMNLABS GATEWAY)",
+            "Locus/1.0 (BAMNLABS GATEWAY)",
         )
         self.assertEqual(request.headers["Idempotency-Key"], "orx-workunit-7-attempt-1")
         self.assertEqual(request.headers["Authorization"], "Bearer managed-fi-key-001")
