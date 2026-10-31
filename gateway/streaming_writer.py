@@ -1,18 +1,13 @@
 """Downstream streaming response writer and route terminal dispatch."""
 from __future__ import annotations
 
-import time
-from typing import Any, Dict, Optional
+from typing import Dict
 
 from gateway.transport import DownstreamClientDisconnected
 from gateway.streaming_sse import _parse_sse_event
-from gateway.streaming_semantics import (
-    _extract_output_text, _sse_has_assistant_output, _sse_terminal_result,
-)
-from gateway.streaming_usage import JSONUsageCollector, _provider_usage
-from gateway.streaming_outcomes import (
-    _legacy_classify_terminal, _legacy_non_progressing,
-)
+from gateway.streaming_semantics import _extract_output_text, _sse_terminal_result
+from gateway.streaming_outcomes import _legacy_non_progressing
+from gateway.streaming_write_session import StreamWriteSession
 
 
 class StreamResponseWriter:
@@ -38,147 +33,22 @@ class StreamResponseWriter:
     def _send_stream_response(self, status: int, headers: Dict[str, str], body_iter,
                               endpoint: str = "", expect_sse_terminal: bool = False,
                               estimated_input_tokens: int = 0):
-        stub_input_tokens = max(0, int(estimated_input_tokens or 0))
-        metrics = {
-            "headers_committed": False, "body_finished": False, "bytes_sent": 0,
-            "first_event_latency_ms": 0.0, "last_event_at": 0.0,
-            "terminal_event_present": None, "terminal_failure": False,
-            "cancellation_cause": "", "stub_reason": "", "stub_text_length": 0,
-            "suppressed_terminal": False, "pre_commit_no_progress": False,
-            # Shared-guard telemetry (see runaway_guard.compat).
-            "guard_disposition": "", "guard_detector": "", "guard_fingerprint": "",
-            "guard_tripped": False, "guard_retry": False,
-            "guard_wasted_tokens": 0, "guard_reason": "",
-            "actual_input_tokens": -1, "actual_output_tokens": -1,
-            "cached_input_tokens": -1, "raw_cached_input_tokens": -1,
-            "cache_usage_anomaly": "",
-            "usage_observation": "pending",
-            "stream_has_assistant_output": False,
-            "protocol_error_emitted": False,
-            "stream_diagnostics": {},
-        }
-        metrics["usage_observation"] = "sse_events" if expect_sse_terminal else "pending"
+        session = StreamWriteSession(
+            self, status=status, endpoint=endpoint,
+            expect_sse_terminal=expect_sse_terminal,
+            estimated_input_tokens=estimated_input_tokens,
+            classify_terminal=_classify_terminal,
+        )
+        metrics = session.metrics
+        usage_collector = session.usage_collector
+        apply_usage = session.apply_usage
+        note_stub = session.note_stub
+        classify = session.classify
+        write_chunk = session.write_chunk
+        write_terminal = session.write_terminal
         stream_error = None
         client_disconnected = False
         terminal_seen = False
-        started = time.monotonic()
-        usage_collector = JSONUsageCollector(self.config.max_usage_json_bytes)
-
-        def apply_usage(usage: Dict[str, Any]):
-            for name in (
-                "actual_input_tokens", "actual_output_tokens", "cached_input_tokens",
-                "raw_cached_input_tokens",
-            ):
-                if name in usage:
-                    metrics[name] = usage[name]
-            if usage.get("cache_usage_anomaly"):
-                metrics["cache_usage_anomaly"] = usage["cache_usage_anomaly"]
-
-        def note_stub(chunk: bytes, reason: str):
-            metrics["stub_reason"] = reason
-            metrics["stub_text_length"] = len(_extract_output_text(
-                _parse_sse_event(chunk)["json"]).strip())
-
-        classification_cache: Dict[bytes, str] = {}
-
-        def classify(chunk: bytes) -> Optional[str]:
-            """
-            Ask the shared guard whether this terminal event represents real
-            work. Returns a no-progress reason, or None to forward it.
-
-            When the reusable package is unavailable this falls back to the
-            legacy inline behaviour so the gateway still protects itself.
-            """
-            if not expect_sse_terminal:
-                return None
-            cached = classification_cache.get(chunk)
-            if cached is not None:
-                return None if cached == "__valid__" else cached
-            # Preserve output evidence observed in preceding content_block_delta
-            # or content_block_start frames before asking the terminal-only guard:
-            # a long real response ends in a content-free ``message_stop`` whose
-            # terminal frame alone cannot establish emptiness, so once earlier
-            # frames already carried assistant output we forward without asking.
-            #
-            # A terminal event that carries its OWN output is NOT exempt. A
-            # provider warmup stub is delivered as a single ``response.completed``
-            # that embeds boilerplate ``output_text`` ("the model is starting up");
-            # forwarding it on output-presence alone leaked the stub to the client
-            # as a success, so such a terminal must still be classified.
-            if metrics["stream_has_assistant_output"]:
-                classification_cache[chunk] = "__valid__"
-                return None
-            bridge = getattr(self, "guard_bridge", None)
-            if bridge is not None:
-                verdict = bridge.classify(
-                    chunk, input_tokens=stub_input_tokens,
-                    http_status=status or None, endpoint=endpoint)
-                metrics["guard_disposition"] = verdict.disposition
-                metrics["guard_detector"] = verdict.detector
-                metrics["guard_fingerprint"] = verdict.fingerprint
-                metrics["guard_tripped"] = verdict.tripped
-                metrics["guard_retry"] = verdict.retry
-                metrics["guard_wasted_tokens"] = verdict.wasted_tokens
-                if verdict.tripped:
-                    metrics["guard_reason"] = verdict.reason
-                result = verdict.reason if verdict.is_no_progress else None
-            else:
-                result = _legacy_classify_terminal(
-                    chunk, endpoint, self.config, stub_input_tokens
-                )
-            classification_cache[chunk] = result or "__valid__"
-            return result
-
-        def write_chunk(chunk: bytes):
-            if expect_sse_terminal and _sse_has_assistant_output(chunk):
-                metrics["stream_has_assistant_output"] = True
-            if expect_sse_terminal:
-                apply_usage(_provider_usage(chunk, True))
-            else:
-                usage_collector.observe(chunk)
-            self.wfile.write(("%X\r\n" % len(chunk)).encode("ascii"))
-            self.wfile.write(chunk)
-            # Count the payload the moment its write SUCCEEDS, before the
-            # trailing CRLF / flush: with an unbuffered wfile each write is a
-            # separate sendall, and a client that already sent a TCP RST
-            # (mid-stream disconnect) makes the trailing-CRLF write raise.
-            # The payload bytes were actually committed downstream by then,
-            # so the counter must already include them — counting only after
-            # the CRLF lost those bytes (downstream_bytes == 0 about half the
-            # time in the check_upstream_bytes disconnect scenario).
-            metrics["bytes_sent"] += len(chunk)
-            self.wfile.write(b"\r\n")
-            self.wfile.flush()
-            if metrics["first_event_latency_ms"] == 0:
-                metrics["first_event_latency_ms"] = (time.monotonic() - started) * 1000
-            metrics["last_event_at"] = time.time()
-            if expect_sse_terminal:
-                completed, failed = _classify_terminal(self, chunk, endpoint)
-                if completed:
-                    metrics["terminal_event_present"] = True
-                if failed:
-                    metrics["terminal_failure"] = True
-
-        def write_terminal(chunk: bytes):
-            """Classify a terminal event *before* forwarding it.
-
-            A stub must never reach the client: a forwarded
-            ``response.completed`` is indistinguishable from real work, and the
-            Codex goal loop treats it as a successful turn and continues. When
-            headers are already committed the terminal event is suppressed so
-            the client observes a truncated stream (a failure) rather than a
-            success it would act on.
-            """
-            reason = classify(chunk)
-            if not reason:
-                write_chunk(chunk)
-                return
-            note_stub(chunk, reason)
-            metrics["suppressed_terminal"] = True
-            metrics["pre_commit_no_progress"] = True
-            raise RuntimeError(
-                f"upstream returned non-progressing completion ({reason})")
-
         try:
             first_chunk = None
             if not expect_sse_terminal:
