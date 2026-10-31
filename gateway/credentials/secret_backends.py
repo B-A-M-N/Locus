@@ -1,0 +1,504 @@
+"""Memory, keyring, and file-backed credential secret stores."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+from gateway.credentials.store import (
+    CredentialUnavailable, PlaintextStoreRefused, SecretStore, SecretStoreError,
+    SecretStoreUnavailable, SecretValue,
+)
+
+_logger = logging.getLogger("gateway.credentials.store")
+
+
+class MemorySecretStore(SecretStore):
+    """In-memory secret store for tests and ephemeral use."""
+
+    name = "memory"
+
+    def __init__(self) -> None:
+        self._secrets: Dict[str, SecretValue] = {}
+        self._lock = threading.Lock()
+
+    def put(self, ref: str, secret: SecretValue) -> None:
+        with self._lock:
+            self._secrets[ref] = SecretValue.wrap(secret)
+
+    def get(self, ref: str) -> SecretValue:
+        with self._lock:
+            try:
+                return self._secrets[ref]
+            except KeyError:
+                raise CredentialUnavailable(
+                    f"secret {ref!r} is not available"
+                ) from None
+
+    def delete(self, ref: str) -> None:
+        with self._lock:
+            self._secrets.pop(ref, None)
+
+
+class KeyringSecretStore(SecretStore):
+    """OS keyring backend via the `keyring` module.
+
+    The module is imported lazily (and injectable for tests) so a missing
+    or broken keyring degrades to `SecretStoreUnavailable` rather than
+    breaking the import of this package.
+    """
+
+    name = "keyring"
+
+    def __init__(
+        self,
+        *,
+        service: str = "fi-gateway-credentials",
+        keyring_module: object | None = None,
+    ) -> None:
+        self._service = service
+        if keyring_module is None:
+            # Preserve the stable store-module injection seam used by tests
+            # and embedders while the implementation lives in this module.
+            from gateway.credentials.store import _import_keyring
+            keyring_module = _import_keyring()
+        self._keyring = keyring_module
+        if self._keyring is None:
+            raise SecretStoreUnavailable(
+                "the OS keyring backend is not available: the 'keyring' "
+                "module could not be imported"
+            )
+
+    def put(self, ref: str, secret: SecretValue) -> None:
+        try:
+            self._keyring.set_password(self._service, ref, secret.reveal())
+        except Exception as exc:  # keyring backends raise all sorts
+            raise SecretStoreError(
+                f"keyring set_password failed for ref {ref!r}: "
+                f"{type(exc).__name__}"
+            ) from exc
+
+    def get(self, ref: str) -> SecretValue:
+        try:
+            value = self._keyring.get_password(self._service, ref)
+        except Exception as exc:
+            raise SecretStoreError(
+                f"keyring get_password failed for ref {ref!r}: "
+                f"{type(exc).__name__}"
+            ) from exc
+        if value is None:
+            raise CredentialUnavailable(f"secret {ref!r} is not available")
+        return SecretValue(value)
+
+    def delete(self, ref: str) -> None:
+        try:
+            # Deleting a missing password raises on some backends; treat
+            # idempotent deletion as success either way.
+            password_delete = getattr(self._keyring, "delete_password", None)
+            if password_delete is not None:
+                try:
+                    password_delete(self._service, ref)
+                except Exception:
+                    if self._keyring.get_password(self._service, ref) is not None:
+                        raise
+        except Exception as exc:
+            raise SecretStoreError(
+                f"keyring delete_password failed for ref {ref!r}: "
+                f"{type(exc).__name__}"
+            ) from exc
+
+
+def _import_keyring() -> object | None:
+    """Import the `keyring` module, or None when unavailable.
+
+    Module-level so tests can patch it to simulate an environment without
+    a working keyring.
+    """
+    try:
+        import keyring  # noqa: PLC0415 - lazy by design
+
+        return keyring
+    except Exception:
+        return None
+
+
+#: Default environment variable consulted for the encrypted-file master key.
+MASTER_KEY_ENV_VAR = "FI_GATEWAY_CREDENTIALS_MASTER_KEY"
+
+#: Default keyring coordinates for the encrypted-file master key.
+MASTER_KEY_SERVICE = "fi-gateway-credentials"
+MASTER_KEY_USER = "master-key"
+
+
+class EncryptedFileSecretStore(SecretStore):
+    """Local file encrypted at rest with `cryptography.fernet.Fernet`.
+
+    Master-key resolution order (never hard-coded, never logged):
+      1. explicit `master_key` argument;
+      2. the environment variable `master_key_env`
+         (default FI_GATEWAY_CREDENTIALS_MASTER_KEY);
+      3. the OS keyring (`keyring_service`/`keyring_user`);
+      4. generate a fresh Fernet key and PERSIST it to the keyring — if
+         the keyring is unavailable there is no durable place for a
+         master key, so initialization fails with a clear error rather
+         than inventing an unrecoverable key.
+    """
+
+    name = "encrypted-file"
+
+    def __init__(
+        self,
+        directory: str | os.PathLike[str],
+        *,
+        master_key: str | bytes | None = None,
+        master_key_env: str = MASTER_KEY_ENV_VAR,
+        keyring_service: str = MASTER_KEY_SERVICE,
+        keyring_user: str = MASTER_KEY_USER,
+        keyring_module: object | None = None,
+    ) -> None:
+        self._directory = Path(directory)
+        self._path = self._directory / "secrets.enc"
+        self._lock = threading.Lock()
+        self._keyring_module = (
+            keyring_module if keyring_module is not None else _import_keyring()
+        )
+        resolved = self._resolve_master_key(
+            master_key=master_key,
+            master_key_env=master_key_env,
+            keyring_service=keyring_service,
+            keyring_user=keyring_user,
+        )
+        from cryptography.fernet import Fernet, InvalidToken
+
+        self._fernet_cls = Fernet
+        self._invalid_token_exc = InvalidToken
+        try:
+            self._fernet = Fernet(resolved)
+        except Exception as exc:
+            # Never echo the key value into the error message.
+            raise SecretStoreError(
+                "the encrypted-file master key is not a valid Fernet key "
+                f"(source: {self._key_source}); refusing to start with a "
+                "broken key"
+            ) from exc
+        self._directory.mkdir(parents=True, exist_ok=True)
+        self._entries: Dict[str, str] = {}
+        if self._path.exists():
+            self._entries = self._load()
+        else:
+            self._persist({})
+        self._harden_permissions(self._path)
+
+    # -- key resolution --------------------------------------------------
+
+    _key_source: str = "unknown"
+
+    def _resolve_master_key(
+        self,
+        *,
+        master_key: str | bytes | None,
+        master_key_env: str,
+        keyring_service: str,
+        keyring_user: str,
+    ) -> bytes:
+        if master_key is not None:
+            self._key_source = "argument"
+            return master_key if isinstance(master_key, bytes) else (
+                master_key.encode("utf-8")
+            )
+        env_value = os.environ.get(master_key_env)
+        if env_value:
+            self._key_source = f"env:{master_key_env}"
+            return env_value.encode("utf-8")
+        if self._keyring_module is not None:
+            try:
+                stored = self._keyring_module.get_password(
+                    keyring_service, keyring_user
+                )
+            except Exception:
+                stored = None
+            if stored:
+                self._key_source = f"keyring:{keyring_service}/{keyring_user}"
+                return stored.encode("utf-8")
+            # No key anywhere: generate one and persist it to the keyring
+            # so subsequent runs reuse it. If that is impossible, fail
+            # loudly instead of inventing an unrecoverable key.
+            from cryptography.fernet import Fernet
+
+            generated = Fernet.generate_key()
+            try:
+                self._keyring_module.set_password(
+                    keyring_service, keyring_user, generated.decode("ascii")
+                )
+            except Exception as exc:
+                raise SecretStoreUnavailable(
+                    "no master key was found in the environment variable "
+                    f"{master_key_env!r} or the OS keyring, and a freshly "
+                    "generated key could not be persisted to the keyring "
+                    f"({type(exc).__name__}); refusing to start with an "
+                    "unrecoverable master key"
+                ) from exc
+            self._key_source = f"keyring:{keyring_service}/{keyring_user} (generated)"
+            return generated
+        raise SecretStoreUnavailable(
+            "no master key source is available for the encrypted-file "
+            f"secret store: set the {master_key_env!r} environment "
+            "variable or make the OS keyring available"
+        )
+
+    # -- file plumbing ----------------------------------------------------
+
+    def _load(self) -> Dict[str, str]:
+        try:
+            blob = self._path.read_bytes()
+        except FileNotFoundError:
+            return {}
+        from cryptography.fernet import InvalidToken
+
+        try:
+            plain = self._fernet.decrypt(blob)
+            data = json.loads(plain.decode("utf-8"))
+        except self._invalid_token_exc as exc:
+            raise SecretStoreError(
+                "the encrypted-file secret store could not be decrypted "
+                "with the configured master key (wrong key or corrupted "
+                "file); refusing to start"
+            ) from exc
+        except Exception as exc:
+            raise SecretStoreError(
+                "the encrypted-file secret store is unreadable: "
+                f"{type(exc).__name__}"
+            ) from exc
+        if not isinstance(data, dict):
+            raise SecretStoreError(
+                "the encrypted-file secret store has an unexpected format"
+            )
+        return {str(k): str(v) for k, v in data.items()}
+
+    def _persist(self, entries: Dict[str, str]) -> None:
+        from cryptography.fernet import InvalidToken  # noqa: F401 - consistency
+
+        blob = self._fernet.encrypt(
+            json.dumps(entries, sort_keys=True).encode("utf-8")
+        )
+        tmp = self._path.with_suffix(".tmp")
+        tmp.write_bytes(blob)
+        os.replace(tmp, self._path)
+        self._harden_permissions(self._path)
+
+    @staticmethod
+    def _harden_permissions(path: Path) -> None:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:  # pragma: no cover - platform-dependent
+            pass
+
+    # -- SecretStore interface --------------------------------------------
+
+    def put(self, ref: str, secret: SecretValue) -> None:
+        token = self._fernet.encrypt(secret.reveal().encode("utf-8")).decode(
+            "ascii"
+        )
+        with self._lock:
+            entries = dict(self._load())
+            entries[ref] = token
+            self._entries = entries
+            self._persist(entries)
+
+    def get(self, ref: str) -> SecretValue:
+        with self._lock:
+            entries = self._load()
+        if ref not in entries:
+            raise CredentialUnavailable(f"secret {ref!r} is not available")
+        plain = self._fernet.decrypt(entries[ref].encode("ascii"))
+        return SecretValue(plain.decode("utf-8"))
+
+    def delete(self, ref: str) -> None:
+        with self._lock:
+            entries = dict(self._load())
+            entries.pop(ref, None)
+            self._entries = entries
+            self._persist(entries)
+
+
+_PLAINTEXT_OPT_IN_ENV = "FI_GATEWAY_ALLOW_PLAINTEXT_SECRETS"
+_PLAINTEXT_OPT_IN_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _plaintext_opted_in(allow_plaintext: bool) -> bool:
+    """Explicit operator opt-in for the last-resort plaintext store."""
+    return allow_plaintext or (
+        os.environ.get(_PLAINTEXT_OPT_IN_ENV, "").strip().lower()
+        in _PLAINTEXT_OPT_IN_VALUES
+    )
+
+
+class PlaintextFileSecretStore(SecretStore):
+    """LAST-RESORT local plaintext store (0600), never a silent default.
+
+    Refuses to initialise unless the operator explicitly opts in via
+    `allow_plaintext=True` or the FI_GATEWAY_ALLOW_PLAINTEXT_SECRETS
+    environment variable, and logs a loud warning when it does run.
+    """
+
+    name = "plaintext-file"
+
+    def __init__(
+        self,
+        directory: str | os.PathLike[str],
+        *,
+        allow_plaintext: bool = False,
+    ) -> None:
+        if not _plaintext_opted_in(allow_plaintext):
+            raise PlaintextStoreRefused(
+                "the plaintext secret store was refused: storing provider "
+                "keys unencrypted is a last resort and requires an explicit "
+                "operator opt-in (allow_plaintext=True or the "
+                f"{_PLAINTEXT_OPT_IN_ENV} environment variable)"
+            )
+        _logger.warning(
+            "PLAINTEXT credential storage is ENABLED (directory=%s): "
+            "provider keys are stored unencrypted at rest with file "
+            "permissions 0600. Move to the OS keyring or the encrypted "
+            "file store as soon as possible.",
+            str(directory),
+        )
+        self._directory = Path(directory)
+        self._path = self._directory / "secrets.json"
+        self._lock = threading.Lock()
+        self._directory.mkdir(parents=True, exist_ok=True)
+        if not self._path.exists():
+            self._persist({})
+        EncryptedFileSecretStore._harden_permissions(self._path)
+
+    def _load(self) -> Dict[str, str]:
+        try:
+            data = json.loads(self._path.read_text("utf-8"))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(data, dict):
+            raise SecretStoreError(
+                "the plaintext secret store has an unexpected format"
+            )
+        return {str(k): str(v) for k, v in data.items()}
+
+    def _persist(self, entries: Dict[str, str]) -> None:
+        tmp = self._path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(entries, sort_keys=True), "utf-8")
+        os.replace(tmp, self._path)
+        EncryptedFileSecretStore._harden_permissions(self._path)
+
+    def put(self, ref: str, secret: SecretValue) -> None:
+        with self._lock:
+            entries = self._load()
+            entries[ref] = secret.reveal()
+            self._persist(entries)
+
+    def get(self, ref: str) -> SecretValue:
+        with self._lock:
+            entries = self._load()
+        if ref not in entries:
+            raise CredentialUnavailable(f"secret {ref!r} is not available")
+        return SecretValue(entries[ref])
+
+    def delete(self, ref: str) -> None:
+        with self._lock:
+            entries = self._load()
+            entries.pop(ref, None)
+            self._persist(entries)
+
+
+# ===========================================================================
+# Backend selection
+# ===========================================================================
+
+#: Explicit, ordered backend preference for AUTOMATIC selection. The
+#: plaintext store is deliberately absent: it is never auto-selected.
+DEFAULT_BACKEND_ORDER: Tuple[str, ...] = ("keyring", "encrypted-file")
+
+_KNOWN_BACKENDS: Tuple[str, ...] = (
+    "keyring",
+    "encrypted-file",
+    "plaintext-file",
+    "memory",
+)
+
+
+def select_secret_backend(
+    preferred: str | None = None,
+    *,
+    directory: str | os.PathLike[str],
+    allow_plaintext: bool = False,
+    master_key: str | bytes | None = None,
+    keyring_module: object | None = None,
+) -> Tuple[str, SecretStore]:
+    """Select and build a secret backend.
+
+    With `preferred` set, ONLY that backend is attempted — an explicit
+    choice must never be silently second-guessed. With `preferred=None`
+    the deterministic order is `DEFAULT_BACKEND_ORDER`: OS keyring first,
+    then the encrypted file store. If every attempted backend fails,
+    `SecretStoreUnavailable` is raised listing each attempt — the caller
+    sees exactly why nothing works. The plaintext store is never part of
+    the automatic order.
+    """
+    attempts: List[Tuple[str, str]] = []
+
+    def _try(name: str) -> SecretStore | None:
+        try:
+            if name == "keyring":
+                return KeyringSecretStore(keyring_module=keyring_module)
+            if name == "encrypted-file":
+                return EncryptedFileSecretStore(
+                    directory,
+                    master_key=master_key,
+                    keyring_module=keyring_module,
+                )
+            if name == "plaintext-file":
+                return PlaintextFileSecretStore(
+                    directory, allow_plaintext=allow_plaintext
+                )
+            if name == "memory":
+                return MemorySecretStore()
+        except SecretStoreError as exc:
+            attempts.append((name, str(exc)))
+            return None
+        raise SecretStoreError(f"unknown secret backend {name!r}")  # pragma: no cover
+
+    if preferred is not None:
+        if preferred not in _KNOWN_BACKENDS:
+            raise SecretStoreError(f"unknown secret backend {preferred!r}")
+        if preferred == "plaintext-file" and not _plaintext_opted_in(allow_plaintext):
+            raise PlaintextStoreRefused(
+                "plaintext secret storage requested without an explicit "
+                "operator opt-in (allow_plaintext=True or the "
+                f"{_PLAINTEXT_OPT_IN_ENV} environment variable)"
+            )
+        store = _try(preferred)
+        if store is None:
+            reason = attempts[0][1] if attempts else "initialisation failed"
+            raise SecretStoreUnavailable(
+                f"the explicitly requested secret backend {preferred!r} "
+                f"is not available: {reason}"
+            )
+        return preferred, store
+
+    for name in DEFAULT_BACKEND_ORDER:
+        store = _try(name)
+        if store is not None:
+            return name, store
+    detail = "; ".join(f"{name}: {reason}" for name, reason in attempts)
+    raise SecretStoreUnavailable(
+        "no secret backend is available (tried "
+        f"{', '.join(DEFAULT_BACKEND_ORDER)}): {detail}"
+    )
+
+
+# ===========================================================================
+# Metadata stores
+# ===========================================================================
+
+
