@@ -17,6 +17,7 @@ from gateway.runtime.http_delivery import (
 from gateway.runtime.http_streaming import (
     StreamChunkContext, relay_stream_chunk,
 )
+from gateway.runtime.http_observability import HTTPAttemptObserver
 from gateway.runtime.http_accounting import (
     UsageRecordContext, usage_provenance_fields,
     apply_usage_to_log_entry, record_request_views,
@@ -401,12 +402,12 @@ def execute_coordinator_request(
     }
     redactor = StreamingRedactor(downstream_secrets)
 
-    def _attempt_start() -> None:
-        state["attempt_started_monotonic"] = time.monotonic()
-        state["header_latency_ms"] = 0.0
-        state["first_event_latency_ms"] = 0.0
-        state["stream_chunk_count"] = 0
-        state["last_stream_chunk_monotonic"] = 0.0
+    _attempt_observer = HTTPAttemptObserver(
+        handler=H, environment=env, views=views, state=state,
+        request_id=request_id, route_model=route_model, log_entry=log_entry,
+        client=client, observe=_observe,
+    )
+    _attempt_start = _attempt_observer.attempt_start
 
     def _report_headers(status: int, headers: Any) -> None:
         state["headers_status"] = status
@@ -544,216 +545,13 @@ def execute_coordinator_request(
         return relay_stream_chunk(_stream_chunk_context, chunk)
 
 
-    def _observe_upstream_completion(
-            attempt_id: str, result: Any) -> bool:
-        """Record the UPSTREAM completion observation for one attempt.
+    _observe_upstream_completion = _attempt_observer.observe_upstream_completion
 
-        Distinct from downstream delivery completion below: a failed
-        upstream attempt delivers nothing, so its terminal telemetry
-        is final the moment the result exists. A successful upstream
-        attempt claims NOTHING here -- success is reported only after
-        the bytes actually land (see
-        ``_observe_delivery_completion``), so a failed write or a
-        mid-relay disconnect can never present as a healthy completed
-        operation. Best-effort: an observation failure must never fail
-        the request it observes. Returns True on upstream success.
-        """
-        from gateway.streaming import is_local_precommit_failure
-        if is_local_precommit_failure(getattr(result, "guard_verdict", None)):
-            # The inspection failed locally, so neither completed goodput
-            # nor provider-health failure can be inferred from this attempt.
-            return False
-        status = int(result.status or 0)
-        upstream_ok = (result.error is None and 200 <= status < 300
-                       and not result.terminal_incomplete)
-        kind = getattr(getattr(result, "error", None), "kind", None)
-        kind_name = getattr(kind, "value", "") or ""
-        if kind_name == "incomplete_response":
-            # A provider's explicit incomplete terminal is a request outcome,
-            # not evidence that the provider is unhealthy. The headers-phase
-            # observation already recorded acceptance; do not add a completed
-            # failure (or success) health sample here.
-            return False
-        if kind_name == "client_disconnected":
-            # Downstream delivery outcome, not provider health: the
-            # headers-phase report already stands as accepted, and no
-            # terminal failure may touch the provider counters.
-            _observe(H._report_provider_health, env, status)
-            return False
-        if not upstream_ok:
-            if views is not None:
-                # Legacy parity: completed-phase provider health reflects
-                # the wire outcome (status), not the adapter's 2xx
-                # body-shape verdict. A 2xx with a fully consumed body is
-                # a success even when the body matches no known protocol
-                # family (the mock/plain-200 forward path); only a
-                # non-2xx status or a truncated body is a failure here.
-                # The adapter's normalized error still drives retry,
-                # delivery, and log taxonomy via result/upstream_ok.
-                completed_ok = (200 <= status < 300
-                                and not result.terminal_incomplete)
-                _observe(
-                    views.record_provider_result,
-                    env,
-                    ok=completed_ok,
-                    error=(None if completed_ok
-                           else (kind.name if kind is not None
-                                 else "upstream_error")),
-                    attempt_id=attempt_id,
-                    phase="completed",
-                )
-            _observe(H._report_provider_health, env, status)
-        return upstream_ok
+    _observe_delivery_completion = _attempt_observer.observe_delivery_completion
 
-    def _observe_delivery_completion(
-            attempt_id: str, result: Any) -> None:
-        """Record the DOWNSTREAM delivery completion observation.
+    _propagate_upstream_identity = _attempt_observer.propagate_upstream_identity
 
-        Runs only after actual delivery (the buffered relay below, or
-        the incremental stream relay above): success requires BOTH a
-        completed upstream result AND bytes actually landed
-        downstream. A failed write or an observed disconnect is a
-        downstream outcome, not provider health: the headers-phase
-        accepted report already stands, and no terminal failure may
-        touch the provider counters -- the downstream cancel never
-        becomes a completed provider failure. The terminal request
-        log still records the delivery outcome separately.
-        Best-effort, like every observation.
-        """
-        # A downstream disconnect is a downstream outcome, not
-        # provider health: the headers-phase accepted report already
-        # stands, and the downstream cancel never becomes a
-        # completed provider report. A failed write is different:
-        # the delivery failure is observed as terminal failure
-        # (never success, never a provider-healthy flip for bytes
-        # the client never got).
-        write_failed = bool(state["write_failed"])
-        downstream_gone = bool(state["downstream_disconnected"])
-        status = int(result.status or 0)
-        if not write_failed and downstream_gone:
-            return
-        if views is not None:
-            _observe(
-                views.record_provider_result,
-                env,
-                ok=(not write_failed),
-                error=(None if not write_failed
-                       else "downstream_delivery_failed"),
-                attempt_id=attempt_id,
-                phase="completed",
-            )
-        if not write_failed:
-            _observe(H._report_provider_health, env, status)
-
-    def _propagate_upstream_identity(result: Any) -> None:
-        """Copy upstream identity headers onto the request log.
-
-        Legacy parity: the deleted loop recorded the upstream request
-        ID, the served-backend identity (``x-fi-served-*``,
-        sanitized), and the rate-limit scope taxonomy from every
-        upstream response. The coordinator path dropped all of them.
-        Restored per attempt (last attempt wins, exactly like the
-        legacy loop's overwrite). Never raises: identity propagation
-        must not fail the request it observes. Returns the
-        rate-limit/identity metadata for the per-attempt record.
-        """
-        try:
-            from gateway.routing import (
-                _safe_provider_identifier,
-                safe_rate_limit_metadata,
-            )
-            headers = dict(getattr(result, "headers", None) or {})
-            lowered = {
-                str(key).lower(): value
-                for key, value in headers.items()
-            }
-            request_id = lowered.get("x-request-id", "")
-            if request_id:
-                log_entry.upstream_request_id = (
-                    _safe_provider_identifier(request_id, 160))
-            for field, header in (
-                    ("served_model", "x-fi-served-model"),
-                    ("served_endpoint_id", "x-fi-served-endpoint"),
-                    ("served_provider", "x-fi-served-provider")):
-                value = lowered.get(header, "")
-                if value:
-                    setattr(log_entry, field,
-                            _safe_provider_identifier(value, 160))
-            metadata = safe_rate_limit_metadata(
-                headers, bytes(getattr(result, "body", None) or b""))
-            log_entry.rate_limit_scope = str(
-                metadata.get("rate_limit_scope", "unknown"))
-            log_entry.rate_limit_scope_source = str(
-                metadata.get("rate_limit_scope_source", "unknown"))
-            return metadata
-        except Exception:
-            pass
-        return {}
-
-    def _controller_reports(result: Any) -> None:
-        from gateway.streaming import is_local_precommit_failure
-        if is_local_precommit_failure(getattr(result, "guard_verdict", None)):
-            # Local inspection terminated this stream. It establishes neither
-            # upstream transport failure nor a classified completed stub.
-            return
-        if (getattr(getattr(getattr(result, "error", None), "kind", None),
-                    "value", "") == "incomplete_response"):
-            # An explicit incomplete terminal is a provider response, not a
-            # transport or health failure. Keep it out of circuit accounting.
-            return
-        status = int(result.status or 0)
-        headers = dict(result.headers or {})
-        if status == 429:
-            try:
-                metadata = safe_rate_limit_metadata(
-                    headers, bytes(result.body or b""))
-            except Exception:
-                metadata = {}
-            from gateway.routing import retry_after_from_headers
-            H._ctl().report_429(
-                retry_after=retry_after_from_headers(headers),
-                model=route_model,
-                scope=metadata.get("rate_limit_scope", "unknown"),
-                scope_source=metadata.get(
-                    "rate_limit_scope_source", "unknown"),
-            )
-        elif status in (500, 502, 503, 504):
-            # Legacy rule: report 5xx whenever classify_failure maps
-            # the status/detail to "upstream_5xx" (a bare 500 always
-            # does). The adapter's normalized kind is NOT consulted
-            # here -- legacy derived this from status + detail text.
-            from gateway.routing import classify_failure
-            detail = (result.error.message if result is not None
-                      and result.error is not None else "")
-            if classify_failure(status, detail) == "upstream_5xx":
-                H._ctl().report_5xx(status=status, model=route_model)
-        elif status == 0:
-            H._ctl().report_transport_error(
-                (result.error.message if result.error is not None
-                 else "transport"),
-                model=route_model)
-        elif 200 <= status < 300 and (
-                getattr(result, "terminal_incomplete", False)
-                or getattr(result, "error", None) is not None):
-            # Legacy parity: the upstream accepted the request (2xx
-            # headers) but the body never arrived whole -- a truncated
-            # stream or a mid-relay transport failure. That is a
-            # provider-side transport error for admission health, not a
-            # client disconnect (the downstream-caused case is excluded
-            # below, exactly like the legacy loop). Without this, a
-            # truncated first attempt that retries cleanly leaves zero
-            # transport-error evidence.
-            if not state.get("downstream_disconnected"):
-                try:
-                    client_gone = bool(H._client_is_disconnected())
-                except Exception:
-                    client_gone = False
-                if not client_gone:
-                    H._ctl().report_transport_error(
-                        (result.error.message
-                         if result.error is not None
-                         else "truncated response body"),
-                        model=route_model)
+    _controller_reports = _attempt_observer.controller_reports
 
     def _relay_buffered(status: int, raw: bytes) -> None:
         if not downstream_may_emit_status(state):
