@@ -692,108 +692,34 @@ class CoordinatorExecutionMixin:
                     )
                     break
                 if verdict == "retry":
-                    # P0-03: money is cumulative across physical
-                    # attempts. Reconcile attempt N (actuals are already
-                    # in the ledger; uncertain exposure is retained as
-                    # liability), then authorize attempt N+1 on top of
-                    # everything recorded so far. A denial ends the
-                    # logical request here -- no further physical attempt
-                    # may dispatch on this reservation.
-                    authorized = self._authorize_retry_attempt(
-                        plan, current_reservation, recorded_entry,
-                        last_result, physical.number)
-                    if authorized == "unreconciled":
-                        logical.transition(
-                            RequestState.FAILED,
-                            "budget reconcile failed for attempt %d; "
-                            "accounting degraded, no further attempts"
-                            % physical.number,
-                        )
-                        outcome, reason = (
-                            "uncertain",
-                            "budget reconciliation failed; accounting "
-                            "degraded, no further attempts dispatched",
-                        )
-                        break
-                    if authorized == "denied":
-                        logical.transition(
-                            RequestState.FAILED,
-                            "retry denied: budget exhausted for attempt %d"
-                            % (physical.number + 1),
-                        )
-                        outcome, reason = (
-                            "abandoned",
-                            "GATEWAY_RETRY_BUDGET_EXHAUSTED: "
-                            "recorded spend plus the next attempt's "
-                            "exposure exceeds the budget; attempt %d "
-                            "not dispatched"
-                            % (physical.number + 1),
-                        )
-                        if self._money_is_resolved(
-                                last_result, recorded_entry):
-                            # The finished attempt's spend is fully
-                            # accounted (recorded actuals or proven
-                            # non-execution): the terminal settle must
-                            # release, not retain on top of the books.
-                            from gateway.accounting.service import (
-                                SettlementOutcome,
-                            )
-                            terminal_override = (
-                                SettlementOutcome.COMPLETED)
-                        break
-                    reauthorized = (
-                        authorized is not None
-                        and authorized is not current_reservation)
-                    if reauthorized:
-                        current_reservation = authorized
-                    # Direct re-admit parity (row 76): when the call
-                    # site hands over admission ownership, the physical
-                    # ticket is released BEFORE any wait and re-admitted
-                    # after -- at most one ticket per logical request.
-                    if admission is not None:
-                        abandoned = self._reenter_for_retry(
-                            logical=logical,
-                            physical_number=physical.number,
-                            result=result,
-                            retry_wait=retry_wait,
-                            cancel_check=cancel_check,
-                            admission=admission,
-                            retry_deadline_s=retry_deadline_s,
-                            log_entry=log_entry,
-                        )
-                        if abandoned is not None:
-                            outcome, reason = abandoned
-                            if reauthorized:
-                                # The fresh hold above covered an attempt
-                                # that provably never dispatched
-                                # (re-admission failed): release it as
-                                # non-execution at terminal settle, never
-                                # retain it as uncertain liability.
-                                from gateway.accounting.service import (
-                                    SettlementOutcome,
-                                )
-                                terminal_override = (
-                                    SettlementOutcome
-                                    .CONFIRMED_NOT_EXECUTED)
-                            break
+                    from gateway.runtime.coordinator_retry import (
+                        RetryContext, authorize_retry,
+                    )
+                    transition = authorize_retry(RetryContext(
+                        logical=logical,
+                        physical=physical,
+                        plan=plan,
+                        current_reservation=current_reservation,
+                        recorded_entry=recorded_entry,
+                        last_result=last_result,
+                        result=result,
+                        decision=_decision,
+                        retry_wait=retry_wait,
+                        cancel_check=cancel_check,
+                        admission=admission,
+                        retry_deadline_s=retry_deadline_s,
+                        log_entry=log_entry,
+                        terminal_override=terminal_override,
+                        authorize_retry_attempt=self._authorize_retry_attempt,
+                        money_is_resolved=self._money_is_resolved,
+                        reenter_for_retry=self._reenter_for_retry,
+                    ))
+                    current_reservation = transition.current_reservation
+                    terminal_override = transition.terminal_override
+                    if transition.continue_attempts:
                         continue
-                    # Retry Discipline: never hammer a failing upstream
-                    # with a zero-delay redispatch. The wait itself is a
-                    # policy input (lifecycle.retry_delay at the call
-                    # site): a callable receives (attempt_number,
-                    # decision) and returns seconds; a bare number sleeps
-                    # that long. Default None preserves legacy timing
-                    # until the call site wires the policy.
-                    if retry_wait is not None:
-                        wait_s = (retry_wait(physical.number, _decision)
-                                  if callable(retry_wait) else retry_wait)
-                        if retry_deadline_s is not None:
-                            remaining_s = max(
-                                0.0, retry_deadline_s - time.monotonic())
-                            wait_s = min(float(wait_s or 0.0), remaining_s)
-                        if wait_s and wait_s > 0:
-                            time.sleep(wait_s)
-                    continue
+                    outcome, reason = transition.outcome, transition.reason
+                    break
                 if verdict == "uncertain":
                     outcome = "uncertain"
                     break
