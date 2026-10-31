@@ -1,0 +1,293 @@
+"""Whole-configuration invariants and validation errors."""
+from __future__ import annotations
+
+import ipaddress
+import math
+import os
+import re
+from dataclasses import fields
+from collections.abc import Mapping
+from typing import Any, Dict, List
+from urllib.parse import urlsplit
+
+from gateway.routing import endpoint_id_from_url, validate_route_identities
+from gateway.config_clients import (
+    ClientCredential, KNOWN_QUOTA_KEYS, _is_known_permission,
+    _permission_token_error, _valid_client_name,
+)
+
+
+def validate_gateway_config(config: GatewayConfig) -> str:
+    """Validate the single configured route before opening the listener."""
+    for item in fields(config):
+        value = getattr(config, item.name)
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{item.name} must be finite")
+    if not (1 <= config.port <= 65535):
+        raise ValueError("gateway port must be between 1 and 65535")
+    if config.bind not in {"127.0.0.1", "::1", "localhost"}:
+        raise ValueError("non-loopback gateway binding requires an explicitly authenticated deployment")
+    if not config.provider_id.strip():
+        raise ValueError("FI_GW_PROVIDER_ID must be nonempty")
+    if config.client_identity_mode not in {"cooperative", "authenticated"}:
+        raise ValueError(
+            "FI_GW_CLIENT_IDENTITY_MODE must be 'cooperative' or 'authenticated'"
+        )
+    if config.client_identity_mode == "authenticated" and not config.client_credentials:
+        raise ValueError(
+            "authenticated identity mode requires FI_GW_CLIENT_CREDENTIALS"
+        )
+    # Every credential must carry a valid client name, and no two credentials
+    # may claim the same name: the name IS the identity the credential
+    # resolves to, so a duplicate makes one identity unreachable and
+    # ambiguous, and an invalid name would become a caller-controlled
+    # identity string.
+    credential_names: set = set()
+    secret_owners: Dict[str, str] = {}
+    for credential in config.client_credentials or ():
+        if not isinstance(credential, ClientCredential):
+            raise ValueError("client credentials must be ClientCredential entries")
+        if not credential.name or not _valid_client_name(credential.name):
+            raise ValueError(f"invalid client name {credential.name!r}")
+        if credential.name in credential_names:
+            raise ValueError(
+                f"duplicate client credential name {credential.name!r}"
+            )
+        credential_names.add(credential.name)
+        # A REAL credential secret must meet the minimum length from the
+        # short-credential compatibility policy documented on
+        # `gateway.security.secrets.MIN_REDACTABLE_SECRET_LENGTH`: shorter
+        # unmarked values cannot be protected by value-based redaction, so
+        # they fail closed here. Short values explicitly marked as
+        # test/placeholder (a TEST_CREDENTIAL_SECRET_PREFIXES prefix) pass
+        # for offline tests and local bring-up.
+        from gateway.security.secrets import validate_credential_secret
+
+        try:
+            validate_credential_secret(
+                credential.secret, field=f"client {credential.name!r}"
+            )
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
+        # A credential SECRET is owned by exactly one client identity. Two
+        # clients sharing one secret would let the second client present the
+        # credential of the first client and launder that identity, so the
+        # same secret claimed by two owners is a validation failure.
+        owner = secret_owners.get(credential.secret)
+        if owner is not None:
+            raise ValueError(
+                f"credential secret for client {credential.name!r} is already "
+                f"owned by client {owner!r} (duplicate credential ownership)"
+            )
+        secret_owners[credential.secret] = credential.name
+    if any(name not in credential_names for name in config.priority_clients):
+        raise ValueError("FI_GW_PRIORITY_CLIENTS must name configured client credentials")
+    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}", name)
+           for name in config.priority_clients):
+        raise ValueError("FI_GW_PRIORITY_CLIENTS contains an invalid client name")
+    for grant_name in config.client_permissions:
+        if not grant_name or not _valid_client_name(grant_name):
+            raise ValueError(f"invalid client name {grant_name!r}")
+        for token in config.client_permissions[grant_name]:
+            if not _is_known_permission(token):
+                raise ValueError(_permission_token_error(token))
+    for quota_name in config.client_quotas:
+        if not quota_name or not _valid_client_name(quota_name):
+            raise ValueError(f"invalid client name {quota_name!r}")
+        # An unknown quota key would silently grant nothing, and a negative
+        # limit would silently invert a limit the operator believed was
+        # active. Both fail closed here, in EVERY identity mode.
+        grant = config.client_quotas[quota_name] or {}
+        if not isinstance(grant, Mapping):
+            raise ValueError(
+                f"quota grant for client {quota_name!r} must be a mapping")
+        for quota_key, quota_value in grant.items():
+            if quota_key not in KNOWN_QUOTA_KEYS:
+                raise ValueError(f"unknown quota key {quota_key!r}")
+            if isinstance(quota_value, bool) or not isinstance(
+                quota_value, (int, float)
+            ):
+                raise ValueError(f"quota {quota_key!r} value must be a number")
+            if not math.isfinite(float(quota_value)):
+                raise ValueError(f"quota {quota_key!r} value must be finite")
+            if quota_value < 0:
+                raise ValueError(f"quota {quota_key!r} must not be negative")
+    if config.client_identity_mode == "authenticated":
+        for grant_name in config.client_permissions:
+            if grant_name not in credential_names:
+                raise ValueError(
+                    f"FI_GW_CLIENT_PERMISSIONS names unknown client {grant_name!r}"
+                )
+        for quota_name in config.client_quotas:
+            if quota_name not in credential_names:
+                raise ValueError(
+                    f"FI_GW_CLIENT_QUOTAS names unknown client {quota_name!r}"
+                )
+    for provider_name, provider_limit in (
+            config.provider_limits or {}).items():
+        if not provider_name or not _valid_client_name(provider_name):
+            raise ValueError(
+                f"invalid provider name {provider_name!r} in limits")
+        if isinstance(provider_limit, bool) or not isinstance(
+                provider_limit, int):
+            raise ValueError(
+                f"provider limit for {provider_name!r} must be an integer")
+        if provider_limit < 0:
+            raise ValueError(
+                f"provider limit for {provider_name!r} must not be negative")
+    if config.max_concurrent_global <= 0:
+        raise ValueError("global concurrency must be positive")
+    if config.max_concurrent_per_client <= 0:
+        raise ValueError("per-client concurrency must be positive")
+    if config.max_concurrent_per_credential <= 0:
+        raise ValueError("per-credential concurrency must be positive")
+    if config.max_queue_size < 0:
+        raise ValueError("maximum queue size must not be negative")
+    if config.max_body_size <= 0:
+        raise ValueError("maximum request body size must be positive")
+    if config.default_max_output_tokens < 0:
+        raise ValueError(
+            "default maximum output tokens must not be negative")
+    if config.circuit_breaker_threshold <= 0:
+        raise ValueError("circuit breaker threshold must be positive")
+    if config.circuit_breaker_window_seconds <= 0:
+        raise ValueError("circuit breaker window must be positive")
+    if config.long_failure_window_seconds <= 0 or config.long_failure_threshold <= 0:
+        raise ValueError("long failure window and threshold must be positive")
+    if config.circuit_breaker_recovery_seconds < 0:
+        raise ValueError("circuit breaker recovery must not be negative")
+    if config.circuit_breaker_max_recovery_seconds < config.circuit_breaker_recovery_seconds:
+        raise ValueError("circuit breaker max recovery must cover the base recovery")
+    if config.circuit_breaker_max_open_cycles <= 0:
+        raise ValueError("circuit breaker max open cycles must be positive")
+    if config.circuit_breaker_probe_max <= 0:
+        raise ValueError("circuit breaker probe limit must be positive")
+    if config.max_concurrent_per_model < 0:
+        raise ValueError("per-model concurrency must not be negative")
+    if config.model_max_concurrent < 0:
+        raise ValueError("model concurrency ceiling must not be negative")
+    if config.model_max_concurrent and config.model_max_concurrent < config.max_concurrent_per_model:
+        raise ValueError("model concurrency ceiling must cover the initial per-model limit")
+    if config.retry_base_seconds < 0 or config.retry_max_seconds < config.retry_base_seconds:
+        raise ValueError("retry backoff bounds are invalid")
+    if config.retry_jitter < 0:
+        raise ValueError("retry jitter must not be negative")
+    if config.retry_total_seconds <= 0:
+        raise ValueError("retry total budget must be positive")
+    if not (0 < config.small_threshold < config.medium_threshold < config.large_threshold):
+        raise ValueError("request size thresholds must be positive and strictly increasing")
+    if config.chars_per_token <= 0:
+        raise ValueError("characters per token must be positive")
+    if config.stub_retry_budget <= 0 or config.fuse_max_attempts <= 0:
+        raise ValueError("stub and fuse attempt budgets must be positive")
+    if config.fuse_wasted_token_budget <= 0 or config.fuse_backstop_token_budget <= 0:
+        raise ValueError("fuse token budgets must be positive")
+    if config.fuse_reset_seconds <= 0:
+        raise ValueError("fuse reset seconds must be positive")
+    for name in (
+        "max_retries_small", "max_retries_medium", "max_retries_large",
+        "max_retries_very_large",
+    ):
+        if getattr(config, name) < 0:
+            raise ValueError(f"{name} must not be negative")
+    if config.latency_baseline_window <= 0:
+        raise ValueError("latency baseline window must be positive")
+    if not 1 <= config.latency_baseline_min_samples <= config.latency_baseline_window:
+        raise ValueError("latency baseline minimum samples must fit within its window")
+    for name in (
+        "retry_base_seconds", "retry_max_seconds", "retry_jitter",
+        "retry_total_seconds", "latency_contraction_ratio",
+        "latency_contraction_hold_seconds", "cooldown_base_seconds",
+        "cooldown_max_seconds", "cooldown_multiplier", "cooldown_jitter",
+    ):
+        if not math.isfinite(float(getattr(config, name))):
+            raise ValueError(f"{name} must be finite")
+    for name in (
+        "upstream_timeout", "client_timeout", "connect_timeout",
+        "response_header_timeout", "first_byte_timeout", "read_idle_timeout", "stream_overall_timeout",
+    ):
+        if getattr(config, name) <= 0:
+            raise ValueError(f"{name} must be positive")
+    if not 1 <= config.sse_read_size <= 16 * 1024:
+        raise ValueError("SSE read size must be between 1 and 16384 bytes")
+    if config.max_sse_event_size <= 0:
+        raise ValueError("maximum SSE event size must be positive")
+    if config.max_usage_json_bytes <= 0:
+        raise ValueError("maximum usage JSON size must be positive")
+    if config.request_body_timeout <= 0:
+        raise ValueError("request body timeout must be positive")
+    if config.request_header_timeout <= 0:
+        raise ValueError("request header timeout must be positive")
+    if config.max_inbound_connections <= 0:
+        raise ValueError("maximum inbound connections must be positive")
+    endpoint = endpoint_id_from_url(config.upstream)
+    # Every configured environment must be a distinct credential-free identity,
+    # so two environments can never share circuit state.
+    from gateway.config_routes import resolve_environments
+    envs = resolve_environments(config)
+    # A non-empty environment->provider binding must be COMPLETE: a half-mapped
+    # deployment would silently send an unmapped environment's requests with
+    # the primary provider identity and credential (e.g. an OpenRouter
+    # environment billed to the FreeInference key).
+    if config.environment_providers:
+        for name in envs:
+            if name not in config.environment_providers:
+                raise ValueError(
+                    f"FI_GW_ENVIRONMENT_PROVIDERS omits configured environment "
+                    f"{name!r}; every environment must be mapped when the "
+                    "binding table is non-empty"
+                )
+        # Validate provider identities before a config is installed or
+        # reloaded. Unknown mappings must never inherit the process-wide
+        # adapter or the primary provider's credentials.
+        from gateway.providers.base import UnknownProviderError
+        from gateway.providers.registry import resolve_name
+
+        for environment, provider in config.environment_providers.items():
+            try:
+                resolve_name(provider)
+            except UnknownProviderError as exc:
+                raise ValueError(
+                    f"FI_GW_ENVIRONMENT_PROVIDERS maps {environment!r} to "
+                    f"unknown provider {provider!r}"
+                ) from exc
+    for name, upstream in envs.items():
+        parsed = urlsplit(upstream)
+        scoped_key = os.environ.get(
+            f"FI_GW_{name.upper().replace('-', '_')}_API_KEY", ""
+        )
+        if name == config.provider_id:
+            scoped_key = scoped_key or os.environ.get("FI_GW_API_KEY", "")
+        host = (parsed.hostname or "").lower()
+        loopback = host == "localhost"
+        try:
+            loopback = loopback or ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            pass
+        if (parsed.scheme == "http" and scoped_key and not loopback
+                and not config.allow_insecure_upstream_auth):
+            raise ValueError(
+                f"environment={name} sends an upstream API key over cleartext HTTP; "
+                "set FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH=1 only if explicitly intended"
+            )
+    validate_route_identities([
+        {"model": "__catalog__", "provider": name, "endpoint": endpoint_id_from_url(url)}
+        for name, url in envs.items()
+    ])
+    return endpoint
+
+
+class ConfigValidationError(ValueError):
+    """A candidate configuration snapshot failed validation.
+
+    The previous valid generation remains active. ``reasons`` lists every
+    independent validation failure found in the candidate; the exception
+    message carries them but never carries secret values (see
+    :func:`validate_secret_reference` for how literal secrets are rejected
+    before they ever enter a configuration object).
+    """
+
+    def __init__(self, reasons: List[str]) -> None:
+        self.reasons = list(reasons)
+        joined = "; ".join(self.reasons) if self.reasons else "invalid configuration"
+        super().__init__(f"configuration validation failed: {joined}")
