@@ -5,6 +5,9 @@ from typing import Any
 
 from gateway.runtime.coordinator_credentials import CoordinatorCredentialsMixin
 from gateway.runtime.coordinator_admission import AdmissionHolder
+from gateway.runtime.coordinator_accounting import (
+    CoordinatorAccountingMixin,
+)
 from gateway.runtime.coordinator_execution import CoordinatorExecutionMixin
 from gateway.runtime.coordinator_preparation import CoordinatorPreparationMixin
 from gateway.runtime.coordinator_settlement import CoordinatorSettlementMixin
@@ -13,7 +16,13 @@ from gateway.runtime.coordinator_support import (
     downstream_output_committed, map_admission_rejection, _attempt_category,
 )
 
-class RequestCoordinator(CoordinatorPreparationMixin, CoordinatorCredentialsMixin, CoordinatorExecutionMixin, CoordinatorSettlementMixin):
+class RequestCoordinator(
+    CoordinatorPreparationMixin,
+    CoordinatorAccountingMixin,
+    CoordinatorCredentialsMixin,
+    CoordinatorExecutionMixin,
+    CoordinatorSettlementMixin,
+):
     AdmissionHolder = AdmissionHolder
     _CAPACITY_REASONS = CoordinatorCredentialsMixin._CAPACITY_REASONS
     _RETRY_DECISION_FOR_ABANDON_CODE = (
