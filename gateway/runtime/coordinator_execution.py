@@ -416,173 +416,21 @@ class CoordinatorExecutionMixin:
                     outcome, reason = (
                         "failed", "UPSTREAM_RESPONSE_INCOMPLETE: " + reason)
                     break
-                stub_reason = ""
-                guard_verdict = getattr(result, "guard_verdict", None)
-                if (guard_verdict is not None and bool(
-                        getattr(guard_verdict, "no_progress", False))):
-                    # P0-01: non-progressing completion (classified
-                    # warmup stub or unclassified no-progress). Never
-                    # a success even at HTTP 200. The fuse tier trips
-                    # first, then the stub budget bites; otherwise fall
-                    # through to the standard retry machinery (nothing
-                    # was committed downstream on the precommit path,
-                    # and "transport" stays retryable).
-                    try:
-                        committed_now = (
-                            bool(output_committed())
-                            if output_committed is not None else False)
-                    except Exception:
-                        # Uncertain commitment never replays.
-                        committed_now = True
-                    stub_reason = str(
-                        getattr(guard_verdict, "stub_reason", "")
-                        or "")
-                    if log_entry is not None:
-                        try:
-                            if stub_reason:
-                                log_entry.stub_reason = stub_reason
-                            log_entry.guard_disposition = str(
-                                getattr(guard_verdict, "disposition",
-                                        "") or "")
-                            log_entry.guard_detector = str(
-                                getattr(guard_verdict, "detector", "")
-                                or "")
-                            log_entry.guard_fingerprint = str(
-                                getattr(guard_verdict, "fingerprint",
-                                        "") or "")
-                            log_entry.guard_reason = str(
-                                getattr(guard_verdict, "guard_reason",
-                                        "") or "")
-                            try:
-                                attempts_rec = getattr(
-                                    log_entry, "physical_attempts",
-                                    None) or []
-                                if attempts_rec:
-                                    last_rec = attempts_rec[-1]
-                                    if (stub_reason and not last_rec.get(
-                                            "stub_reason")):
-                                        last_rec["stub_reason"] = (
-                                            stub_reason)
-                                    if not last_rec.get(
-                                            "guard_disposition"):
-                                        last_rec["guard_disposition"] = (
-                                            log_entry.guard_disposition)
-                                        last_rec["guard_detector"] = (
-                                            log_entry.guard_detector)
-                            except Exception:
-                                pass
-                        except Exception:
-                            pass
-                    from gateway.streaming import is_local_precommit_failure
-                    if not committed_now and is_local_precommit_failure(guard_verdict):
-                        logical.transition(RequestState.FAILED,
-                                           "local precommit failure; no replay")
-                        outcome, reason = (
-                            "failed", "GATEWAY_PRECOMMIT_FAILED: "
-                            "unclassified upstream completion; no replay")
-                        break
-                    if committed_now:
-                        # Committed output can never replay: terminal
-                        # failure, spend already recorded above.
-                        try:
-                            logical.transition(
-                                RequestState.FAILED,
-                                "non-progressing completion after "
-                                "downstream commitment")
-                        except Exception:
-                            pass
-                        outcome, reason = (
-                            "failed",
-                            "non-progressing completion after downstream "
-                            "commitment; not replayed",
-                        )
-                        break
-                    if (bool(getattr(guard_verdict, "tripped", False))
-                            and guard_fuse_enabled):
-                        try:
-                            logical.transition(
-                                RequestState.FAILED,
-                                "runaway fuse tripped")
-                        except Exception:
-                            pass
-                        wasted = 0
-                        try:
-                            wasted = int(getattr(
-                                guard_verdict, "wasted_tokens", 0)
-                                or 0)
-                        except Exception:
-                            wasted = 0
-                        if log_entry is not None:
-                            try:
-                                log_entry.fuse_tripped = True
-                                log_entry.fuse_wasted_tokens = wasted
-                                log_entry.retry_decision = "fuse_tripped"
-                                log_entry.failure_category = (
-                                    "provider_stub_runaway")
-                                log_entry.final_gateway_outcome = (
-                                    "suspended_runaway")
-                            except Exception:
-                                pass
-                        outcome, reason = (
-                            "failed",
-                            "GATEWAY_RUNAWAY_NO_PROGRESS: runaway "
-                            "no-progress backstop tripped",
-                        )
-                        break
-                    if stub_reason:
-                        stub_strikes += 1
-                        if stub_strikes >= max(
-                                1, int(stub_retry_budget or 0)):
-                            budget = max(
-                                1, int(stub_retry_budget or 0))
-                            try:
-                                logical.transition(
-                                    RequestState.FAILED,
-                                    "stub budget exhausted")
-                            except Exception:
-                                pass
-                            if log_entry is not None:
-                                try:
-                                    log_entry.retry_decision = (
-                                        "stub_budget_exhausted")
-                                    log_entry.failure_category = (
-                                        "provider_stub")
-                                    log_entry.upstream_outcome = (
-                                        "stub_budget_exhausted")
-                                    log_entry.final_gateway_outcome = (
-                                        "stub_budget_exhausted")
-                                    log_entry.error = (
-                                        "provider returned %s %d "
-                                        "times; refusing further "
-                                        "attempts"
-                                        % (stub_reason, budget))
-                                    try:
-                                        attempts_rec = getattr(
-                                            log_entry,
-                                            "physical_attempts",
-                                            None) or []
-                                        if attempts_rec and not (
-                                                attempts_rec[-1].get(
-                                                    "retry_decision")):
-                                            attempts_rec[-1][
-                                                "retry_decision"] = (
-                                                "stub_budget_exhausted")
-                                    except Exception:
-                                        pass
-                                except Exception:
-                                    pass
-                            outcome, reason = (
-                                "failed",
-                                "GATEWAY_PROVIDER_STUB: provider "
-                                "returned %s %d times; refusing "
-                                "further attempts"
-                                % (stub_reason, budget),
-                            )
-                            break
-                    # Strike/fuse budgets allow another attempt: the
-                    # standard lifecycle + re-admission machinery below
-                    # authorizes it (or refuses with its own typed
-                    # outcome).
+                from gateway.runtime.coordinator_guard import handle_no_progress
+                guard_decision = handle_no_progress(
+                    logical=logical,
+                    result=result,
+                    output_committed=output_committed,
+                    guard_fuse_enabled=guard_fuse_enabled,
+                    log_entry=log_entry,
+                    stub_strikes=stub_strikes,
+                    stub_retry_budget=stub_retry_budget,
+                )
+                stub_strikes = guard_decision.stub_strikes
+                stub_reason = guard_decision.stub_reason
+                if guard_decision.terminal_reason:
+                    outcome, reason = "failed", guard_decision.terminal_reason
+                    break
                 verdict, _decision = self.decide_after_failure(
                     logical,
                     physical,
