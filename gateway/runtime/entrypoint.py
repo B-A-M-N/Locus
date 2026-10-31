@@ -700,90 +700,16 @@ class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayControlMixin
 
 
 def build_reload_candidate(previous_key: str):
-    """Compatibility delegate: reload-source logic lives in
-    :func:`gateway.runtime.composition.build_reload_candidate`."""
-    from gateway.runtime.composition import (
-        build_reload_candidate as _build_candidate,
-    )
-    return _build_candidate(
-        previous_key,
-        getattr(GatewayHandler, "startup_config_source", None))
+    """Compatibility delegate to the runtime reload source builder."""
+    from gateway.runtime.reload import build_reload_candidate as build
+    return build(
+        previous_key, getattr(GatewayHandler, "startup_config_source", None))
 
 
 def _reload_config_from_env():
-    """Reload the active configuration generation from its startup source.
-
-    Shared by the SIGHUP signal worker in main(). The candidate comes
-    from :func:`build_reload_candidate` (TOML startup re-reads the file
-    with saved CLI flags on top; otherwise the FI_GW_* environment).
-    On success the GatewayHandler class attributes are rebound to the
-    newly active generation, so the control plane can never observe a
-    stale startup generation. A rejected candidate raises
-    ConfigValidationError and the previous generation stays active and
-    unchanged (the caller logs and keeps running). Like the admin
-    endpoint, the full executable bindings are prepared before
-    publication and in-flight requests keep their pinned generation.
-    Returns ``(previous_generation, new_generation)``, or None when no
-    ConfigManager is configured.
-    """
-    manager = GatewayHandler.config_manager
-    if manager is None:
-        return None
-    previous = manager.generation
-    previous_key = manager.snapshot.config.status_api_key
-    # Same source as startup, with the control credential carried over
-    # when the rebuild does not mention FI_GW_STATUS_API_KEY.
-    candidate = build_reload_candidate(previous_key)
-    # Same single publication API as the admin endpoint: prepare the full
-    # executable generation, then install it with the previously observed
-    # generation as precondition, so a concurrent admin reload that won the
-    # race surfaces as GenerationConflict instead of being overwritten.
-    from gateway.runtime.composition import (
-        adopt_handler_runtime, publish_runtime_to_handler)
-    runtime = getattr(GatewayHandler, "runtime", None)
-    if runtime is None or getattr(runtime, "manager", None) is not manager:
-        runtime = adopt_handler_runtime(
-            GatewayHandler, manager,
-            getattr(GatewayHandler, "operational_audit_log", None))
-        GatewayHandler.runtime = runtime
-    try:
-        prepared = runtime.prepare_generation(candidate, source="env")
-    except ConfigValidationError:
-        raise
-    except Exception as exc:
-        # A candidate whose executable bindings cannot be constructed
-        # (per-environment limits, unknown adapter) is a validation
-        # failure: nothing is installed and the previous generation stays
-        # active, exactly as with a rejected config value.
-        raise ConfigValidationError([str(exc)]) from exc
-    installed = runtime.install_generation(prepared, expected=previous)
-    new_generation = installed.generation
-    # Publish through the single boundary: fresh control-plane handler
-    # instances resolve self.config through the class, so it must track the
-    # active generation. In-flight requests pinned their generation in
-    # _proxy() as an INSTANCE attribute (config snapshot plus binding
-    # references) and are untouched by this publication.
-    publish_runtime_to_handler(runtime, GatewayHandler)
-    audit_log = GatewayHandler.operational_audit_log
-    if audit_log is not None:
-        try:
-            audit_log.record_configuration_change(
-                actor="sighup", target="gateway.config",
-                detail={
-                    "previous_generation": previous,
-                    "new_generation": new_generation,
-                    "source": (
-                        getattr(
-                            GatewayHandler,
-                            "startup_config_source", None) or {}
-                    ).get("kind", "env"),
-                },
-            )
-        except Exception:
-            pass
-    return previous, new_generation
-
-
+    """Compatibility delegate for the active runtime reload transaction."""
+    from gateway.runtime.reload import reload_config
+    return reload_config(GatewayHandler)
 
 
 def _bind_provider_adapter_from_env(handler=GatewayHandler) -> None:
