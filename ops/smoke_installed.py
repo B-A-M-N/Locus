@@ -639,15 +639,16 @@ def check_disconnect():
 @check("8-generation-pinning-across-env-change")
 def check_pinning():
     # Adapter-bound gateway: the strict HTTPS-only FI adapter enforces
-    # the loopback-plaintext opt-in at dispatch. A retryable upstream
-    # failure (not a credential-circuit failure) forces a second physical
-    # attempt. Revoking the opt-in mid-request must not disturb that
-    # in-flight attempt sequence (its generation snapshot stays pinned),
-    # while a NEW request snapshots the denial and is refused with zero
-    # upstream contact.
+    # the loopback-plaintext opt-in at dispatch. A provider 429 proves
+    # non-execution and forces a second physical attempt. Revoking the
+    # opt-in mid-request must not disturb that in-flight sequence (its
+    # generation snapshot stays pinned), while a NEW request snapshots
+    # the denial and is refused with zero upstream contact.
     from gateway.providers.freeinference import FreeInferenceAdapter
     saved = os.environ.get("FI_GW_ALLOW_LOOPBACK_HTTP")
+    saved_key = os.environ.get("FI_GW_API_KEY")
     os.environ["FI_GW_ALLOW_LOOPBACK_HTTP"] = "1"
+    os.environ["FI_GW_API_KEY"] = UPSTREAM_SECRET
     up = MockUpstream()
     gw = None
     try:
@@ -656,7 +657,8 @@ def check_pinning():
         def responder(handler):
             state["n"] += 1
             if state["n"] == 1:
-                handler.send_response(503)
+                handler.send_response(429)
+                handler.send_header("Retry-After", "0")
                 handler.send_header("Content-Length", "2")
                 handler.end_headers()
                 handler.wfile.write(b"{}")
@@ -664,9 +666,6 @@ def check_pinning():
             return chunked(handler, [FI_GENUINE_SSE])
 
         up.responder = responder
-        manager = CredentialManager(store=MemoryCredentialStore())
-        manager.register("freeinference", "freeinference",
-                         UPSTREAM_SECRET, actor="smoke")
         config = GatewayConfig(
             upstream=up.url,
             provider_id="freeinference",
@@ -679,7 +678,7 @@ def check_pinning():
             retry_jitter=0.0,
             retry_total_seconds=10.0,
         )
-        gw = Gateway(up.url, manager=manager, config=config,
+        gw = Gateway(up.url, config=config,
                      adapter=FreeInferenceAdapter())
         result = {}
 
@@ -713,6 +712,10 @@ def check_pinning():
             os.environ.pop("FI_GW_ALLOW_LOOPBACK_HTTP", None)
         else:
             os.environ["FI_GW_ALLOW_LOOPBACK_HTTP"] = saved
+        if saved_key is None:
+            os.environ.pop("FI_GW_API_KEY", None)
+        else:
+            os.environ["FI_GW_API_KEY"] = saved_key
         if gw is not None:
             gw.stop()
         up.close()
