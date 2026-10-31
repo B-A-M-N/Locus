@@ -316,106 +316,32 @@ class CoordinatorExecutionMixin:
                             reason = ("output-commitment recording "
                                       "failed; no further attempts")
                             break
+                from gateway.runtime.coordinator_attempt_record import (
+                    record_attempt_outcome,
+                )
                 last_result = result
                 evidence_name = getattr(
                     getattr(result, "evidence", None), "name",
                     getattr(result, "evidence", None))
                 if evidence_name not in ("NOT_SENT", "NOT_EXECUTED"):
                     may_have_executed = True
-                category = _attempt_category(result)
-                succeeded = (
-                    result.error is None
-                    and 200 <= int(result.status or 0) < 300
-                    and not result.terminal_incomplete
+                attempt_record = record_attempt_outcome(
+                    logical=logical,
+                    physical=physical,
+                    plan=plan,
+                    result=result,
+                    attempt_id=attempt_id,
+                    credential_id=credential_id,
+                    credential_version=credential_version,
+                    record_attempt_result=self.record_attempt_result,
                 )
-                try:
-                    # Credential-scoped health: a provider-confirmed
-                    # quota/auth rejection marks THAT key unavailable
-                    # for new dispatches (other keys unaffected); a
-                    # success clears a transient cooldown -- but only
-                    # when this attempt started at or after the last
-                    # state change, so an older in-flight success can
-                    # never clear a newer cooldown.
-                    # Best-effort: never breaks the attempt record.
-                    from gateway.credentials.health import default_registry
-                    _err_kind = getattr(
-                        getattr(getattr(result, "error", None),
-                                "kind", None), "value", "") or ""
-                    if _err_kind in ("quota_exhausted", "auth_failure",
-                                     "rate_limited") or succeeded:
-                        # P0-1: record against the BOUND identity only.
-                        # The old env-var guess is removed: an empty
-                        # credential_id means a legacy/test caller with
-                        # no bound identity, and inventing one here
-                        # would attribute one credential's exhaustion
-                        # to an unrelated identity sharing the
-                        # environment. No identity: no health update.
-                        _identity = credential_id or ""
-                        if _identity:
-                            _registry = default_registry()
-                            if _err_kind == "quota_exhausted":
-                                _registry.mark_exhausted(
-                                    _identity,
-                                    "provider reported quota exhaustion",
-                                    credential_version=(
-                                        credential_version or None))
-                            elif _err_kind == "auth_failure":
-                                _registry.mark_auth_failed(
-                                    _identity,
-                                    "provider rejected the credential",
-                                    credential_version=(
-                                        credential_version or None))
-                            elif _err_kind == "rate_limited":
-                                _retry_after = 60.0
-                                try:
-                                    _retry_after = float(
-                                        getattr(result.error, "retry_after",
-                                                60.0) or 60.0)
-                                except (TypeError, ValueError):
-                                    _retry_after = 60.0
-                                _registry.mark_rate_limited(
-                                    _identity, retry_after_s=_retry_after,
-                                    credential_version=(
-                                        credential_version or None))
-                            elif succeeded:
-                                _registry.note_success(
-                                    _identity,
-                                    observed_at=getattr(
-                                        physical, "started_at", None),
-                                    credential_version=(
-                                        credential_version or None))
-                except Exception:
-                    pass
-                try:
-                    logical.complete_attempt(
-                        physical,
-                        status=result.status or None,
-                        outcome_category=category,
-                        execution_outcome=result.evidence,
-                    )
-                    recorded_entry = self.record_attempt_result(
-                        plan,
-                        result,
-                        attempt_id=attempt_id,
-                        credential_id=credential_id,
-                        credential_version=credential_version,
-                        attempt=physical.number,
-                        # Waste is about outcome, not order: failed
-                        # attempts (including the first) are waste; the
-                        # attempt that produces the useful response is
-                        # not.
-                        wasted=(not succeeded),
-                    )
-                except Exception as exc:
-                    # C1-02: lifecycle finalization or usage
-                    # persistence failed after a possible dispatch.
-                    # Terminal UNCERTAIN (liability retained, never
-                    # proven non-execution) on untrustworthy outcome
-                    # state -- never a retry, never non-execution.
+                category = attempt_record.category
+                succeeded = attempt_record.succeeded
+                if attempt_record.error:
                     outcome = "uncertain"
-                    reason = ("attempt outcome recording failed: %s: "
-                              "%s" % (type(exc).__name__, exc))
+                    reason = attempt_record.error
                     break
+                recorded_entry = attempt_record.recorded_entry
                 if succeeded:
                     if deliver_error:
                         # P1-03: upstream succeeded but downstream
