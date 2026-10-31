@@ -31,6 +31,9 @@ from gateway.streaming_semantics import (
     _sse_is_responses_start, _sse_terminal_result,
 )
 
+# Backward-compatible diagnostic seam used by the bridgeless fallback tests.
+from gateway.guard import _RG
+
 
 def _upstream_body(resp, encoding: str, expected_length: Optional[int] = None,
                    buffer_until_complete: bool = False,
