@@ -1,0 +1,151 @@
+"""HTTP-independent logical request admission coordination."""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from datetime import datetime
+from typing import Any, Dict, Optional
+
+from gateway.config import MAX_GATEWAY_QUEUE_WAIT_SECONDS
+from gateway.observability.logentry import RequestLogEntry
+from gateway.admission_controller import AdmissionController
+
+class AdmissionCoordinator:
+    """Queues, logs and withdraws one request's admission.
+
+    Owner: ``gateway.admission``. The ``AdmissionController`` already owns
+    the admission MECHANICS (reserve, wait, release, cooldowns, capacity).
+    What was still in the HTTP layer is the part that binds those mechanics
+    to a logical request: the effective queue budget, the payload-free queue
+    record, and the withdraw-on-disconnect race.
+
+    It is a MIXIN: the host supplies ``_ctl()`` (the controller), the log
+    sink, and ``_client_is_disconnected()``. Keeping the surface explicit
+    means this module never depends on the HTTP handler.
+
+    Behaviour is preserved byte-for-byte from the previous in-handler
+    implementation; this is a move, not a rewrite.
+    """
+
+    def _effective_queue_wait_seconds(self, requested: Optional[float] = None) -> float:
+        """Keep queue admission inside ActiveTab's client-side deadline."""
+        configured = max(0.0, float(self._ctl().config.max_queue_wait_seconds))
+        budget = min(configured, MAX_GATEWAY_QUEUE_WAIT_SECONDS)
+        if requested is not None:
+            budget = min(budget, max(0.0, float(requested)))
+        return budget
+
+
+    def _log_admission_event(self, entry: RequestLogEntry,
+                             ticket: threading.Event, attempt: int,
+                             timeout: float):
+        """Persist a payload-free queue-entry record before the wait begins."""
+        if not getattr(ticket, "_was_queued", False):
+            return
+        status = self._ctl().get_status()
+        queued_at = float(getattr(ticket, "_queued_timestamp", time.time()))
+        record = {
+            "event_type": "admission_queued" if attempt <= 1 else "retry_admission_queued",
+            "request_id": entry.request_id,
+            "logical_request_id": entry.logical_request_id,
+            "incoming_request_id": entry.incoming_request_id,
+            "attempt": attempt,
+            "timestamp": datetime.fromtimestamp(queued_at).astimezone().isoformat(),
+            "client": entry.client,
+            "endpoint": entry.endpoint,
+            "model": entry.resolved_model,
+            "provider_id": entry.provider_id,
+            "endpoint_id": entry.endpoint_id,
+            "request_kind": entry.request_kind,
+            "request_priority": entry.request_priority,
+            "request_size_bucket": entry.request_size_bucket,
+            "stream_requested": entry.stream_requested,
+            "queue_depth": status.get("queued", 0),
+            "active_upstream_count": status.get("active_upstream", 0),
+            "queue_wait_budget_seconds": round(max(0.0, timeout), 3),
+        }
+        if not self.log_file_handle or not self.config.log_enabled:
+            return
+        try:
+            with self.log_lock:
+                self.log_file_handle.write(json.dumps(record) + "\n")
+            self.log_degraded = False
+        except Exception as exc:
+            self._report_log_failure(exc)
+
+
+    def _admit_request(self, entry: RequestLogEntry, client: str,
+                       priority: int, model: str, timeout: float,
+                       attempt: int = 1, wait_for_cooldown: bool = False,
+                       result_diagnostic: Optional[Dict[str, Any]] = None,
+                       logical: Any = None,
+                       provider: Optional[str] = None,
+                       account: Optional[str] = None,
+                       credential: Optional[str] = None,
+                       ) -> Optional[threading.Event]:
+        """Queue, log, wait, and withdraw admission if the caller disconnects.
+
+        ``logical`` is the request-owned logical-request ticket (from
+        :meth:`SharedAdmissionBudget.begin_logical_request`): it rides
+        on the admission entry into the shared ``decide`` so every
+        physical attempt of one logical request consumes exactly one
+        RPM unit. ``None`` keeps the legacy per-attempt counting.
+        """
+        controller = self._ctl()
+        budget = self._effective_queue_wait_seconds(timeout)
+        wait_started = time.monotonic()
+        ticket = controller.request_admission(
+            client=client,
+            priority=priority,
+            timeout=budget,
+            model=model,
+            wait_for_cooldown=wait_for_cooldown,
+            result_diagnostic=result_diagnostic,
+            logical=logical,
+            provider=provider,
+            account=account,
+            credential=credential,
+        )
+        if ticket is None:
+            return None
+        if getattr(ticket, "_was_queued", False):
+            if attempt <= 1:
+                entry.admission_state = "queued"
+            entry.queue_depth = controller.get_status().get("queued", 0)
+            self._log_admission_event(entry, ticket, attempt, budget)
+
+        admitted = controller.wait_for_admission(
+            ticket,
+            timeout=budget,
+            cancel_check=self._client_is_disconnected,
+            result_diagnostic=result_diagnostic,
+        )
+        entry.admission_wait_ms += max(0.0, time.monotonic() - wait_started) * 1000
+        if not admitted:
+            if attempt <= 1:
+                entry.admission_state = ticket._admission_state
+            if result_diagnostic is not None:
+                entry.retry_admission_reason = result_diagnostic.get(
+                    "retry_admission_reason",
+                    result_diagnostic.get("rejection_reason", ""))
+            return None
+
+        # The ticket can win the release/disconnect race. Account for the
+        # admission and release it before any upstream bytes are sent.
+        if self._client_is_disconnected():
+            controller.release(
+                client, priority, model, cancelled=True, ticket=ticket
+            )
+            ticket._admission_state = "client_disconnected"
+            ticket._rejection_reason = "client_disconnected"
+            if result_diagnostic is not None:
+                result_diagnostic["rejection_reason"] = "client_disconnected"
+            if attempt <= 1:
+                entry.admission_state = "client_disconnected"
+            return None
+
+        if attempt <= 1:
+            entry.admission_state = "admitted"
+        return ticket
+
