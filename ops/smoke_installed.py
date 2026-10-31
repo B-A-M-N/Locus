@@ -40,6 +40,7 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -415,11 +416,17 @@ def check_slow_drip():
             handler.wfile.write(("%X\r\n" % len(piece)).encode()
                                 + piece + b"\r\n")
             handler.wfile.flush()
-            time.sleep(4.0)
+            time.sleep(1.0)
         up.responder = drip
-        gw = Gateway(up.url)
-        status, _, body = gw.post(
-            "/v1/chat/completions", STREAM_BODY, timeout=20.0)
+        # Exercise the actual timeout path quickly: the default policy
+        # allows a 15 second precommit hold, so a 4 second incomplete EOF
+        # only tests interrupted-prefix handling. Keep this fixture's
+        # gate at 0.5 seconds and make the upstream remain quiet longer.
+        with mock.patch(
+                "gateway.runtime.http.PRECOMMIT_HOLD_GRACE_S", 0.5):
+            gw = Gateway(up.url)
+            status, _, body = gw.post(
+                "/v1/chat/completions", STREAM_BODY, timeout=20.0)
         _expect(status != 200,
                 "slow drip delivered as success: %r" % body[:200])
         _expect(status in (502, 503, 504), "status %r" % status)
@@ -632,10 +639,12 @@ def check_disconnect():
 @check("8-generation-pinning-across-env-change")
 def check_pinning():
     # Adapter-bound gateway: the strict HTTPS-only FI adapter enforces
-    # the loopback-plaintext opt-in at dispatch. Revoking the opt-in
-    # mid-request must not disturb the in-flight attempt (its
-    # generation snapshot stays pinned), while a NEW request snapshots
-    # the denial and is refused with zero upstream contact.
+    # the loopback-plaintext opt-in at dispatch. A retryable upstream
+    # failure (not a credential-circuit failure) forces a second physical
+    # attempt. Revoking the opt-in mid-request must not disturb that
+    # in-flight attempt sequence (its generation snapshot stays pinned),
+    # while a NEW request snapshots the denial and is refused with zero
+    # upstream contact.
     from gateway.providers.freeinference import FreeInferenceAdapter
     saved = os.environ.get("FI_GW_ALLOW_LOOPBACK_HTTP")
     os.environ["FI_GW_ALLOW_LOOPBACK_HTTP"] = "1"
@@ -647,8 +656,7 @@ def check_pinning():
         def responder(handler):
             state["n"] += 1
             if state["n"] == 1:
-                handler.send_response(429)
-                handler.send_header("Retry-After", "0")
+                handler.send_response(503)
                 handler.send_header("Content-Length", "2")
                 handler.end_headers()
                 handler.wfile.write(b"{}")
