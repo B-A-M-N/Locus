@@ -808,89 +808,9 @@ def main():
         },
     )
 
-    try:
-        endpoint_id = validate_gateway_config(config)
-    except ValueError as exc:
-        parser.error(str(exc))
-    # NOTE: a binding-table provider that is NOT a registered adapter name is
-    # deliberately NOT a startup failure (_bind_provider_adapter_from_env
-    # logs it and leaves that route on the legacy scheme/terminal rule); only
-    # an unknown FI_GW_PROVIDER_ADAPTER fails startup below.
-    if config.fuse_enabled and not GUARD_ENABLED:
-        parser.error(
-            "FI_GW_FUSE is enabled but runaway_guard is unavailable; install it "
-            "or explicitly disable the fuse"
-        )
-    try:
-        _guard_record = ensure_guard_available()
-    except GuardUnavailableError as exc:
-        parser.error(str(exc))
-    print(
-        f"[fi-gateway] guard source={_guard_record.get('source')} "
-        f"digest={(_guard_record.get('digest') or 'none')[:12]}",
-        file=sys.stderr,
-    )
-    print(
-        f"[fi-gateway] provider={config.provider_id} endpoint={endpoint_id}",
-        file=sys.stderr,
-    )
-    # Single composition root: every executable binding (controllers,
-    # environments, principal resolver, model router, provider adapters,
-    # accounting service, shared admission budget, operational views) is
-    # built by build_runtime() and mirrored onto the handler through the
-    # one publish boundary. The request path reads the same values from
-    # the same objects the inline construction produced; only the
-    # construction site moved. An unknown configured adapter still fails
-    # loudly at startup.
-    from gateway.runtime.composition import (
-        build_runtime, publish_runtime_to_handler)
-    try:
-        _runtime = build_runtime(config, source="startup")
-    except UnknownProviderError as exc:
-        parser.error(str(exc))
-    publish_runtime_to_handler(_runtime, GatewayHandler)
-    build_commit, code_identity = _startup_build_identity()
-    GatewayHandler.build_commit = build_commit
-    GatewayHandler.code_identity = code_identity
-    from gateway.runtime.composition_helpers import (
-        admission_policy_snapshot, effective_config_manifest,
-        fingerprint_manifest)
-    _admission_limits = admission_policy_snapshot(_runtime.generation.controllers)
-    _config_manifest = effective_config_manifest(
-        config, _runtime.generation.controllers)
-    _config_manifest["runtime_generation"] = int(
-        getattr(_runtime.generation, "generation", 0) or 0)
-    _config_fingerprint = fingerprint_manifest(_config_manifest)
-    _receipt = _build_deployment_receipt(
-        commit=build_commit,
-        code_identity=code_identity,
-        config_fingerprint=_config_fingerprint,
-        guard_source=str(_guard_record.get("source") or ""),
-        guard_digest=_guard_record.get("digest"),
-    )
-    GatewayHandler.deployment_receipt = dict(_receipt)
-    startup_record = {
-        "admission_limits": _admission_limits,
-        "config_manifest": _config_manifest,
-        "event": "gateway_startup",
-        "deployed_commit": build_commit,
-        "code_identity": code_identity,
-        "config_fingerprint": _config_fingerprint,
-        "release_id": _receipt["release_id"],
-        "dependency_revision": _receipt["dependency_revision"],
-        "guard_source": _receipt["guard_source"],
-        "guard_digest": _receipt["guard_digest"],
-        "pid": _receipt["pid"],
-        "startup_time": _receipt["startup_time"],
-        "runtime_generation": int(
-            getattr(_runtime.generation, "generation", 0) or 0),
-        "shared_admission": any(
-            getattr(controller, "shared_budget", None) is not None
-            for controller in getattr(
-                _runtime.generation, "controllers", {}).values()
-        ),
-    }
-    print(json.dumps(startup_record, sort_keys=True), file=sys.stderr)
+    # Compose and publish the initial runtime with its deployment receipt.
+    from gateway.runtime.startup import initialize_gateway_runtime
+    initialize_gateway_runtime(config, GatewayHandler, parser)
     credential_receiver = None
     credential_socket = os.environ.get("FI_GW_CREDENTIAL_SOCKET", "").strip()
     if credential_socket:
