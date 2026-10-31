@@ -607,21 +607,30 @@ class TestBuildOutboundHeaders(unittest.TestCase):
         build_outbound_headers(incoming, upstream_api_key="managed")
         self.assertEqual(incoming, snapshot)
 
-    def test_extra_headers_win_over_everything(self) -> None:
+    def test_extra_headers_cannot_override_protected_headers(self) -> None:
+        # Provider extras carry metadata only. Authentication and
+        # transport-owned headers are applied after extras and always
+        # win; gateway-prefix and other protected extras are dropped.
         outbound = build_outbound_headers(
             {"Content-Type": "application/json", "X-Request-ID": "req-1"},
             upstream_api_key="managed-key",
             body_length=7,
             extra_headers={
                 "X-Trace-Id": "trace-1",
-                "Authorization": "Bearer override",
+                "Authorization": "Bearer extra-caller-value",
+                "X-Api-Key": "extra-key",
                 "Content-Length": "100",
+                "Connection": "keep-alive",
+                "X-FI-Evil": "nope",
             },
         )
         self.assertEqual(outbound["X-Trace-Id"], "trace-1")
-        self.assertEqual(outbound["Authorization"], "Bearer override")
-        self.assertEqual(outbound["Content-Length"], "100")
+        self.assertEqual(outbound["Authorization"], "Bearer managed-key")
+        self.assertEqual(outbound["Content-Length"], "7")
+        self.assertEqual(outbound["Connection"], "close")
         self.assertEqual(outbound["X-Request-ID"], "req-1")
+        lowered = {name.lower() for name in outbound}
+        self.assertNotIn("x-fi-evil", lowered)
 
 
 

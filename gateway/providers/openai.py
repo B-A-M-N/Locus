@@ -196,6 +196,7 @@ class OpenAIAdapter(FramedStreamAdapter):
             credential_secret=credential.secret,
             body_length=len(body),
             adapter_name="openai",
+            managed_route=getattr(credential, "managed_route", False),
         )
         headers["Content-Type"] = "application/json"
         return headers

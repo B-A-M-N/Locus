@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import io
 import threading
+import time
 import urllib.error
 import urllib.request
 import unittest
@@ -202,7 +203,19 @@ class MuseCompatibilityTests(unittest.TestCase):
         method, path, forwarded = self.origin_hits[0]
         self.assertEqual((method, path), ("POST", "/v1/responses"))
         self.assertEqual(json.loads(forwarded)["model"], "usable-model")
-        receipt = json.loads(self.log_receipts.getvalue().strip())
+        # The receipt is written in settle after the 200 is delivered;
+        # poll instead of asserting a first read, which races the
+        # server thread (proven: an 8s poll observes the receipt that
+        # the immediate read misses). Same convention as the
+        # LiveTelemetryTests settle-read fixes.
+        deadline = time.monotonic() + 8.0
+        raw = ""
+        while time.monotonic() < deadline:
+            raw = self.log_receipts.getvalue().strip()
+            if raw:
+                break
+            time.sleep(0.05)
+        receipt = json.loads(raw)
         self.assertEqual(receipt["request_id"], headers["X-FI-Gateway-Request-ID"])
         self.assertEqual(receipt["endpoint"], "/v1/responses")
         self.assertEqual(receipt["model"], "usable-model")

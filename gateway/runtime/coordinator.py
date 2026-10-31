@@ -39,6 +39,12 @@ _ERROR_CATEGORY_BY_KIND = {
     "quota_exhausted": "quota_exhausted",
     "invalid_request": "client_error",
     "capability_error": "capability_error",
+    # Administrative refusal: deterministic for this deployment, never
+    # a provider-health signal. Deliberately NOT in the transient set.
+    "route_disabled": "route_disabled",
+    # Known-bad credential: deterministic until requalified, never a
+    # provider-health signal. Deliberately NOT in the transient set.
+    "credential_unavailable": "credential_unavailable",
     "overload": "upstream_5xx",
     "upstream_outage": "transport",
     "protocol_violation": "transport",
@@ -686,9 +692,12 @@ class RequestCoordinator:
         decision itself belongs to validated configuration (P1-02).
         """
         from gateway.credentials.resolution import (
+            credential_identity_for,
+            ManagedCredentialUnavailable,
             resolve_credential_binding,
             route_account_identity,
         )
+        from gateway.credentials.health import default_registry
 
         generation = plan.generation
         route = getattr(plan, "route", None)
@@ -705,6 +714,38 @@ class RequestCoordinator:
         manager = getattr(generation, "credential_manager", None)
         if allow_passthrough is None:
             allow_passthrough = manager is None
+        # Fail fast on an exhausted/invalid credential: zero upstream
+        # contact. The resolution layer re-checks after lease selection;
+        # this pre-check covers the env-var path before any dispatch.
+        if manager is None:
+            try:
+                _identity = credential_identity_for(
+                    environment,
+                    getattr(getattr(generation, "config", None),
+                            "provider_id", ""))
+                _ok, _state, _detail = default_registry().dispatchable(
+                    _identity)
+                if not _ok:
+                    raise ManagedCredentialUnavailable(
+                        f"credential {_identity} is {_state}: {_detail}"
+                    )
+            except ManagedCredentialUnavailable:
+                raise
+            except Exception as exc:
+                # Health-lookup FAILURE (not an unobserved identity,
+                # which returns ok=True): managed-only routes fail
+                # closed on unknown health; other environments follow
+                # the explicit degraded-operation policy (proceed
+                # without health evidence -- the resolution layer
+                # re-checks after lease selection).
+                from gateway.credentials.resolution import (
+                    MANAGED_ONLY_ENVIRONMENTS as _STRICT_ENVS)
+                if environment in _STRICT_ENVS:
+                    raise ManagedCredentialUnavailable(
+                        "credential health unknown for environment "
+                        "%r, failing closed: %s" % (
+                            environment, type(exc).__name__)) from exc
+                pass
         binding = resolve_credential_binding(
             manager,
             provider,
@@ -801,6 +842,48 @@ class RequestCoordinator:
         handler = self.handler
         if result_diagnostic is None:
             result_diagnostic = {}
+        # One RPM unit per logical request: begin the request-owned
+        # ticket here (after routing/identity, before any credential
+        # is held) so the initial admission and every retry re-admit
+        # share it. The shared decide skips RPM counting for ticketed
+        # attempts; without a budget there is no RPM to count and the
+        # legacy path is unchanged. A refused begin maps exactly like
+        # the controller's own fail-fast RPM probe (same reason, same
+        # retry hint keys), so callers cannot distinguish the two.
+        logical = None
+        try:
+            controller = handler._ctl()
+        except Exception:
+            controller = None
+        budget = getattr(controller, "shared_budget", None) \
+            if controller is not None else None
+        if budget is not None:
+            try:
+                logical = budget.begin_logical_request(
+                    client,
+                    provider=getattr(controller, "_provider_id", ""),
+                    model=route_model,
+                    account=getattr(controller, "account", ""),
+                )
+            except Exception:
+                logical = None
+            if logical is None:
+                reason = getattr(
+                    budget, "last_rejection_reason", "") or \
+                    "client_rate_limit"
+                try:
+                    retry_after = float(
+                        controller._capacity_retry_after_seconds())
+                except Exception:
+                    retry_after = 0.0
+                result_diagnostic["rejection_reason"] = reason
+                result_diagnostic["retry_admission_reason"] = reason
+                result_diagnostic["retry_after_seconds"] = retry_after
+                diagnostic = controller.admission_diagnostic(
+                    client, priority, route_model)
+                diagnostic.update(result_diagnostic)
+                return ("rejected", map_admission_rejection(
+                    diagnostic, controller.get_status()))
         event = handler._admit_request(
             log_entry,
             client,
@@ -808,8 +891,13 @@ class RequestCoordinator:
             route_model,
             timeout=timeout_s,
             result_diagnostic=result_diagnostic,
+            logical=logical,
         )
         if event is not None:
+            try:
+                event._logical_ticket = logical
+            except Exception:
+                pass
             return ("admitted", event)
         reason = result_diagnostic.get("rejection_reason", "")
         if reason == "client_disconnected":
@@ -849,6 +937,13 @@ class RequestCoordinator:
             self.priority = priority
             self.ticket: Any = None
             self.released = True
+            # Request-owned logical-request ticket (one RPM unit per
+            # logical request). Picked up from the initial admission
+            # event; retried re-admissions pass the SAME ticket so the
+            # shared budget never counts another unit. None on the
+            # legacy path (no shared budget), where per-attempt
+            # counting is unchanged.
+            self.logical_ticket: Any = None
             # P1-02: unconfirmed-release diagnostics. ``release_error``
             # keeps the most recent controller failure (None after a
             # confirmed release); ``release_attempts`` counts every
@@ -874,6 +969,12 @@ class RequestCoordinator:
             """Take ownership of an already-acquired ticket."""
             self.ticket = ticket
             self.released = False
+            try:
+                carried = getattr(ticket, "_logical_ticket", None)
+            except Exception:
+                carried = None
+            if carried is not None:
+                self.logical_ticket = carried
 
         def release(self, *, cancelled: bool = False) -> None:
             """Release the held ticket (idempotent, fail-closed).
@@ -901,6 +1002,31 @@ class RequestCoordinator:
             self.released = True
             self.release_error = None
 
+        def close_logical(self) -> None:
+            """Close the request-owned logical ticket, if any.
+
+            Called once when the logical request finally settles
+            (see ``settle_delegation``): marks the ticket closed on
+            the shared budget that issued it. Never raises; physical
+            capacity was already released and log completion must
+            not depend on this bookkeeping.
+            """
+            ticket = self.logical_ticket
+            self.logical_ticket = None
+            if ticket is None:
+                return
+            try:
+                budget = getattr(
+                    self.controller(), "shared_budget", None)
+            except Exception:
+                budget = None
+            if budget is None:
+                return
+            try:
+                budget.complete_logical_request(ticket)
+            except Exception:
+                pass
+
         def reacquire(self, *, timeout_s: float,
                       wait_for_cooldown: bool, attempt: int,
                       log_entry: Any = None,
@@ -918,7 +1044,8 @@ class RequestCoordinator:
                 log_entry, self.client, self.RETRY_PRIORITY,
                 self.route_model, timeout=timeout_s, attempt=attempt,
                 wait_for_cooldown=wait_for_cooldown,
-                result_diagnostic=result_diagnostic)
+                result_diagnostic=result_diagnostic,
+                logical=self.logical_ticket)
             if event is not None:
                 self.ticket = event
                 self.priority = self.RETRY_PRIORITY
@@ -1329,6 +1456,109 @@ class RequestCoordinator:
                 attempt_id = physical_attempt_id(
                     plan.logical_request_id, physical.number)
                 attempt_ids.append(attempt_id)
+                # Authoritative dispatch authorization (P0): the final
+                # boundary before a physical upstream attempt. A route
+                # disabled after credential acquisition and admission
+                # still denies THIS dispatch -- each retry re-checks,
+                # so a disable issued mid-retry takes effect on the
+                # next attempt. Already-authorized in-flight attempts
+                # settle normally; denial is for new dispatches only.
+                # Proven pre-dispatch refusal: no ledger dispatch
+                # marker, no socket, evidence NOT_SENT, no replay.
+                from gateway.credentials.route_state import (
+                    RouteDisabledError as _RouteDisabled,
+                    disable_version as _route_version,
+                    require_route_enabled as _require_route,
+                )
+                try:
+                    dispatch_generation = (
+                        _require_route(route_name)
+                        if (route_name or "").strip() else 0)
+                except _RouteDisabled as exc:
+                    result = AttemptResult(
+                        adapter_name=adapter_name,
+                        target=target,
+                        request=request,
+                        error=ProviderError(
+                            kind=ProviderErrorKind.ROUTE_DISABLED,
+                            message="refused before dispatch: %s" % (exc,),
+                        ),
+                        evidence=ExecutionOutcome.NOT_SENT,
+                        route_disable_generation=(
+                            _route_version(route_name)),
+                    )
+                    last_result = result
+                    reason = ("route disabled, no dispatch: %s"
+                              % (result.error.message,))
+                    if log_entry is not None:
+                        try:
+                            log_entry.gateway_error_code = (
+                                "ROUTE_DISABLED")
+                            log_entry.retry_decision = (
+                                "no_retry_route_disabled")
+                        except Exception:
+                            pass
+                    try:
+                        logical.transition(
+                            RequestState.FAILED,
+                            "route disabled before dispatch; no replay")
+                    except Exception:
+                        pass
+                    outcome = "failed"
+                    break
+                # P0-1: recheck credential eligibility against the BOUND
+                # identity before every dispatch, including retries. A
+                # provider-confirmed exhaustion recorded after the
+                # initial check (or during an earlier attempt) must
+                # stop the next attempt locally: no ledger dispatch
+                # marker, no socket, evidence NOT_SENT, no replay.
+                # Empty credential_id means a legacy/test caller that
+                # never bound an identity: nothing to recheck.
+                _cred_id = credential_id or ""
+                if _cred_id:
+                    try:
+                        from gateway.credentials.health import (
+                            default_registry as _health_registry)
+                        _ck_ok, _ck_state, _ck_detail = (
+                            _health_registry().dispatchable(_cred_id))
+                    except Exception:
+                        _ck_ok, _ck_state, _ck_detail = True, "", ""
+                    if not _ck_ok:
+                        result = AttemptResult(
+                            adapter_name=adapter_name,
+                            target=target,
+                            request=request,
+                            error=ProviderError(
+                                kind=ProviderErrorKind
+                                .CREDENTIAL_UNAVAILABLE,
+                                message=(
+                                    "refused before dispatch: "
+                                    "credential %s is %s: %s"
+                                    % (_cred_id, _ck_state,
+                                       _ck_detail)),
+                            ),
+                            evidence=ExecutionOutcome.NOT_SENT,
+                        )
+                        last_result = result
+                        reason = ("credential ineligible, no dispatch: "
+                                  "%s" % (result.error.message,))
+                        if log_entry is not None:
+                            try:
+                                log_entry.gateway_error_code = (
+                                    "CREDENTIAL_UNAVAILABLE")
+                                log_entry.retry_decision = (
+                                    "no_retry_credential_unavailable")
+                            except Exception:
+                                pass
+                        try:
+                            logical.transition(
+                                RequestState.FAILED,
+                                "credential ineligible before dispatch; "
+                                "no replay")
+                        except Exception:
+                            pass
+                        outcome = "failed"
+                        break
                 self.note_attempt_dispatch(
                     plan, attempt_id=attempt_id,
                     # P0-02: the marker must cite the reservation that
@@ -1404,6 +1634,18 @@ class RequestCoordinator:
                         amended = None
                     if amended is not None:
                         result = amended
+                # Pin the authorizing policy generation on the final
+                # result (delivery may have replaced the object above):
+                # dispatch records cite the exact route-policy version
+                # that authorized this attempt. Best-effort; never
+                # breaks the attempt record.
+                try:
+                    if getattr(result, "route_disable_generation", 0) in (
+                            0, None):
+                        result.route_disable_generation = (
+                            dispatch_generation)
+                except Exception:
+                    pass
                 if output_committed is not None:
                     try:
                         committed = bool(output_committed())
@@ -1445,6 +1687,56 @@ class RequestCoordinator:
                     and 200 <= int(result.status or 0) < 300
                     and not result.terminal_incomplete
                 )
+                try:
+                    # Credential-scoped health: a provider-confirmed
+                    # quota/auth rejection marks THAT key unavailable
+                    # for new dispatches (other keys unaffected); a
+                    # success clears a transient cooldown -- but only
+                    # when this attempt started at or after the last
+                    # state change, so an older in-flight success can
+                    # never clear a newer cooldown.
+                    # Best-effort: never breaks the attempt record.
+                    from gateway.credentials.health import default_registry
+                    _err_kind = getattr(
+                        getattr(getattr(result, "error", None),
+                                "kind", None), "value", "") or ""
+                    if _err_kind in ("quota_exhausted", "auth_failure",
+                                     "rate_limited") or succeeded:
+                        # P0-1: record against the BOUND identity only.
+                        # The old env-var guess is removed: an empty
+                        # credential_id means a legacy/test caller with
+                        # no bound identity, and inventing one here
+                        # would attribute one credential's exhaustion
+                        # to an unrelated identity sharing the
+                        # environment. No identity: no health update.
+                        _identity = credential_id or ""
+                        if _identity:
+                            _registry = default_registry()
+                            if _err_kind == "quota_exhausted":
+                                _registry.mark_exhausted(
+                                    _identity,
+                                    "provider reported quota exhaustion")
+                            elif _err_kind == "auth_failure":
+                                _registry.mark_auth_failed(
+                                    _identity,
+                                    "provider rejected the credential")
+                            elif _err_kind == "rate_limited":
+                                _retry_after = 60.0
+                                try:
+                                    _retry_after = float(
+                                        getattr(result.error, "retry_after",
+                                                60.0) or 60.0)
+                                except (TypeError, ValueError):
+                                    _retry_after = 60.0
+                                _registry.mark_rate_limited(
+                                    _identity, retry_after_s=_retry_after)
+                            elif succeeded:
+                                _registry.note_success(
+                                    _identity,
+                                    observed_at=getattr(
+                                        physical, "started_at", None))
+                except Exception:
+                    pass
                 try:
                     logical.complete_attempt(
                         physical,
@@ -1911,6 +2203,7 @@ class RequestCoordinator:
         try:
             if holder is not None:
                 holder.release(cancelled=cancelled)
+                holder.close_logical()
         finally:
             try:
                 if resources is not None:

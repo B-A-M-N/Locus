@@ -53,7 +53,6 @@ from gateway.providers.base import (
     TranslationMode,
     UsageProvenance,
     check_feature_request,
-    _parse_sse_event,
     decode_json_body,
     extract_retry_after,
     join_upstream_url,
@@ -64,6 +63,7 @@ from gateway.providers.base import (
 )
 from gateway.providers.openai_compatible import _nested_cached_tokens
 from gateway.routing import EDGE_REJECTION_MARKERS
+from gateway.streaming import _parse_sse_event
 
 ANTHROPIC_MESSAGES_PATH = "/v1/messages"
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
@@ -247,6 +247,7 @@ class FreeInferenceAdapter(FramedStreamAdapter):
             credential_secret=credential.secret, body_length=body_length,
             extra_headers=sanitize_client_headers(target.extra_headers),
             adapter_name="freeinference",
+            managed_route=getattr(credential, "managed_route", False),
         )
         headers["Content-Type"] = "application/json"
         headers["Accept-Encoding"] = "identity"

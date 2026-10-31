@@ -255,7 +255,8 @@ class CutoverLiveHarness(unittest.TestCase):
 
         request = urllib.request.Request(
             base + path, data=body, method="POST",
-            headers={"Content-Type": "application/json"})
+            headers={"Content-Type": "application/json",
+                     "X-FI-Local-Client": "freeze-test"})
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return (response.status, response.read())
@@ -266,7 +267,8 @@ class CutoverLiveHarness(unittest.TestCase):
         import urllib.error
         import urllib.request
 
-        request = urllib.request.Request(base + path, method="GET")
+        request = urllib.request.Request(base + path, method="GET",
+                                           headers={"X-FI-Local-Client": "freeze-test"})
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return (response.status, response.read())

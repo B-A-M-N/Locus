@@ -17,8 +17,10 @@ import json
 import os
 import sqlite3
 import threading
+import time
 import uuid
 import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -838,6 +840,15 @@ class SqliteSpendLedger:
         self._closed = True
         self._constructed = False
         self._creator_pid = os.getpid()
+        # Contention telemetry: lock-wait and per-operation latency.
+        # Updated only while holding the instance lock, so the counters
+        # stay exact without the GIL. Read via diagnostics().
+        self._lock_wait_total_s = 0.0
+        self._lock_wait_count = 0
+        self._lock_wait_max_s = 0.0
+        self._op_total_s: Dict[str, float] = {}
+        self._op_count: Dict[str, int] = {}
+        self._op_max_s: Dict[str, float] = {}
         if in_memory or path is None or str(path) == ":memory:":
             name = ":memory:"
         else:
@@ -1015,6 +1026,59 @@ class SqliteSpendLedger:
 
     # -- internal -----------------------------------------------------------
 
+    @contextmanager
+    def _timed(self, kind: str):
+        """Serialize on the instance lock while timing the wait and op.
+
+        Lock-wait latency exposes contention; per-kind operation latency
+        exposes slow transactions (including WAL commit and durable
+        settlement). Counter updates happen while holding the lock, so
+        they are exact with or without the GIL. Never nests: timed
+        public methods call only plain (already-locked or lock-free)
+        helpers, never another timed method.
+        """
+        acquire_start = time.monotonic()
+        self._lock.acquire()
+        waited = time.monotonic() - acquire_start
+        op_start = time.monotonic()
+        try:
+            yield
+        finally:
+            elapsed = time.monotonic() - op_start
+            self._lock_wait_total_s += waited
+            self._lock_wait_count += 1
+            if waited > self._lock_wait_max_s:
+                self._lock_wait_max_s = waited
+            self._op_total_s[kind] = (
+                self._op_total_s.get(kind, 0.0) + elapsed)
+            self._op_count[kind] = self._op_count.get(kind, 0) + 1
+            if elapsed > self._op_max_s.get(kind, 0.0):
+                self._op_max_s[kind] = elapsed
+            self._lock.release()
+
+    def diagnostics(self) -> Dict[str, Any]:
+        """Contention snapshot for status views and benchmarks.
+
+        Reports lock-wait totals/max and per-operation latency
+        totals/max/counts. Content-free: counts and timings only, no
+        spend content or credential material.
+        """
+        with self._lock:
+            ops = {
+                kind: {
+                    "count": self._op_count.get(kind, 0),
+                    "total_s": self._op_total_s.get(kind, 0.0),
+                    "max_s": self._op_max_s.get(kind, 0.0),
+                }
+                for kind in self._op_count
+            }
+            return {
+                "lock_wait_total_s": self._lock_wait_total_s,
+                "lock_wait_count": self._lock_wait_count,
+                "lock_wait_max_s": self._lock_wait_max_s,
+                "operations": ops,
+            }
+
     def _ensure_open(self) -> None:
         if (getattr(self, "_creator_pid", None) is not None
                 and self._creator_pid != os.getpid()):
@@ -1099,7 +1163,7 @@ class SqliteSpendLedger:
         """
         if not attempt_id:
             return
-        with self._lock:
+        with self._timed("note_dispatch"):
             self._ensure_open()
             assert self._conn is not None
             now = _store_ts(datetime.now(timezone.utc))
@@ -1142,7 +1206,7 @@ class SqliteSpendLedger:
         for operator review, never silently released as if no spending
         occurred. Completed attempts are untouched.
         """
-        with self._lock:
+        with self._timed("reconcile_unsettled"):
             self._ensure_open()
             assert self._conn is not None
             rows = self._conn.execute(
@@ -1162,7 +1226,7 @@ class SqliteSpendLedger:
 
     def attempt_state(self, attempt_id: str) -> Optional[str]:
         """Lifecycle state for an attempt, or None when unknown."""
-        with self._lock:
+        with self._timed("attempt_state"):
             self._ensure_open()
             assert self._conn is not None
             row = self._conn.execute(
@@ -1191,7 +1255,7 @@ class SqliteSpendLedger:
                     SpendLedger._TERMINAL_LIFECYCLE_STATES)))
         if not attempt_id:
             return
-        with self._lock:
+        with self._timed("settle_attempt_lifecycle"):
             self._ensure_open()
             assert self._conn is not None
             row = self._conn.execute(
@@ -1220,7 +1284,7 @@ class SqliteSpendLedger:
         """
         if not states:
             return []
-        with self._lock:
+        with self._timed("outstanding_liabilities"):
             self._ensure_open()
             assert self._conn is not None
             placeholders = ", ".join("?" for _ in states)
@@ -1265,7 +1329,7 @@ class SqliteSpendLedger:
 
     def record(self, entry: SpendEntry) -> SpendEntry:
         """Append one priced entry. Returns the entry for chaining."""
-        with self._lock:
+        with self._timed("record"):
             self._ensure_open()
             assert self._conn is not None
             self._conn.execute(self._INSERT, self._params(entry))
@@ -1311,7 +1375,7 @@ class SqliteSpendLedger:
         """
         if not entry.attempt_id:
             return self.record(entry)
-        with self._lock:
+        with self._timed("record_idempotent"):
             self._ensure_open()
             assert self._conn is not None
             existing_row = self._fetch_by_attempt_id(entry.attempt_id)
@@ -1335,7 +1399,7 @@ class SqliteSpendLedger:
     def entries(self, query: Optional[SpendQuery] = None) -> List[SpendEntry]:
         """Snapshot of matching entries (new list, caller-owned)."""
         query = query or SpendQuery()
-        with self._lock:
+        with self._timed("entries"):
             self._ensure_open()
             assert self._conn is not None
             rows = self._conn.execute(
@@ -1394,7 +1458,7 @@ class SqliteSpendLedger:
         return self.sum_spend(query, **period)
 
     def __len__(self) -> int:
-        with self._lock:
+        with self._timed("__len__"):
             self._ensure_open()
             assert self._conn is not None
             (count,) = self._conn.execute(
@@ -1421,7 +1485,7 @@ class SqliteSpendLedger:
         # Decide under the instance lock; registry removal happens
         # after releasing it (never nested reverse). Lock order is
         # registry-then-instance only.
-        with self._lock:
+        with self._timed("close"):
             if self._closed or self._conn is None:
                 self._conn = None
                 self._closed = True

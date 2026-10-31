@@ -2738,5 +2738,104 @@ class OutputExposureLiveTests(unittest.TestCase):
         return body
 
 
+class RouteDisableDispatchTests(unittest.TestCase):
+    """Dispatch-boundary fencing for operator route disable.
+
+    A disable acknowledged while a request is already admitted must deny
+    the physical upstream dispatch (zero upstream contact), even though
+    credential binding and admission already succeeded.
+
+    Composition (not inheritance): reuses the live-harness helpers of
+    CoordinatorReadmitAdversarialTests without re-running its suite.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        CoordinatorReadmitAdversarialTests.setUpClass()
+
+    @classmethod
+    def tearDownClass(cls):
+        CoordinatorReadmitAdversarialTests.tearDownClass()
+
+    def setUp(self):
+        from gateway.credentials import route_state
+        with route_state._lock:
+            self._route_snap = (
+                route_state._known,
+                dict(route_state._disabled),
+                dict(route_state._versions))
+
+    def tearDown(self):
+        from gateway.credentials import route_state
+        known, disabled, versions = self._route_snap
+        with route_state._lock:
+            route_state._known = known
+            route_state._disabled.clear()
+            route_state._disabled.update(disabled)
+            route_state._versions.clear()
+            route_state._versions.update(versions)
+
+    def _h(self):
+        helper = CoordinatorReadmitAdversarialTests()
+        helper.setUp()
+        return helper
+
+    def test_disable_mid_flight_denies_dispatch(self):
+        helper = self._h()
+        from gateway.credentials import route_state
+        Upstream.scenario = "ok"
+        handler, ctl = helper._live()
+        route_state.register_known_environments(["test-env"])
+        self.addCleanup(route_state.enable_route, "test-env")
+        fired = []
+
+        def _disable_once():
+            if not fired:
+                fired.append(True)
+                route_state.disable_route("test-env")
+            return False
+
+        handler._client_is_disconnected = _disable_once
+        url = helper._url()
+        plan = helper._plan(url, "leak-disable-midflight")
+        entry = helper._entry("leak-disable-midflight")
+        handled, holder, entry = helper._admit_and_run(
+            handler, ctl, plan, "m", "client-a",
+            entry)
+        self.assertTrue(handled)
+        self.assertTrue(fired, "disable hook must fire during execution")
+        status, _head, downstream_body = helper._downstream(handler)
+        self.assertEqual(status, 503)
+        payload = json.loads(downstream_body.decode("utf-8"))
+        self.assertEqual(payload["error"]["code"],
+                         "GATEWAY_ROUTE_DISABLED")
+        self.assertEqual(Upstream.hits.get("ok", 0), 0)
+        self.assertFalse(holder.held)
+        self.assertEqual(helper._active(ctl), 0)
+        self.assertEqual(ctl._accounting_anomalies, 0)
+
+    def test_disable_unknown_route_rejected(self):
+        from gateway.credentials import route_state
+        from gateway.credentials.route_state import UnknownRouteError
+        # Once the process publishes its closed environment set (as
+        # production startup does), typos are refused, not silently
+        # administered.
+        route_state.register_known_environments(["test-env"])
+        with self.assertRaises(UnknownRouteError):
+            route_state.disable_route("no-such-route-xyz")
+        with self.assertRaises(UnknownRouteError):
+            route_state.enable_route("no-such-route-xyz")
+
+    def test_registry_failure_fails_closed(self):
+        from unittest import mock
+        from gateway.credentials import route_state
+        from gateway.credentials.route_state import RouteDisabledError
+        # A corrupted registry mapping must deny the route (raising),
+        # never read as "not disabled".
+        with mock.patch.object(route_state, "_disabled", None):
+            with self.assertRaises(RouteDisabledError):
+                route_state.require_route_enabled("test-env")
+
+
 if __name__ == "__main__":
     unittest.main()

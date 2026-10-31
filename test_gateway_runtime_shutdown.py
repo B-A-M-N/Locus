@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.request
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -332,6 +333,105 @@ class ShutdownAccountingOwnershipTests(unittest.TestCase):
                 reopened.close()
         finally:
             tmp.cleanup()
+
+
+class StopReceiptTests(unittest.TestCase):
+    """P0-3: the operator-stop reply must not claim a completed
+    shutdown when the drain was partial."""
+
+    def test_completed_stop(self) -> None:
+        from gateway.runtime.entrypoint import _stop_receipt
+        receipt = _stop_receipt(False, True, 30.0)
+        self.assertTrue(receipt["stop_requested"])
+        self.assertFalse(receipt["already"])
+        self.assertTrue(receipt["drained"])
+        self.assertTrue(receipt["shutdown_complete"])
+        self.assertFalse(receipt["incomplete_drain"])
+
+    def test_partial_drain_is_not_complete(self) -> None:
+        from gateway.runtime.entrypoint import _stop_receipt
+        receipt = _stop_receipt(False, False, 30.0)
+        self.assertTrue(receipt["stop_requested"])
+        self.assertFalse(receipt["drained"])
+        # The release-blocking lie: shutdown_complete must track the
+        # drain outcome, never report True on a partial drain.
+        self.assertFalse(receipt["shutdown_complete"])
+        self.assertTrue(receipt["incomplete_drain"])
+
+    def test_repeat_stop_is_idempotent(self) -> None:
+        from gateway.runtime.entrypoint import _stop_receipt
+        receipt = _stop_receipt(True, False, 30.0)
+        self.assertTrue(receipt["stop_requested"])
+        self.assertTrue(receipt["already"])
+        self.assertNotIn("shutdown_complete", receipt)
+
+
+class GatewayShutdownSignalTests(unittest.TestCase):
+    """P0-3: parked retry waits observe the operator-stop signal."""
+
+    def test_unset_signal_reads_false(self) -> None:
+        from gateway.runtime.http import _gateway_shutdown_set
+        handler = unittest.mock.Mock()
+        handler.runtime.shutdown_signal = threading.Event()
+        self.assertFalse(_gateway_shutdown_set(handler))
+
+    def test_set_signal_reads_true(self) -> None:
+        from gateway.runtime.http import _gateway_shutdown_set
+        handler = unittest.mock.Mock()
+        signal = threading.Event()
+        signal.set()
+        handler.runtime.shutdown_signal = signal
+        self.assertTrue(_gateway_shutdown_set(handler))
+
+    def test_mock_runtime_never_reads_as_shutdown(self) -> None:
+        # MagicMock auto-materializes .shutdown_signal with a truthy
+        # is_set(); the isinstance gate must reject it.
+        from gateway.runtime.http import _gateway_shutdown_set
+        handler = unittest.mock.Mock()
+        self.assertFalse(_gateway_shutdown_set(handler))
+
+    def test_missing_runtime_reads_false(self) -> None:
+        from gateway.runtime.http import _gateway_shutdown_set
+        handler = unittest.mock.Mock(spec=[])
+        self.assertFalse(_gateway_shutdown_set(handler))
+
+    def test_stop_sets_signal_observed_by_waits(self) -> None:
+        # End to end at the seam: shutdown_runtime sets the same
+        # event object that _gateway_shutdown_set observes.
+        from http.server import BaseHTTPRequestHandler
+        from gateway.runtime.http import _gateway_shutdown_set
+        from gateway.runtime.server import shutdown_runtime
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+        server = BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0), _Handler, max_workers=2,
+            header_timeout=5.0)
+        # BaseServer.shutdown() blocks until the serve_forever() loop
+        # observes it: without a live server thread shutdown_runtime()
+        # deadlocks here instead of draining. Run the real loop so the
+        # test exercises the actual lifecycle, not a mock.
+        serve_thread = threading.Thread(
+            target=server.serve_forever, name="test-gateway-server",
+            daemon=True)
+        signal = threading.Event()
+        handler = unittest.mock.Mock()
+        handler.runtime = unittest.mock.Mock()
+        handler.runtime.shutdown_signal = signal
+        self.assertFalse(_gateway_shutdown_set(handler))
+        serve_thread.start()
+        try:
+            self.assertTrue(
+                shutdown_runtime(server, timeout=5.0,
+                                 cancel_event=signal))
+        finally:
+            server.server_close()
+        serve_thread.join(timeout=10.0)
+        self.assertFalse(serve_thread.is_alive())
+        self.assertTrue(signal.is_set())
+        self.assertTrue(_gateway_shutdown_set(handler))
 
 
 if __name__ == "__main__":

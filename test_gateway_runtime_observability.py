@@ -158,8 +158,19 @@ class LiveTelemetryTests(unittest.TestCase):
             # downstream request.
             self.assertEqual(row["requests"], 2)
             self.assertEqual(row["errors"], 1)
-            entries = [e for e in gateway.log_entries()
-                       if "event_type" not in e]
+            # The log write lands in settle after delivery; poll for the
+            # expected content instead of asserting a first read, which
+            # races the write when threads execute truly in parallel
+            # (no-GIL). Same convention as
+            # test_request_log_has_provenance_without_secrets.
+            deadline = time.monotonic() + 5.0
+            entries = []
+            while time.monotonic() < deadline:
+                entries = [e for e in gateway.log_entries()
+                           if "event_type" not in e]
+                if entries:
+                    break
+                time.sleep(0.05)
             # One record for the logical request, carrying both physical
             # attempts with distinct identities.
             self.assertEqual(len(entries), 1)

@@ -117,6 +117,41 @@ class Runtime:
                     generation=self.generation.generation + 1,
                 )
             self.generation = published
+        # The candidate passed validation (health snapshot included):
+        # now adopt its durable exclusions into the live registry.
+        # Post-publication by design -- a rejected candidate never
+        # reaches this point, so preparation cannot pollute live
+        # state. Load failures here are recorded on the registry for
+        # readiness; there is no validated prior state to roll back
+        # to, so installation itself is not unwound.
+        try:
+            from gateway.credentials.health import (
+                activate_credential_health)
+            activate_credential_health()
+        except Exception:
+            pass
+        # Publish the administrable route set for the installed
+        # generation: a reload that adds an environment makes it
+        # administrable (and dispatchable); a reload that removes one
+        # retires it so no stale binding stays executable. Disabled
+        # states carry forward for retained routes; see
+        # sync_known_environments for removal semantics.
+        try:
+            from gateway.credentials import route_state as _route_state
+            from gateway.credentials.resolution import (
+                MANAGED_ONLY_ENVIRONMENTS)
+            _controllers = (
+                getattr(published, "controllers", None) or {})
+            _known_routes = set(_controllers.keys()) | set(
+                MANAGED_ONLY_ENVIRONMENTS)
+            _provider_primary = (
+                getattr(getattr(published, "config", None),
+                        "provider_id", "") or "").strip()
+            if _provider_primary:
+                _known_routes.add(_provider_primary)
+            _route_state.sync_known_environments(_known_routes)
+        except Exception:
+            pass
         return self.generation
 
 
@@ -290,6 +325,58 @@ def build_generation(
 
     prev_credential_manager = getattr(previous, "credential_manager", None)
     credential_manager = credential_manager_from_env(prev_credential_manager)
+    # Durable credential-health exclusions survive process restarts: an
+    # exhausted/quarantined key stays unavailable until its reset
+    # condition or operator requalification, never silently revived by
+    # a restart. Opt-in via FI_GW_CREDENTIAL_HEALTH_FILE; when unset,
+    # behavior is unchanged (process-local only). Reloads reuse the
+    # live in-memory table, which every mutation already persisted.
+    # P1-8: validate the durable health snapshot against a scratch
+    # registry. Candidate preparation must not mutate the live
+    # process-global registry (path or state) before the candidate is
+    # installed; activation happens in build_runtime/install_generation.
+    # A corrupt/unreadable snapshot in durable mode fails the candidate:
+    # starting without required exclusions is silent fail-open.
+    _health_path = os.environ.get(
+        "FI_GW_CREDENTIAL_HEALTH_FILE", "").strip()
+    if _health_path:
+        from gateway.credentials.health import (
+            LOAD_CORRUPT, LOAD_FRESH, CredentialHealthRegistry,
+            classify_health_load)
+        _scratch = CredentialHealthRegistry()
+        _scratch.set_persistence_path(_health_path)
+        _scratch_loaded, _scratch_error = _scratch.load(_health_path)
+        _health_category = classify_health_load(
+            _scratch_loaded, _scratch_error)
+        if _health_category == LOAD_CORRUPT:
+            raise RuntimeError(
+                "credential-health snapshot is unreadable (%s); "
+                "refusing candidate rather than starting without "
+                "durable exclusions" % (_scratch_error,))
+        if (_health_category == LOAD_FRESH
+                and not os.path.exists(_health_path)):
+            # Missing file is a normal first start -- but only where
+            # the snapshot can actually be created. An uncreatable
+            # path would silently downgrade durability to memory-only
+            # after this candidate passes.
+            _health_parent = os.path.dirname(_health_path) or "."
+            if not (os.path.isdir(_health_parent) and os.access(
+                    _health_parent, os.W_OK)):
+                raise RuntimeError(
+                    "credential-health snapshot %r cannot be created "
+                    "(directory missing or not writable); refusing "
+                    "candidate rather than starting without durable "
+                    "exclusions" % (_health_path,))
+    # P1-6: fail the candidate when two environment identities resolve
+    # to the same upstream secret (e.g. a launcher aliasing the Jev
+    # key to the general OpenRouter key), unless the sharing is
+    # explicitly allowed -- and when a declared managed-only route
+    # (Jev) has no usable credential at all. Runs for startup and
+    # reload alike, before the generation serves anything.
+    from gateway.credentials.resolution import (
+        validate_candidate_credential_isolation)
+    validate_candidate_credential_isolation(
+        environments, config.provider_id, manager=credential_manager)
     # P1-04: every handle acquired below is tracked. A later binding
     # failure rolls back ONLY newly acquired handles (a fresh
     # credential store, a freshly opened ledger, disposable build
@@ -433,6 +520,19 @@ def build_runtime(config: Any, source: str = "startup") -> Runtime:
     generation = build_generation(
         config, generation_number=generation_number, source=source
     )
+    # Startup adopts the validated durable exclusions into the live
+    # registry before the gateway accepts requests. A snapshot that
+    # became unreadable after candidate validation fails startup
+    # loudly rather than silently dropping required exclusions.
+    from gateway.credentials.health import (
+        LOAD_CORRUPT, activate_credential_health)
+    _activated, _activation_error, _activation_category = (
+        activate_credential_health())
+    if _activation_category == LOAD_CORRUPT:
+        raise RuntimeError(
+            "credential-health snapshot is unreadable at startup "
+            "(%s); refusing to serve without durable exclusions" % (
+                _activation_error,))
     audit_log = None
     if manager is not None:
         try:

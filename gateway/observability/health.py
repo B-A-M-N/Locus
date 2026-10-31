@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Mapping, Optional
 __all__ = [
     "HEALTHY",
     "ProviderHealthReporter",
+    "credential_health_readiness",
     "seed_provider_health",
     "UNREADY",
     "DEGRADED",
@@ -41,6 +42,37 @@ __all__ = [
     "ProviderHealthInput",
     "HealthService",
 ]
+
+
+def credential_health_readiness() -> Dict[str, Any]:
+    """Durable credential-health state as a readiness input.
+
+    Returns ``{"section": {...}, "blocks_ready": bool}``. The section
+    carries only non-secret durability evidence (configuration,
+    degradation, load category, sanitized error classes, revisions).
+    ``blocks_ready`` is true only when durability is opted in AND
+    degraded: required exclusions may then be unknown, so the gateway
+    must not report ready. Never raises; an unreadable registry
+    degrades to an unconfigured section that blocks nothing.
+    """
+    try:
+        from gateway.credentials.health import default_registry
+        status = default_registry().persistence_status()
+    except Exception:
+        return {"section": {"configured": False, "degraded": False,
+                            "unknown": True},
+                "blocks_ready": False}
+    section = {
+        "configured": bool(status.get("configured")),
+        "degraded": bool(status.get("degraded")),
+        "last_load_category": status.get("last_load_category"),
+        "last_error": status.get("last_error"),
+        "last_load_error": status.get("last_load_error"),
+        "written_rev": status.get("written_rev"),
+        "applied_rev": status.get("applied_rev"),
+    }
+    blocks = bool(status.get("configured") and status.get("degraded"))
+    return {"section": section, "blocks_ready": blocks}
 
 HEALTHY = "healthy"
 UNREADY = "unready"

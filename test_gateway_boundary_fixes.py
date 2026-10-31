@@ -358,6 +358,16 @@ class GatewayBoundaryTests(unittest.TestCase):
         self.assertEqual(before, {key: len(state.snapshot()) for key, state in self.states.items()})
 
     def reset_controller(self, environment):
+        # Credential health is a process-global authority that survives
+        # controller replacement (as in production generation reloads).
+        # Each isolation subtest starts from a clean slate, so reset it
+        # alongside the controllers; within-subtest suppression is
+        # unaffected because nothing resets mid-subtest.
+        try:
+            from gateway.credentials.health import default_registry
+            default_registry().reset()
+        except Exception:
+            pass
         self.controllers[environment].close()
         provider_id = "freeinference" if environment == "freeinference" else "staging"
         origin_name = "production" if environment == "freeinference" else "staging"

@@ -7,11 +7,12 @@ source-text assertions. Stdlib-only, loopback-only.
 
 Covers, per the round-3 review:
 
-- the status endpoint's GATING DECISION follows the ACTIVE configuration
-  generation: a gateway started cooperative that later reloads to
-  authenticated must gate the status endpoint from that point on (401 with
-  no credential, 200 with the credential); a cooperative gateway that never
-  reloads still answers status ungated;
+- the DETAILED status endpoint is gated by the status credential
+  regardless of identity mode (loopback is not authentication): 401 with
+  no credential, 200 with the credential -- both before and after a
+  reload, proving the gate resolves the ACTIVE generation's key rather
+  than stale startup state; trivial liveness probes stay open on their
+  own endpoints;
 - the adapter auth-scheme fallback records only the exception TYPE NAME in
   both the warning log and the durable audit record — the exception MESSAGE
   (which could embed request-derived or credential material from a
@@ -95,41 +96,49 @@ class StatusGateFollowsActiveGenerationTestCase(unittest.TestCase):
         with urllib.request.urlopen(request, timeout=10.0) as response:
             return response.status
 
+    def _status_with_key(self, gateway, key=None):
+        request = urllib.request.Request(
+            gateway.url + "/__fi_gateway_status",
+            headers={STATUS_HEADER: key} if key else {},
+        )
+        with urllib.request.urlopen(request, timeout=10.0) as response:
+            return (response.status,
+                    json.loads(response.read().decode("utf-8")))
+
     def test_reloaded_authenticated_generation_gates_status(self):
         gateway, manager = self._gateway()
-        # Precondition: startup generation is cooperative, so status is
-        # ungated before the reload.
+        # Detailed status is gated even while cooperative: loopback is
+        # not authentication, whatever the identity mode.
         self.assertEqual(
             manager.snapshot.config.client_identity_mode, "cooperative")
-        status, _body = gateway.get_text("/__fi_gateway_status")
-        self.assertEqual(status, 200)
-        # The admin promotes the ACTIVE generation to authenticated.
-        self.assertEqual(self._reload_to_authenticated(gateway), 200)
-        self.assertEqual(
-            manager.snapshot.config.client_identity_mode, "authenticated")
-        # The admission controllers still carry the STARTUP cooperative
-        # config: the gate decision must read the ACTIVE generation, not the
-        # stale controllers. No credential -> 401 with the fixed error code.
         status, body = gateway.get_text("/__fi_gateway_status")
         self.assertEqual(status, 401)
         self.assertEqual(
             json.loads(body)["error"]["code"], "gateway_authentication_required")
-        # The correct credential is accepted.
-        request = urllib.request.Request(
-            gateway.url + "/__fi_gateway_status",
-            headers={STATUS_HEADER: STATUS_KEY},
-        )
-        with urllib.request.urlopen(request, timeout=10.0) as response:
-            request_status = response.status
-            payload = json.loads(response.read().decode("utf-8"))
+        request_status, payload = self._status_with_key(gateway, STATUS_KEY)
+        self.assertEqual(request_status, 200)
+        self.assertIn("environments", payload)
+        # The admin promotes the ACTIVE generation to authenticated.
+        self.assertEqual(self._reload_to_authenticated(gateway), 200)
+        self.assertEqual(
+            manager.snapshot.config.client_identity_mode, "authenticated")
+        # The gate still resolves the ACTIVE generation after the swap:
+        # no credential -> 401, correct credential -> 200.
+        status, body = gateway.get_text("/__fi_gateway_status")
+        self.assertEqual(status, 401)
+        request_status, payload = self._status_with_key(gateway, STATUS_KEY)
         self.assertEqual(request_status, 200)
         self.assertIn("environments", payload)
 
-    def test_cooperative_gateway_without_reload_stays_ungated(self):
+    def test_cooperative_gateway_without_reload_stays_gated(self):
         gateway, _manager = self._gateway()
         status, body = gateway.get_text("/__fi_gateway_status")
-        self.assertEqual(status, 200)
-        self.assertIn("environments", json.loads(body))
+        self.assertEqual(status, 401)
+        self.assertEqual(
+            json.loads(body)["error"]["code"], "gateway_authentication_required")
+        request_status, payload = self._status_with_key(gateway, STATUS_KEY)
+        self.assertEqual(request_status, 200)
+        self.assertIn("environments", payload)
 
 
 class AdapterFailClosedExceptionHygieneTestCase(unittest.TestCase):

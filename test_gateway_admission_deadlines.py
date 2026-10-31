@@ -69,8 +69,9 @@ class AdmissionDeadlineTests(unittest.TestCase):
                     "same-client", model=f"h{i}", ticket=ticket,
                 )
 
-            # The shared client counter combines both environment controllers:
-            # 12 Meta + 4 Hermes are accepted, the seventeenth is refused.
+            # Client allowance is route-specific: the meta scope holds
+            # 12 of its own 16, so a 13th meta request is admitted even
+            # though the same label also holds hermes slots.
             tickets = []
             for i in range(12):
                 tickets.append(controllers["meta"].acquire(
@@ -80,12 +81,27 @@ class AdmissionDeadlineTests(unittest.TestCase):
                     "same-client", model=f"x{i}"))
             self.assertTrue(all(tickets))
             self.assertEqual(budget.gateway_active, 16)
+            over = controllers["meta"].acquire(
+                "same-client", model="m-over", timeout=0)
+            self.assertIsNotNone(over)
+            tickets.append(over)
+            # Fill the meta scope to its own 16; a 17th meta request is
+            # refused against the meta scope.
+            for i in range(3):
+                tickets.append(controllers["meta"].acquire(
+                    "same-client", model=f"m-fill{i}"))
+            self.assertEqual(budget.gateway_active, 20)
             self.assertIsNone(controllers["meta"].acquire(
-                "same-client", model="m-over", timeout=0))
+                "same-client", model="m-denied", timeout=0))
             for i, ticket in enumerate(tickets[:12]):
                 controllers["meta"].release(
                     "same-client", model=f"m{i}", ticket=ticket)
-            for i, ticket in enumerate(tickets[12:]):
+            controllers["meta"].release(
+                "same-client", model="m-over", ticket=tickets[16])
+            for i, ticket in enumerate(tickets[17:20]):
+                controllers["meta"].release(
+                    "same-client", model=f"m-fill{i}", ticket=ticket)
+            for i, ticket in enumerate(tickets[12:16]):
                 controllers["hermes"].release(
                     "same-client", model=f"x{i}", ticket=ticket)
             self.assertEqual(budget.gateway_active, 0)

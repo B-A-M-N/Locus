@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional
+import time
 
 from gateway.credentials.audit import (
     ACTION_ROTATED,
@@ -104,12 +105,21 @@ class RotationTransaction:
         new_secret: SecretValue | str,
         *,
         actor: str = "",
+        emergency: bool = False,
+        drain_timeout_s: float = 30.0,
     ) -> None:
         self._manager = manager
         self._provider = provider
         self._account = account
         self._new_secret = new_secret
         self._actor = actor
+        #: Emergency revocation revokes the retired key immediately and
+        #: may interrupt in-flight work. Normal rotation drains first.
+        self._emergency = bool(emergency)
+        try:
+            self._drain_timeout_s = max(0.0, float(drain_timeout_s))
+        except (TypeError, ValueError):
+            self._drain_timeout_s = 30.0
         self.phase: str = "not_started"
         self.phases: List[str] = []
         self.outcome: Optional[RotationOutcome] = None
@@ -180,19 +190,32 @@ class RotationTransaction:
         )
         self._enter(PHASE_PROMOTED)
 
-        # Step 4: draining — existing requests keep the old version's
-        # secret until purged. Nothing blocking here; the secret is
-        # simply retained.
+        # Step 4: draining — existing leases keep the old version's
+        # secret until they release it. Revocation must wait for
+        # in-flight use to drain (bounded); revoking underneath live
+        # requests would break them. Emergency revocation skips the
+        # drain explicitly and may interrupt in-flight work.
         self._enter(PHASE_DRAINING)
+        drain_detail = "no prior version to drain"
+        if retired is not None and not self._emergency:
+            drain_detail = self._drain_retired(retired)
 
         # Step 5: revoke the old key at the provider and record the
         # outcome honestly.
         revocation_performed = False
         revocation_detail = "no prior version existed to revoke (bootstrap rotation)"
         if retired is not None:
-            revocation_performed, revocation_detail = self._revoke_retired(
-                adapter, retired
-            )
+            if not self._emergency and "timed out" in drain_detail:
+                # Leases still in flight: do NOT revoke underneath
+                # them. The retired version stays resolvable for
+                # draining leases; a later rotation purges it.
+                revocation_detail = (
+                    f"provider revocation deferred: {drain_detail}"
+                )
+            else:
+                revocation_performed, revocation_detail = self._revoke_retired(
+                    adapter, retired
+                )
             self._enter(PHASE_PROVIDER_REVOKED)
 
         outcome = RotationOutcome(
@@ -216,6 +239,7 @@ class RotationTransaction:
                 f"rotation completed; retired version="
                 f"{retired.version if retired else None}; "
                 f"validation_performed={validation_performed}; "
+                f"emergency={self._emergency}; drain={drain_detail}; "
                 f"provider_revocation_performed={revocation_performed}"
                 + (
                     f"; provider revocation NOT performed: {revocation_detail}"
@@ -228,6 +252,31 @@ class RotationTransaction:
         return self._finish(outcome)
 
     # -- steps -----------------------------------------------------------------
+
+    def _drain_retired(self, retired) -> str:
+        """Wait (bounded) for in-flight leases to release the retired version.
+
+        Returns a human-readable drain outcome. Never raises; a timeout
+        defers provider revocation rather than breaking live requests.
+        """
+        try:
+            deadline = time.monotonic() + self._drain_timeout_s
+            while True:
+                try:
+                    remaining = self._manager.inflight_count(
+                        retired.credential_id, retired.version)
+                except Exception:
+                    return "drain check unavailable; assuming drained"
+                if remaining <= 0:
+                    return "drained: no in-flight leases on retired version"
+                if time.monotonic() >= deadline:
+                    return (
+                        f"drain timed out with {remaining} in-flight "
+                        f"lease(s) remaining"
+                    )
+                time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
+        except Exception as exc:
+            return f"drain check failed: {type(exc).__name__}"
 
     def _revoke_retired(
         self, adapter: ProviderCredentialAdapter, retired: CredentialRecord

@@ -160,6 +160,45 @@ def parse_client_permissions(raw: str) -> Dict[str, Tuple[str, ...]]:
     return grants
 
 
+def parse_provider_limits(raw: str) -> Dict[str, int]:
+    """Parse ``FI_GW_PROVIDER_LIMITS`` into per-provider concurrency caps.
+
+    Format: ``name=int,name=int`` (e.g. ``meta=8,openrouter=4``). A
+    malformed entry, an unknown name shape, a duplicate, or a negative
+    value raises ``ValueError`` so a typo fails at startup instead of
+    silently disabling a limit the operator believed was active.
+    Providers absent from the map are tracked but not independently
+    limited (existing behavior preserved).
+    """
+    limits: Dict[str, int] = {}
+    for segment in (raw or "").split(","):
+        segment = segment.strip()
+        if not segment:
+            continue
+        name, eq, value_text = segment.partition("=")
+        name = name.strip()
+        value_text = value_text.strip()
+        if not eq or not name or not value_text:
+            raise ValueError(
+                f"FI_GW_PROVIDER_LIMITS entry {segment!r} must be 'name=int'"
+            )
+        if not _valid_client_name(name):
+            raise ValueError(f"invalid provider name {name!r}")
+        if name in limits:
+            raise ValueError(f"duplicate provider name {name!r}")
+        try:
+            value = int(value_text)
+        except ValueError:
+            raise ValueError(
+                f"provider limit for {name!r} is not an integer"
+            ) from None
+        if value < 0:
+            raise ValueError(
+                f"provider limit for {name!r} must not be negative")
+        limits[name] = value
+    return limits
+
+
 def parse_client_quotas(raw: str) -> Dict[str, Dict[str, float]]:
     """Parse ``FI_GW_CLIENT_QUOTAS`` into per-client numeric quota grants.
 
@@ -278,6 +317,11 @@ class GatewayConfig:
     #: Format: ``name:key=value,key=value``. Values are numeric; zero or an
     #: absent key means unlimited.
     client_quotas: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    #: Per-provider concurrency caps, parsed from ``FI_GW_PROVIDER_LIMITS``.
+    #: Format: ``name=int``. Zero or an absent provider means tracked but
+    #: not independently limited. Each upstream gets its own enforceable
+    #: ceiling instead of sharing one global number.
+    provider_limits: Dict[str, int] = field(default_factory=dict)
     #: Validated declarative catalog from a configuration file: the raw
     #: ``[[providers]]`` / ``[[accounts]]`` / ``[[models]]`` tables, kept
     #: as data (not just validated-then-dropped) so the composition root
@@ -490,6 +534,9 @@ class GatewayConfig:
             ),
             client_quotas=parse_client_quotas(
                 os.environ.get("FI_GW_CLIENT_QUOTAS", "")
+            ),
+            provider_limits=parse_provider_limits(
+                os.environ.get("FI_GW_PROVIDER_LIMITS", "")
             ),
             status_api_key=os.environ.get("FI_GW_STATUS_API_KEY", ""),
             max_queue_wait_seconds=float(os.environ.get(
@@ -742,6 +789,18 @@ def validate_gateway_config(config: GatewayConfig) -> str:
                 raise ValueError(
                     f"FI_GW_CLIENT_QUOTAS names unknown client {quota_name!r}"
                 )
+    for provider_name, provider_limit in (
+            config.provider_limits or {}).items():
+        if not provider_name or not _valid_client_name(provider_name):
+            raise ValueError(
+                f"invalid provider name {provider_name!r} in limits")
+        if isinstance(provider_limit, bool) or not isinstance(
+                provider_limit, int):
+            raise ValueError(
+                f"provider limit for {provider_name!r} must be an integer")
+        if provider_limit < 0:
+            raise ValueError(
+                f"provider limit for {provider_name!r} must not be negative")
     if config.max_concurrent_global <= 0:
         raise ValueError("global concurrency must be positive")
     if config.max_concurrent_per_client <= 0:

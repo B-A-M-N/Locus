@@ -44,6 +44,7 @@ from gateway.transport import (
     OutcomeEvidence,
     _iter_bytes,
     classify_url_error_reason,
+    transport_diagnostic_suffix,
 )
 
 #: Finite default ceiling for one upstream response body (buffered or
@@ -99,6 +100,12 @@ class AttemptResult:
     # decisions. None for genuine progress or when no classifier was
     # provided.
     guard_verdict: Optional[Any] = None
+    # Route-disable generation that authorized (or, on refusal,
+    # denied) this attempt: the coordinator stamps every physical
+    # attempt so dispatch records pin the exact policy version, and
+    # a disable-then-enable sequence cannot masquerade as continuous
+    # enablement. Zero when route administration is not in play.
+    route_disable_generation: int = 0
 
 
 def execute_attempt(
@@ -510,7 +517,7 @@ def _read_with_tick(raw: Any, read_size: int, *,
     immediately (readable) so completion is never delayed.
     """
     if on_wait_tick is None:
-        return raw.read(read_size)
+        return _read_available(raw, read_size)
     try:
         from gateway.transport import _transport_socket as _tsock
         sock = _tsock(raw)
@@ -522,7 +529,7 @@ def _read_with_tick(raw: Any, read_size: int, *,
         except Exception:
             sock = None
     if sock is None:
-        return raw.read(read_size)
+        return _read_available(raw, read_size)
 
     def _has_pending(s: Any) -> bool:
         pending = getattr(s, "pending", None)
@@ -557,22 +564,22 @@ def _read_with_tick(raw: Any, read_size: int, *,
         # read serves them without touching the socket timeout (which
         # must never be shortened: a timed-out SocketIO is unusable).
         if _has_pending(sock):
-            return raw.read(read_size)
+            return _read_available(raw, read_size)
         remaining = None
         if idle_cap is not None:
             remaining = max(
                 0.0, idle_cap - (_time.monotonic() - quiet_since))
             if remaining <= 0:
-                return raw.read(read_size)
+                return _read_available(raw, read_size)
         try:
             readable, _, _ = _select.select(
                 [sock], [], [],
                 (min(0.25, remaining)
                  if remaining is not None else 0.25))
         except (OSError, ValueError):
-            return raw.read(read_size)
+            return _read_available(raw, read_size)
         if readable:
-            return raw.read(read_size)
+            return _read_available(raw, read_size)
         try:
             keep = on_wait_tick()
         except PumpWaitAborted:
@@ -581,6 +588,24 @@ def _read_with_tick(raw: Any, read_size: int, *,
             keep = True
         if keep is False:
             raise PumpWaitAborted("precommit wait aborted")
+
+
+def _read_available(raw: Any, size: int) -> bytes:
+    """Read up to ``size`` bytes, returning as soon as any arrive.
+
+    Handles exposing ``read1()`` (the accounted upstream reader,
+    ``http.client`` buffered responses) return promptly with whatever
+    is buffered instead of waiting to fill ``size``; handles without
+    it keep plain ``read()`` semantics. A failed ``read1`` falls back
+    to ``read`` rather than failing the stream.
+    """
+    read1 = getattr(raw, "read1", None)
+    if callable(read1):
+        try:
+            return read1(size)
+        except Exception:
+            pass
+    return raw.read(size)
 
 
 def _pump_chunks(raw: Any, box: _PumpBox, *, on_chunk: Any,
@@ -608,7 +633,19 @@ def _pump_chunks(raw: Any, box: _PumpBox, *, on_chunk: Any,
                     "cancelled by downstream"
                 return
             in_prefix = prefix_remaining > 0
-            read_size = initial_quantum if in_prefix else chunk_size
+            if in_prefix:
+                # First-available-data prefix: request up to the
+                # remaining prompt budget (bounded by chunk_size)
+                # via read1 semantics, so one ready read coalesces
+                # the bytes the old 1-byte reads split apart.
+                # Promptness is preserved (read1 returns with what is
+                # available) and the prefix bound still limits
+                # prompt-mode reads. ``initial_quantum`` stays as a
+                # compatibility floor.
+                read_size = max(int(initial_quantum or 1), min(
+                    prefix_remaining, chunk_size))
+            else:
+                read_size = chunk_size
             try:
                 chunk = _read_with_tick(
                     raw, read_size, on_wait_tick=on_wait_tick,
@@ -618,11 +655,13 @@ def _pump_chunks(raw: Any, box: _PumpBox, *, on_chunk: Any,
                 return
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
                 box.outcome, box.error = "read_error", \
-                    "stream read failed: %s" % (exc,)
+                    ("stream read failed%s: %s" % (
+                        transport_diagnostic_suffix(exc), exc))
                 return
             except Exception as exc:  # noqa: BLE - boundary normalizes
                 box.outcome, box.error = "read_error", \
-                    "stream read failed: %s" % (exc,)
+                    ("stream read failed%s: %s" % (
+                        transport_diagnostic_suffix(exc), exc))
                 return
             if not chunk:
                 return
@@ -630,8 +669,7 @@ def _pump_chunks(raw: Any, box: _PumpBox, *, on_chunk: Any,
                 box.outcome, box.error = "over_budget", \
                     "stream exceeded %d buffered bytes" % (max_bytes,)
                 return
-            # Prefix reads are exempt from max_chunks enforcement: a
-            # small read quantum necessarily produces many reads, and
+            # Prefix reads are exempt from max_chunks enforcement:
             # the prefix is already bounded by initial_quantum_bytes.
             if (max_chunks is not None and not in_prefix
                     and box.chunks >= max_chunks):
@@ -699,14 +737,16 @@ def pump_stream(raw: Any, *, on_chunk: Any, cancel_check: Any = None,
     handle, release the budget, and report a terminal outcome.
 
     ``initial_quantum_bytes`` enables a prompt-delivery prefix: the
-    first that many bytes are read with ``initial_quantum``-sized
-    reads (default 1) so the consumer observes early bytes -- and
-    early downstream disconnects -- before the upstream finishes.
-    Prefix reads are bounded by ``initial_quantum_bytes`` (so they
-    cannot loop forever) and exempt from ``max_chunks`` enforcement
-    (they count toward it but cannot trip it), because a small read
-    quantum necessarily produces many reads. Defaults (0) preserve
-    plain read-granularity passthrough.
+    first that many bytes are read first-available-data style (up to
+    the remaining prefix budget per read, ``read1`` when the handle
+    exposes it) so the consumer observes early bytes -- and early
+    downstream disconnects -- without waiting for the upstream to
+    fill a full buffer, and without the 1-byte-read waste that used
+    to split the prefix into one chunk per byte. Prefix reads are
+    bounded by ``initial_quantum_bytes`` (so they cannot loop
+    forever) and exempt from ``max_chunks`` enforcement (they count
+    toward it but cannot trip it). Defaults (0) preserve plain
+    read-granularity passthrough.
 
     The loop lives in :func:`_pump_chunks`; this wrapper only drains
     it so every exit path (and its tests) keeps identical semantics.
@@ -801,7 +841,7 @@ def _legacy_stream_verdict(chunks: Iterable[bytes], endpoint_path: str,
     failure here never fails the attempt by itself; the adapter verdict
     below still applies.
     """
-    from gateway.providers.base import iter_sse_events
+    from gateway.streaming import _iter_sse_events as iter_sse_events
     from gateway.streaming import _sse_terminal_result
 
     completed = False
@@ -964,10 +1004,11 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
             # Legacy allowed max_events * 4 + 1 chunks before breaking;
             # keep the bound exact.
             max_chunks=max_events * 4 + 1,
-            # Prompt-delivery prefix: the first kilobyte relays one byte
-            # at a time so early upstream bytes -- and early downstream
-            # disconnects -- are observed before the upstream finishes
-            # sending. Bounded (1024 reads max) and byte-bound as usual.
+            # Prompt-delivery prefix: the first kilobyte relays
+            # first-available-data so early upstream bytes -- and
+            # early downstream disconnects -- are observed without
+            # waiting for full buffers. Bounded (1024 bytes max) and
+            # byte-bound as usual.
             initial_quantum=1, initial_quantum_bytes=1024,
             on_wait_tick=on_wait_tick)
         pump_outcome = pumped.outcome

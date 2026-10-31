@@ -1,0 +1,37 @@
+# Free-threaded qualification lock: CPython 3.15.0b2t (freethreaded
+# build; latest free-threaded build available via uv at lock time --
+# NOT the 3.15.2 stable release, which ships GIL-enabled by default and
+# requires an explicit free-threaded build selection).
+#
+# Scope: optional gateway dependencies only. The gateway core is
+# standard-library-only and needs none of these. This lock records the
+# exact pins proven to import WITHOUT re-enabling the GIL
+# (sys._is_gil_enabled() stays False after importing cryptography and
+# keyring), plus pytest for running the suite under true parallelism.
+#
+# runaway_guard is intentionally absent: it is a source-built wheel
+# (see requirements-lock.txt) and has not been rebuilt or qualified
+# against this interpreter yet. Do not install it here until its
+# free-threading support is verified; the gateway must refuse to run
+# no-GIL with an undeclared extension rather than force it.
+#
+# Recreate:
+#   uv python install 3.15t
+#   uv venv --python 3.15t .venv-315t
+#   uv pip install --python .venv-315t/bin/python -r requirements-py315t.lock
+#
+cffi==2.1.1
+cryptography==49.0.0
+iniconfig==2.3.1
+jaraco-classes==3.4.0
+jaraco-context==6.1.2
+jaraco-functools==4.6.0
+jeepney==0.9.0
+keyring==25.7.0
+more-itertools==11.2.1
+packaging==26.3
+pluggy==1.7.0
+pycparser==3.12
+pygments==2.21.0
+pytest==9.2.0
+secretstorage==3.5.0

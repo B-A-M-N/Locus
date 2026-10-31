@@ -267,6 +267,258 @@ class PrecommitGate:
         return self.stalled.is_set()
 
 
+class PrecommitWatchdog:
+    """Single-schedule precommit stall watchdog with owner-token fencing.
+
+    Exactly one live timer per request. Every schedule mints a new
+    owner token under ``state["gate_lock"]`` and reserves the slot
+    (pending) BEFORE ``Timer.start()`` runs, so a concurrent arm can
+    never observe a published-but-unstarted timer via ``is_alive()``
+    and schedule a duplicate. A firing callback proves ownership --
+    token match under the same lock -- before it may clear or
+    reschedule the slot; stale generations and disarmed gates no-op.
+    The callback never writes downstream output; it only signals the
+    gate, exactly like the previous implementation.
+    """
+
+    def __init__(self, state: Any, gate_fn: Any) -> None:
+        self._state = state
+        self._gate_fn = gate_fn
+
+    def _gate(self) -> Any:
+        try:
+            return self._gate_fn()
+        except Exception:
+            return None
+
+    def schedule(self, delay_s: float) -> bool:
+        """Reserve, start, and publish one watchdog. Returns True if live."""
+        state = self._state
+        try:
+            gate = self._gate()
+            try:
+                generation = int(
+                    state.get("precommit_generation", 0) or 0)
+            except Exception:
+                generation = 0
+            try:
+                delay = max(0.05, float(delay_s))
+            except Exception:
+                delay = PRECOMMIT_HOLD_GRACE_S
+            with state["gate_lock"]:
+                if state.get("precommit_disarmed"):
+                    return False
+                if state.get("precommit_timer_pending"):
+                    # Another thread reserved a schedule that is
+                    # starting now; exactly one watchdog is on its way.
+                    return True
+                existing = state.get("precommit_timer")
+                if existing is not None:
+                    try:
+                        if bool(existing.is_alive()):
+                            return True
+                    except Exception:
+                        return True
+                    state["precommit_timer"] = None
+                try:
+                    token = int(state.get("precommit_timer_token", 0) or 0) + 1
+                except Exception:
+                    token = 1
+                state["precommit_timer_token"] = token
+                state["precommit_timer"] = None
+                state["precommit_timer_pending"] = True
+            timer = threading.Timer(
+                delay,
+                self.fire,
+                args=(generation, gate, token))
+            timer.daemon = True
+            try:
+                timer.start()
+            except Exception:
+                with state["gate_lock"]:
+                    if state.get("precommit_timer_token") == token:
+                        state["precommit_timer_pending"] = False
+                return False
+            with state["gate_lock"]:
+                if state.get("precommit_disarmed") or (
+                        state.get("precommit_timer_token") != token):
+                    # Superseded or disarmed while starting: cancel the
+                    # orphan; its fire (if it ever runs) carries a
+                    # stale token and no-ops.
+                    state["precommit_timer_pending"] = False
+                    orphan = timer
+                else:
+                    state["precommit_timer"] = timer
+                    state["precommit_timer_pending"] = False
+                    return True
+            try:
+                orphan.cancel()
+            except Exception:
+                pass
+            return False
+        except Exception:
+            return False
+
+    def arm(self) -> None:
+        """Ensure one watchdog exists for the remaining hold interval.
+
+        The exactly-once guarantee lives in schedule()'s atomic
+        reserve: concurrent arms serialize there, so this only
+        computes the remaining interval.
+        """
+        state = self._state
+        try:
+            gate = self._gate()
+            if gate is not None:
+                try:
+                    remaining = float(getattr(
+                        gate, "deadline", 0.0) or 0.0) - time.monotonic()
+                except Exception:
+                    remaining = PRECOMMIT_HOLD_GRACE_S
+            else:
+                remaining = PRECOMMIT_HOLD_GRACE_S
+            if remaining <= 0:
+                remaining = PRECOMMIT_HOLD_GRACE_S
+            self.schedule(remaining)
+        except Exception:
+            pass
+
+    def rearm(self) -> None:
+        """Liveness is proven by deadline renewal in the gate; never
+        recreate the timer here. Ensures one watchdog is live."""
+        self.arm()
+
+    def disarm(self) -> None:
+        """Pin the gate: invalidate every outstanding schedule."""
+        state = self._state
+        try:
+            with state["gate_lock"]:
+                state["precommit_disarmed"] = True
+                try:
+                    token = int(state.get("precommit_timer_token", 0) or 0) + 1
+                except Exception:
+                    token = 1
+                state["precommit_timer_token"] = token
+                state["precommit_timer_pending"] = False
+                timer = state.get("precommit_timer")
+                state["precommit_timer"] = None
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def reset_for_new_attempt(self) -> Any:
+        """Invalidate the prior attempt's schedule; returns its timer."""
+        state = self._state
+        try:
+            with state["gate_lock"]:
+                try:
+                    token = int(state.get("precommit_timer_token", 0) or 0) + 1
+                except Exception:
+                    token = 1
+                state["precommit_timer_token"] = token
+                state["precommit_timer_pending"] = False
+                old_timer = state.get("precommit_timer")
+                state["precommit_timer"] = None
+                state["precommit_disarmed"] = False
+            if old_timer is not None:
+                try:
+                    old_timer.cancel()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return None
+
+    def fire(
+        self,
+        _generation: int = 0,
+        _gate: Any = None,
+        _token: int = 0,
+    ) -> None:
+        """Watchdog thread: signal-only. Proves schedule ownership
+        before touching the slot; reschedules when the monotonic
+        deadline was extended, stalls fail-closed otherwise."""
+        state = self._state
+        reschedule_delay: float = 0.0
+        try:
+            gate = _gate if _gate is not None else self._gate()
+            if gate is None:
+                return
+            try:
+                generation = int(_generation or 0)
+            except Exception:
+                generation = 0
+            if not generation:
+                try:
+                    generation = int(getattr(
+                        gate, "generation", 0) or 0)
+                except Exception:
+                    return
+            try:
+                token = int(_token or 0)
+            except Exception:
+                return
+            with state["gate_lock"]:
+                if state.get("precommit_disarmed"):
+                    return
+                if int(state.get("precommit_timer_token", 0) or 0) != token:
+                    # Stale schedule: a newer arm/disarm owns the slot.
+                    return
+                if state.get("precommit_timer") is None and not bool(
+                        state.get("precommit_timer_pending")):
+                    # Slot already consumed and nothing pending: a
+                    # duplicate fire. Never stall twice.
+                    return
+                state["precommit_timer"] = None
+                state["precommit_timer_pending"] = False
+            try:
+                if int(getattr(gate, "generation", generation)
+                        or 0) != int(generation or 0):
+                    return
+            except Exception:
+                pass
+            try:
+                if bool(getattr(gate, "committed", False)) or bool(
+                        getattr(gate, "closed", False)):
+                    return
+            except Exception:
+                pass
+            try:
+                if getattr(gate, "policy", None) is not PrecommitPolicy.HOLDING:
+                    return
+            except Exception:
+                pass
+            try:
+                remaining = float(getattr(
+                    gate, "deadline", 0.0) or 0.0) - time.monotonic()
+            except Exception:
+                remaining = 0.0
+            if remaining > 0.05:
+                reschedule_delay = remaining
+            else:
+                try:
+                    gate.signal_stall(generation)
+                except Exception:
+                    pass
+                try:
+                    with state["gate_lock"]:
+                        if gate.is_stalled():
+                            state["precommit_stall_reason"] = str(
+                                getattr(gate, "stall_reason", "") or (
+                                    "precommit_stall_timeout"))
+                except Exception:
+                    pass
+                return
+        except Exception:
+            return
+        if reschedule_delay > 0:
+            self.schedule(reschedule_delay)
+
+
 class ControlBodyError(ValueError):
     """Typed control-body failure with an HTTP status and code."""
 
@@ -544,6 +796,24 @@ def _output_exposure_tokens(
     return cap
 
 
+def _gateway_shutdown_set(handler: Any) -> bool:
+    """True when the installed runtime carries a set shutdown signal.
+
+    The operator stop transaction sets this event; request
+    retry/backoff waits observe it so parked waits abort promptly.
+    Only a real ``threading.Event`` counts: mock/fake runtimes in
+    tests (whose attributes auto-materialize) must never read as a
+    shutdown in progress. Never raises.
+    """
+    try:
+        runtime = getattr(handler, "runtime", None)
+        signal = getattr(runtime, "shutdown_signal", None)
+    except Exception:
+        return False
+    return (isinstance(signal, threading.Event)
+            and signal.is_set())
+
+
 def execute_coordinator_request(
     handler: Any,
     coordinator: Any,
@@ -738,20 +1008,51 @@ def execute_coordinator_request(
     # P0-08: the credential is bound to the validated executable
     # identity so serialization refuses a secret selected for another
     # provider/account. An empty secret stays unbound pass-through.
+    # Managed-only environments (Jev) additionally forbid
+    # client-credential passthrough at the header boundary, so an
+    # absent managed credential can never forward the caller's
+    # gateway credential upstream.
+    try:
+        from gateway.credentials.resolution import MANAGED_ONLY_ENVIRONMENTS
+        _managed_route = env in MANAGED_ONLY_ENVIRONMENTS
+    except Exception:
+        _managed_route = False
     credential = ProviderCredential(
         secret=binding.secret,
         provider=target_provider,
         account=getattr(target, "account", "") or "",
+        managed_route=_managed_route,
     )
+    # P0-1: the health identity travels on the resolved binding, set by
+    # resolve_credential_binding from the managed lease record (or the
+    # env-var identity for env mode). Re-deriving from the lease
+    # record is a fallback for bindings constructed before the field
+    # existed. There is deliberately NO fallback to the plan
+    # principal: a client label is not an upstream credential
+    # identity, and tracking health under it would conflate unrelated
+    # upstream keys (passthrough) or test fixture labels. Empty
+    # identity means "no bound upstream identity": the coordinator
+    # skips both the pre-dispatch recheck and result-side marking.
+    credential_health_identity = (
+        getattr(binding, "credential_health_identity", "") or "")
     lease = getattr(binding, "lease", None)
     record = getattr(lease, "record", None) if lease is not None else None
-    if record is not None:
+    if credential_health_identity:
+        credential_id = credential_health_identity
+        credential_version = (
+            str(getattr(record, "version", "")) if record is not None
+            else "")
+    elif record is not None:
         credential_id = getattr(record, "credential_id", "")
         credential_version = str(getattr(record, "version", ""))
     else:
-        credential_id = getattr(
-            getattr(plan, "principal", None), "credential_id", "")
+        credential_id = ""
         credential_version = ""
+    # Spend estimation keeps the historical principal-derived label
+    # when no upstream identity is bound (accounting continuity for
+    # legacy/test bindings); health enforcement above uses "".
+    spend_credential_id = credential_id or getattr(
+        getattr(plan, "principal", None), "credential_id", "")
     try:
         req_features, _ = request_requirements(body)
     except Exception:
@@ -832,7 +1133,7 @@ def execute_coordinator_request(
             model=model,
             route_id=env,
             client_identity=client,
-            credential_id=credential_id,
+            credential_id=spend_credential_id,
             credential_version=credential_version,
             attempt=0,
             wasted=False,
@@ -907,6 +1208,14 @@ def execute_coordinator_request(
         # never within an attempt. Fuse history lives in the
         # coordinator, never here.
         "precommit_evidence": None,
+        # Incremental precommit scan cache: the whole-window scan
+        # runs only when new complete frame(s) arrived since the
+        # last scan. The window only grows by appending frames, so
+        # a cached (terminal, progress) pair stays valid while the
+        # evidence frame count is unchanged.
+        "precommit_scanned_frames": None,
+        "precommit_scan_terminal": None,
+        "precommit_scan_progress": False,
         # P0-01 stall watchdog: one-shot timer releasing a held
         # prefix when the upstream stalls. All gate transitions
         # (sync or watchdog) run under gate_lock and are idempotent
@@ -917,6 +1226,8 @@ def execute_coordinator_request(
         # never write after released.
         "gate_lock": threading.Lock(),
         "precommit_timer": None,
+        "precommit_timer_token": 0,
+        "precommit_timer_pending": False,
         "precommit_disarmed": False,
         # P1-01a explicit commit state: header_committed flips with
         # the status line, bytes_committed counts body bytes on the
@@ -958,14 +1269,27 @@ def execute_coordinator_request(
             and "text/event-stream" in str(value).lower()
             for key, value in state["headers"].items())
         state["precommit_held"] = bytearray()
+        state["precommit_scanned_frames"] = None
+        state["precommit_scan_terminal"] = None
+        state["precommit_scan_progress"] = False
         # A stale watchdog from a prior attempt must never touch this
         # one's fresh window: the generation token invalidates it.
         # Cancel the old timer; a fire already past the check carries
         # the old generation and no-ops on the new gate.
+        # A stale watchdog from a prior attempt must never touch this
+        # one's fresh window: the owner token is invalidated (a fire
+        # already past its check carries the old token and no-ops on
+        # the new gate), exactly like the generation token.
         try:
             with state["gate_lock"]:
                 old_timer = state.get("precommit_timer")
                 state["precommit_timer"] = None
+                try:
+                    state["precommit_timer_token"] = int(
+                        state.get("precommit_timer_token", 0) or 0) + 1
+                except Exception:
+                    state["precommit_timer_token"] = 1
+                state["precommit_timer_pending"] = False
                 state["precommit_disarmed"] = False
                 state["precommit_released"] = False
                 state["withheld_guard_verdict"] = None
@@ -1135,6 +1459,12 @@ def execute_coordinator_request(
             state["precommit_evidence"] = evidence
         return evidence
 
+    # Single-schedule watchdog owned by this request. All schedule
+    # ownership lives in PrecommitWatchdog (owner-token fenced); the
+    # closures below are thin delegates so every existing call site
+    # keeps working unchanged.
+    _watchdog = PrecommitWatchdog(state, _gate)
+
     def _take_and_redact_held() -> bytes:
         # Request-thread only, phase 1 of the commit: snapshot held
         # bytes under the gate lock, then redact OUTSIDE the lock
@@ -1152,6 +1482,9 @@ def execute_coordinator_request(
         else:
             held = bytes(state["precommit_held"] or b"")
         state["precommit_held"] = bytearray()
+        state["precommit_scanned_frames"] = None
+        state["precommit_scan_terminal"] = None
+        state["precommit_scan_progress"] = False
         if not held:
             return b""
         try:
@@ -1336,110 +1669,32 @@ def execute_coordinator_request(
         return False
 
     def _precommit_watchdog_fire(
-        _generation: int = 0, _gate: Any = None,
+        _generation: int = 0, _gate: Any = None, _token: int = 0,
     ) -> None:
-        # Watchdog thread: SIGNAL ONLY -- never writes H.wfile, never
-        # sends headers, never touches the redactor. Transitions the
-        # gate HOLDING -> STALLED_UNCLASSIFIED (fail-closed) so the
-        # request thread observes the deadline on its next chunk or at
-        # settle and terminates BEFORE committing headers. Stale
-        # generations no-op; disarmed/closed gates no-op.
-        try:
-            gate = _gate if _gate is not None else state.get(
-                "precommit_gate")
-            if gate is None:
-                return
-            try:
-                generation = int(_generation or 0)
-            except Exception:
-                generation = 0
-            if not generation:
-                try:
-                    generation = int(getattr(
-                        gate, "generation", 0) or 0)
-                except Exception:
-                    return
-            try:
-                gate.signal_stall(generation)
-            except Exception:
-                pass
-            try:
-                with state["gate_lock"]:
-                    if gate.is_stalled():
-                        state["precommit_stall_reason"] = str(
-                            getattr(gate, "stall_reason", "") or (
-                                "precommit_stall_timeout"))
-            except Exception:
-                pass
-        except Exception:
-            pass
+        # Thin delegate: ownership lives in PrecommitWatchdog.
+        _watchdog.fire(_generation, _gate, _token)
+
+    def _schedule_precommit_watchdog(delay_s: float) -> None:
+        # Thin delegate: reserve-start-publish with owner token.
+        _watchdog.schedule(delay_s)
 
     def _arm_precommit_watchdog() -> None:
-        # Arm the one-shot stall signal once per hold episode. The
-        # timer thread only flips the gate event; all writes stay on
-        # the request thread.
-        try:
-            if state.get("precommit_timer") is not None:
-                return
-            gate = _gate()
-            generation = int(
-                state.get("precommit_generation", 0) or 0)
-            if gate is not None:
-                try:
-                    gate.arm_deadline(PRECOMMIT_HOLD_GRACE_S)
-                except Exception:
-                    pass
-            timer = threading.Timer(
-                PRECOMMIT_HOLD_GRACE_S,
-                _precommit_watchdog_fire,
-                args=(generation, gate))
-            timer.daemon = True
-            state["precommit_timer"] = timer
-            timer.start()
-        except Exception:
-            pass
+        # Thin delegate: ensure one watchdog for the remaining hold.
+        _watchdog.arm()
 
     def _rearm_precommit_watchdog() -> None:
-        # Liveness re-arm: each newly arrived chunk proves the
-        # upstream is still sending, so the stall clock restarts from
-        # now. Only genuine silence (no chunks for a full grace)
-        # trips the stall and fails closed. Without this, the
-        # hold-until-terminal policy would fail-closed any healthy
-        # stream whose first-byte-to-terminal span exceeds the grace
-        # (e.g. a 1.2 s trickle of genuine deltas against a 1.0 s
-        # grace). A slow-drip stub is still caught at its terminal
-        # (stub verdict) or at window exhaustion; the stall backstop
-        # keeps its bite for silent upstreams.
-        try:
-            with state["gate_lock"]:
-                timer = state.get("precommit_timer")
-                state["precommit_timer"] = None
-            if timer is not None:
-                try:
-                    timer.cancel()
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        _arm_precommit_watchdog()
+        # Liveness is proven by ``PrecommitGate.append`` renewing the
+        # monotonic deadline on every held chunk. Do NOT cancel and
+        # recreate the timer here: the single active watchdog
+        # reschedules itself on fire when it observes an extended
+        # deadline. This keeps >1,000 tiny chunks to one live timer
+        # instead of ~1,000 timer threads. Silence still fails
+        # closed when the deadline finally passes with no chunk.
+        _watchdog.rearm()
 
     def _disarm_precommit_watchdog() -> None:
-        # Pin the gate once delivery settles: cancel the pending
-        # timer and mark disarmed so a racing fire no-ops via its
-        # generation/disarm check. The gate object itself stays open
-        # for settle inspection (verdict, stall state). Never writes.
-        try:
-            with state["gate_lock"]:
-                state["precommit_disarmed"] = True
-                timer = state.get("precommit_timer")
-                state["precommit_timer"] = None
-            if timer is not None:
-                try:
-                    timer.cancel()
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        # Thin delegate: invalidate every outstanding schedule.
+        _watchdog.disarm()
 
     def _fail_gate_closed(reason: str, verdict: Any = None) -> bool:
         # Shared fail-closed terminal: record the typed reason and
@@ -1524,13 +1779,18 @@ def execute_coordinator_request(
                 if gate is not None:
                     held_bytes, stalled, stall_reason = gate.append(
                         chunk, grace_s=PRECOMMIT_HOLD_GRACE_S)
+                    # gate.append already snapshots the window: the
+                    # immutable bytes need no second copy here.
+                    state["precommit_held"] = held_bytes
                 else:
                     held = state["precommit_held"]
+                    if not isinstance(held, bytearray):
+                        held = bytearray(held or b"")
+                        state["precommit_held"] = held
                     held.extend(chunk)
                     held_bytes = bytes(held)
                     stalled = False
                     stall_reason = ""
-                state["precommit_held"] = bytearray(held_bytes)
             except Exception as exc:
                 return _fail_gate_closed(
                     "precommit_append: %s: %s"
@@ -1579,37 +1839,18 @@ def execute_coordinator_request(
                     except Exception:
                         pass
                 return _fail_gate_closed("precommit_window_overflow")
-            # Scan the held window OUTSIDE the gate lock (bounded CPU
-            # over bounded bytes; never a network read). A scan
-            # failure is CLASSIFICATION_ERROR: fail closed, never
-            # release, never treat as progress.
-            try:
-                from gateway.streaming import (
-                    scan_precommit_window,
-                )
-                terminal_event, progress, frame_count = (
-                    scan_precommit_window(
-                        bytes(held_bytes), endpoint=gate_endpoint))
-            except Exception as exc:
-                try:
-                    from gateway.streaming import TerminalGuardVerdict
-                    verdict = TerminalGuardVerdict(
-                        no_progress=True,
-                        classification_error=True,
-                        classification_error_reason=(
-                            "scan: %s: %s"
-                            % (type(exc).__name__, exc)),
-                        detector="scan_precommit_window",
-                        guard_reason="precommit scan failure")
-                except Exception:
-                    verdict = None
-                return _fail_gate_closed(
-                    "precommit_scan_error", verdict)
             # Fold new bytes into the attempt's incremental evidence
-            # (exactly-once framing; the accumulated body is never
-            # re-scanned). The evidence shares the scan's terminal
-            # vocabulary, so the two cannot disagree on what a
-            # terminal is.
+            # first (delta-only framing under the hood; the evidence
+            # shares the scan's terminal vocabulary, so the two
+            # cannot disagree on what a terminal is). The expensive
+            # whole-window scan below runs only when new complete
+            # frame(s) arrived since the last scan: the window only
+            # grows by appending frames, so a cached (terminal,
+            # progress) pair stays valid while the evidence frame
+            # count is unchanged. A scan failure is
+            # CLASSIFICATION_ERROR: fail closed, never release, never
+            # treat as progress. Scans run OUTSIDE the gate lock
+            # (bounded CPU over bounded bytes; never a network read).
             ev = _evidence()
             if ev is not None:
                 try:
@@ -1617,6 +1858,45 @@ def execute_coordinator_request(
                                  endpoint=gate_endpoint)
                 except Exception:
                     pass
+            try:
+                frames_now = int(
+                    getattr(ev, "complete_frame_count", 0) or 0) \
+                    if ev is not None else -1
+            except Exception:
+                frames_now = -1
+            scanned_at = state.get("precommit_scanned_frames")
+            if ev is None or scanned_at is None or (
+                    frames_now >= 0 and frames_now > scanned_at):
+                try:
+                    from gateway.streaming import (
+                        scan_precommit_window,
+                    )
+                    terminal_event, progress, frame_count = (
+                        scan_precommit_window(
+                            bytes(held_bytes), endpoint=gate_endpoint))
+                except Exception as exc:
+                    try:
+                        from gateway.streaming import TerminalGuardVerdict
+                        verdict = TerminalGuardVerdict(
+                            no_progress=True,
+                            classification_error=True,
+                            classification_error_reason=(
+                                "scan: %s: %s"
+                                % (type(exc).__name__, exc)),
+                            detector="scan_precommit_window",
+                            guard_reason="precommit scan failure")
+                    except Exception:
+                        verdict = None
+                    return _fail_gate_closed(
+                        "precommit_scan_error", verdict)
+                state["precommit_scanned_frames"] = (
+                    frames_now if frames_now >= 0 else frame_count)
+                state["precommit_scan_terminal"] = terminal_event
+                state["precommit_scan_progress"] = bool(progress)
+            else:
+                terminal_event = state.get("precommit_scan_terminal")
+                progress = bool(
+                    state.get("precommit_scan_progress", False))
             try:
                 if ev is not None and bool(
                         getattr(ev, "frame_error", False)):
@@ -2675,6 +2955,9 @@ def execute_coordinator_request(
                 "upstream_request_id": str(
                     identity_metadata.get(
                         "upstream_request_id", "")),
+                "route_disable_generation": int(
+                    getattr(result, "route_disable_generation", 0)
+                    or 0),
             }
             record.update(_usage_provenance_fields(result))
             try:
@@ -2805,6 +3088,14 @@ def execute_coordinator_request(
             _transport_pin_token = _pin_tp()
     except Exception:
         _transport_pin_token = None
+    def _cancel_requested() -> bool:
+        # Downstream disconnect aborts the attempt exactly as before
+        # (including its exception behavior -- untouched here). An
+        # operator stop additionally aborts parked retry/backoff
+        # waits through the gateway-wide shutdown signal.
+        if H._client_is_disconnected():
+            return True
+        return _gateway_shutdown_set(H)
     outcome = None
     try:
         outcome = coordinator.execute_logical_request(
@@ -2820,13 +3111,21 @@ def execute_coordinator_request(
             ),
             reservation=reservation,
             budget_ownership=budget_ownership,
+            # P0-1: the managed credential identity computed above
+            # (lease.record.credential_id, else the principal's) must
+            # travel into the attempt loop so provider-confirmed
+            # quota/auth failures are recorded against the exact
+            # credential whose health gates future dispatches -- never
+            # the coordinator's env-var fallback guess.
+            credential_id=credential_id,
+            credential_version=credential_version,
             max_attempts=max_attempts,
             # The attempt socket timeout: connect/header/upstream
             # bound computed above. Without this the coordinator
             # default (60s) governs and an idle upstream outlasts
             # the downstream client instead of failing closed fast.
             timeout=timeout,
-            cancel_check=H._client_is_disconnected,
+            cancel_check=_cancel_requested,
             policy="default",
             idempotent=True,
             provider_supports_retry=True,
@@ -3310,6 +3609,31 @@ def execute_coordinator_request(
                 log_entry.failure_category = "incomplete_response"
                 log_entry.upstream_outcome = "incomplete"
         H.close_connection = True
+        _record_request_views()
+        return True
+
+    if result is not None and result.error is not None and (
+            getattr(getattr(getattr(result, "error", None),
+                            "kind", None), "value", "")
+            == "route_disabled"):
+        # Operator-disabled route refused at the dispatch boundary:
+        # nothing was sent upstream and nothing committed downstream.
+        # Typed 503, mirroring the pre-dispatch budget-denial refusal.
+        message = (
+            getattr(result.error, "message", "")
+            or "Route is disabled by operator policy.")
+        log_entry.http_status = 503
+        log_entry.downstream_status = 503
+        log_entry.logical_status = 503
+        log_entry.upstream_status = 0
+        log_entry.gateway_error_code = "GATEWAY_ROUTE_DISABLED"
+        log_entry.error = message
+        log_entry.failure_category = category
+        log_entry.upstream_outcome = "not_dispatched"
+        log_entry.final_gateway_outcome = "route_disabled"
+        H._send_client_error(
+            503, "GATEWAY_ROUTE_DISABLED", message)
+        started = True
         _record_request_views()
         return True
 

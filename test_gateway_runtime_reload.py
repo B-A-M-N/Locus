@@ -201,5 +201,50 @@ class RuntimeInstallGuardTests(unittest.TestCase):
         self.assertIs(runtime.generation, installed)
 
 
+class PinnedGenerationSurvivesReloadTests(unittest.TestCase):
+    """An in-flight request keeps its generation across a reload.
+
+    ``prepare_request`` shadows the active generation's bindings onto
+    the handler instance; publishing a new generation afterwards must
+    not retarget the already-pinned request, while a request prepared
+    after the swap must observe the new generation.
+    """
+
+    def _generation(self, tag, manager):
+        return SimpleNamespace(
+            config=SimpleNamespace(provider_id="freeinference"),
+            controllers={},
+            credential_manager=SimpleNamespace(tag="mgr-%s" % tag),
+            accounting_service=SimpleNamespace(tag="acct-%s" % tag),
+            model_router=SimpleNamespace(tag="router-%s" % tag),
+        )
+
+    def test_pinned_bindings_survive_generation_swap(self):
+        from gateway.runtime.coordinator import RequestCoordinator
+        manager = object()
+        handler = SimpleNamespace(config_manager=manager)
+        runtime = SimpleNamespace(
+            generation=self._generation("gen1", manager),
+            manager=manager,
+        )
+        handler.runtime = runtime
+        coord = RequestCoordinator(handler=handler)
+        self.assertIs(coord.prepare_request(), runtime.generation)
+        # Reload publishes gen2 on the shared runtime...
+        gen2 = self._generation("gen2", manager)
+        runtime.generation = gen2
+        # ...but the in-flight request still reads gen1's bindings.
+        self.assertEqual(handler.credential_manager.tag, "mgr-gen1")
+        self.assertEqual(handler.accounting_service.tag, "acct-gen1")
+        self.assertEqual(handler.model_router.tag, "router-gen1")
+        # A request prepared after the swap pins gen2.
+        handler2 = SimpleNamespace(
+            config_manager=manager, runtime=runtime)
+        coord2 = RequestCoordinator(handler=handler2)
+        self.assertIs(coord2.prepare_request(), gen2)
+        self.assertEqual(handler2.credential_manager.tag, "mgr-gen2")
+        self.assertEqual(handler2.accounting_service.tag, "acct-gen2")
+
+
 if __name__ == "__main__":
     unittest.main()

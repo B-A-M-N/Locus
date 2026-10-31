@@ -243,6 +243,8 @@ class SecretRedactionIntegrationTests(unittest.TestCase):
     managed_key = MANAGED_KEY
 
     def setUp(self):
+        # Cross-test registry isolation is handled by the autouse
+        # fixture in conftest.py.
         self.saved = {
             name: getattr(GatewayHandler, name)
             for name in (
@@ -691,6 +693,55 @@ class RedactionHelperUnitTests(unittest.TestCase):
         self.assertEqual(result["Retry-After"], "5")
         # Name-based redaction does NOT touch unknown header names.
         self.assertEqual(result["X-Upstream-Authorization"], "Bearer tok")
+
+
+class LogRecordSanitizationTests(unittest.TestCase):
+    def test_quota_message_with_url_and_record_id_is_categorical(self):
+        from gateway.observability.redaction import sanitize_error_message
+        raw = ("Key limit exceeded (daily limit). See https://openrouter.ai/"
+               "settings/keys for usage. Credential record id abc123XYZ.")
+        self.assertEqual(sanitize_error_message(raw), "quota_exhausted")
+
+    def test_auth_and_transport_failures_classify(self):
+        from gateway.observability.redaction import sanitize_error_message
+        self.assertEqual(
+            sanitize_error_message("401 invalid api key provided"), "auth_failure")
+        self.assertEqual(
+            sanitize_error_message("SSLV3_ALERT_BAD_RECORD_MAC"), "tls")
+        self.assertEqual(
+            sanitize_error_message("upstream timeout after 60s"), "timeout")
+
+    def test_unclassified_keeps_bounded_url_free_snippet(self):
+        from gateway.observability.redaction import sanitize_error_message
+        raw = ("Weird new failure at https://internal.example/x with "
+               "credential id 9f8e7d6c and " + "detail " * 100)
+        out = sanitize_error_message(raw)
+        self.assertTrue(out.startswith("unclassified:"))
+        self.assertNotIn("http", out)
+        self.assertNotIn("9f8e7d6c", out)
+        self.assertLessEqual(len(out), len("unclassified:") + 200)
+
+    def test_log_record_sanitizes_nested_attempt_errors(self):
+        from gateway.observability.redaction import sanitize_log_record
+        record = {
+            "model": "m",
+            "error": "Key limit exceeded, see https://openrouter.ai/k",
+            "physical_attempts": [
+                {"error": "401 invalid api key",
+                 "message": "TLS EOF unexpected"},
+                {"error": ""},
+            ],
+            "prompt_text": "should be dropped",
+        }
+        clean = sanitize_log_record(record)
+        self.assertEqual(clean["error"], "quota_exhausted")
+        self.assertEqual(
+            clean["physical_attempts"][0]["error"], "auth_failure")
+        self.assertEqual(
+            clean["physical_attempts"][0]["message"], "connection")
+        self.assertNotIn("prompt_text", clean)
+        # Original untouched.
+        self.assertIn("https://openrouter.ai/k", record["error"])
 
 
 if __name__ == "__main__":

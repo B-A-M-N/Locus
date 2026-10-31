@@ -27,6 +27,8 @@ dist/
 htmlcov/
 .venv/
 .venv-smoke/
+.venv-315t/
+.venv-314t/
 venv/
 .mypy_cache/
 .ruff_cache/

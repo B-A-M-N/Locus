@@ -59,6 +59,55 @@ def make_table() -> PriceTable:
     )
 
 
+class LedgerDiagnosticsTests(unittest.TestCase):
+    """Contention telemetry is exact under threaded load.
+
+    Lock-wait and per-operation latency counters update while holding
+    the instance lock, so concurrent writers cannot tear them -- the
+    same discipline the free-threaded build requires.
+    """
+
+    def test_concurrent_records_produce_exact_diagnostics(self):
+        import tempfile
+        from pathlib import Path as _Path
+        tmp = tempfile.TemporaryDirectory(prefix="fi-acct-diag-")
+        self.addCleanup(tmp.cleanup)
+        ledger = SqliteSpendLedger(str(_Path(tmp.name) / "ledger.db"))
+        try:
+            threads = 8
+            per_thread = 5
+            barrier = threading.Barrier(threads)
+
+            def write_some(n):
+                barrier.wait(timeout=10)
+                for i in range(per_thread):
+                    ledger.record_observation(
+                        make_obs(attempt=n * per_thread + i),
+                        Decimal("0.01"), "2026-03",
+                    )
+
+            workers = [threading.Thread(target=write_some, args=(n,))
+                       for n in range(threads)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=30)
+            self.assertFalse(any(w.is_alive() for w in workers))
+            self.assertEqual(len(ledger), threads * per_thread)
+            diag = ledger.diagnostics()
+            self.assertEqual(
+                diag["operations"].get("record", {}).get("count"),
+                threads * per_thread)
+            self.assertEqual(
+                diag["lock_wait_count"],
+                sum(op["count"] for op in diag["operations"].values()))
+            self.assertGreaterEqual(diag["lock_wait_max_s"], 0.0)
+            self.assertGreaterEqual(
+                diag["operations"]["record"]["max_s"], 0.0)
+        finally:
+            ledger.close()
+
+
 def make_obs(**kw):
     fields = dict(
         provider="openai", account="acct-1", model="gpt-test",

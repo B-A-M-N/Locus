@@ -111,6 +111,7 @@ class ModelScopeSecurityTests(unittest.TestCase):
         self.auth_headers = {
             "Content-Type": "application/json",
             "X-FI-Gateway-Credential": self.credential_secret,
+            "X-FI-Local-Client": "freeze-test",
         }
 
     def tearDown(self):

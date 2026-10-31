@@ -50,6 +50,7 @@ from gateway.security.headers import (
     GATEWAY_HEADER_PREFIX,
     HOP_BY_HOP_HEADERS,
 )
+from gateway.transport import classify_transport_failure
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +95,18 @@ class ProviderErrorKind(str, Enum):
     #: Raised by the GATEWAY (not the provider) when a request asks for a
     #: feature the adapter cannot preserve correctly.
     CAPABILITY_ERROR = "capability_error"
+    #: Raised by the GATEWAY (not the provider) when the route is
+    #: administratively disabled (operator control plane or static
+    #: environment policy). Never a provider-health signal, never a
+    #: replay trigger: the refusal proves pre-dispatch non-execution.
+    ROUTE_DISABLED = "route_disabled"
+    #: Raised by the GATEWAY (not the provider) when the bound
+    #: credential is ineligible at dispatch time (provider-confirmed
+    #: exhaustion, auth failure, or rate-limit recorded after the
+    #: initial check). Never a provider-health signal, never a replay
+    #: trigger: refusing a known-bad credential locally is the
+    #: suppression mechanism, not evidence against the provider.
+    CREDENTIAL_UNAVAILABLE = "credential_unavailable"
     #: FI-specific: an edge/WAF refusal that never reached the credential
     #: check. Only the FreeInference adapter classifies into this kind; it is
     #: deliberately NOT universal behaviour.
@@ -295,6 +308,11 @@ class ProviderCredential:
     secret: str = ""
     provider: str = ""
     account: str = ""
+    #: True when the route forbids client-credential passthrough. An
+    #: absent secret on such a route must never forward the caller's
+    #: credential upstream; the dispatch layer fails closed first and
+    #: the header builder strips as defense in depth.
+    managed_route: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -380,69 +398,22 @@ class StreamEvent:
 
 
 # ---------------------------------------------------------------------------
-# SSE / NDJSON framing (mirrors gateway.streaming conventions, self-contained)
+# SSE framing: gateway.streaming is the single authority.
 # ---------------------------------------------------------------------------
+# ``gateway.streaming`` does not import this module, so importing the
+# canonical helpers here is cycle-safe. The legacy names below are kept as
+# aliases so existing ``from gateway.providers.base import ...`` consumers
+# (and their ``except StreamFrameTooLarge`` clauses) keep working against
+# the one implementation.
+from gateway.streaming import (
+    SSEFrameTooLarge,
+    _iter_sse_events,
+    _parse_sse_event,
+)
 
 
-class StreamFrameTooLarge(ValueError):
-    """An upstream stream frame exceeded the configured bounded frame size."""
-
-
-def _parse_sse_event(event: bytes) -> Dict[str, Any]:
-    """Parse one complete SSE event into {event, data, json}."""
-    event_type = ""
-    data_lines = []
-    for raw_line in event.replace(b"\r\n", b"\n").split(b"\n"):
-        line = raw_line.decode("utf-8", errors="replace")
-        if not line or line.startswith(":"):
-            continue
-        field_name, separator, value = line.partition(":")
-        if not separator:
-            value = ""
-        elif value.startswith(" "):
-            value = value[1:]
-        if field_name == "event":
-            event_type = value
-        elif field_name == "data":
-            data_lines.append(value)
-    data = "\n".join(data_lines)
-    parsed: Any = data
-    if data and data != "[DONE]":
-        try:
-            parsed = json.loads(data)
-        except json.JSONDecodeError:
-            pass
-    return {"event": event_type, "data": data, "json": parsed}
-
-
-def iter_sse_events(chunks: Iterable[bytes], max_event_size: int = 1024 * 1024) -> Iterator[bytes]:
-    """Yield complete SSE events from raw transport chunks."""
-    if max_event_size <= 0:
-        raise ValueError("max_event_size must be positive")
-    pending = bytearray()
-    for chunk in chunks:
-        pending.extend(chunk)
-        while True:
-            boundary = pending.find(b"\n\n")
-            crlf_boundary = pending.find(b"\r\n\r\n")
-            if crlf_boundary >= 0 and (boundary < 0 or crlf_boundary < boundary):
-                boundary, separator_size = crlf_boundary, 4
-            elif boundary >= 0:
-                separator_size = 2
-            else:
-                if len(pending) > max_event_size:
-                    raise StreamFrameTooLarge(
-                        f"upstream SSE event exceeded {max_event_size} bytes"
-                    )
-                break
-            if boundary + separator_size > max_event_size:
-                raise StreamFrameTooLarge(
-                    f"upstream SSE event exceeded {max_event_size} bytes"
-                )
-            event = bytes(pending[: boundary + separator_size])
-            del pending[: boundary + separator_size]
-            if event:
-                yield event
+StreamFrameTooLarge = SSEFrameTooLarge
+iter_sse_events = _iter_sse_events
 
 
 def iter_ndjson(chunks: Iterable[bytes], max_line_size: int = 1024 * 1024) -> Iterator[Dict[str, Any]]:
@@ -538,6 +509,7 @@ def resolve_outbound_credential_headers(
     body_length: int,
     extra_headers: Optional[Mapping[str, str]] = None,
     adapter_name: str = "adapter",
+    managed_route: bool = False,
 ) -> Dict[str, str]:
     """Shared managed-vs-passthrough credential rule (legacy parity).
 
@@ -586,6 +558,7 @@ def resolve_outbound_credential_headers(
         body_length=body_length,
         auth_scheme=scheme,
         extra_headers=dict(extra_headers or {}) or None,
+        managed_route=managed_route,
     )
 
 
@@ -839,6 +812,15 @@ class _DirectHTTPConnectionPool:
         parsed = urllib.request.urlsplit(request.url)
         key = self._key(parsed)
         conn = self.acquire(key, timeout)
+        try:
+            fresh = conn.sock is None
+        except Exception:
+            fresh = False
+        # Fresh socket: the TLS handshake has not completed, so a
+        # connection-level failure here is handshake-phase. A pooled
+        # socket already completed its handshake on an earlier
+        # request, so the same failure is response-header-phase.
+        reused = not fresh
         response = None
         try:
             path = parsed.path or "/"
@@ -875,14 +857,30 @@ class _DirectHTTPConnectionPool:
                 body = response.read(65_536)
                 self.release(key, conn, response)
                 return status, headers_map, body, None, None
-            stream = _PooledHTTPResponse(self, key, conn, response)
+            stream = _PooledHTTPResponse(
+                self, key, conn, response, reused=reused)
             return status, headers_map, b"", stream, stream
         except (OSError, http.client.HTTPException) as exc:
             self.discard(conn, response)
+            # Bounded phase diagnostic (content-free, no secrets);
+            # retry semantics unchanged below.
+            try:
+                phase = "response_headers" if reused else "connect_tls"
+                diagnostic = classify_transport_failure(
+                    exc, phase=phase, reused=reused)
+                exc._gw_transport_diagnostic = diagnostic
+            except Exception:
+                diagnostic = None
             # Keep urllib's existing conservative transport classification:
             # refusal/unreachable may prove no dispatch; resets, TLS errors,
             # and all other errors remain outcome-uncertain.
-            raise urllib.error.URLError(exc) from exc
+            wrapper = urllib.error.URLError(exc)
+            if diagnostic is not None:
+                try:
+                    wrapper._gw_transport_diagnostic = diagnostic
+                except Exception:
+                    pass
+            raise wrapper from exc
         except BaseException:
             self.discard(conn, response)
             raise
@@ -891,20 +889,30 @@ class _DirectHTTPConnectionPool:
 class _PooledHTTPResponse:
     """Read/close facade that returns only clean EOF responses to the pool."""
 
-    def __init__(self, pool, key, conn, response):
+    def __init__(self, pool, key, conn, response, *, reused=True):
         self._pool = pool
         self._key = key
         self._conn = conn
         self._response = response
         self._finished = False
+        try:
+            self._reused = bool(reused)
+        except Exception:
+            self._reused = True
 
     def read(self, amount=None):
         if self._finished:
             return b""
         try:
             data = self._response.read(amount)
-        except BaseException:
+        except BaseException as exc:
             self._finish(reuse=False)
+            try:
+                from gateway.transport import classify_transport_failure
+                exc._gw_transport_diagnostic = classify_transport_failure(
+                    exc, phase="mid_body", reused=self._reused)
+            except Exception:
+                pass
             raise
         if not data:
             self._finish(reuse=True)

@@ -313,6 +313,19 @@ class GatewayHarness:
     def start(self):
         from fi_gateway import AdmissionController, RouteContext
 
+        # Scenario isolation for the process-global credential-health
+        # registry: each independent gateway instance starts with no
+        # recorded exclusions. A provider-confirmed 401/quota response
+        # in one scenario must not refuse the NEXT scenario's requests
+        # locally before they reach their mock upstream. (Exhaustion
+        # persistence across requests of one scenario is covered by
+        # dedicated unit tests, which never reset mid-scenario.)
+        try:
+            from gateway.credentials.health import default_registry
+            default_registry().reset()
+        except Exception:
+            pass
+
         parent = os.path.dirname(self.log_path)
         if parent:
             os.makedirs(parent, exist_ok=True)

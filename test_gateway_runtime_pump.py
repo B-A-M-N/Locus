@@ -347,6 +347,26 @@ class _CursorRaw:
         self.closed = True
 
 
+def _frame_text_events(chunks):
+    """Yield one TEXT_DELTA per ``\\n\\n``-delimited frame, split or
+    coalesced across transport chunks.
+
+    Test-only stand-in for real adapters, which frame on SSE
+    boundaries: semantic event count never equals transport chunk
+    count, so coalesced first-available-data reads must not change
+    the event sequence. Bytes without boundaries yield no events.
+    """
+    buf = b""
+    for chunk in chunks or ():
+        buf += bytes(chunk or b"")
+        while True:
+            idx = buf.find(b"\n\n")
+            if idx < 0:
+                break
+            buf = buf[idx + 2:]
+            yield StreamEvent(kind=StreamEventKind.TEXT_DELTA, text="x")
+
+
 class _InfiniteRaw:
     """Never-ending upstream: every read returns one SSE event."""
 
@@ -391,6 +411,83 @@ class _HeaderBoomAdapter:
             body=b"", stream=self._raw))
 
 
+class Read1CoalescingRaw:
+    """Upstream exposing read1 with a 1-byte-granular read().
+
+    Mirrors the production waste shape: ``read(n)`` returns a single
+    byte even when more is available, while ``read1(n)`` returns up
+    to ``n`` available bytes promptly.
+    """
+
+    def __init__(self, payload: bytes):
+        self._buf = bytearray(payload)
+        self.read_calls = 0
+        self.read1_calls = 0
+        self.closed = False
+
+    def read(self, n):
+        self.read_calls += 1
+        if self.closed:
+            raise ValueError("read after close")
+        if not self._buf:
+            return b""
+        out = bytes(self._buf[:1])
+        del self._buf[:1]
+        return out
+
+    def read1(self, n):
+        self.read1_calls += 1
+        if self.closed:
+            raise ValueError("read after close")
+        if not self._buf:
+            return b""
+        out = bytes(self._buf[:max(1, int(n))])
+        del self._buf[:max(1, int(n))]
+        return out
+
+    def close(self):
+        self.closed = True
+
+
+class Read1PumpTests(unittest.TestCase):
+    def test_prefix_coalesces_through_read1(self):
+        # First-available-data prefix: a 3200-byte body must not
+        # cost ~3200 one-byte reads/chunks. read1 coalesces to a
+        # handful of reads; bytes pass through untouched.
+        payload = b"abcdefgh" * 400
+        raw = Read1CoalescingRaw(payload)
+        seen = []
+        result = pump_stream(
+            raw, on_chunk=seen.append, max_bytes=1 << 20,
+            chunk_size=16384, initial_quantum=1,
+            initial_quantum_bytes=1024)
+        self.assertEqual(result.outcome, "completed")
+        self.assertEqual(b"".join(seen), payload)
+        self.assertEqual(raw.read_calls, 0)
+        self.assertLess(raw.read1_calls, 10)
+        self.assertLess(len(seen), 10)
+        self.assertTrue(raw.closed)
+
+    def test_read1_failure_falls_back_to_read(self):
+        # A raising read1 must not fail the stream: plain read()
+        # semantics carry the pump.
+        raw = Read1CoalescingRaw(b"abcdef")
+        seen = []
+
+        def _boom(n):
+            raise OSError("no read1 here")
+
+        raw.read1 = _boom  # noqa: attribute-defined-outside-init
+        result = pump_stream(
+            raw, on_chunk=seen.append, max_bytes=1 << 20,
+            chunk_size=16384, initial_quantum=1,
+            initial_quantum_bytes=1024)
+        self.assertEqual(result.outcome, "completed")
+        self.assertEqual(b"".join(seen), b"abcdef")
+        self.assertGreater(raw.read_calls, 0)
+        self.assertTrue(raw.closed)
+
+
 class FinishStreamIncrementalTests(unittest.TestCase):
     def _target(self):
         return ProviderTarget(base_url="https://u.example")
@@ -429,9 +526,7 @@ class FinishStreamIncrementalTests(unittest.TestCase):
             name = "fake-lazy"
 
             def interpret_stream(self, chunks):
-                for raw_event in chunks:
-                    yield StreamEvent(
-                        kind=StreamEventKind.TEXT_DELTA, text="x")
+                yield from _frame_text_events(chunks)
 
         result = _finish_stream(
             _LazyAdapter(), self._target(), self._provider_request(),
@@ -462,9 +557,7 @@ class FinishStreamIncrementalTests(unittest.TestCase):
 
             def interpret_stream(self, chunks):
                 entry_reads["n"] = raw.reads
-                for _raw_event in chunks:
-                    yield StreamEvent(
-                        kind=StreamEventKind.TEXT_DELTA, text="x")
+                yield from _frame_text_events(chunks)
 
         result = _finish_stream(
             _EntryAdapter(), self._target(), self._provider_request(),
@@ -610,19 +703,17 @@ class FinishStreamIncrementalTests(unittest.TestCase):
             self.assertEqual((verdict.done, verdict.bad), expected)
 
     def test_malformed_garbage_stream_stays_bounded(self):
-        # The garbage chunk source keeps yielding past the 64-event
-        # cap (65 bounded reads, then the socket closes): P1-01
+        # The garbage frame source keeps yielding past the 64-event
+        # cap (100 bounded frames, then the socket closes): P1-01
         # verdict is incomplete with a typed error, never a clean EOF
         # just because no SSE marker was requested.
-        raw = _CursorRaw(b"\xff\xfe\x00garbage-no-boundary" * 32)
+        raw = _CursorRaw(b"\xff\xfe\x00garbage-no-boundary\n\n" * 100)
 
         class _GarbageAdapter:
             name = "fake-garbage"
 
             def interpret_stream(self, chunks):
-                for _raw_event in chunks:
-                    yield StreamEvent(
-                        kind=StreamEventKind.TEXT_DELTA, text="x")
+                yield from _frame_text_events(chunks)
 
         result = _finish_stream(
             _GarbageAdapter(), self._target(), self._provider_request(),

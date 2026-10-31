@@ -296,9 +296,29 @@ class PrecommitFailClosedTests(unittest.TestCase):
                 self.assertEqual(state["total_transport_errors"], 0)
                 self.assertTrue(all(c["state"] == "CLOSED"
                                     for c in state["circuits"]))
+                # Ticket release also lands in settle after the 504 is
+                # delivered; poll instead of asserting a first read, which
+                # flakes under parallel load. A stuck ticket still fails
+                # the final assert (real leak); slowness alone passes.
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    if controller._active_count == 0:
+                        break
+                    time.sleep(0.05)
                 self.assertEqual(controller._active_count, 0)
-                completed = [e for e in gateway.log_entries()
-                             if e.get("gateway_error_code") == "GATEWAY_PRECOMMIT_FAILED"]
+                # The failure receipt is written in settle after the 504
+                # is delivered; poll instead of asserting a first read,
+                # which races the write when threads run truly parallel.
+                deadline = time.monotonic() + 5.0
+                completed = []
+                while time.monotonic() < deadline:
+                    completed = [
+                        e for e in gateway.log_entries()
+                        if e.get("gateway_error_code")
+                        == "GATEWAY_PRECOMMIT_FAILED"]
+                    if completed:
+                        break
+                    time.sleep(0.05)
                 self.assertTrue(completed)
                 self.assertEqual(completed[-1]["upstream_status"], 200)
                 self.assertEqual(completed[-1]["downstream_status"], 504)
@@ -512,6 +532,80 @@ class AccumulatedContextRuleTests(unittest.TestCase):
         text = accumulated_output_text(big)
         self.assertLessEqual(len(text), 1000)
         self.assertIn("word 0", text)
+
+
+class PrecommitScanCacheTests(unittest.TestCase):
+    """Whole-window scans run per new frame, not per chunk.
+
+    One terminal frame fragmented across many paced transport chunks
+    must cost ~2 scans (first window + terminal frame), not one scan
+    per chunk, while the verdict stays identical (withheld stub).
+    """
+
+    def _start(self, upstream, **config_overrides):
+        config_overrides.setdefault("stub_retry_budget", 1)
+        config = _base_config(upstream.url, **_AUTH, **config_overrides)
+        controllers = _controllers_for(config, {ENV: upstream.url})
+        self.manager = CredentialManager()
+        self.record = self.manager.register(
+            ENV, ENV, UPSTREAM_SECRET, actor="op")
+        gateway = GatewayFixture(
+            config, controllers=controllers, manager=self.manager).start()
+        self.addCleanup(gateway.stop)
+        return gateway
+
+    def tearDown(self):
+        manager = getattr(self, "manager", None)
+        if manager is not None:
+            self.assertEqual(
+                manager.inflight_count(
+                    self.record.credential_id, self.record.version), 0)
+
+    def test_fragmented_stub_scans_per_frame_not_per_chunk(self):
+        import gateway.streaming as streaming
+        full = stub_terminal()
+        step = max(1, len(full) // 20)
+        bodies = [full[i:i + step] for i in range(0, len(full), step)]
+        self.assertGreaterEqual(len(bodies), 15)
+        # Pace chunks so each flush arrives as its own gateway read;
+        # without pacing, read1 coalescing would collapse them and
+        # the test could not distinguish per-chunk from per-frame.
+        delays = {i: 0.05 for i in range(1, len(bodies))}
+
+        def responder(hit, handler):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            for idx, chunk in enumerate(bodies):
+                if delays.get(idx):
+                    time.sleep(delays[idx])
+                handler.wfile.write(chunk)
+                handler.wfile.flush()
+            return None
+
+        real_scan = streaming.scan_precommit_window
+        scan_sizes = []
+
+        def counting(held, endpoint=""):
+            scan_sizes.append(len(held))
+            return real_scan(held, endpoint=endpoint)
+
+        body = json.dumps(
+            {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+             "stream": True}).encode()
+        with mock.patch.object(
+                streaming, "scan_precommit_window", counting):
+            with running_upstream(responder) as upstream:
+                gateway = self._start(upstream)
+                status, _, resp_body = gateway.post(
+                    "/v1/chat/completions", body)
+        # Identical verdict: the stub is still withheld, never 200.
+        self.assertEqual(status, 503, resp_body[:300])
+        self.assertNotIn(STUB_TEXT.encode(), resp_body)
+        # Incremental cost: scans track frames (first window +
+        # terminal frame + at most one settle scan), not chunks.
+        self.assertLessEqual(len(scan_sizes), 4)
+        self.assertGreater(max(scan_sizes), len(full) // 2)
 
 
 if __name__ == "__main__":

@@ -50,8 +50,17 @@ def retryable_failure(status: int, category: str) -> bool:
     same blocked request -- and would keep an upstream circuit open against
     a provider that is actually healthy. The caller should fix its client
     identity rather than hammer the edge.
+
+    ``route_disabled`` is likewise excluded: an administrative refusal
+    is deterministic for this deployment, so retrying only repeats the
+    same denied dispatch. The operator must re-enable the route first.
+
+    ``credential_unavailable`` is likewise excluded: the bound
+    credential is known-bad until requalified, so an immediate retry
+    would repeat the same refused dispatch.
     """
-    if category in {"edge_rejection", "upstream_redirect_rejected"}:
+    if category in {"edge_rejection", "upstream_redirect_rejected",
+                    "route_disabled", "credential_unavailable"}:
         return False
     return status == 429 or category in {
         "provider_route_exhausted", "upstream_5xx", "timeout", "tls",

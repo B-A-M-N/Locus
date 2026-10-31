@@ -67,7 +67,8 @@ class TestGatewayCacheEvidenceOverHttp(unittest.TestCase):
                 request = urllib.request.Request(
                     f"http://127.0.0.1:{server.server_port}/v1/responses",
                     data=body, method="POST",
-                    headers={"Content-Type": "application/json"},
+                    headers={"Content-Type": "application/json",
+                             "X-FI-Local-Client": "cache-evidence-test"},
                 )
                 with urllib.request.urlopen(request, timeout=5) as response:
                     response.read()

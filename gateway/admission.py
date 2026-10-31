@@ -280,6 +280,18 @@ MAX_BUDGET_TRACKED_MODELS = 512
 #: Maximum tokens/usage samples retained for spend/rpm accounting per client.
 MAX_BUDGET_RPM_SAMPLES = 240
 PRIORITY_AGING_SECONDS = 15.0
+#: Typed governor latency series schema. Version 1 mixed raw service
+#: seconds and seconds-per-output-token in one EWMA/median; version 2
+#: keeps them in separate typed series. A stored version below this
+#: resets that model's contraction series on first observation -- old
+#: mixed-unit state is never carried into the new release.
+LATENCY_SERIES_VERSION = 2
+#: Minimum ACTUAL (provider-reported, never estimated) output tokens for
+#: an observation to enter the throughput contraction series. Shorter
+#: generations are dominated by fixed overhead, not decode throughput,
+#: so their per-token rate must not trigger contraction. They still
+#: record raw duration for observability.
+MIN_TOKENS_FOR_THROUGHPUT_CONTRACTION = 32
 
 
 def _bounded_budget_identity_key(identity: str) -> str:
@@ -327,7 +339,10 @@ class SharedAdmissionBudget:
     reverse order):
 
     1. gateway-wide concurrency        (enforced: ``max_concurrent_global``)
-    2. per-provider concurrency        (tracked; no separate configured limit)
+    2. per-provider concurrency        (enforced when the provider has an
+                                       entry in ``provider_limits``
+                                       (``FI_GW_PROVIDER_LIMITS``);
+                                       otherwise tracked only)
     3. per-client concurrency          (enforced: ``max_concurrent_per_client``,
                                        overridden by a client quota's
                                        ``max_concurrent_requests`` when set)
@@ -529,6 +544,46 @@ class SharedAdmissionBudget:
     def _account_key(account: str) -> str:
         return _bounded_budget_identity_key(account or "__no_account__")
 
+    #: Separator for qualified capacity keys. Segments are stripped of
+    #: the separator before joining, so qualification is injective:
+    #: distinct scope tuples never share a counter.
+    _SCOPE_SEP = "\x1f"
+
+    @classmethod
+    def _scoped_segment(cls, segment: str) -> str:
+        return segment.replace(cls._SCOPE_SEP, "_")
+
+    @classmethod
+    def _scoped_model_key(cls, provider: str, account: str,
+                           model: str) -> str:
+        """Model capacity key qualified by (provider, account, model).
+
+        Two providers serving the same model name must not share model
+        capacity or governor feedback: the counter is per serving scope,
+        not per bare model string.
+        """
+        return cls._SCOPE_SEP.join((
+            cls._scoped_segment(cls._provider_key(provider)),
+            cls._scoped_segment(cls._account_key(account)),
+            cls._scoped_segment(cls._model_key(model)),
+        ))
+
+    @classmethod
+    def _scoped_client_key(cls, provider: str, account: str,
+                           client: str) -> str:
+        """Client capacity key qualified by (provider, account, client).
+
+        One local caller's allowance is route-specific: Meta and Jev
+        calls from the same principal must not consume each other's
+        allowance, and per-client RPM windows (until the logical-request
+        split lands) are measured in the same scope.
+        """
+        return cls._SCOPE_SEP.join((
+            cls._scoped_segment(cls._provider_key(provider)),
+            cls._scoped_segment(cls._account_key(account)),
+            cls._scoped_segment(cls._client_key(client)),
+        ))
+
     # ---- eviction (never discards a live reservation) ------------------
 
     def _rollback_counter(self, table: Dict[str, int], key: str) -> None:
@@ -632,17 +687,29 @@ class SharedAdmissionBudget:
             return reason
 
     def _probe_locked(self, client: str, provider: str, model: str,
-                      account: str = "") -> str:
+                      account: str = "",
+                      skip_rpm_count: bool = False) -> str:
         if self._gateway_active >= self.config.max_concurrent_global:
             return "gateway_capacity"
-        client_key = self._client_key(client)
-        client_limit = self._client_limit_locked(client_key)
-        if self._active_by_client.get(client_key, 0) >= client_limit:
+        provider_key = self._provider_key(provider)
+        provider_limit = self._provider_limit_locked(provider_key)
+        if provider_limit > 0 and self._active_by_provider.get(
+                provider_key, 0) >= provider_limit:
+            return "provider_capacity"
+        # Quota grants are configured under bare names and apply to every
+        # scope that name appears in; occupancy counters are scope-qualified
+        # so one identity cannot consume another scope's allowance.
+        quota_key = self._client_key(client)
+        client_limit = self._client_limit_locked(quota_key)
+        scoped_client = self._scoped_client_key(provider, account, client)
+        if self._active_by_client.get(scoped_client, 0) >= client_limit:
             return "client_capacity"
-        rpm = self._client_rpm_limit_locked(client_key)
-        if rpm and self._client_rpm_count_locked(client_key) >= rpm:
+        rpm = self._client_rpm_limit_locked(quota_key)
+        if rpm and not skip_rpm_count and self._client_rpm_count_locked(
+                scoped_client) >= rpm:
             return "client_rate_limit"
-        if self._client_over_spend_locked(client_key):
+        # Spend is global per client identity: one wallet across routes.
+        if self._client_over_spend_locked(quota_key):
             return "client_spend_limit"
         account_key = self._account_key(account)
         account_limit = self._account_limit_locked(account_key)
@@ -650,6 +717,19 @@ class SharedAdmissionBudget:
                 account_key, 0) >= account_limit:
             return "account_capacity"
         return ""
+
+    def _provider_limit_locked(self, provider_key: str) -> int:
+        """Per-provider concurrency cap, or 0 when TRACKED-only.
+
+        Read from the explicit ``provider_limits`` map keyed by provider
+        name (``FI_GW_PROVIDER_LIMITS``). No entry for the provider means
+        the level is tracked but not independently limited, preserving
+        the historical behavior for unconfigured upstreams.
+        """
+        for name, limit in (self.config.provider_limits or {}).items():
+            if self._provider_key(name) == provider_key:
+                return max(0, int(limit))
+        return 0
 
     def _account_limit_locked(self, account_key: str) -> int:
         """Per-account concurrency limit, or 0 when TRACKED-only.
@@ -710,9 +790,22 @@ class SharedAdmissionBudget:
 
     # ---- atomic hierarchical reservation --------------------------------
 
-    def reserve(self, client: str, provider: str = "", model: str = "",
-                account: str = "") -> Optional["SharedReservation"]:
-        """Atomically reserve every applicable budget level, or none.
+    #: Rejection reason to the budget level that produced it. Used to
+    #: fill :class:`AdmissionDecision` without re-deriving scope.
+    _REJECTION_SCOPES = {
+        "gateway_capacity": "gateway",
+        "provider_capacity": "provider",
+        "client_capacity": "client",
+        "client_rate_limit": "client",
+        "client_spend_limit": "client",
+        "account_capacity": "account",
+    }
+
+    def decide(self, client: str, provider: str = "", model: str = "",
+               account: str = "",
+               logical: Optional["LogicalRequestTicket"] = None
+               ) -> "AdmissionDecision":
+        """Atomically attempt every applicable budget level, or none.
 
         Reservation order: gateway-wide -> provider -> client -> account ->
         model (matching the audit's hierarchy). All levels are taken under
@@ -720,19 +813,38 @@ class SharedAdmissionBudget:
         released in reverse order, so a refused admission never leaves a
         dangling slot at any level.
 
-        Returns a :class:`SharedReservation` ticket on success (release it
-        exactly once via :meth:`release`) or ``None`` when refused. The
-        specific reason is available from :meth:`last_rejection_reason`.
+        Returns an :class:`AdmissionDecision` carrying the
+        :class:`SharedReservation` ticket on success (release it exactly
+        once via :meth:`release`) or the denial reason and scope on
+        refusal. The reason is computed under the same lock as the
+        capacity check, so concurrent denials for different scopes always
+        observe their own accurate reason.
+
+        When ``logical`` (a ticket from :meth:`begin_logical_request`)
+        is provided, the logical request already consumed its one RPM
+        quota unit at begin time: this attempt records a physical
+        observation against the ticket without consuming another RPM
+        unit, so retries never amplify the rate quota. Without a ticket
+        (legacy production path) each granted attempt still consumes one
+        RPM unit; threading tickets through the coordinator retry path
+        is the follow-on that retires that legacy behavior.
         """
-        client_key = self._client_key(client)
+        client_key = self._scoped_client_key(provider, account, client)
         provider_key = self._provider_key(provider)
         account_key = self._account_key(account)
-        model_key = self._model_key(model)
+        model_key = self._scoped_model_key(provider, account, model)
         with self._lock:
-            reason = self._probe_locked(client, provider, model, account)
+            reason = self._probe_locked(
+                client, provider, model, account,
+                skip_rpm_count=logical is not None)
             if reason:
                 self._last_rejection_reason = reason
-                return None
+                return AdmissionDecision(
+                    reservation=None,
+                    rejection_scope=self._REJECTION_SCOPES.get(
+                        reason, ""),
+                    rejection_reason=reason,
+                )
             # --- take, in hierarchy order, under one lock ---------------
             self._gateway_active += 1
             taken = set()
@@ -759,11 +871,17 @@ class SharedAdmissionBudget:
                 # The marker is recorded BEFORE the touch helper so
                 # that a raising helper still unwinds the counter.
                 self._touch_account(account_key)
-                window = self._client_rpm.setdefault(
-                    client_key, deque(maxlen=MAX_BUDGET_RPM_SAMPLES)
-                )
-                window.append(self._clock())
-                taken.add("rpm")
+                if logical is not None:
+                    # The logical request consumed its one RPM unit at
+                    # begin time; this physical attempt only observes.
+                    logical.attempts += 1
+                    taken.add("logical_attempt")
+                else:
+                    window = self._client_rpm.setdefault(
+                        client_key, deque(maxlen=MAX_BUDGET_RPM_SAMPLES)
+                    )
+                    window.append(self._clock())
+                    taken.add("rpm")
                 self._active_by_model[model_key] = (
                     self._active_by_model.get(model_key, 0) + 1
                 )
@@ -775,6 +893,16 @@ class SharedAdmissionBudget:
                 taken.add("logical_total")
                 self._logical_active += 1
                 taken.add("logical_active")
+                # Every successful reserve is one physical execution
+                # attempt at the real admission boundary. The ticketed
+                # logical-request API (begin/record/complete) is still
+                # test-only, so without this the production
+                # physical_attempts_total stayed 0 while logical counts
+                # grew -- a misleading dashboard. Retries re-enter via
+                # reserve(), so each physical attempt stays visible
+                # here; per-logical RPM quota split is follow-on work.
+                self._physical_attempts_total += 1
+                taken.add("physical_total")
             except Exception:
                 # Roll back EXACTLY what was taken, in reverse order.
                 #
@@ -786,6 +914,8 @@ class SharedAdmissionBudget:
                 # uses the same safe idiom as release().
                 if "model" in taken:
                     self._rollback_counter(self._active_by_model, model_key)
+                if "logical_attempt" in taken and logical is not None:
+                    logical.attempts = max(0, logical.attempts - 1)
                 if "rpm" in taken:
                     rpm_window = self._client_rpm.get(client_key)
                     if rpm_window:
@@ -808,6 +938,9 @@ class SharedAdmissionBudget:
                 if "logical_total" in taken:
                     self._logical_requests_total = max(
                         0, self._logical_requests_total - 1)
+                if "physical_total" in taken:
+                    self._physical_attempts_total = max(
+                        0, self._physical_attempts_total - 1)
                 raise
             reservation = SharedReservation(
                 client_key=client_key,
@@ -816,10 +949,29 @@ class SharedAdmissionBudget:
                 model_key=model_key,
             )
             self._last_rejection_reason = ""
-            return reservation
+            return AdmissionDecision(reservation=reservation)
 
-    #: Last refusal reason from :meth:`reserve` ("" after a success). Read
-    #: without the lock; it is diagnostic, not admission state.
+    def reserve(self, client: str, provider: str = "", model: str = "",
+                account: str = "",
+                logical: Optional["LogicalRequestTicket"] = None
+                ) -> Optional["SharedReservation"]:
+        """Compatibility wrapper around :meth:`decide`.
+
+        Returns the ticket on success or ``None`` on refusal. New code
+        must use :meth:`decide` and read the denial reason from the
+        returned decision instead of the shared
+        :attr:`last_rejection_reason` diagnostic, which a concurrent
+        thread may overwrite between the refusal and the read.
+        """
+        return self.decide(
+            client, provider, model, account=account,
+            logical=logical).reservation
+
+    #: Last refusal reason observed by :meth:`decide` ("" after a success).
+    #: Best-effort process-wide diagnostic only: concurrent denials for
+    #: different scopes overwrite each other here. Never reconstruct a
+    #: request-specific reason from this field; use the
+    #: :class:`AdmissionDecision` returned to the denied caller.
     _last_rejection_reason = ""
 
     @property
@@ -836,7 +988,8 @@ class SharedAdmissionBudget:
         ``AdmissionController.release``'s ticket-once guard.
         """
         if reservation is None:
-            self.accounting_anomalies += 1
+            with self._lock:
+                self.accounting_anomalies += 1
             return
         with self._lock:
             if getattr(reservation, "_released", False):
@@ -864,20 +1017,29 @@ class SharedAdmissionBudget:
     # ---- logical vs physical accounting ------------------------------------
 
     def begin_logical_request(self, client: str, provider: str = "",
-                              model: str = "") -> Optional["LogicalRequestTicket"]:
+                              model: str = "",
+                              account: str = "") -> Optional["LogicalRequestTicket"]:
         """Open ONE logical client request for quota/spend accounting.
 
         A logical request is counted once no matter how many physical provider
         attempts (retries) it makes. Returns a ticket, or ``None`` when a
         configured per-client rate-limit or spend quota refuses it.
+
+        Quota/limit lookups use the bare client name (one grant applies to
+        every scope that name appears in, exactly like the shared probe);
+        the RPM sliding window uses the provider/account-qualified scope
+        (the same key ``decide`` counts and checks), so a ticketed attempt
+        and its begin record the same unit. Spend stays global per client
+        identity: the ticket keeps the bare client key for the wallet.
         """
-        client_key = self._client_key(client)
+        quota_key = self._client_key(client)
+        window_key = self._scoped_client_key(provider, account, client)
         with self._lock:
-            rpm = self._client_rpm_limit_locked(client_key)
-            if rpm and self._client_rpm_count_locked(client_key) >= rpm:
+            rpm = self._client_rpm_limit_locked(quota_key)
+            if rpm and self._client_rpm_count_locked(window_key) >= rpm:
                 self._last_rejection_reason = "client_rate_limit"
                 return None
-            if self._client_over_spend_locked(client_key):
+            if self._client_over_spend_locked(quota_key):
                 self._last_rejection_reason = "client_spend_limit"
                 return None
             # The logical request itself is the rpm quota unit: record it in
@@ -885,11 +1047,11 @@ class SharedAdmissionBudget:
             # record_physical_attempt() and deliberately do NOT consume rpm
             # units -- retries must not evade or amplify the quota.
             window = self._client_rpm.setdefault(
-                client_key, deque(maxlen=MAX_BUDGET_RPM_SAMPLES)
+                window_key, deque(maxlen=MAX_BUDGET_RPM_SAMPLES)
             )
             window.append(self._clock())
             return LogicalRequestTicket(
-                client_key=client_key,
+                client_key=quota_key,
                 provider_key=self._provider_key(provider),
                 model_key=self._model_key(model),
             )
@@ -902,7 +1064,8 @@ class SharedAdmissionBudget:
         visible. Returns the attempt number (1-based).
         """
         if ticket is None:
-            self.accounting_anomalies += 1
+            with self._lock:
+                self.accounting_anomalies += 1
             return 0
         with self._lock:
             ticket.attempts += 1
@@ -920,7 +1083,8 @@ class SharedAdmissionBudget:
         toward the client's configured spending limit.
         """
         if ticket is None:
-            self.accounting_anomalies += 1
+            with self._lock:
+                self.accounting_anomalies += 1
             return
         with self._lock:
             self._estimated_input_tokens_total += max(0, int(estimated_input_tokens))
@@ -1010,6 +1174,23 @@ class SharedAdmissionBudget:
             return self._logical_requests_total
 
 
+@dataclass(frozen=True)
+class AdmissionDecision:
+    """Atomic outcome of one admission attempt.
+
+    The decision and its reason are computed under the same lock that
+    evaluates capacity, so a caller never reconstructs a
+    request-specific reason by reading a shared last-error field that
+    another thread may have overwritten. ``reservation`` is set on
+    success; ``rejection_reason`` (and its ``rejection_scope``) on
+    refusal.
+    """
+
+    reservation: Optional["SharedReservation"] = None
+    rejection_scope: str = ""
+    rejection_reason: str = ""
+
+
 class SharedReservation:
     """One exactly-once hierarchical reservation ticket.
 
@@ -1058,6 +1239,34 @@ class LogicalRequestTicket:
         self.closed = False
 
 
+#: Process-wide graceful-drain switch (operator control plane).
+#: Set by the control interface; read by every AdmissionController
+#: (including ones built later by a config-generation reload), so a
+#: drain issued before a reload still denies new admissions after it.
+#: Per-controller ``_draining`` remains for instance-scoped tests and
+#: status; the effective gate is the OR of both.
+_GATEWAY_DRAIN_LOCK = threading.Lock()
+_GATEWAY_DRAIN_ACTIVE = False
+
+
+def set_gateway_draining(draining: bool = True) -> bool:
+    """Set the process-wide drain switch. Returns the previous value."""
+    global _GATEWAY_DRAIN_ACTIVE
+    with _GATEWAY_DRAIN_LOCK:
+        previous = _GATEWAY_DRAIN_ACTIVE
+        _GATEWAY_DRAIN_ACTIVE = bool(draining)
+        return previous
+
+
+def is_gateway_draining() -> bool:
+    """Process-wide drain switch. Never raises."""
+    try:
+        with _GATEWAY_DRAIN_LOCK:
+            return bool(_GATEWAY_DRAIN_ACTIVE)
+    except Exception:
+        return False
+
+
 class AdmissionController:
     """
     Global admission controller shared across all clients.
@@ -1099,6 +1308,14 @@ class AdmissionController:
         self._lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
         self._shutdown = False
+        # Graceful-drain flag (operator control plane): when set, new
+        # admissions are rejected with ``gateway_draining`` while
+        # in-flight requests run to completion. Unlike ``_shutdown``,
+        # the queue is left intact and the flag is reversible via
+        # ``set_draining(False)``. Inherits the process-wide switch
+        # so controllers built by a later config generation start
+        # drained when a drain is already in effect.
+        self._draining = is_gateway_draining()
         if self.shared_budget is not None:
             self.shared_budget.register_controller(self)
 
@@ -1135,7 +1352,28 @@ class AdmissionController:
         )
         #: Whether each model's latency sample is normalised to seconds per
         #: output token, so the exposed EWMA and baseline are interpretable.
+        #: v2: the contraction series holds ONLY seconds-per-output-token
+        #: from actual (provider-reported) usage; raw service seconds live
+        #: in the separate service series below and never contract.
         self._model_latency_basis: Dict[str, str] = {}
+        #: Typed-series schema version per model. Below
+        #: LATENCY_SERIES_VERSION the v1 mixed-unit contraction state is
+        #: discarded on first observation (never migrated).
+        self._model_latency_version: Dict[str, int] = {}
+        #: Raw service-duration series (observability only): every
+        #: successful response records here, including missing/short
+        #: usage. Never feeds contraction.
+        self._model_service_samples: Dict[str, deque] = {}
+        self._model_service_ewma: Dict[str, float] = {}
+        #: First-semantic-event (TTFT) series, seconds (observability
+        #: only). Populated when the caller reports it; never contracts.
+        self._model_ttft_samples: Dict[str, deque] = {}
+        #: Observation counts per model: {"normalized": n, "raw": n}.
+        self._model_latency_observations: Dict[str, Dict[str, int]] = {}
+        #: Basis + counts captured at the most recent latency-triggered
+        #: contraction, so every adaptive limit change carries its metric
+        #: basis. {"basis": str, "normalized_observations": int, "at": float}
+        self._model_last_contraction_detail: Dict[str, Dict[str, Any]] = {}
         self._model_last_recovery: Dict[str, float] = defaultdict(float)
 
         # Health state is account/admission pressure. Per-route availability
@@ -1282,6 +1520,9 @@ class AdmissionController:
         "_model_latency_baseline", "_model_latency_samples",
         "_latency_contractions", "_model_last_contraction",
         "_model_latency_basis", "_model_last_recovery", "_token_calibration",
+        "_model_latency_version", "_model_service_samples",
+        "_model_service_ewma", "_model_ttft_samples",
+        "_model_latency_observations", "_model_last_contraction_detail",
     )
 
     def _touch_model(self, model_key: str) -> None:
@@ -1660,13 +1901,22 @@ class AdmissionController:
         failures -- even when they open that model's own circuit -- are contained
         by the model's own limit and circuit and never contract healthy models.
         """
-        models_failing = sum(
-            1 for failures in self._recent_5xx_by_model.values() if failures
-        )
-        models_transport = sum(
-            1 for failures in self._recent_transport_error_by_model.values() if failures
-        )
-        distinct_models = max(models_failing, models_transport)
+        # Union of distinct failing model identities: a 5xx on model A
+        # plus a transport failure on model B is TWO affected models,
+        # not max(1, 1) == 1. Using the greater of the two counts
+        # undercounts breadth and delays legitimate degradation --
+        # or, with a threshold of 1, it is equivalent; the union is
+        # correct in both cases.
+        distinct_models = len({
+            model
+            for model, failures in self._recent_5xx_by_model.items()
+            if failures
+        } | {
+            model
+            for model, failures
+            in self._recent_transport_error_by_model.items()
+            if failures
+        })
         return (
             distinct_models >= max(1, self.config.environment_degradation_min_models)
             or len(self._recent_5xx_unattributed) >= self.config.circuit_breaker_threshold
@@ -1698,12 +1948,19 @@ class AdmissionController:
     def request_admission(self, client: str, priority: int = 1,
                           timeout: float = 120.0, model: str = "",
                           wait_for_cooldown: bool = False,
-                          result_diagnostic: Optional[Dict[str, Any]] = None
+                          result_diagnostic: Optional[Dict[str, Any]] = None,
+                          logical: Any = None,
                           ) -> Optional[threading.Event]:
         """Reserve a slot or enqueue a cancellable admission ticket.
 
         Unlike :meth:`acquire`, this returns immediately after queue insertion
         so the HTTP handler can log that transition before waiting.
+
+        ``logical`` is the request-owned logical-request ticket. It is
+        attached to the entry BEFORE any admission is attempted (the
+        fast path admits synchronously inside this call), so the
+        shared ``decide`` observes it on the initial attempt and on
+        every queued drain alike.
         """
         deadline = self._clock() + max(0.0, timeout)
         entry = threading.Event()
@@ -1721,6 +1978,7 @@ class AdmissionController:
         entry._admission_timeout = max(0.0, timeout)
         entry._cancel_check = None
         entry._cancelled = False
+        entry._logical_ticket = logical
 
         with self._condition:
             self._last_rejection_reason = ""
@@ -1746,6 +2004,8 @@ class AdmissionController:
             # queue is never drained again.
             if self._shutdown:
                 return reject("controller_shutdown")
+            if self._draining or is_gateway_draining():
+                return reject("gateway_draining")
 
             self._discard_inactive_queued()
 
@@ -2067,13 +2327,15 @@ class AdmissionController:
         # callers fall back to the queue path instead of over-admitting.
         shared_reservation = None
         if self.shared_budget is not None:
-            shared_reservation = self.shared_budget.reserve(
+            decision = self.shared_budget.decide(
                 client, self._provider_id, self._model_key(model),
                 account=self.account,
+                logical=getattr(entry, "_logical_ticket", None),
             )
+            shared_reservation = decision.reservation
             if shared_reservation is None:
                 raise _SharedReservationDenied(
-                    self.shared_budget.last_rejection_reason or "gateway_capacity"
+                    decision.rejection_reason or "gateway_capacity"
                 )
         self._active_count += 1
         self._active_by_priority[priority] += 1
@@ -2448,15 +2710,76 @@ class AdmissionController:
                 self._degraded_since = self._degraded_since or self._clock()
             self._condition.notify_all()
 
+    def _migrate_latency_series(self, model_key: str) -> None:
+        """Drop v1 mixed-unit contraction state (never migrate it)."""
+        if self._model_latency_version.get(model_key) == LATENCY_SERIES_VERSION:
+            return
+        self._model_ewma_latency.pop(model_key, None)
+        self._model_latency_baseline.pop(model_key, None)
+        samples = self._model_latency_samples.get(model_key)
+        if samples is not None:
+            try:
+                samples.clear()
+            except Exception:
+                pass
+        self._model_latency_basis.pop(model_key, None)
+        self._model_latency_version[model_key] = LATENCY_SERIES_VERSION
+
+    def _record_service_observation(self, model_key: str, seconds: float) -> None:
+        """Record raw service seconds (observability only, never contracts)."""
+        samples = self._model_service_samples.setdefault(
+            model_key,
+            deque(maxlen=max(1, self.config.latency_baseline_window)),
+        )
+        samples.append(max(0.0, seconds))
+        previous = self._model_service_ewma.get(model_key)
+        alpha = 0.2
+        current = samples[-1]
+        self._model_service_ewma[model_key] = (
+            current if previous is None else alpha * current + (1 - alpha) * previous
+        )
+        self._bump_latency_observations(model_key, "raw")
+        self._touch_model(model_key)
+
+    def _record_ttft_observation(self, model_key: str, seconds: float) -> None:
+        """Record first-semantic-event seconds (observability only)."""
+        samples = self._model_ttft_samples.setdefault(
+            model_key,
+            deque(maxlen=max(1, self.config.latency_baseline_window)),
+        )
+        samples.append(max(0.0, seconds))
+
+    def _bump_latency_observations(self, model_key: str, kind: str) -> None:
+        counts = self._model_latency_observations.setdefault(
+            model_key, {"normalized": 0, "raw": 0})
+        try:
+            counts[kind] = int(counts.get(kind, 0) or 0) + 1
+        except Exception:
+            pass
+
+    def _latency_observation_count(self, model_key: str, kind: str) -> int:
+        try:
+            return int(
+                self._model_latency_observations.get(model_key, {}).get(kind, 0)
+                or 0)
+        except (TypeError, ValueError):
+            return 0
+
     def report_success(self, model: str = "", latency_seconds: Optional[float] = None,
-                       output_tokens: Optional[int] = None):
+                       output_tokens: Optional[int] = None,
+                       time_to_first_token_seconds: Optional[float] = None):
         """Report a successful response.
 
         ``latency_seconds`` is upstream service time, with the gateway queue wait
-        excluded. When ``output_tokens`` is known, the sample is normalised to
-        seconds per generated token, because raw duration cannot distinguish a
-        60s generation that produced 2700 tokens from a 30s stall that produced
-        50. Without a token count the raw duration is used.
+        excluded. ``output_tokens`` must be the ACTUAL provider-reported
+        count (the call site passes only reported usage; estimates never
+        reach here). Two typed series are maintained per model and never
+        mixed: raw service seconds (observability only, always recorded)
+        and seconds per output token (the ONLY series that may contract
+        the limit, and only for generations at or above
+        MIN_TOKENS_FOR_THROUGHPUT_CONTRACTION actual tokens). Missing or
+        short usage records raw duration and is excluded from
+        token-normalized contraction decisions.
         """
         with self._condition:
             now = self._clock()
@@ -2478,55 +2801,92 @@ class AdmissionController:
             if model:
                 contract = False
                 if latency_seconds is not None and latency_seconds >= 0:
-                    latency = float(latency_seconds)
-                    if output_tokens and int(output_tokens) > 0 and latency > 0:
-                        latency /= float(output_tokens)
+                    raw_latency = float(latency_seconds)
+                    self._migrate_latency_series(model_key)
+                    self._record_service_observation(model_key, raw_latency)
+                    if (time_to_first_token_seconds is not None
+                            and time_to_first_token_seconds >= 0):
+                        self._record_ttft_observation(
+                            model_key, float(time_to_first_token_seconds))
+                    actual_tokens = 0
+                    try:
+                        actual_tokens = int(output_tokens or 0)
+                    except (TypeError, ValueError):
+                        actual_tokens = 0
+                    if (actual_tokens
+                            >= MIN_TOKENS_FOR_THROUGHPUT_CONTRACTION
+                            and raw_latency > 0):
+                        latency = raw_latency / float(actual_tokens)
                         self._model_latency_basis[model_key] = (
                             "seconds_per_output_token"
                         )
                     else:
-                        self._model_latency_basis[model_key] = "service_seconds"
-                    previous = self._model_ewma_latency.get(model_key)
-                    alpha = 0.2
-                    self._model_ewma_latency[model_key] = (
-                        latency if previous is None else alpha * latency + (1 - alpha) * previous
-                    )
-                    # Baseline = rolling median of recent samples, not the first
-                    # sample ever observed. The sample itself must already be
-                    # upstream service time (see the report_success call site):
-                    # if it included the gateway queue wait, congestion would
-                    # inflate the EWMA, contract the limit, deepen the queue, and
-                    # never recover.
-                    samples = self._model_latency_samples.setdefault(
-                        model_key,
-                        deque(maxlen=max(1, self.config.latency_baseline_window)),
-                    )
-                    samples.append(latency)
-                    ordered = sorted(samples)
-                    baseline = ordered[len(ordered) // 2]
-                    self._model_latency_baseline[model_key] = baseline
-                    self._touch_model(model_key)
-                    contract = (
-                        len(samples) >= max(1, self.config.latency_baseline_min_samples)
-                        and baseline > 0
-                        and self._model_ewma_latency.get(model_key, float("inf"))
-                        > baseline * self.config.latency_contraction_ratio
-                        and now - self._model_last_contraction.get(
-                            model_key, float("-inf")
+                        # Missing or short usage: raw duration is already
+                        # recorded above for observability. It must never
+                        # enter the token-normalized contraction series.
+                        self._model_latency_basis.setdefault(
+                            model_key, "service_seconds_observed_only")
+                        latency = -1.0
+                    if latency < 0:
+                        # Raw-only observation (missing or short usage):
+                        # observability recorded above; nothing enters
+                        # the contraction series and no contraction is
+                        # evaluated.
+                        contract = False
+                    else:
+                        previous = self._model_ewma_latency.get(model_key)
+                        alpha = 0.2
+                        self._model_ewma_latency[model_key] = (
+                            latency if previous is None else alpha * latency + (1 - alpha) * previous
                         )
-                        >= self.config.latency_contraction_hold_seconds
-                    )
+                        # Baseline = rolling median of recent normalized
+                        # samples (seconds per output token from ACTUAL
+                        # usage), not the first sample ever observed.
+                        # Raw service seconds live in the separate
+                        # service series and never reach this median.
+                        # (Queue wait is excluded upstream of here: if it
+                        # leaked in, congestion would inflate the EWMA,
+                        # contract the limit, deepen the queue, and
+                        # never recover.)
+                        samples = self._model_latency_samples.setdefault(
+                            model_key,
+                            deque(maxlen=max(1, self.config.latency_baseline_window)),
+                        )
+                        samples.append(latency)
+                        self._bump_latency_observations(model_key, "normalized")
+                        ordered = sorted(samples)
+                        baseline = ordered[len(ordered) // 2]
+                        self._model_latency_baseline[model_key] = baseline
+                        self._touch_model(model_key)
+                        contract = (
+                            len(samples) >= max(1, self.config.latency_baseline_min_samples)
+                            and baseline > 0
+                            and self._model_ewma_latency.get(model_key, float("inf"))
+                            > baseline * self.config.latency_contraction_ratio
+                            and now - self._model_last_contraction.get(
+                                model_key, float("-inf")
+                            )
+                            >= self.config.latency_contraction_hold_seconds
+                        )
                     if contract:
                         # Halve the limit, but do NOT zero the success counter.
                         # Zeroing made the growth gate (>=3 successes)
                         # unreachable while the EWMA stayed above 2x baseline,
                         # so a heavy-tailed latency distribution pinned the
                         # limit at 1 against a ceiling of 8 and never recovered.
+                        # Thresholds unchanged: only the signal was fixed
+                        # (token-normalized congestion, never raw seconds).
                         self._model_limits[model_key] = max(1, self._model_limit(model) // 2)
                         self._model_last_contraction[model_key] = now
                         self._latency_contractions[model_key] = (
                             self._latency_contractions.get(model_key, 0) + 1
                         )
+                        self._model_last_contraction_detail[model_key] = {
+                            "basis": "seconds_per_output_token",
+                            "normalized_observations": self._latency_observation_count(
+                                model_key, "normalized"),
+                            "at": now,
+                        }
                 self._model_successes[model_key] = (
                     self._model_successes.get(model_key, 0) + 1
                 )
@@ -2553,6 +2913,30 @@ class AdmissionController:
                 self._recent_5xx_window.clear()
             self._update_health_state()
             self._condition.notify_all()
+
+    def set_draining(self, draining: bool = True) -> bool:
+        """Set the graceful-drain flag (operator control plane).
+
+        While draining, new admissions are rejected with
+        ``gateway_draining``; in-flight requests run to completion
+        and the flag reverses with ``set_draining(False)``. Returns
+        the previous value.
+        """
+        with self._condition:
+            previous = self._draining
+            self._draining = bool(draining)
+            self._condition.notify_all()
+            return previous
+
+    def is_draining(self) -> bool:
+        """Effective graceful-drain state (instance OR process-wide).
+        Never raises."""
+        try:
+            with self._condition:
+                instance = bool(self._draining)
+        except Exception:
+            instance = False
+        return bool(instance or is_gateway_draining())
 
     def close(self):
         """Shut down the admission controller and release every queued ticket."""
@@ -2592,6 +2976,8 @@ class AdmissionController:
             )
             return {
                 "health_state": self._health_state,
+                "draining": bool(
+                    self._draining or is_gateway_draining()),
                 "active_upstream": self._active_count,
                 "max_concurrent_global": self.config.max_concurrent_global,
                 # When a shared gateway-wide budget is wired in, the honest
@@ -2719,14 +3105,33 @@ class AdmissionController:
                             0.0, self._model_paused_until.get(model, 0.0) - self._clock()
                         ),
                         "pause_reason": self._model_pause_reason.get(model, ""),
+                        # Contraction series: seconds per OUTPUT TOKEN from
+                        # actual usage only (v2 typed series). Raw service
+                        # seconds never enter these fields.
                         "latency_ewma_seconds": self._model_ewma_latency.get(model),
                         "latency_baseline_seconds": self._model_latency_baseline.get(model),
                         "latency_basis": self._model_latency_basis.get(
-                            model, "service_seconds"
+                            model, "unobserved"
                         ),
                         "latency_baseline_basis": "rolling_median",
                         "latency_samples": len(self._model_latency_samples.get(model, ())),
+                        "latency_normalized_observations": self._latency_observation_count(
+                            model, "normalized"),
+                        "latency_raw_observations": self._latency_observation_count(
+                            model, "raw"),
                         "latency_contractions": self._latency_contractions.get(model, 0),
+                        "last_contraction_detail": dict(
+                            self._model_last_contraction_detail.get(model, {})),
+                        # Observability-only raw service series (never a
+                        # contraction input).
+                        "service_ewma_seconds": self._model_service_ewma.get(model),
+                        "service_samples": len(self._model_service_samples.get(model, ())),
+                        "decode_tokens_per_second": (
+                            1.0 / self._model_ewma_latency[model]
+                            if model in self._model_ewma_latency
+                            and self._model_ewma_latency[model] > 0
+                            else None
+                        ),
                     }
                     for model, limit in self._model_limits.items()
                 },
@@ -2801,9 +3206,17 @@ class AdmissionCoordinator:
     def _admit_request(self, entry: RequestLogEntry, client: str,
                        priority: int, model: str, timeout: float,
                        attempt: int = 1, wait_for_cooldown: bool = False,
-                       result_diagnostic: Optional[Dict[str, Any]] = None
+                       result_diagnostic: Optional[Dict[str, Any]] = None,
+                       logical: Any = None,
                        ) -> Optional[threading.Event]:
-        """Queue, log, wait, and withdraw admission if the caller disconnects."""
+        """Queue, log, wait, and withdraw admission if the caller disconnects.
+
+        ``logical`` is the request-owned logical-request ticket (from
+        :meth:`SharedAdmissionBudget.begin_logical_request`): it rides
+        on the admission entry into the shared ``decide`` so every
+        physical attempt of one logical request consumes exactly one
+        RPM unit. ``None`` keeps the legacy per-attempt counting.
+        """
         controller = self._ctl()
         budget = self._effective_queue_wait_seconds(timeout)
         wait_started = time.monotonic()
@@ -2814,6 +3227,7 @@ class AdmissionCoordinator:
             model=model,
             wait_for_cooldown=wait_for_cooldown,
             result_diagnostic=result_diagnostic,
+            logical=logical,
         )
         if ticket is None:
             return None

@@ -217,7 +217,8 @@ class Gateway:
             f"http://127.0.0.1:{self.port}{path}",
             data=json.dumps(body).encode(), method="POST",
             headers={"Content-Type": "application/json",
-                     "Authorization": "Bearer test"})
+                     "Authorization": "Bearer test",
+                     "X-FI-Local-Client": "stub-guard-test"})
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 return r.status, r.read()

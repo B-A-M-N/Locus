@@ -61,9 +61,11 @@ from urllib.parse import urlsplit
 
 from gateway.guard import (
     GUARD_ENABLED,
+    GuardUnavailableError,
     _GuardBridge,
     _RG,
     _load_runaway_guard,
+    ensure_guard_available,
 )
 from gateway import guard as _guard_mod
 _GuardConfig = getattr(_guard_mod, "_GuardConfig", None)
@@ -528,6 +530,53 @@ def _startup_build_identity() -> Tuple[str, str]:
     return commit, digest.hexdigest()
 
 
+def _dependency_revision() -> str:
+    """Best-effort pinned guard dependency revision (no credentials)."""
+    try:
+        from importlib.metadata import version as _dist_version
+        for _name in ("runaway-guard", "runaway_guard"):
+            try:
+                return str(_dist_version(_name))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    try:
+        import runaway_guard as _rg  # type: ignore
+        ver = str(getattr(_rg, "__version__", "") or "").strip()
+        if ver:
+            return ver
+    except Exception:
+        pass
+    return "unavailable"
+
+
+def _build_deployment_receipt(
+    *,
+    commit: str,
+    code_identity: str,
+    config_fingerprint: str,
+    release_id: str = "",
+    guard_source: str = "",
+    guard_digest: "str | None" = None,
+) -> Dict[str, Any]:
+    """Immutable startup receipt pinning the running artifact."""
+    rid = (release_id or os.environ.get("FI_GW_RELEASE_ID", "") or "").strip()
+    if not rid:
+        rid = (commit or "")[:12] if commit and commit != "unknown" else "unknown"
+    return {
+        "deployed_commit": commit,
+        "release_id": rid,
+        "code_identity": code_identity,
+        "config_fingerprint": config_fingerprint,
+        "dependency_revision": _dependency_revision(),
+        "guard_source": guard_source,
+        "guard_digest": guard_digest,
+        "pid": os.getpid(),
+        "startup_time": time.time(),
+    }
+
+
     # Any remaining bytes are incomplete framing and are intentionally dropped.
 
 
@@ -666,6 +715,10 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
     #: Installed gateway.runtime.Runtime (Wave 1+: set by composition-aware
     #: startup). When None the handler uses legacy class attributes.
     runtime = None
+    #: Immutable deployment receipt pinned at startup (Gate 1). Never
+    #: mutated per request. No credentials: commit, release ID, config
+    #: fingerprint, dependency revision, PID, startup time.
+    deployment_receipt: Optional[Dict[str, Any]] = None
     #: Route-provider lookup owned by gateway.config; indirection point so
     #: gateway.runtime.coordinator can resolve the plan without importing
     #: fi_gateway as an implementation dependency.
@@ -1166,23 +1219,28 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         so a staging 429, degraded streak, or open circuit is diagnosable
         without changing production's numbers.
         """
-        controller_configs = [
-            controller.config
-            for controller in (self.admission_controllers or {}).values()
-        ] + [active_generation_config(self)]
-        if any(item.client_identity_mode == "authenticated" for item in controller_configs):
-            presented = self.headers.get(GATEWAY_STATUS_HEADER, "")
-            status_secret = active_generation_config(self).status_api_key
-            authorized = bool(
-                presented and status_secret
-                and hmac.compare_digest(presented, status_secret)
-            )
-            if not authorized:
-                self._send_client_error(401, "gateway_authentication_required",
-                                        "A valid status credential is required.")
-                return
+        # Detailed status (per-client activity, quotas, deployment
+        # metadata, per-environment diagnostics) ALWAYS requires the
+        # status credential, regardless of the ordinary client-identity
+        # mode: loopback binding is not authentication. Trivial
+        # liveness/readiness probes stay open on their own endpoints
+        # (/__fi_gateway_health, /__fi_gateway_liveness,
+        # /__fi_gateway_readiness).
+        if not self._authorize_control_endpoint():
+            self._send_client_error(401, "gateway_authentication_required",
+                                    "A valid status credential is required.")
+            return
         status = dict(self.admission_controller.get_status())
         status["telemetry_logging_degraded"] = bool(self.log_degraded)
+        try:
+            _receipt = dict(
+                getattr(self, "deployment_receipt", None)
+                or getattr(type(self), "deployment_receipt", None)
+                or {})
+        except Exception:
+            _receipt = {}
+        if _receipt:
+            status["deployment"] = _receipt
         environments: Dict[str, Any] = {}
         for name, controller in (self.admission_controllers or {}).items():
             try:
@@ -1262,6 +1320,19 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         else:
             payload = {"status": "unknown", "ready": False,
                        "core_usable": [], "degraded_providers": []}
+        # P1-8: durable credential-health state is part of readiness
+        # (see gateway.observability.health.credential_health_readiness
+        # for the contract). When durability is opted in and degraded,
+        # the gateway is not ready: required exclusions may be unknown.
+        from gateway.observability.health import (
+            credential_health_readiness)
+        _chr = credential_health_readiness()
+        payload["credential_health_persistence"] = _chr["section"]
+        if _chr["blocks_ready"]:
+            payload["ready"] = False
+            payload["status"] = "unready"
+            payload.setdefault("degraded_reasons", []).append(
+                "credential_health_persistence_degraded")
         body = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(200 if payload.get("ready") else 503)
         self.send_header("Content-Type", "application/json")
@@ -2032,8 +2103,12 @@ class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
         if not self.log_file_handle or not self.config.log_enabled:
             return
         try:
+            from gateway.observability.redaction import (
+                sanitize_log_record as _sanitize_log_record,
+            )
+            payload = _sanitize_log_record(asdict(entry))
             with self.log_lock:
-                self.log_file_handle.write(json.dumps(asdict(entry)) + "\n")
+                self.log_file_handle.write(json.dumps(payload) + "\n")
             self.log_degraded = False
         except Exception as exc:
             self._report_log_failure(exc)
@@ -2136,6 +2211,27 @@ def _bind_provider_adapter_from_env(handler=GatewayHandler) -> None:
     bind_provider_adapters(handler, getattr(handler, "config", None))
 
 
+def _stop_receipt(already: bool, drained: bool,
+                  grace_seconds: float) -> Dict[str, Any]:
+    """Build the operator-stop reply from the drain outcome.
+
+    ``shutdown_complete`` is true only when every admitted request
+    drained within the bound; a partial drain reports
+    ``incomplete_drain`` so the operator can distinguish it from a
+    completed stop even if the control socket disappears. Never
+    reports completed shutdown with outstanding workers.
+    """
+    grace = float(grace_seconds)
+    if already:
+        return {"stop_requested": True, "already": True,
+                "grace_seconds": grace}
+    return {"stop_requested": True, "already": False,
+            "drained": bool(drained),
+            "shutdown_complete": bool(drained),
+            "incomplete_drain": not drained,
+            "grace_seconds": grace}
+
+
 def main():
     parser = argparse.ArgumentParser(description="FreeInference local gateway")
     parser.add_argument("--port", type=int, default=None)
@@ -2201,6 +2297,15 @@ def main():
             "FI_GW_FUSE is enabled but runaway_guard is unavailable; install it "
             "or explicitly disable the fuse"
         )
+    try:
+        _guard_record = ensure_guard_available()
+    except GuardUnavailableError as exc:
+        parser.error(str(exc))
+    print(
+        f"[fi-gateway] guard source={_guard_record.get('source')} "
+        f"digest={(_guard_record.get('digest') or 'none')[:12]}",
+        file=sys.stderr,
+    )
     print(
         f"[fi-gateway] provider={config.provider_id} endpoint={endpoint_id}",
         file=sys.stderr,
@@ -2223,12 +2328,36 @@ def main():
     build_commit, code_identity = _startup_build_identity()
     GatewayHandler.build_commit = build_commit
     GatewayHandler.code_identity = code_identity
-    from gateway.runtime.composition_helpers import admission_policy_snapshot
+    from gateway.runtime.composition_helpers import (
+        admission_policy_snapshot, effective_config_manifest,
+        fingerprint_manifest)
+    _admission_limits = admission_policy_snapshot(_runtime.generation.controllers)
+    _config_manifest = effective_config_manifest(
+        config, _runtime.generation.controllers)
+    _config_manifest["runtime_generation"] = int(
+        getattr(_runtime.generation, "generation", 0) or 0)
+    _config_fingerprint = fingerprint_manifest(_config_manifest)
+    _receipt = _build_deployment_receipt(
+        commit=build_commit,
+        code_identity=code_identity,
+        config_fingerprint=_config_fingerprint,
+        guard_source=str(_guard_record.get("source") or ""),
+        guard_digest=_guard_record.get("digest"),
+    )
+    GatewayHandler.deployment_receipt = dict(_receipt)
     startup_record = {
-        "admission_limits": admission_policy_snapshot(_runtime.generation.controllers),
+        "admission_limits": _admission_limits,
+        "config_manifest": _config_manifest,
         "event": "gateway_startup",
         "deployed_commit": build_commit,
         "code_identity": code_identity,
+        "config_fingerprint": _config_fingerprint,
+        "release_id": _receipt["release_id"],
+        "dependency_revision": _receipt["dependency_revision"],
+        "guard_source": _receipt["guard_source"],
+        "guard_digest": _receipt["guard_digest"],
+        "pid": _receipt["pid"],
+        "startup_time": _receipt["startup_time"],
         "runtime_generation": int(
             getattr(_runtime.generation, "generation", 0) or 0),
         "shared_admission": any(
@@ -2314,12 +2443,195 @@ def main():
     print(f"Upstream: {config.upstream}")
     print(f"Log: {config.log_file}")
     print(f"Status: http://{config.bind}:{config.port}/__fi_gateway_status")
+    # Local operator control plane (Unix socket): status, graceful
+    # drain, stop, and immediate route disable/enable. Same operator
+    # credential as the HTTP admin surface; without it the control
+    # listener stays down (fail-closed, never unauthenticated).
+    control_server = None
+    control_token = (
+        getattr(config, "status_api_key", "") or "").strip()
+    if control_token:
+        from gateway.control.handlers import (
+            ControlHandlers, default_socket_path)
+        from gateway.control.server import ControlError, ControlServer
+
+        def _control_controllers():
+            try:
+                return dict(
+                    getattr(GatewayHandler, "admission_controllers", None)
+                    or {})
+            except Exception:
+                return {}
+
+        def _control_snapshot(controller):
+            try:
+                snapshot = controller.get_status()
+            except Exception as exc:
+                return {"error": type(exc).__name__}
+            return {
+                "draining": bool(snapshot.get("draining", False)),
+                "active_upstream": snapshot.get("active_upstream", 0),
+                "queued": snapshot.get("queued", 0),
+            }
+
+        def _control_status():
+            receipt = dict(
+                getattr(GatewayHandler, "deployment_receipt", None) or {})
+            started = receipt.get("startup_time") or time.time()
+            try:
+                uptime = max(0.0, time.time() - float(started))
+            except (TypeError, ValueError):
+                uptime = 0.0
+            return {
+                "deployment_receipt": receipt,
+                "uptime_seconds": round(uptime, 3),
+                "controllers": {
+                    name: _control_snapshot(controller)
+                    for name, controller in
+                    _control_controllers().items()
+                },
+            }
+
+        def _control_drain():
+            from gateway.admission import set_gateway_draining
+            try:
+                was_global = set_gateway_draining(True)
+            except Exception:
+                was_global = False
+            per = {}
+            for name, controller in _control_controllers().items():
+                try:
+                    was = controller.set_draining(True)
+                except Exception as exc:
+                    per[str(name)] = {"error": type(exc).__name__}
+                    continue
+                state = _control_snapshot(controller)
+                state["was_draining"] = bool(was)
+                per[str(name)] = state
+            return {"draining": True, "was_draining": bool(was_global),
+                    "controllers": per}
+
+        def _control_undrain():
+            from gateway.admission import set_gateway_draining
+            try:
+                was_global = set_gateway_draining(False)
+            except Exception:
+                was_global = True
+            per = {}
+            for name, controller in _control_controllers().items():
+                try:
+                    was = controller.set_draining(False)
+                except Exception as exc:
+                    per[str(name)] = {"error": type(exc).__name__}
+                    continue
+                state = _control_snapshot(controller)
+                state["was_draining"] = bool(was)
+                per[str(name)] = state
+            return {"draining": False, "was_draining": bool(was_global),
+                    "controllers": per}
+
+        _stop_requested = threading.Event()
+        # Gateway-wide shutdown signal: set by the stop transaction
+        # (via shutdown_runtime) and observed by in-flight request
+        # retry/backoff waits through the runtime object, so parked
+        # waits abort promptly on operator stop -- not only on
+        # downstream disconnect. Lives on the Runtime instance (which
+        # survives generation replacement) rather than on any single
+        # generation's bindings.
+        _shutdown_signal = threading.Event()
+
+        def _control_stop(grace_s):
+            # One shutdown authority: the existing lifecycle-aware
+            # shutdown transaction in gateway.runtime.server (close
+            # admission, cancel waits, close listener, bounded drain,
+            # reconcile uncertain spend, close ledger). Runs on the
+            # control thread -- never the serve_forever thread -- and
+            # returns the true outcome: requested / drained /
+            # shutdown_complete / incomplete_drain. Repeated calls
+            # are idempotent: the first request owns the transaction.
+            # shutdown_complete is True only when every admitted
+            # request drained; otherwise incomplete_drain reports the
+            # partial outcome and exclusive ledger ownership is kept.
+            from gateway.runtime.server import shutdown_runtime
+            try:
+                grace = max(0.0, float(grace_s))
+            except (TypeError, ValueError):
+                grace = 30.0
+            if _stop_requested.is_set():
+                return _stop_receipt(True, False, grace)
+            _stop_requested.set()
+            live_runtime = getattr(GatewayHandler, "runtime", None)
+            if live_runtime is not None:
+                existing = getattr(
+                    live_runtime, "shutdown_signal", None)
+                if isinstance(existing, threading.Event):
+                    signal = existing
+                else:
+                    try:
+                        live_runtime.shutdown_signal = _shutdown_signal
+                    except Exception:
+                        pass
+                    signal = _shutdown_signal
+            else:
+                signal = _shutdown_signal
+            try:
+                drained = bool(shutdown_runtime(
+                    server,
+                    timeout=grace,
+                    controllers=list(_control_controllers().values()),
+                    runtime=live_runtime,
+                    cancel_event=signal,
+                ))
+            except Exception:
+                drained = False
+            return _stop_receipt(False, drained, grace)
+
+        # Closed route identity: the control plane only administers
+        # environments this deployment defines (plus managed-only
+        # routes such as jev, always administrable). Unknown names
+        # are refused instead of silently accepted.
+        try:
+            from gateway.credentials.route_state import (
+                sync_known_environments)
+            from gateway.credentials.resolution import (
+                MANAGED_ONLY_ENVIRONMENTS)
+            _known_routes = set(
+                _control_controllers().keys()) | set(
+                MANAGED_ONLY_ENVIRONMENTS)
+            _provider_primary = (
+                getattr(config, "provider_id", "") or "").strip()
+            if _provider_primary:
+                _known_routes.add(_provider_primary)
+            sync_known_environments(_known_routes)
+        except Exception:
+            pass
+        control_server = ControlServer(
+            default_socket_path(), control_token, ControlHandlers(
+                status_fn=_control_status,
+                drain_fn=_control_drain,
+                undrain_fn=_control_undrain,
+                stop_fn=_control_stop,
+            ))
+        try:
+            bound = control_server.start()
+        except ControlError as exc:
+            parser.error(
+                "unable to start operator control socket "
+                f"({exc.code}: {exc.detail})")
+        print(f"Control: {bound}")
+    else:
+        print("Control: disabled (FI_GW_STATUS_API_KEY is not set)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
+        if control_server is not None:
+            try:
+                control_server.stop()
+            except Exception:
+                pass
         if credential_receiver is not None:
             credential_receiver.close()
         credential_manager = getattr(GatewayHandler, "credential_manager", None)

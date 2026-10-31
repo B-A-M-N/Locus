@@ -8,9 +8,11 @@ a DENY-by-default allowlist: an incoming header crosses the boundary only if
 it is explicitly allowed, and a small set of managed headers is always
 recomputed by the gateway itself.
 
-`extra_headers` is applied LAST and wins over everything (including the
-managed headers), so an internal caller can deliberately override any
-outbound header.  It is an internal-API knob, not client input.
+`extra_headers` is applied FIRST and is sanitized: provider metadata
+(Referer, titles) may pass, but gateway-prefix, authentication,
+transport-owned, and other protected headers are dropped from extras.
+Authentication and transport headers are applied after extras and always
+win.  There is no internal override path for protected headers.
 """
 
 from __future__ import annotations
@@ -45,6 +47,16 @@ ALLOWED_CLIENT_HEADERS = frozenset({
 _COOKIE_HEADERS = frozenset({"cookie", "cookie2", "set-cookie"})
 _CLIENT_CREDENTIAL_HEADERS = frozenset({"authorization", "x-api-key"})
 
+#: Headers a provider `extra_headers` mapping may never claim.
+#: Authentication, transport-owned, and gateway-control headers are
+#: always applied by the gateway itself, after extras.
+_PROTECTED_OUTBOUND_HEADERS = frozenset(
+    set(_CLIENT_CREDENTIAL_HEADERS)
+    | set(MANAGED_HEADERS)
+    | set(HOP_BY_HOP_HEADERS)
+    | {"connection", "accept-encoding", "host", "proxy-authorization"}
+)
+
 #: How a MANAGED upstream credential is injected into the outbound headers.
 #: The values mirror gateway.providers.base.AuthScheme but are declared
 #: here as plain strings so that gateway.security stays a leaf package:
@@ -73,6 +85,7 @@ def build_outbound_headers(
     auth_scheme: str = AUTH_SCHEME_BEARER,
     body_length: int = 0,
     extra_headers: Optional[Mapping[str, str]] = None,
+    managed_route: bool = False,
 ) -> Dict[str, str]:
     """Build the headers to send upstream from the incoming request headers.
 
@@ -98,10 +111,19 @@ def build_outbound_headers(
          writes ``X-Api-Key: <key>``, and ``none`` writes no credential at
          all (a local engine takes no auth header) while still stripping any
          client credential header.
+         ``managed_route=True`` marks a route that forbids client-credential
+         passthrough: with no managed key the client credentials are
+         still stripped (never forwarded), so an absent upstream
+         credential cannot leak the caller's gateway credential to an
+         external provider. The dispatch layer fails closed before
+         serialization; this is defense in depth at the wire boundary.
       5. Always set Content-Length, Accept-Encoding: identity and
          Connection: close.
-      6. Apply `extra_headers` LAST so an internal caller can override
-         anything, including the managed headers.
+      6. Apply `extra_headers` FIRST (sanitized: no gateway-prefix or
+         protected names), so authentication and transport-owned
+         headers always win. Extras can never override
+         Authorization, X-Api-Key, Content-Length, Connection,
+         Accept-Encoding, Host, or proxy headers.
 
     ``auth_scheme`` accepts a plain string or any object carrying a
     ``value`` attribute (the provider ``AuthScheme`` enum is a ``str``
@@ -128,7 +150,12 @@ def build_outbound_headers(
     # not ride along).  With no managed key and the default bearer scheme
     # the client credential survives: that is the pass-through mode in
     # which the client credential IS the upstream credential.
-    strip_client_credentials = bool(upstream_api_key) or scheme == AUTH_SCHEME_NONE
+    # On a managed route the client credential is always stripped: an
+    # absent upstream credential must never forward the caller's gateway
+    # credential to an external provider.
+    strip_client_credentials = (
+        bool(upstream_api_key) or scheme == AUTH_SCHEME_NONE
+        or bool(managed_route))
 
     outbound: Dict[str, str] = {}
     for name, value in incoming.items():
@@ -153,6 +180,21 @@ def build_outbound_headers(
         for name in list(outbound):
             if name.lower() in _CLIENT_CREDENTIAL_HEADERS:
                 del outbound[name]
+    # Provider extras go first and are sanitized: they may add
+    # metadata (Referer, titles) but can never claim authentication,
+    # transport-owned, or gateway-control headers. Those are applied
+    # after and always win.
+    if extra_headers:
+        for name, value in extra_headers.items():
+            try:
+                lowered = str(name).lower()
+            except Exception:
+                continue
+            if lowered.startswith(GATEWAY_HEADER_PREFIX):
+                continue
+            if lowered in _PROTECTED_OUTBOUND_HEADERS:
+                continue
+            outbound[name] = value
     if upstream_api_key and scheme != AUTH_SCHEME_NONE:
         header_name = AUTH_SCHEME_HEADER_NAMES[scheme]
         if scheme == AUTH_SCHEME_BEARER:
@@ -163,9 +205,5 @@ def build_outbound_headers(
     outbound["Content-Length"] = str(body_length)
     outbound["Accept-Encoding"] = "identity"
     outbound["Connection"] = "close"
-
-    if extra_headers:
-        for name, value in extra_headers.items():
-            outbound[name] = value
 
     return outbound

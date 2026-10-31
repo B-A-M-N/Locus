@@ -421,6 +421,14 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
             kind = ProviderErrorKind.RATE_LIMITED
         elif metadata.get("limit_source"):
             kind = ProviderErrorKind.QUOTA_EXHAUSTED
+        elif status == 403 and (
+                "key limit" in (code + " " + error.message).lower()
+                or "daily limit" in (code + " " + error.message).lower()):
+            # Provider-confirmed key daily-limit exhaustion (e.g.
+            # "Key limit exceeded (daily limit)."): the KEY is spent,
+            # not the request malformed. Typed quota exhaustion so
+            # dispatch suppression can block this credential.
+            kind = ProviderErrorKind.QUOTA_EXHAUSTED
         elif status == 402:
             kind = ProviderErrorKind.QUOTA_EXHAUSTED
         elif status == 403 and metadata:

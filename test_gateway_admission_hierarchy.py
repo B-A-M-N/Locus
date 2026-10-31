@@ -20,6 +20,7 @@ from gateway.admission import (
     MAX_BUDGET_TRACKED_CLIENTS,
     MAX_BUDGET_TRACKED_MODELS,
     AdmissionController,
+    AdmissionCoordinator,
     SharedAdmissionBudget,
 )
 from gateway.config import GatewayConfig
@@ -168,8 +169,8 @@ class TestPerClientSharedDimension(SharedBudgetTestBase):
             self.assertIsNotNone(a.acquire(client="alice", model="m"))
         self.assertEqual(
             budget.snapshot()["active_by_client"].get(
-                "alice"[:MAX_BUDGET_CLIENT_KEY_LENGTH] if len("alice") <=
-                MAX_BUDGET_CLIENT_KEY_LENGTH else "alice"
+                budget._scoped_client_key(
+                    a._provider_id, a.account, "alice")
             ),
             3,
         )
@@ -312,8 +313,11 @@ class TestReservationAtomicity(SharedBudgetTestBase):
         # keeps exactly its 8 live reservations — no extra slot was taken.
         self.assertIsNone(a.acquire(client="newcomer", model="m", timeout=0))
         snapshot = budget.snapshot()
-        self.assertNotIn("newcomer", snapshot["active_by_client"])
-        self.assertEqual(snapshot["active_by_model"], {"m": 8})
+        self.assertFalse(any(
+            key.endswith(budget._SCOPE_SEP + "newcomer")
+            for key in snapshot["active_by_client"]))
+        self.assertEqual(snapshot["active_by_model"], {
+            budget._scoped_model_key(a._provider_id, a.account, "m"): 8})
         self.assertEqual(snapshot["gateway_wide"]["active"], 8)
         for i, t in enumerate(tickets):
             a.release(client=f"c{i}", model="m", ticket=t)
@@ -330,8 +334,11 @@ class TestReservationAtomicity(SharedBudgetTestBase):
         self.assertIsNone(refused)
         self.assertEqual(budget.last_rejection_reason, "gateway_capacity")
         snapshot = budget.snapshot()
-        self.assertNotIn("newcomer", snapshot["active_by_client"])
-        self.assertEqual(snapshot["active_by_model"], {"m": 8})
+        self.assertFalse(any(
+            key.endswith(budget._SCOPE_SEP + "newcomer")
+            for key in snapshot["active_by_client"]))
+        self.assertEqual(snapshot["active_by_model"], {
+            budget._scoped_model_key("prov", "", "m"): 8})
         for t in tickets:
             budget.release(t)
 
@@ -386,7 +393,8 @@ class TestBoundedState(SharedBudgetTestBase):
         # The live reservation's slot must still be accounted.
         self.assertEqual(budget.gateway_active, 1)
         snapshot = budget.snapshot()
-        self.assertEqual(snapshot["active_by_client"].get("live-client"), 1)
+        self.assertEqual(snapshot["active_by_client"].get(
+            budget._scoped_client_key("prov", "", "live-client")), 1)
         self.assertEqual(snapshot["accounting_anomalies"], 0)
         budget.release(live)
         self.assertEqual(budget.gateway_active, 0)
@@ -428,6 +436,44 @@ class TestLogicalVsPhysicalAccounting(SharedBudgetTestBase):
         self.assertEqual(
             budget.last_rejection_reason, "client_rate_limit"
         )
+
+    def test_ticketed_attempts_consume_one_rpm_unit(self):
+        """Three physical attempts on one logical ticket: 1 RPM unit.
+
+        ``begin_logical_request`` consumes the quota unit; each
+        ticketed ``decide`` records a physical observation without
+        consuming another, so retries never amplify the rate quota --
+        while remaining fully visible in attempt accounting.
+        """
+        config = make_config()
+        config = type(config)(**{
+            **{f.name: getattr(config, f.name)
+               for f in config.__dataclass_fields__.values()},
+            "client_quotas": {"alice": {"max_requests_per_minute": 2}},
+        })
+        budget = self.budget(config)
+        before_physical = budget.snapshot()["physical_attempts_total"]
+        logical = budget.begin_logical_request("alice", "prov", "m")
+        self.assertIsNotNone(logical)
+        tickets = []
+        for _ in range(3):
+            decision = budget.decide(
+                "alice", "prov", "m", logical=logical)
+            self.assertIsNotNone(decision.reservation)
+            self.assertEqual(decision.rejection_reason, "")
+            tickets.append(decision.reservation)
+        self.assertEqual(logical.attempts, 3)
+        self.assertEqual(
+            budget.snapshot()["physical_attempts_total"] - before_physical,
+            3)
+        for ticket in tickets:
+            budget.release(ticket)
+        # Only one RPM unit was consumed: a second logical request is
+        # allowed, the third is refused.
+        self.assertIsNotNone(budget.begin_logical_request("alice", "prov", "m"))
+        self.assertIsNone(budget.begin_logical_request("alice", "prov", "m"))
+        self.assertEqual(
+            budget.last_rejection_reason, "client_rate_limit")
 
     def test_spend_accrues_per_logical_request_not_per_attempt(self):
         config = make_config()
@@ -502,9 +548,11 @@ class TestPerAccountDimension(SharedBudgetTestBase):
         # ...leaving NO dangling reservation at any other level.
         snapshot = budget.snapshot()
         self.assertEqual(snapshot["gateway_wide"]["active"], 1)
-        self.assertEqual(snapshot["active_by_client"], {"c0": 1})
+        self.assertEqual(snapshot["active_by_client"], {
+            budget._scoped_client_key("prov", "billing-acct-1", "c0"): 1})
         self.assertEqual(snapshot["active_by_provider"], {"prov": 1})
-        self.assertEqual(snapshot["active_by_model"], {"m": 1})
+        self.assertEqual(snapshot["active_by_model"], {
+            budget._scoped_model_key("prov", "billing-acct-1", "m"): 1})
         self.assertEqual(snapshot["active_by_account"], {"billing-acct-1": 1})
         budget.release(first)
 
@@ -523,8 +571,11 @@ class TestPerAccountDimension(SharedBudgetTestBase):
         self.assertIsNone(second)
         snapshot = budget.snapshot()
         self.assertEqual(snapshot["gateway_wide"]["active"], 1)
-        self.assertEqual(snapshot["active_by_model"], {"m": 1})
-        self.assertNotIn("c1", snapshot["active_by_client"])
+        self.assertEqual(snapshot["active_by_model"], {
+            budget._scoped_model_key(a._provider_id, a.account, "m"): 1})
+        self.assertFalse(any(
+            key.endswith(budget._SCOPE_SEP + "c1")
+            for key in snapshot["active_by_client"]))
         a.release(client="c0", model="m", ticket=first)
 
     def test_account_release_exactly_once(self):
@@ -696,6 +747,275 @@ class TestConcurrentSharedBudget(SharedBudgetTestBase):
             controller.release(client=f"c{index}", model="m", ticket=ticket)
         self.assertEqual(budget.gateway_active, 0)
         self.assertEqual(budget.accounting_anomalies, 0)
+
+
+class TestAdmissionDecisionAtomicity(SharedBudgetTestBase):
+    """Decisions carry their own reason; anomaly counts are exact.
+
+    Guards the free-threading requirement: no request-specific reason
+    may be reconstructed from the shared last-error diagnostic, and no
+    read-modify-write anomaly increment may be lost when threads
+    collide without the GIL.
+    """
+
+    def test_decide_success_shape(self):
+        budget = self.budget()
+        decision = budget.decide("c0", "prov", "m")
+        self.assertIsNotNone(decision.reservation)
+        self.assertEqual(decision.rejection_reason, "")
+        self.assertEqual(decision.rejection_scope, "")
+        budget.release(decision.reservation)
+
+    def test_contended_decide_returns_own_reason(self):
+        budget = self.budget(make_config(max_concurrent_global=1))
+        barrier = threading.Barrier(2)
+        decisions = []
+
+        def attempt(client):
+            barrier.wait(timeout=5)
+            decisions.append((client, budget.decide(client, "prov", "m")))
+
+        threads = [threading.Thread(target=attempt, args=(c,))
+                   for c in ("a", "b")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        winners = [c for c, d in decisions if d.reservation is not None]
+        losers = [d for _c, d in decisions if d.reservation is None]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(len(losers), 1)
+        # The loser's reason traveled with its own decision object --
+        # no post-hoc read of a shared field another thread could have
+        # overwritten.
+        self.assertEqual(losers[0].rejection_reason, "gateway_capacity")
+        self.assertEqual(losers[0].rejection_scope, "gateway")
+        budget.release(
+            next(d.reservation for _c, d in decisions
+                 if d.reservation is not None))
+
+    def test_concurrent_double_release_counts_exactly(self):
+        budget = self.budget()
+        before = budget.accounting_anomalies
+        ticket = budget.decide("c0", "prov", "m").reservation
+        self.assertIsNotNone(ticket)
+        threads_count = 16
+        barrier = threading.Barrier(threads_count)
+
+        def release_all():
+            barrier.wait(timeout=5)
+            budget.release(ticket)
+
+        threads = [threading.Thread(target=release_all)
+                   for _ in range(threads_count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        # Exactly one effective release; every redundant release is
+        # counted, none lost to a torn read-modify-write.
+        self.assertEqual(
+            budget.accounting_anomalies - before, threads_count - 1)
+        self.assertEqual(
+            budget.snapshot()["gateway_wide"]["active"], 0)
+
+    def test_same_model_name_on_two_providers_is_isolated(self):
+        budget = self.budget(make_config(max_concurrent_global=8))
+        first = budget.decide("c0", "prov-a", "m")
+        second = budget.decide("c1", "prov-b", "m")
+        self.assertIsNotNone(first.reservation)
+        self.assertIsNotNone(second.reservation)
+        snapshot = budget.snapshot()
+        self.assertEqual(
+            snapshot["active_by_model"].get(
+                budget._scoped_model_key("prov-a", "", "m")), 1)
+        self.assertEqual(
+            snapshot["active_by_model"].get(
+                budget._scoped_model_key("prov-b", "", "m")), 1)
+        budget.release(first.reservation)
+        budget.release(second.reservation)
+
+    def test_same_client_allowance_is_route_specific(self):
+        budget = self.budget(make_config(max_concurrent_per_client=1))
+        on_meta = budget.decide("muse-code", "meta", "muse-spark")
+        self.assertIsNotNone(on_meta.reservation)
+        # Same principal on a different route gets its own allowance.
+        on_jev = budget.decide("muse-code", "openrouter", "jev")
+        self.assertIsNotNone(on_jev.reservation)
+        # But the Meta route itself is now full for that principal.
+        denied = budget.decide("muse-code", "meta", "muse-spark")
+        self.assertIsNone(denied.reservation)
+        self.assertEqual(denied.rejection_reason, "client_capacity")
+        self.assertEqual(denied.rejection_scope, "client")
+        budget.release(on_meta.reservation)
+        budget.release(on_jev.reservation)
+
+    def test_provider_limit_enforced_per_provider(self):
+        config = make_config(max_concurrent_global=8)
+        config = type(config)(**{
+            **{f.name: getattr(config, f.name)
+               for f in config.__dataclass_fields__.values()},
+            "provider_limits": {"prov-a": 2},
+        })
+        budget = self.budget(config)
+        first = budget.decide("c0", "prov-a", "m")
+        second = budget.decide("c1", "prov-a", "m")
+        self.assertIsNotNone(first.reservation)
+        self.assertIsNotNone(second.reservation)
+        # Third concurrent dispatch on prov-a is refused with its own
+        # scope and reason -- while prov-b is unaffected.
+        denied = budget.decide("c2", "prov-a", "m")
+        self.assertIsNone(denied.reservation)
+        self.assertEqual(denied.rejection_reason, "provider_capacity")
+        self.assertEqual(denied.rejection_scope, "provider")
+        other = budget.decide("c3", "prov-b", "m")
+        self.assertIsNotNone(other.reservation)
+        for ticket in (first.reservation, second.reservation,
+                       other.reservation):
+            budget.release(ticket)
+
+    def test_unconfigured_provider_stays_tracked_only(self):
+        budget = self.budget(make_config(max_concurrent_global=8))
+        tickets = [budget.decide(f"c{i}", "prov", "m") for i in range(8)]
+        self.assertTrue(all(t.reservation is not None for t in tickets))
+        for ticket in tickets:
+            budget.release(ticket.reservation)
+
+    def test_concurrent_release_none_counts_exactly(self):
+        budget = self.budget()
+        before = budget.accounting_anomalies
+        threads_count = 16
+        barrier = threading.Barrier(threads_count)
+
+        def release_none():
+            barrier.wait(timeout=5)
+            budget.release(None)
+
+        threads = [threading.Thread(target=release_none)
+                   for _ in range(threads_count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(
+            budget.accounting_anomalies - before, threads_count)
+
+
+class _CoordinatorHost(AdmissionCoordinator):
+    """Minimal AdmissionCoordinator host: real controller mechanics."""
+
+    def __init__(self, controller):
+        self._controller = controller
+        self.config = controller.config
+        self.log_file_handle = None
+        self.log_lock = threading.Lock()
+
+    def _ctl(self):
+        return self._controller
+
+    def _client_is_disconnected(self):
+        return False
+
+    def _report_log_failure(self, exc):
+        pass
+
+
+def _rpm_config(**overrides):
+    from gateway.config import GatewayConfig
+    base = dict(
+        max_concurrent_global=64,
+        max_concurrent_per_client=64,
+        max_concurrent_per_model=64,
+        max_queue_size=256,
+        max_queued_per_client=256,
+        max_client_history=64,
+    )
+    base.update(overrides)
+    return GatewayConfig(**base)
+
+
+class TestProductionLogicalRPMWiring(SharedBudgetTestBase):
+    """P1-10: the production admission path consumes one RPM unit per
+    logical request, not per physical attempt."""
+
+    def _wired(self, quotas):
+        from gateway.admission import AdmissionController
+        config = _rpm_config(client_quotas=quotas)
+        budget = SharedAdmissionBudget.from_config(config)
+        controller = AdmissionController(config, shared_budget=budget)
+        return budget, controller, _CoordinatorHost(controller)
+
+    def _admit_release(self, host, client, model, logical, priority=1):
+        import unittest.mock
+        from gateway.observability.logentry import RequestLogEntry
+        ticket = host._admit_request(
+            RequestLogEntry(), client, priority, model, 5.0,
+            result_diagnostic={}, logical=logical)
+        self.assertIsNotNone(ticket)
+        host._ctl().release(
+            client, priority, model, ticket=ticket)
+        return ticket
+
+    def test_three_attempts_one_rpm_unit(self):
+        budget, controller, host = self._wired(
+            {"alice": {"max_requests_per_minute": 2}})
+        logical = budget.begin_logical_request(
+            "alice", provider=controller._provider_id,
+            model="m", account=controller.account)
+        self.assertIsNotNone(logical)
+        for _ in range(3):
+            self._admit_release(host, "alice", "m", logical)
+        self.assertEqual(logical.attempts, 3)
+        # Only one RPM unit consumed: a second logical request is
+        # allowed, the third is refused.
+        second = budget.begin_logical_request(
+            "alice", provider=controller._provider_id,
+            model="m", account=controller.account)
+        self.assertIsNotNone(second)
+        third = budget.begin_logical_request(
+            "alice", provider=controller._provider_id,
+            model="m", account=controller.account)
+        self.assertIsNone(third)
+        self.assertEqual(
+            budget.last_rejection_reason, "client_rate_limit")
+
+    def test_unticketed_attempts_count_each(self):
+        """Legacy path preserved: no ticket means per-attempt RPM."""
+        budget, controller, host = self._wired(
+            {"alice": {"max_requests_per_minute": 2}})
+        self._admit_release(host, "alice", "m", None)
+        self._admit_release(host, "alice", "m", None)
+        import unittest.mock
+        from gateway.observability.logentry import RequestLogEntry
+        refused = host._admit_request(
+            RequestLogEntry(), "alice", 1, "m", 5.0,
+            result_diagnostic={}, logical=None)
+        self.assertIsNone(refused)
+
+    def test_scopes_isolate_providers(self):
+        budget = self.budget(_rpm_config(
+            client_quotas={"alice": {"max_requests_per_minute": 1}}))
+        first = budget.begin_logical_request(
+            "alice", provider="prov-a", model="m", account="")
+        self.assertIsNotNone(first)
+        # Same client on another provider scope is unaffected.
+        other = budget.begin_logical_request(
+            "alice", provider="prov-b", model="m", account="")
+        self.assertIsNotNone(other)
+        # ...while the first scope is exhausted.
+        again = budget.begin_logical_request(
+            "alice", provider="prov-a", model="m", account="")
+        self.assertIsNone(again)
+
+    def test_begin_refusal_reasons_preserved(self):
+        budget = self.budget(_rpm_config(
+            client_quotas={"alice": {"max_requests_per_minute": 1}}))
+        self.assertIsNotNone(
+            budget.begin_logical_request("alice", "prov", "m", ""))
+        self.assertIsNone(
+            budget.begin_logical_request("alice", "prov", "m", ""))
+        self.assertEqual(
+            budget.last_rejection_reason, "client_rate_limit")
 
 
 if __name__ == "__main__":

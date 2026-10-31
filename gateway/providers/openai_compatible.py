@@ -183,6 +183,7 @@ class OpenAICompatibleAdapter(FramedStreamAdapter):
                 body_length=len(body),
                 extra_headers=sanitize_client_headers(target.extra_headers),
                 adapter_name=self.name,
+                managed_route=getattr(credential, "managed_route", False),
             )
         headers["Content-Type"] = "application/json"
         headers["Accept"] = "text/event-stream" if self.config.supports_streaming else "application/json"

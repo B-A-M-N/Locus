@@ -22,6 +22,7 @@ cycle-free; it is NOT lazy because it is cheap and always needed.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional
 
 from gateway.security.secrets import (
@@ -49,6 +50,7 @@ __all__ = [
 #: a [redacted] placeholder still leaks the shape/size of a prompt.
 PROMPT_FIELD_NAMES: FrozenSet[str] = frozenset({
     "prompt",
+    "prompt_text",
     "messages",
     "input",
     "instructions",
@@ -78,6 +80,33 @@ CREDENTIAL_FIELD_NAMES: FrozenSet[str] = frozenset({
     "credentials",
     "client_secret",
     "private_key",
+})
+
+#: Field names that carry opaque, non-reversible credential fingerprints
+#: by contract (truncated SHA-256), never raw secret material. They must
+#: stay visible: audit, status, and receipt paths identify the spending
+#: identity through them. Raw secret VALUES are still scrubbed by the
+#: secret registry wherever they appear.
+_FINGERPRINT_FIELD_NAMES: FrozenSet[str] = frozenset({
+    "credential_id",
+})
+
+#: Telemetry field names that contain the substring ``token`` but carry
+#: no secret material: estimator basis labels, calibration counts,
+#: throughput metrics, reservation counters, and the integer precommit
+#: watchdog generation. Reviewed closed set — additions require the
+#: same per-field review (name AND value type). Checked before any
+#: substring rule so governor/calibration diagnostics stay visible.
+#: Secret VALUES are still scrubbed wherever they appear via the
+#: secret registry; this only suppresses the name-based ``[redacted]``.
+_NONSECRET_TELEMETRY_FIELDS: FrozenSet[str] = frozenset({
+    "estimated_tokens_basis",
+    "actual_token_estimate_basis",
+    "token_estimator_calibration_samples",
+    "seconds_per_output_token",
+    "output_token_reservations_total",
+    "estimated_input_tokens_total",
+    "precommit_timer_token",
 })
 
 #: Substrings that mark a key as carrying a sensitive value even when the
@@ -143,8 +172,21 @@ def is_prompt_field(name: str) -> bool:
 
 def _is_sensitive_name(name: str) -> bool:
     lowered = str(name).strip().lower()
+    # Reviewed nonsecret telemetry first: none of these collide with
+    # exact credential names, and their values are labels/counters.
+    if lowered in _NONSECRET_TELEMETRY_FIELDS:
+        return False
     if lowered in _SENSITIVE_NAME_KEYS:
         return True
+    # Telemetry counts are not secret material: fields using the
+    # codebase-wide ``*_tokens`` TokenCount convention (input_tokens,
+    # output_tokens, cached_input_tokens, total_tokens) stay visible
+    # so logs keep content-free diagnostics. Actual secret VALUES are
+    # still scrubbed wherever they appear via the secret registry.
+    if lowered == "tokens" or lowered.endswith("_tokens"):
+        return False
+    if lowered in _FINGERPRINT_FIELD_NAMES:
+        return False
     return any(marker in lowered for marker in SENSITIVE_KEY_MARKERS)
 
 
@@ -159,6 +201,79 @@ def scrub_value(value: str, secrets: Optional[Iterable[str]] = None) -> str:
         return value
     pool = list(secrets) if secrets is not None else known_secrets()
     return redact_text(value, pool)
+
+
+#: Allowlisted provider-error shapes, first match wins. Stored instead
+#: of raw provider text so the log keeps categorical evidence without
+#: URLs, credential-record identifiers, prompts, or key material.
+_ERROR_CATEGORIES = (
+    (r"daily.{0,20}limit|limit.{0,20}exceed|quota.{0,20}exceed|"
+     r"insufficient.{0,20}quota|budget.{0,20}exceed", "quota_exhausted"),
+    (r"rate.{0,10}limit|too many requests", "rate_limited"),
+    (r"invalid.{0,20}(api[_-]?key|key|auth)|unauthorized|"
+     r"authentication.{0,20}fail|forbidden", "auth_failure"),
+    (r"timed? ?out|deadline.{0,20}exceed", "timeout"),
+    (r"eof|connection.{0,20}reset|broken pipe|connection.{0,20}refused|"
+     r"network.{0,20}unreachable", "connection"),
+    (r"tls|ssl|certificate|handshake|bad record mac", "tls"),
+    (r"model.{0,20}not.{0,20}found|no such model", "model_not_found"),
+    (r"invalid.{0,20}request|bad request", "invalid_request"),
+    (r"overloaded|service.{0,20}unavailable|server.{0,20}error|"
+     r"bad gateway|gateway.{0,20}timeout", "provider_unavailable"),
+)
+
+_URL_RE = re.compile(r"https?://\S+")
+_ID_RE = re.compile(
+    r"(?i)\b((?:api[_-]?)?key|credential|record)[-_ ]?(id|key)?"
+    r"\s*[:=]?\s*[\w\-.]{3,}")
+_WS_RE = re.compile(r"\s+")
+
+
+def sanitize_error_message(message: Any) -> str:
+    """Reduce a raw provider error to a log-safe categorical value.
+
+    Allowlisted shapes become a stable category token. Anything else
+    keeps a URL-stripped, identifier-stripped, length-bounded snippet
+    (prefixed ``unclassified:``) so new failure modes stay visible
+    without retaining links, credential/record ids, or long text.
+    """
+    if not isinstance(message, str) or not message.strip():
+        return ""
+    lowered = message.lower()
+    for pattern, category in _ERROR_CATEGORIES:
+        if re.search(pattern, lowered):
+            return category
+    text = _URL_RE.sub("[url]", message)
+    text = _ID_RE.sub(r"\1-[id]", text)
+    text = _WS_RE.sub(" ", text).strip()
+    return ("unclassified:" + text[:200]) if text else "unclassified"
+
+
+def sanitize_log_record(record: Any) -> Any:
+    """Scrub a log record for serialization: prompt/secret hygiene
+    plus categorical error text.
+
+    Applies :func:`scrub_structure`, then replaces free-text error
+    fields (top-level ``error`` and each physical attempt's
+    ``error``/``message``) with :func:`sanitize_error_message`
+    output. Non-mutating.
+    """
+    clean = scrub_structure(record)
+    if not isinstance(clean, dict):
+        return clean
+    error = clean.get("error")
+    if isinstance(error, str) and error:
+        clean["error"] = sanitize_error_message(error)
+    attempts = clean.get("physical_attempts")
+    if isinstance(attempts, list):
+        for attempt in attempts:
+            if not isinstance(attempt, dict):
+                continue
+            for key in ("error", "message"):
+                value = attempt.get(key)
+                if isinstance(value, str) and value:
+                    attempt[key] = sanitize_error_message(value)
+    return clean
 
 
 def scrub_structure(value: Any, secrets: Optional[Iterable[str]] = None) -> Any:

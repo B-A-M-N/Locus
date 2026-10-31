@@ -987,6 +987,13 @@ class TestGatewayOperationalBoundaries(unittest.TestCase):
                 self.wfile = BytesIO()
                 self.log_degraded = False
 
+            # _handle_status now authorizes through the shared
+            # GatewayHandler._authorize_control_endpoint helper. Bind
+            # the real implementation so this stub exercises the
+            # production credential check instead of reimplementing it.
+            _authorize_control_endpoint = (
+                GatewayHandler._authorize_control_endpoint)
+
             def _send_client_error(self, status, code, _message):
                 self.responses.append((status, code))
 

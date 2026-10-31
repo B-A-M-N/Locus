@@ -48,6 +48,9 @@ toml = [
 # The test suite.
 dev = [
     "pytest==9.0.3",
+    # Per-test deadlines so one deadlocked test cannot freeze a release
+    # partition behind the outer wall-clock timeout (see Slice 7).
+    "pytest-timeout==2.4.0",
 ]
 all = [
     "fi-gateway-release[credentials,toml]",
@@ -63,6 +66,7 @@ fi-gateway = "gateway.runtime.entrypoint:main"
 packages = [
     "gateway",
     "gateway.accounting",
+    "gateway.control",
     "gateway.credentials",
     "gateway.models",
     "gateway.observability",

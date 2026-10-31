@@ -158,6 +158,7 @@ class AnthropicAdapter(FramedStreamAdapter):
             credential_secret=credential.secret,
             body_length=len(body),
             adapter_name="anthropic",
+            managed_route=getattr(credential, "managed_route", False),
         )
         headers["anthropic-version"] = self.anthropic_version
         headers["Content-Type"] = "application/json"

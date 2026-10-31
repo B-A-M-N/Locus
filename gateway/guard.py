@@ -138,6 +138,15 @@ class GuardUnavailableError(Exception):
 #: optional and `guard_status` reports the fallback explicitly.
 GUARD_REQUIRED_ENV_VAR = "FI_GW_REQUIRE_GUARD"
 
+#: Optional digest pin for the qualified installed guard artifact. When
+#: ``FI_GW_GUARD_DIGEST`` is set to a sha256 hex digest, startup (via
+#: `ensure_guard_available`) refuses to run unless the loaded guard's
+#: artifact file hashes to exactly that value. This binds a release to
+#: the qualified installed guard build instead of whatever checkout copy
+#: happens to be importable. Unset/empty: no pin is enforced and the
+#: discovery behavior is unchanged.
+GUARD_DIGEST_ENV_VAR = "FI_GW_GUARD_DIGEST"
+
 
 def guard_required() -> bool:
     """Whether the operator explicitly required the shared guard."""
@@ -149,12 +158,70 @@ def guard_required() -> bool:
     )
 
 
+def _guard_artifact_path() -> "str | None":
+    """Filesystem path of the loaded guard artifact, if determinable.
+
+    `_RG_SOURCE` is ``"installed:<path>"``, ``"checkout:<path>"`` or
+    ``"none"`` (see `_load_runaway_guard`). Returns the path portion or
+    None when no artifact is loaded.
+    """
+    source = _RG_SOURCE or ""
+    if source.startswith(("installed:", "checkout:")):
+        path = source.split(":", 1)[1].strip()
+        return path or None
+    return None
+
+
+def guard_source_digest() -> "str | None":
+    """sha256 hex digest of the loaded guard artifact.
+
+    Covers the artifact file itself (installed distribution) or every
+    ``*.py`` file under the artifact directory (checkout discovery),
+    hashed in sorted relative-path order — never the gateway source
+    tree. Returns None when no guard artifact is loaded or its content
+    cannot be read. Used to pin a release to the qualified guard build
+    (see ``FI_GW_GUARD_DIGEST``); a dirty checkout therefore never
+    matches a pin taken from the qualified build.
+    """
+    import hashlib
+
+    path = _guard_artifact_path()
+    if not path:
+        return None
+    try:
+        digest = hashlib.sha256()
+        if os.path.isdir(path):
+            names = []
+            for root, dirs, files in os.walk(path):
+                dirs[:] = sorted(
+                    d for d in dirs if d != "__pycache__")
+                for name in files:
+                    if name.endswith(".py"):
+                        names.append(os.path.join(root, name))
+            if not names:
+                return None
+            for full in sorted(names):
+                rel = os.path.relpath(full, path)
+                digest.update(rel.encode("utf-8"))
+                digest.update(b"\x00")
+                with open(full, "rb") as handle:
+                    digest.update(handle.read())
+                digest.update(b"\x00")
+        else:
+            with open(path, "rb") as handle:
+                digest.update(handle.read())
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
 def guard_status() -> dict:
     """Explicit availability record for the shared guard. Never silent.
 
     Returns a dict with ``enabled`` (the `GUARD_ENABLED` sentinel),
     ``required`` (the operator opt-in), ``source`` (where the guard was
-    discovered, or ``"none"``), ``degraded`` (True when the gateway runs
+    discovered, or ``"none"``), ``digest`` (sha256 of the loaded guard
+    artifact file, or None), ``degraded`` (True when the gateway runs
     WITHOUT the guard) and a human-readable ``detail``. When the guard is
     unavailable the record says so outright — including whether the
     deployment requires it — so an enabled-but-unavailable guard policy is
@@ -165,6 +232,7 @@ def guard_status() -> dict:
             "enabled": True,
             "required": guard_required(),
             "source": _RG_SOURCE,
+            "digest": guard_source_digest(),
             "degraded": False,
             "detail": f"shared runaway guard active ({_RG_SOURCE})",
         }
@@ -173,6 +241,7 @@ def guard_status() -> dict:
         "enabled": False,
         "required": required,
         "source": _RG_SOURCE,
+        "digest": None,
         "degraded": True,
         "detail": (
             "shared runaway guard is REQUIRED by "
@@ -194,6 +263,12 @@ def ensure_guard_available(required: bool | None = None) -> dict:
     `GUARD_ENABLED` is False. Otherwise returns the explicit
     `guard_status()` record — including the degraded record when the guard
     is merely optional — so callers always handle an explicit value.
+
+    Independent of `required`, a ``FI_GW_GUARD_DIGEST`` pin is enforced
+    whenever it is set: the loaded guard artifact must hash to exactly
+    that sha256 hex digest, otherwise startup is refused. A pin with no
+    loadable guard also fails — a pinned release never runs unguarded or
+    against an unqualified guard build.
     """
     need = guard_required() if required is None else required
     status = guard_status()
@@ -204,4 +279,19 @@ def ensure_guard_available(required: bool | None = None) -> dict:
             f"(source={_RG_SOURCE}); refusing to run without the required "
             "guard"
         )
+    expected = os.environ.get(GUARD_DIGEST_ENV_VAR, "").strip().lower()
+    if expected:
+        actual = status.get("digest")
+        if not GUARD_ENABLED or not actual:
+            raise GuardUnavailableError(
+                f"guard artifact pin {GUARD_DIGEST_ENV_VAR} is set but no "
+                f"guard artifact is loaded (source={_RG_SOURCE}); refusing "
+                "to run a pinned release without its guard"
+            )
+        if actual.lower() != expected:
+            raise GuardUnavailableError(
+                f"loaded guard artifact digest {actual} does not match "
+                f"pinned {GUARD_DIGEST_ENV_VAR}; refusing to run against "
+                "an unqualified guard build"
+            )
     return status

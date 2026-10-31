@@ -423,7 +423,8 @@ class LiveExecutableRoutingTests(unittest.TestCase):
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/v1/chat/completions",
             data=body, method="POST",
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json",
+                     "X-FI-Local-Client": "freeze-test"},
         )
         try:
             with urllib.request.urlopen(request, timeout=10) as response:

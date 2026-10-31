@@ -16,7 +16,7 @@ import socket
 import threading
 import time
 
-from typing import Optional
+from typing import Any, Dict, Optional
 
 
 def _iter_bytes(data: bytes):
@@ -509,6 +509,106 @@ def classify_url_error_reason(reason: object) -> OutcomeEvidence:
             return OutcomeEvidence.NOT_SENT
         return OutcomeEvidence.UNKNOWN
     return OutcomeEvidence.UNKNOWN
+
+
+#: Failure phases for bounded upstream-transport diagnostics. The pool
+#: request path reports ``connect_tls`` (fresh socket, handshake never
+#: completed) or ``response_headers`` (established socket, status line /
+#: headers not yet received); pooled body reads report ``mid_body``.
+#: Anything else reports ``unknown`` -- never a guessed phase.
+_TRANSPORT_PHASES = frozenset(
+    {"connect_tls", "response_headers", "mid_body"})
+
+#: Lowercase substrings identifying a TLS-layer failure. Matched only;
+#: the exception text itself is never echoed into diagnostics.
+_TRANSPORT_TLS_MARKERS = (
+    "ssl",
+    "tls",
+    "bad record mac",
+    "wrong version number",
+    "certificate",
+    "handshake",
+    "eof occurred in violation",
+    "unexpected eof",
+)
+
+
+def classify_transport_failure(
+    exc: BaseException,
+    *,
+    phase: str = "unknown",
+    reused: bool = False,
+) -> Dict[str, Any]:
+    """Bounded, content-free transport-failure diagnostic (no secrets).
+
+    Returns ``{"phase", "category", "reused"}`` where phase is one of
+    ``connect_tls`` / ``response_headers`` / ``mid_body`` (else
+    ``unknown``) and category is one of ``dns`` / ``refused`` /
+    ``timeout`` / ``tls`` / ``transport_reset`` / ``http_protocol`` /
+    ``unknown``. Classification uses only the exception type and a
+    fixed allowlist of substrings; no exception text, URL, header, or
+    credential ever enters the diagnostic.
+    """
+    safe_phase = phase if phase in _TRANSPORT_PHASES else "unknown"
+    category = "unknown"
+    try:
+        name = type(exc).__name__ or ""
+    except Exception:
+        name = ""
+    try:
+        text = str(exc).lower()[:200]
+    except Exception:
+        text = ""
+    blob = ("%s %s" % (name, text)).lower()
+    try:
+        if isinstance(exc, socket.gaierror) or (
+                "name resolution" in text) or ("nodename nor servname" in text):
+            category = "dns"
+        elif isinstance(exc, ConnectionRefusedError) or (
+                "connection refused" in text):
+            category = "refused"
+        elif isinstance(exc, (socket.timeout, TimeoutError)) or (
+                "timed out" in text):
+            category = "timeout"
+        elif (name == "SSLError"
+                or "sslerror" in name.lower()
+                or any(marker in blob
+                       for marker in _TRANSPORT_TLS_MARKERS)):
+            category = "tls"
+        elif isinstance(exc, (ConnectionResetError, BrokenPipeError)) or (
+                "reset by peer" in text) or ("broken pipe" in text):
+            category = "transport_reset"
+        elif isinstance(exc, http.client.HTTPException) or (
+                "httpconnection" in name.lower()):
+            category = "http_protocol"
+    except Exception:
+        category = "unknown"
+    try:
+        reused_flag = bool(reused)
+    except Exception:
+        reused_flag = False
+    return {
+        "phase": safe_phase,
+        "category": category,
+        "reused": reused_flag,
+    }
+
+
+def transport_diagnostic_suffix(exc: BaseException) -> str:
+    """Bounded ``[phase=.. category=.. reused=..]`` suffix, or ``""``."""
+    try:
+        diagnostic = getattr(exc, "_gw_transport_diagnostic", None)
+        if not isinstance(diagnostic, dict):
+            return ""
+        phase = str(diagnostic.get("phase", "unknown"))
+        if phase not in _TRANSPORT_PHASES and phase != "unknown":
+            return ""
+        category = str(diagnostic.get("category", "unknown"))
+        reused = bool(diagnostic.get("reused", False))
+        return " [phase=%s category=%s reused=%s]" % (
+            phase, category, str(reused).lower())
+    except Exception:
+        return ""
 
 
 def _install_accounted_upstream_reader(response):
