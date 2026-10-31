@@ -99,3 +99,69 @@ def authorize_dispatch(
             )
 
     return DispatchEligibility(route_generation=generation)
+
+
+def invoke_attempt(
+    run_attempt: Any,
+    *,
+    adapter: Any,
+    target: Any,
+    request: Any,
+    credential: Any,
+    required_features: Any,
+    timeout: float,
+    deadline_monotonic: Any,
+    max_body_bytes: Any,
+    max_stream_bytes: Any,
+    adapter_terminal_detection: bool,
+    adapter_name: str,
+) -> AttemptResult:
+    """Translate the provider boundary into explicit execution evidence."""
+    from gateway.providers.base import (
+        AdapterCapabilitiesError,
+        PreDispatchValidationError,
+    )
+
+    try:
+        return run_attempt(
+            adapter=adapter,
+            target=target,
+            request=request,
+            credential=credential,
+            required_features=required_features,
+            timeout=timeout,
+            deadline_monotonic=deadline_monotonic,
+            max_body_bytes=max_body_bytes,
+            max_stream_bytes=max_stream_bytes,
+            adapter_terminal_detection=adapter_terminal_detection,
+        )
+    except (AdapterCapabilitiesError, PreDispatchValidationError) as exc:
+        kind = (
+            ProviderErrorKind.CAPABILITY_ERROR
+            if isinstance(exc, AdapterCapabilitiesError)
+            else ProviderErrorKind.INVALID_REQUEST
+        )
+        return AttemptResult(
+            adapter_name=adapter_name,
+            target=target,
+            request=request,
+            error=ProviderError(
+                kind=kind,
+                message="refused before dispatch: %s" % (exc,),
+            ),
+            evidence=ExecutionOutcome.NOT_SENT,
+        )
+    except Exception as exc:
+        # The boundary raised around an unknown dispatch point: treat it
+        # conservatively as possibly executed, never as proven NOT_SENT.
+        return AttemptResult(
+            adapter_name=adapter_name,
+            target=target,
+            request=request,
+            error=ProviderError(
+                kind=ProviderErrorKind.UNKNOWN,
+                message="attempt raised: %s: %s" % (
+                    type(exc).__name__, exc),
+            ),
+            evidence=ExecutionOutcome.UNKNOWN,
+        )

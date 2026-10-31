@@ -92,13 +92,8 @@ class CoordinatorExecutionMixin:
             RequestState,
             TerminalAlreadyRecorded,
         )
-        from gateway.providers.base import (
-            AdapterCapabilitiesError,
-            PreDispatchValidationError,
-            ProviderError,
-            ProviderErrorKind,
-        )
-        from gateway.providers.execution import AttemptResult, execute_attempt
+        from gateway.providers.execution import execute_attempt
+        from gateway.runtime.coordinator_dispatch import invoke_attempt
 
         run_attempt = execute or execute_attempt
         logical = LogicalRequest(request_id=plan.logical_request_id)
@@ -245,50 +240,20 @@ class CoordinatorExecutionMixin:
                     # from here on retains uncertain liability instead
                     # of proving non-execution.
                     budget_ownership.mark_dispatched()
-                try:
-                    result = run_attempt(
-                        adapter=adapter,
-                        target=target,
-                        request=request,
-                        credential=credential,
-                        required_features=features,
-                        timeout=attempt_timeout,
-                        deadline_monotonic=retry_deadline_s,
-                        max_body_bytes=max_body_bytes,
-                        max_stream_bytes=max_stream_bytes,
-                        adapter_terminal_detection=adapter_terminal_detection,
-                    )
-                except (AdapterCapabilitiesError,
-                        PreDispatchValidationError) as exc:
-                    # Proven pre-dispatch refusal: no socket was opened,
-                    # so non-dispatch is certain. Local failure, no replay.
-                    kind = (ProviderErrorKind.CAPABILITY_ERROR
-                            if isinstance(exc, AdapterCapabilitiesError)
-                            else ProviderErrorKind.INVALID_REQUEST)
-                    result = AttemptResult(
-                        adapter_name=adapter_name,
-                        target=target,
-                        request=request,
-                        error=ProviderError(
-                            kind=kind,
-                            message="refused before dispatch: %s" % (exc,),
-                        ),
-                        evidence=ExecutionOutcome.NOT_SENT,
-                    )
-                except Exception as exc:
-                    # The boundary raised AFTER (or around) an unknown
-                    # dispatch point: conservative UNKNOWN, never NOT_SENT.
-                    result = AttemptResult(
-                        adapter_name=adapter_name,
-                        target=target,
-                        request=request,
-                        error=ProviderError(
-                            kind=ProviderErrorKind.UNKNOWN,
-                            message="attempt raised: %s: %s" % (
-                                type(exc).__name__, exc),
-                        ),
-                        evidence=ExecutionOutcome.UNKNOWN,
-                    )
+                result = invoke_attempt(
+                    run_attempt,
+                    adapter=adapter,
+                    target=target,
+                    request=request,
+                    credential=credential,
+                    required_features=features,
+                    timeout=attempt_timeout,
+                    deadline_monotonic=retry_deadline_s,
+                    max_body_bytes=max_body_bytes,
+                    max_stream_bytes=max_stream_bytes,
+                    adapter_terminal_detection=adapter_terminal_detection,
+                    adapter_name=adapter_name,
+                )
                 deliver_error = ""
                 if deliver is not None:
                     try:
