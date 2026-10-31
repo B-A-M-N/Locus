@@ -19,7 +19,10 @@ from gateway.runtime import http as _runtime_http_mod
 from gateway.runtime.schema import sanitize_unsupported_schema_patterns
 from gateway.usage import estimate_tokens
 
-class GatewayProxyMixin:
+from gateway.runtime.proxy_admission import ProxyAdmissionResponseMixin
+
+
+class GatewayProxyMixin(ProxyAdmissionResponseMixin):
     def _gateway_response_headers(self, model: str, attempt: int) -> Dict[str, str]:
         """Expose safe control-plane metadata without changing provider JSON."""
         # The controller for THIS request's environment: reading the primary
@@ -203,43 +206,8 @@ class GatewayProxyMixin:
         duplicate_retry_after = self._ctl().large_request_retry_after(
             client, log_entry.request_fingerprint)
         if duplicate_retry_after > 0:
-            message = (
-                "an identical large request recently failed upstream; "
-                "retry after the advertised cooldown or revise the request"
-            )
-            log_entry.http_status = 503
-            log_entry.downstream_status = 503
-            log_entry.gateway_error_code = "GATEWAY_REPEAT_FAILURE_BACKOFF"
-            log_entry.failure_category = "gateway_capacity"
-            log_entry.final_gateway_outcome = "repeat_failure_backoff"
-            log_entry.admission_state = "rejected"
-            log_entry.downstream_outcome = "rejected"
-            log_entry.error = message
-            log_entry.retry_admission_reason = "repeated_large_request_failure"
-            response_body = json.dumps({
-                "error": message,
-                "error_code": "GATEWAY_REPEAT_FAILURE_BACKOFF",
-                "gateway_error_code": "GATEWAY_REPEAT_FAILURE_BACKOFF",
-                "model": route_model,
-                "request_fingerprint": log_entry.request_fingerprint,
-                "retry_after_seconds": duplicate_retry_after,
-            }).encode("utf-8")
-            try:
-                self.send_response(503)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Retry-After", str(duplicate_retry_after))
-                for key, value in self._gateway_response_headers(route_model, 1).items():
-                    self.send_header(key, value)
-                self.send_header("Connection", "close")
-                self.send_header("Content-Length", str(len(response_body)))
-                self.end_headers()
-                self.wfile.write(response_body)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                log_entry.cancellation_cause = "client_disconnected"
-                log_entry.downstream_outcome = "disconnected"
-            finally:
-                self.close_connection = True
-                self._complete_request_log(log_entry)
+            self._respond_duplicate_large_request(
+                route_model, log_entry, duplicate_retry_after)
             return
 
         # Admission runs through the coordinator: the controller ticket
@@ -275,79 +243,13 @@ class GatewayProxyMixin:
                 self._complete_request_log(log_entry)
                 return
 
-            # Rejected — the mapping arrived with the rejection; rebind
-            # the locals the response tail below reads. Controller status
-            # and request-local diagnostics come from the frozen
-            # rejection, never from shared mutable status.
-            reason = _rejection.reason
-            status = _rejection.controller_status
-            diagnostic = dict(_rejection.diagnostic)
-            retry_after = _rejection.retry_after
-            upstream_rate_limited = _rejection.upstream_rate_limited
-            error_message = _rejection.error_message
-            error_code = _rejection.error_code
-            downstream_status = _rejection.downstream_status
-            log_entry.http_status = downstream_status
-            log_entry.downstream_status = downstream_status
-            log_entry.gateway_error_code = error_code
-            log_entry.retry_admission_reason = reason
-            log_entry.error = error_message
-            log_entry.failure_category = "gateway_capacity"
-            log_entry.final_gateway_outcome = error_code
-            resp_body = json.dumps({
-                "error": error_message,
-                "error_code": error_code,
-                "model": route_model,
-                "provider": self._ctl()._provider_id,
-                "endpoint_id": self._ctl()._endpoint_id,
-                "retry_after_seconds": retry_after,
-                "gateway_state": status["health_state"],
-                "upstream_status": 429 if upstream_rate_limited else None,
-                "downstream_status": downstream_status,
-                "gateway_error_code": error_code,
-                "rate_limit_scope": diagnostic.get("rate_limit_scope", ""),
-                "rate_limit_scope_source": diagnostic.get("rate_limit_scope_source", ""),
-                "retry_not_before": diagnostic.get("retry_not_before", ""),
-                "retry_admission_reason": diagnostic.get("retry_admission_reason", reason),
-                "request_fingerprint": large_request_diagnostic.get("fingerprint", ""),
-                "repeated_submission_count": large_request_diagnostic.get("repeat_count", 0),
-                "incoming_request_id": _safe_provider_identifier(incoming_request_id, 160),
-            }).encode("utf-8")
-            self._ctl().record_attempt_diagnostics({
-                "last_upstream_status": status.get("last_upstream_status", 0),
-                "upstream_request_id": status.get("upstream_request_id", ""),
-                "rate_limit_scope": diagnostic.get("rate_limit_scope", ""),
-                "rate_limit_scope_source": diagnostic.get("rate_limit_scope_source", ""),
-                "retry_not_before": diagnostic.get("retry_not_before", ""),
-                "retry_admission_reason": diagnostic.get("retry_admission_reason", reason),
-                "physical_attempt_count": status.get("physical_attempt_count", 0),
-                "estimated_tokens_basis": status.get("estimated_tokens_basis", ""),
-                "provider_error_code": status.get("last_attempt", {}).get(
-                    "provider_error_code", ""
-                ),
-                "provider_error_type": status.get("last_attempt", {}).get(
-                    "provider_error_type", ""
-                ),
-                "remaining_retry_budget_ms": None,
-                "upstream_failure_category": "rate_limited" if upstream_rate_limited else "",
-                "gateway_error_code": error_code,
-            })
-            try:
-                self.send_response(downstream_status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Retry-After", str(retry_after))
-                for key, value in self._gateway_response_headers(route_model, 1).items():
-                    self.send_header(key, value)
-                self.send_header("Connection", "close")
-                self.send_header("Content-Length", str(len(resp_body)))
-                self.end_headers()
-                self.wfile.write(resp_body)
-            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                log_entry.cancellation_cause = "client_disconnected"
-                log_entry.downstream_outcome = "disconnected"
-            finally:
-                self.close_connection = True
-                self._complete_request_log(log_entry)
+            self._respond_admission_rejection(
+                _rejection,
+                route_model=route_model,
+                large_request_diagnostic=large_request_diagnostic,
+                incoming_request_id=incoming_request_id,
+                log_entry=log_entry,
+            )
             return
 
         admission_event = _admission[1]
