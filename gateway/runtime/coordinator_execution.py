@@ -191,111 +191,36 @@ class CoordinatorExecutionMixin:
                 attempt_id = physical_attempt_id(
                     plan.logical_request_id, physical.number)
                 attempt_ids.append(attempt_id)
-                # Authoritative dispatch authorization (P0): the final
-                # boundary before a physical upstream attempt. A route
-                # disabled after credential acquisition and admission
-                # still denies THIS dispatch -- each retry re-checks,
-                # so a disable issued mid-retry takes effect on the
-                # next attempt. Already-authorized in-flight attempts
-                # settle normally; denial is for new dispatches only.
-                # Proven pre-dispatch refusal: no ledger dispatch
-                # marker, no socket, evidence NOT_SENT, no replay.
-                from gateway.credentials.route_state import (
-                    RouteDisabledError as _RouteDisabled,
-                    disable_version as _route_version,
-                    require_route_enabled as _require_route,
+                # Mutable route/key eligibility must be checked again at the
+                # last boundary before every physical dispatch, including retries.
+                from gateway.runtime.coordinator_dispatch import authorize_dispatch
+                eligibility = authorize_dispatch(
+                    route_name=route_name,
+                    credential_id=credential_id or "",
+                    credential_version=credential_version or "",
+                    adapter_name=adapter_name,
+                    target=target,
+                    request=request,
                 )
-                try:
-                    dispatch_generation = (
-                        _require_route(route_name)
-                        if (route_name or "").strip() else 0)
-                except _RouteDisabled as exc:
-                    result = AttemptResult(
-                        adapter_name=adapter_name,
-                        target=target,
-                        request=request,
-                        error=ProviderError(
-                            kind=ProviderErrorKind.ROUTE_DISABLED,
-                            message="refused before dispatch: %s" % (exc,),
-                        ),
-                        evidence=ExecutionOutcome.NOT_SENT,
-                        route_disable_generation=(
-                            _route_version(route_name)),
-                    )
+                dispatch_generation = eligibility.route_generation
+                if eligibility.refusal is not None:
+                    result = eligibility.refusal
                     last_result = result
-                    reason = ("route disabled, no dispatch: %s"
-                              % (result.error.message,))
+                    reason = eligibility.reason
                     if log_entry is not None:
                         try:
-                            log_entry.gateway_error_code = (
-                                "ROUTE_DISABLED")
-                            log_entry.retry_decision = (
-                                "no_retry_route_disabled")
+                            log_entry.gateway_error_code = eligibility.error_code
+                            log_entry.retry_decision = eligibility.retry_decision
                         except Exception:
                             pass
                     try:
                         logical.transition(
                             RequestState.FAILED,
-                            "route disabled before dispatch; no replay")
+                            eligibility.transition_reason)
                     except Exception:
                         pass
                     outcome = "failed"
                     break
-                # P0-1: recheck credential eligibility against the BOUND
-                # identity before every dispatch, including retries. A
-                # provider-confirmed exhaustion recorded after the
-                # initial check (or during an earlier attempt) must
-                # stop the next attempt locally: no ledger dispatch
-                # marker, no socket, evidence NOT_SENT, no replay.
-                # Empty credential_id means a legacy/test caller that
-                # never bound an identity: nothing to recheck.
-                _cred_id = credential_id or ""
-                if _cred_id:
-                    try:
-                        from gateway.credentials.health import (
-                            default_registry as _health_registry)
-                        _ck_ok, _ck_state, _ck_detail = (
-                            _health_registry().dispatchable(
-                                _cred_id,
-                                credential_version=credential_version or None))
-                    except Exception:
-                        _ck_ok, _ck_state, _ck_detail = True, "", ""
-                    if not _ck_ok:
-                        result = AttemptResult(
-                            adapter_name=adapter_name,
-                            target=target,
-                            request=request,
-                            error=ProviderError(
-                                kind=ProviderErrorKind
-                                .CREDENTIAL_UNAVAILABLE,
-                                message=(
-                                    "refused before dispatch: "
-                                    "credential %s is %s: %s"
-                                    % (_cred_id, _ck_state,
-                                       _ck_detail)),
-                            ),
-                            evidence=ExecutionOutcome.NOT_SENT,
-                        )
-                        last_result = result
-                        reason = ("credential ineligible, no dispatch: "
-                                  "%s" % (result.error.message,))
-                        if log_entry is not None:
-                            try:
-                                log_entry.gateway_error_code = (
-                                    "CREDENTIAL_UNAVAILABLE")
-                                log_entry.retry_decision = (
-                                    "no_retry_credential_unavailable")
-                            except Exception:
-                                pass
-                        try:
-                            logical.transition(
-                                RequestState.FAILED,
-                                "credential ineligible before dispatch; "
-                                "no replay")
-                        except Exception:
-                            pass
-                        outcome = "failed"
-                        break
                 attempt_timeout = timeout
                 if retry_deadline_s is not None:
                     remaining_s = retry_deadline_s - time.monotonic()
