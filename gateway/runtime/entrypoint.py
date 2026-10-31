@@ -230,32 +230,9 @@ from gateway.runtime.schema import (
 logger = logging.getLogger("locus")
 
 
-def _log_unsupported_http_method(method: str, request_target: str) -> None:
-    """Emit one bounded JSON diagnostic for a method rejected at the edge."""
-    raw_method = str(method or "")[:32].upper()
-    safe_method = "".join(
-        char if char.isascii() and (
-            char.isalnum() or char in "!#$%&'*+-.^_`|~"
-        ) else "?"
-        for char in raw_method
-    )
-    pathname = str(request_target or "").split("?", 1)[0]
-    safe_route = "".join(
-        char if char.isascii() and (char.isalnum() or char in "/._:-") else "?"
-        for char in pathname
-    )[:160]
-    logger.warning("%s", json.dumps({
-        "event": "unsupported_http_method",
-        "method": safe_method or "UNKNOWN",
-        "route": safe_route or "/",
-        "status": 501,
-        # Retain a human-searchable summary for existing log queries while
-        # keeping the record itself valid structured JSON.
-        "summary": (
-            f"method={safe_method or 'UNKNOWN'} "
-            f"route={safe_route or '/'} status=501"
-        ),
-    }, separators=(",", ":")))
+from gateway.runtime.handler_request import (
+    _log_unsupported_http_method,
+)
 
 
 # --- shared runaway/no-progress guard -------------------------------------
@@ -650,91 +627,6 @@ class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayControlMixin
             cls.log_failure_reported = True
 
     protocol_version = "HTTP/1.1"
-
-    def handle_one_request(self):
-        """Apply one aggregate deadline to the request line and all headers."""
-        timed_out = threading.Event()
-
-        def interrupt_header_read():
-            timed_out.set()
-            try:
-                self.connection.shutdown(socket.SHUT_RD)
-            except OSError:
-                pass
-
-        deadline = max(0.1, float(self.config.request_header_timeout))
-        timer = threading.Timer(deadline, interrupt_header_read)
-        timer.daemon = True
-        timer.start()
-        request_method = None
-        # Safe defaults so stdlib send_error -> send_response -> log_request
-        # can never raise AttributeError before parse_request() has run (the
-        # 414 branch below relies on the same invariant).
-        self.requestline = ""
-        self.request_version = ""
-        self.command = ""
-        try:
-            self.raw_requestline = self.rfile.readline(65537)
-            if len(self.raw_requestline) > 65536:
-                self.requestline = ""
-                self.request_version = ""
-                self.command = ""
-                self.send_error(414)
-                return
-            if not self.raw_requestline:
-                self.close_connection = True
-                if timed_out.is_set():
-                    try:
-                        self.send_error(408, "request header deadline exceeded")
-                    except OSError:
-                        pass
-                return
-            if not self.parse_request():
-                return
-            if timed_out.is_set():
-                self.close_connection = True
-                self.send_error(408, "request header deadline exceeded")
-                return
-            method_name = "do_" + self.command
-            if not hasattr(self, method_name):
-                # Unsupported methods are rejected before their do_* handler
-                # could enforce the origin-form boundary. Keep that boundary
-                # authoritative for every HTTP method.
-                if not self._is_origin_form_target():
-                    self._send_invalid_target()
-                    return
-                _log_unsupported_http_method(self.command, self.path)
-                self._send_unsupported_method()
-                return
-            request_method = getattr(self, method_name)
-        except TimeoutError as exc:
-            self.close_connection = True
-            if timed_out.is_set():
-                try:
-                    self.send_error(408, "request header deadline exceeded")
-                except OSError:
-                    pass
-            else:
-                # The socket read timed out before the aggregate timer fired:
-                # the header deadline still expired, so answer 408 rather
-                # than only logging and closing silently.
-                self.send_error(408, "request header deadline exceeded")
-            return
-        finally:
-            timer.cancel()
-        if timed_out.is_set():
-            self.close_connection = True
-            try:
-                self.send_error(408, "request header deadline exceeded")
-            except OSError:
-                pass
-            return
-        try:
-            request_method()
-            self.wfile.flush()
-        except TimeoutError as exc:
-            self.log_error("Request timed out: %r", exc)
-            self.close_connection = True
 
     def log_message(self, fmt, *args):
         """Suppress default logging."""
