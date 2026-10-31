@@ -1,0 +1,175 @@
+"""Spend preflight and output-exposure policy for HTTP requests."""
+from __future__ import annotations
+
+import datetime
+from dataclasses import dataclass
+from typing import Any
+
+from gateway.accounting import BudgetExceededError
+from gateway.accounting.usage import UsageObservation
+from gateway.providers import TokenCount, UsageProvenance
+
+
+def _output_cap_with_provenance(
+    payload: Any,
+    *,
+    model_max: Any = None,
+    default_max: Any = None,
+) -> Any:
+    """Output-token ceiling plus where the bound is enforced.
+
+    Returns ``(cap, source)`` where source is one of ``"declared"``
+    (the client's own in-payload cap, provider-enforced on forward),
+    ``"model"`` (the adapter-declared model/provider maximum,
+    provider-enforced by nature), ``"default"`` (the operator's
+    assumption, enforced NOWHERE unless the caller propagates it), or
+    ``(None, None)`` for unbounded exposure. Resolution order matches
+    ``_output_exposure_tokens``: largest valid declaration first, then
+    the model maximum, then the operator default. P1-04: a caller that
+    prices an operator-default cap without propagating it into the
+    provider request is under-reserved -- the provider can generate
+    past it -- so the provenance tells the caller whether the priced
+    number is a real bound or must still be made real.
+    """
+    declared = None
+    if isinstance(payload, dict):
+        for key in ("max_tokens", "max_completion_tokens",
+                    "max_output_tokens"):
+            raw = payload.get(key)
+            if (isinstance(raw, int) and not isinstance(raw, bool)
+                    and raw > 0
+                    and (declared is None or raw > declared)):
+                declared = raw
+    if declared is not None:
+        return declared, "declared"
+    for candidate, source in ((model_max, "model"),
+                              (default_max, "default")):
+        if (isinstance(candidate, int) and not isinstance(candidate, bool)
+                and candidate > 0):
+            return candidate, source
+    return None, None
+
+
+def _output_exposure_tokens(
+    payload: Any,
+    *,
+    model_max: Any = None,
+    default_max: Any = None,
+) -> Any:
+    """Conservative output-token ceiling for budget preflight, or None.
+
+    C1-04: the spend estimate must cover a BOUNDED output exposure --
+    the input estimate is not a conservative upper bound for generated
+    output. Resolution order: the final routed request's declared cap
+    (``max_tokens`` / ``max_completion_tokens`` /
+    ``max_output_tokens``) is authoritative -- the largest valid
+    declaration wins, so conflicting aliases reserve conservatively;
+    then the adapter-declared model/provider maximum; then the
+    operator-configured default maximum. All three absent means the
+    exposure is UNBOUNDED (None): under enforced spending the caller
+    denies before dispatch; in observation-only mode the caller keeps
+    its legacy input-estimate fallback. Malformed declarations
+    (non-int, bool, non-positive) are ignored -- a bad field must
+    neither shrink the reservation nor invent a ceiling.
+    """
+    cap, _source = _output_cap_with_provenance(
+        payload, model_max=model_max, default_max=default_max)
+    return cap
+
+
+
+@dataclass(frozen=True)
+class HTTPBudgetContext:
+    service: Any
+    reservation: Any
+    budget_ownership: Any
+    denial: Any = None
+
+
+def prepare_http_budget(
+    *,
+    generation: Any,
+    adapter: Any,
+    payload: Any,
+    verbatim: bool,
+    intent: Any,
+    target_provider: str,
+    target: Any,
+    model: str,
+    env: str,
+    client: str,
+    spend_credential_id: str,
+    credential_version: str,
+    est_tokens: int,
+    coordinator: Any,
+    plan: Any,
+    request_id: str,
+    resources: Any,
+    default_max_output_tokens: Any,
+) -> HTTPBudgetContext:
+    """Price bounded output exposure and acquire its hold before dispatch."""
+    service = getattr(generation, "accounting_service", None)
+    reservation = None
+    if service is not None:
+        model_max = None
+        if adapter is not None:
+            try:
+                capabilities = adapter.capabilities()
+            except Exception:
+                capabilities = None
+            if capabilities is not None:
+                model_max = (
+                    getattr(capabilities, "extras", None) or {}).get(
+                        "max_output_tokens")
+        output_cap, cap_source = _output_cap_with_provenance(
+            payload,
+            model_max=model_max,
+            default_max=default_max_output_tokens,
+        )
+        if (not verbatim and cap_source in ("model", "default")
+                and isinstance(payload, dict)):
+            from gateway.providers.execution import output_cap_field_for_intent
+            cap_field = output_cap_field_for_intent(intent)
+            if cap_field is not None and cap_field not in payload:
+                # The canonical request holds this same payload object.
+                payload[cap_field] = output_cap
+        elif verbatim and cap_source == "default":
+            # Raw passthrough cannot enforce an operator-only default.
+            output_cap, cap_source = None, None
+        estimate = service.estimate_for(UsageObservation(
+            provider=target_provider,
+            account=getattr(target, "account", "") or "",
+            model=model,
+            route_id=env,
+            client_identity=client,
+            credential_id=spend_credential_id,
+            credential_version=credential_version,
+            attempt=0,
+            wasted=False,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+            input_tokens=TokenCount(
+                value=est_tokens, provenance=UsageProvenance.ESTIMATED),
+            output_tokens=(TokenCount(
+                value=output_cap, provenance=UsageProvenance.ESTIMATED)
+                if output_cap is not None else None),
+        ))
+        try:
+            _checked, reservation = coordinator.check_budget(
+                plan, estimate, attempt_id=request_id)
+        except BudgetExceededError as exc:
+            return HTTPBudgetContext(
+                service=service,
+                reservation=None,
+                budget_ownership=None,
+                denial=exc,
+            )
+
+    budget_ownership = None
+    if reservation is not None:
+        budget_ownership = resources.register_budget_ownership(
+            reservation, service)
+    return HTTPBudgetContext(
+        service=service,
+        reservation=reservation,
+        budget_ownership=budget_ownership,
+    )
