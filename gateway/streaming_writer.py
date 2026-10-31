@@ -18,7 +18,7 @@ from gateway.streaming_outcomes import (
 class StreamResponseWriter:
     """Writes one upstream response to the downstream client.
 
-    Owner: ``gateway.streaming``. The streaming PRIMITIVES (SSE framing,
+    Owner: ``gateway.streaming_writer``. The streaming PRIMITIVES (SSE framing,
     terminal-event detection, usage collection, diagnostics) already lived
     here; this class adds the part that was still in the HTTP layer --
     actually writing the response to the client, committing headers,
