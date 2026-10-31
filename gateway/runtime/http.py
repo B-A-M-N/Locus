@@ -18,6 +18,10 @@ from gateway.runtime.http_streaming import (
     StreamChunkContext, relay_stream_chunk,
 )
 from gateway.runtime.http_observability import HTTPAttemptObserver
+from gateway.runtime.http_wire_delivery import (
+    HTTPWireContext, UPSTREAM_STREAM_INTERRUPTED_EVENT,
+    append_sse_truncation_marker, relay_buffered_response,
+)
 from gateway.runtime.http_accounting import (
     UsageRecordContext, usage_provenance_fields,
     apply_usage_to_log_entry, record_request_views,
@@ -39,17 +43,6 @@ from gateway.runtime.http_control import (
 #: Upstream 429 error bodies relayed downstream are capped, mirroring the
 #: legacy loop's 64 KiB diagnostic cap on retryable-429 bodies.
 _ERROR_BODY_RELAY_CAP = 65 * 536
-
-#: Raw SSE error event appended to an already-committed downstream stream
-#: whose upstream ended without its terminal event. Byte-identical
-#: payload to the legacy relay's interruption marker (which sent it
-#: chunk-framed; the coordinator relay writes raw bytes, so the frame
-#: goes out unframed).
-UPSTREAM_STREAM_INTERRUPTED_EVENT = (
-    b"event: error\ndata: "
-    b'{"error":{"message":"upstream_stream_interrupted",'
-    b'"type":"server_error","code":"upstream_stream_interrupted"}}\n\n'
-)
 
 
 
@@ -197,10 +190,8 @@ def execute_coordinator_request(
         physical_attempt_id)
     from gateway.security.secrets import (
         StreamingRedactor,
-        redact_bytes,
         redact_header_values,
     )
-    from gateway.transport import _iter_bytes
 
     H = handler
     generation = plan.generation
@@ -553,63 +544,22 @@ def execute_coordinator_request(
 
     _controller_reports = _attempt_observer.controller_reports
 
+    _wire_context = HTTPWireContext(
+        handler=H,
+        state=state,
+        downstream_secrets=downstream_secrets,
+        route_model=route_model,
+        request_id=request_id,
+        client=client,
+        environment=env,
+        views=views,
+        observe=_observe,
+        downstream_may_emit_status=downstream_may_emit_status,
+        log_entry=log_entry,
+    )
+
     def _relay_buffered(status: int, raw: bytes) -> None:
-        if not downstream_may_emit_status(state):
-            # Committed output already owns the wire: a second status
-            # line can never be emitted, so close instead.
-            H.close_connection = True
-            return
-        redacted = redact_bytes(raw, downstream_secrets)
-        filtered = {
-            key: value for key, value in state["headers"].items()
-            if key.lower() not in (
-                "set-cookie", "set-cookie2", "content-length",
-                "transfer-encoding", "connection")
-        }
-        filtered.update(H._gateway_response_headers(
-            route_model, state["attempt_no"]))
-        redacted_headers = redact_header_values(
-            filtered, downstream_secrets)
-        metrics, stream_error, _client_gone = H._send_stream_response(
-            status, redacted_headers, _iter_bytes(redacted))
-        if stream_error is not None and not metrics.get(
-                "headers_committed"):
-            # Nothing committed downstream: surface so the outer guard
-            # synthesizes a single 502 instead of reporting success
-            # with zero bytes on the wire.
-            raise stream_error
-        # The writer returns (metrics, stream_error, disconnected);
-        # terminal classification already came from the adapter result,
-        # but the disconnect observation belongs on the request log:
-        # a downstream RST mid-relay must record client_disconnected
-        # exactly like the legacy relay did.
-        if stream_error is not None:
-            state["write_failed"] = True
-        state["bytes_relayed"] += int(
-            metrics.get("bytes_sent", 0) or 0)
-        state["bytes_committed"] += int(
-            metrics.get("bytes_sent", 0) or 0)
-        if _client_gone or metrics.get("cancellation_cause") == (
-                "client_disconnected"):
-            log_entry.cancellation_cause = "client_disconnected"
-            log_entry.downstream_outcome = "disconnected"
-            state["downstream_disconnected"] = True
-        state["headers_sent"] = bool(
-            metrics.get("headers_committed", False))
-        if state["headers_sent"]:
-            state["header_committed"] = True
-        if views is not None:
-            if not state["stream_view_id"]:
-                state["stream_view_id"] = "%s-s%d" % (
-                    request_id, state["attempt_no"])
-                _observe(
-                    views.record_stream_opened,
-                    state["stream_view_id"], client, env)
-            _observe(
-                views.record_stream_closed, state["stream_view_id"])
-
-
-
+        return relay_buffered_response(_wire_context, status, raw)
 
     _usage_context = UsageRecordContext(
         handler=H, client=client, environment=env,
@@ -1063,40 +1013,13 @@ def execute_coordinator_request(
             log_entry.downstream_outcome = "delivery_failed"
 
     def _append_sse_truncation_marker() -> bool:
-        """Append the legacy interruption marker to truncated SSE.
-
-        Shared by the uncertain-outcome branch and the committed-close
-        path: when the wire already carries a truncated SSE body, the
-        stream must never present as a clean completion. SSE-ness
-        follows the upstream response (legacy parity), not the
-        request's stream flag. Returns True when the marker went out.
-        """
-        truncated = (
-            result is not None
-            and (getattr(result, "terminal_incomplete", False)
-                 or getattr(result, "error", None) is not None)
-            and not any(
-                getattr(event, "error", None) is not None
-                for event in (
-                    getattr(result, "events", None) or ())))
-        if not ((wants_stream
-                 or (result is not None
-                     and response_is_sse(result)))
-                and truncated):
-            return False
-        try:
-            H.wfile.write(UPSTREAM_STREAM_INTERRUPTED_EVENT)
-            H.wfile.flush()
-            state["bytes_relayed"] += len(
-                UPSTREAM_STREAM_INTERRUPTED_EVENT)
-            state["bytes_committed"] += len(
-                UPSTREAM_STREAM_INTERRUPTED_EVENT)
-            return True
-        except (BrokenPipeError, ConnectionResetError,
-                ConnectionAbortedError):
-            state["write_failed"] = True
-            state["downstream_disconnected"] = True
-            return False
+        return append_sse_truncation_marker(
+            handler=H,
+            state=state,
+            result=result,
+            wants_stream=wants_stream,
+            response_is_sse=response_is_sse,
+        )
 
     if outcome is not None and outcome.status == "uncertain":
         # The dispatch may have executed but its outcome was never
