@@ -408,25 +408,24 @@ class CoordinatorExecuteTests(unittest.TestCase):
         self.assertEqual(handler._fake_ctl.calls[-1][0], "success")
 
     def test_upstream_500_relays_with_status(self):
-        # A persistent 500 is retryable; shrink the backoff caps so
-        # the attempt-budget replay stays fast.
+        # Inference POSTs are non-idempotent: relay a returned 500 without
+        # repeating a potentially billable generation.
         handler, outcome = self._run(
             "error", retry_base_seconds=0.01, retry_max_seconds=0.02)
         self.assertTrue(outcome)
         status, _head, downstream_body = self._downstream(handler)
         self.assertEqual(status, 500)
         self.assertEqual(json.loads(downstream_body), {"error": "boom"})
-        self.assertEqual(Upstream.hits.get("error"), 5)
+        self.assertEqual(Upstream.hits.get("error"), 1)
         kinds = [call[0] for call in handler._fake_ctl.calls]
-        self.assertEqual(kinds.count("5xx"), 5)
+        self.assertEqual(kinds.count("5xx"), 1)
 
     def test_upstream_429_relays_retry_after(self):
-        # A persistent 429 is retryable (legacy and coordinator both
-        # replay it until the attempt budget runs out), so shrink the
-        # backoff caps to keep the test fast without changing the
-        # terminal wire behavior under test.
+        # A provider 429 is safe to retry, but this request has no retry
+        # allowance. Relay the upstream response without redispatching.
         handler, outcome = self._run(
-            "limited", retry_base_seconds=0.01, retry_max_seconds=0.02)
+            "limited", retry_base_seconds=0.01, retry_max_seconds=0.02,
+            max_retries_small=0)
         self.assertTrue(outcome)
         status, head, downstream_body = self._downstream(handler)
         self.assertEqual(status, 429)
@@ -438,12 +437,9 @@ class CoordinatorExecuteTests(unittest.TestCase):
         self.assertIn(b"retry-after: 7", head.lower())
         reports = [call for call in handler._fake_ctl.calls
                    if call[0] == "429"]
-        # One controller report per physical attempt; every attempt
-        # reaches the same upstream (5 = 1 initial + 4 retries).
-        self.assertEqual(Upstream.hits.get("limited"), 5)
-        self.assertEqual(len(reports), 5)
-        for report in reports:
-            self.assertEqual(report[1].get("retry_after"), "7")
+        self.assertEqual(Upstream.hits.get("limited"), 1)
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(reports[0][1].get("retry_after"), "7")
 
     def test_upstream_401_fails_without_retry(self):
         # Authentication failures are not retryable: exactly one
@@ -1360,7 +1356,7 @@ class CoordinatorReadmitAdversarialTests(unittest.TestCase):
     def _admit_and_run(self, handler, ctl, plan, model, client,
                        entry, timeout=10.0,
                        body=b'{"model": "m", "stream": false}',
-                       secret="upstream-secret-001"):
+                       secret="upstream-secret-001", idempotent=True):
         """Replicates the _proxy delegation: admit, attach, execute."""
         coord = RequestCoordinator(handler=handler)
         holder = RequestCoordinator.AdmissionHolder(
@@ -1385,7 +1381,11 @@ class CoordinatorReadmitAdversarialTests(unittest.TestCase):
                 downstream_secrets=[], log_entry=entry,
                 request_id=request_id, client=client,
                 est_tokens=10, size_bucket="small",
-                admission_holder=holder)
+                admission_holder=holder,
+                # This scheduler-focused fixture opts into idempotent
+                # semantics to exercise retry/re-admission mechanics. The
+                # live inference handler keeps the safe non-idempotent default.
+                idempotent=idempotent)
         finally:
             coord.settle_delegation(holder, resources, entry)
         return outcome, holder, entry
@@ -1427,10 +1427,12 @@ class CoordinatorReadmitAdversarialTests(unittest.TestCase):
     def _active(self, ctl):
         return ctl.get_status().get("active_upstream", -1)
 
-    # -- T1: 429 cooldown frees capacity for another model ------------
-    def test_cooldown_frees_capacity_for_other_model(self):
+    # -- T1: 429 releases capacity without replaying ------------------
+    def test_429_releases_capacity_and_other_model_can_proceed(self):
         Upstream.scenario = "flaky429"
-        handler, ctl = self._live()
+        # The upstream's one-second Retry-After exceeds this logical
+        # request budget, so A settles at 429 after releasing its slot.
+        handler, ctl = self._live(retry_total_seconds=0.05)
         url = self._url()
         results = {}
 
@@ -1439,18 +1441,16 @@ class CoordinatorReadmitAdversarialTests(unittest.TestCase):
             entry = self._entry("adv-a", "client-a")
             results["a"] = self._admit_and_run(
                 handler, ctl, plan, "m-a", "client-a",
-                entry)
+            entry, idempotent=False)
 
         thread_a = threading.Thread(target=run_a)
         thread_a.start()
-        # A dispatches attempt 1 (429), then RELEASES before waiting.
+        # A receives one 429 and releases its slot before cooldown handling.
         self.assertTrue(self._wait_for(
             lambda: Upstream.hits.get("flaky429", 0) >= 1))
         self.assertTrue(self._wait_for(
             lambda: self._active(ctl) == 0))
-        # B (a different model, same limit-1 controller) must enter
-        # admission DURING A's ~1s model-scoped cooldown. B gets its
-        # own handler (own socket buffer) but the SAME controller.
+        # B uses another model and the same capacity-one controller.
         handler_b, _ = self._live()
         handler_b._ctl = handler._ctl
         plan_b = self._plan(url, "adv-b")
@@ -1465,16 +1465,14 @@ class CoordinatorReadmitAdversarialTests(unittest.TestCase):
         handled_a, holder_a, entry_a = results["a"]
         self.assertTrue(handled_a)
         self.assertTrue(outcome_b)
-        self.assertEqual(self._downstream(handler)[0], 200)
+        self.assertEqual(self._downstream(handler)[0], 429)
         self.assertEqual(self._downstream(handler_b)[0], 200)
-        # B ran to completion while A was still in retry wait.
-        self.assertLess(done_b, done_a)
-        # 1x429 + B's 200 + A's retried 200: no phantom dispatch.
-        self.assertEqual(Upstream.hits.get("flaky429"), 3)
-        self.assertEqual(entry_a.physical_attempt_count, 2)
+        # One 429 plus B's success; there was no hidden second A dispatch.
+        self.assertEqual(Upstream.hits.get("flaky429"), 2)
+        self.assertEqual(entry_a.physical_attempt_count, 1)
         self.assertEqual(entry_b.physical_attempt_count, 1)
-        # Retries re-enter at the retry priority, never the initial one.
-        self.assertEqual(holder_a.priority, 1)
+        # A has no retry reservation; B used the normal initial priority.
+        self.assertEqual(holder_a.priority, 0)
         self.assertEqual(holder_b.priority, 0)
         self.assertEqual(self._active(ctl), 0)
         self.assertEqual(ctl._accounting_anomalies, 0)
