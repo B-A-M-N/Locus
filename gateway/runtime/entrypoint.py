@@ -32,7 +32,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import hmac
 import http.client
 import json
@@ -56,7 +55,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import urlsplit
 
 from gateway.guard import (
@@ -462,86 +461,11 @@ def _make_guard_bridge(logical_request_id: str):
         return None
 
 
-def _startup_build_identity() -> Tuple[str, str]:
-    """Return the deployed commit and deterministic source-tree identity."""
-    import subprocess
-
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    commit = os.environ.get("FI_GW_BUILD_COMMIT", "").strip()
-    if not commit:
-        try:
-            commit = subprocess.run(
-                ["git", "rev-parse", "HEAD"], cwd=root,
-                check=True, capture_output=True, text=True, timeout=2,
-            ).stdout.strip()
-        except Exception:
-            commit = "unknown"
-    digest = hashlib.sha256()
-    source_paths = [os.path.join(root, "fi_gateway.py")]
-    gateway_root = os.path.join(root, "gateway")
-    for current, _dirs, files in os.walk(gateway_root):
-        for filename in files:
-            if filename.endswith(".py"):
-                source_paths.append(os.path.join(current, filename))
-    for path in sorted(source_paths):
-        relative = os.path.relpath(path, root).replace(os.sep, "/")
-        try:
-            with open(path, "rb") as source_file:
-                content = source_file.read()
-        except OSError:
-            content = b"<unreadable>"
-        digest.update(relative.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(content)
-        digest.update(b"\0")
-    return commit, digest.hexdigest()
-
-
-def _dependency_revision() -> str:
-    """Best-effort pinned guard dependency revision (no credentials)."""
-    try:
-        from importlib.metadata import version as _dist_version
-        for _name in ("runaway-guard", "runaway_guard"):
-            try:
-                return str(_dist_version(_name))
-            except Exception:
-                continue
-    except Exception:
-        pass
-    try:
-        import runaway_guard as _rg  # type: ignore
-        ver = str(getattr(_rg, "__version__", "") or "").strip()
-        if ver:
-            return ver
-    except Exception:
-        pass
-    return "unavailable"
-
-
-def _build_deployment_receipt(
-    *,
-    commit: str,
-    code_identity: str,
-    config_fingerprint: str,
-    release_id: str = "",
-    guard_source: str = "",
-    guard_digest: "str | None" = None,
-) -> Dict[str, Any]:
-    """Immutable startup receipt pinning the running artifact."""
-    rid = (release_id or os.environ.get("FI_GW_RELEASE_ID", "") or "").strip()
-    if not rid:
-        rid = (commit or "")[:12] if commit and commit != "unknown" else "unknown"
-    return {
-        "deployed_commit": commit,
-        "release_id": rid,
-        "code_identity": code_identity,
-        "config_fingerprint": config_fingerprint,
-        "dependency_revision": _dependency_revision(),
-        "guard_source": guard_source,
-        "guard_digest": guard_digest,
-        "pid": os.getpid(),
-        "startup_time": time.time(),
-    }
+from gateway.runtime.deployment_identity import (
+    build_deployment_receipt as _build_deployment_receipt,
+    dependency_revision as _dependency_revision,
+    startup_build_identity as _startup_build_identity,
+)
 
 
     # Any remaining bytes are incomplete framing and are intentionally dropped.
