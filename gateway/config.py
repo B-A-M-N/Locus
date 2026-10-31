@@ -29,228 +29,6 @@ MAX_GATEWAY_QUEUE_WAIT_SECONDS = (
 )
 
 
-@dataclass(frozen=True)
-class ClientCredential:
-    """One operator-managed client credential for authenticated identity mode.
-
-    ``secret`` is excluded from ``repr()`` (and therefore from ``str()``): a
-    configuration object is routinely printed in diagnostics, status payloads
-    and exception messages, and a client credential must never appear there.
-    The secret stays available as an attribute for the authentication path.
-    """
-
-    name: str
-    secret: str = field(repr=False)
-
-
-#: Header carrying the gateway client credential. Distinct from the FI upstream
-#: API key, and stripped before the request is forwarded upstream.
-GATEWAY_CREDENTIAL_HEADER = "X-FI-Gateway-Credential"
-GATEWAY_STATUS_HEADER = "X-FI-Gateway-Status-Key"
-
-#: Permission names the gateway understands. Scoped permissions use the
-#: ``provider:``/``account:``/``model:`` prefixes. Kept here (rather than
-#: imported) so this module stays dependency-free; ``gateway.security`` owns
-#: the same vocabulary.
-KNOWN_PERMISSION_NAMES: Tuple[str, ...] = (
-    "*",
-    "traffic:use",
-    "diagnostics:read",
-    "credentials:manage",
-    "admin:reload",
-)
-PERMISSION_SCOPE_PREFIXES: Tuple[str, ...] = ("provider:", "account:", "model:")
-
-#: Quota keys the gateway understands. Must stay identical to
-#: ``gateway.security.principal.QUOTA_KEYS``; this module validates operator
-#: input against the list without importing it.
-KNOWN_QUOTA_KEYS: Tuple[str, ...] = (
-    "max_concurrent_requests",
-    "max_requests_per_minute",
-    "max_daily_spend_usd",
-    "max_monthly_spend_usd",
-    "max_input_tokens_per_day",
-)
-#: Quota keys that must be whole numbers.
-INTEGER_QUOTA_KEYS: Tuple[str, ...] = (
-    "max_concurrent_requests",
-    "max_requests_per_minute",
-    "max_input_tokens_per_day",
-)
-
-#: Shared client-name pattern for grants and credentials.
-CLIENT_NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}"
-
-
-def _valid_client_name(name: str) -> bool:
-    return bool(re.fullmatch(CLIENT_NAME_PATTERN, name))
-
-
-def parse_client_credentials(raw: str) -> Tuple[ClientCredential, ...]:
-    """Parse comma-separated ``name:secret`` pairs.
-
-    Raises ``ValueError`` on a malformed entry so a typo in the operator
-    configuration fails at startup instead of silently disabling authentication.
-    """
-    credentials: List[ClientCredential] = []
-    seen_names = set()
-    for entry in raw.split(","):
-        entry = entry.strip()
-        if not entry:
-            continue
-        name, separator, secret = entry.partition(":")
-        name = name.strip()
-        if not separator or not name or not secret:
-            raise ValueError(
-                "FI_GW_CLIENT_CREDENTIALS entries must be 'name:secret' pairs"
-            )
-        if name in seen_names:
-            raise ValueError(f"duplicate client credential name {name!r}")
-        if not _valid_client_name(name):
-            raise ValueError(f"invalid client name {name!r}")
-        seen_names.add(name)
-        credentials.append(ClientCredential(name=name, secret=secret))
-    return tuple(credentials)
-
-
-def _permission_token_error(token: str) -> str:
-    return f"unknown permission {token!r}"
-
-
-def _is_known_permission(token: str) -> bool:
-    if token in KNOWN_PERMISSION_NAMES:
-        return True
-    for prefix in PERMISSION_SCOPE_PREFIXES:
-        if token.startswith(prefix) and len(token) > len(prefix):
-            return True
-    return False
-
-
-def parse_client_permissions(raw: str) -> Dict[str, Tuple[str, ...]]:
-    """Parse ``FI_GW_CLIENT_PERMISSIONS`` into per-client permission grants.
-
-    Format: ``name:perm,perm;other:perm``. A malformed entry raises
-    ``ValueError`` so a typo fails at startup instead of silently granting
-    nothing (or silently granting everything) at request time.
-    """
-    grants: Dict[str, Tuple[str, ...]] = {}
-    for segment in (raw or "").split(";"):
-        segment = segment.strip()
-        if not segment:
-            continue
-        name, separator, token_spec = segment.partition(":")
-        name = name.strip()
-        if not separator:
-            raise ValueError(
-                f"FI_GW_CLIENT_PERMISSIONS entry {segment!r} must be 'name:perm,perm'"
-            )
-        if not name or not _valid_client_name(name):
-            raise ValueError(f"invalid client name {name!r}")
-        if name in grants:
-            raise ValueError(f"duplicate client name {name!r}")
-        tokens = []
-        for token in token_spec.split(","):
-            token = token.strip()
-            if not token:
-                continue
-            if not _is_known_permission(token):
-                raise ValueError(_permission_token_error(token))
-            tokens.append(token)
-        grants[name] = tuple(sorted(set(tokens)))
-    return grants
-
-
-def parse_provider_limits(raw: str) -> Dict[str, int]:
-    """Parse ``FI_GW_PROVIDER_LIMITS`` into per-provider concurrency caps.
-
-    Format: ``name=int,name=int`` (e.g. ``meta=8,openrouter=4``). A
-    malformed entry, an unknown name shape, a duplicate, or a negative
-    value raises ``ValueError`` so a typo fails at startup instead of
-    silently disabling a limit the operator believed was active.
-    Explicit entries set a provider ceiling. Multi-provider shared budgets
-    also derive a fair default ceiling for providers absent from the map.
-    """
-    limits: Dict[str, int] = {}
-    for segment in (raw or "").split(","):
-        segment = segment.strip()
-        if not segment:
-            continue
-        name, eq, value_text = segment.partition("=")
-        name = name.strip()
-        value_text = value_text.strip()
-        if not eq or not name or not value_text:
-            raise ValueError(
-                f"FI_GW_PROVIDER_LIMITS entry {segment!r} must be 'name=int'"
-            )
-        if not _valid_client_name(name):
-            raise ValueError(f"invalid provider name {name!r}")
-        if name in limits:
-            raise ValueError(f"duplicate provider name {name!r}")
-        try:
-            value = int(value_text)
-        except ValueError:
-            raise ValueError(
-                f"provider limit for {name!r} is not an integer"
-            ) from None
-        if value < 0:
-            raise ValueError(
-                f"provider limit for {name!r} must not be negative")
-        limits[name] = value
-    return limits
-
-
-def parse_client_quotas(raw: str) -> Dict[str, Dict[str, float]]:
-    """Parse ``FI_GW_CLIENT_QUOTAS`` into per-client numeric quota grants.
-
-    Format: ``name:key=value,key=value``. A malformed entry, an unknown key
-    or a negative value raises ``ValueError`` so a typo fails at startup
-    instead of silently disabling a limit the operator believed was active.
-    """
-    quotas: Dict[str, Dict[str, float]] = {}
-    for segment in (raw or "").split(";"):
-        segment = segment.strip()
-        if not segment:
-            continue
-        name, separator, assign_spec = segment.partition(":")
-        name = name.strip()
-        if not separator:
-            raise ValueError(
-                f"FI_GW_CLIENT_QUOTAS entry {segment!r} must be 'name:key=value'"
-            )
-        if not name or not _valid_client_name(name):
-            raise ValueError(f"invalid client name {name!r}")
-        if name in quotas:
-            raise ValueError(f"duplicate client name {name!r}")
-        values: Dict[str, float] = {}
-        for assignment in assign_spec.split(","):
-            assignment = assignment.strip()
-            if not assignment:
-                continue
-            key, eq, value_text = assignment.partition("=")
-            key = key.strip()
-            value_text = value_text.strip()
-            if not eq or not key or not value_text:
-                raise ValueError(
-                    f"FI_GW_CLIENT_QUOTAS assignment {assignment!r} must be 'key=value'"
-                )
-            if key not in KNOWN_QUOTA_KEYS:
-                raise ValueError(f"unknown quota key {key!r}")
-            try:
-                if key in INTEGER_QUOTA_KEYS:
-                    value: float = int(value_text)
-                else:
-                    value = float(value_text)
-            except ValueError:
-                raise ValueError(
-                    f"quota {key!r} value {value_text!r} is not a number"
-                ) from None
-            if value < 0:
-                raise ValueError(f"quota {key!r} must not be negative")
-            values[key] = value
-        quotas[name] = values
-    return quotas
-
-
 @dataclass
 class GatewayConfig:
     """All limits configurable via environment variables (FI_GW_* prefix)."""
@@ -1190,6 +968,17 @@ def env_rebuild_candidate(previous_key: str) -> GatewayConfig:
     return candidate
 
 
+
+
+# Client grants, credentials, quotas, and operator parsing rules.
+from gateway.config_clients import (
+    CLIENT_NAME_PATTERN, INTEGER_QUOTA_KEYS, KNOWN_PERMISSION_NAMES,
+    KNOWN_QUOTA_KEYS, PERMISSION_SCOPE_PREFIXES, GATEWAY_CREDENTIAL_HEADER,
+    GATEWAY_STATUS_HEADER, ClientCredential,
+    _is_known_permission, _permission_token_error, _valid_client_name,
+    parse_client_credentials, parse_client_permissions, parse_client_quotas,
+    parse_provider_limits,
+)
 
 # Route topology and request-path selection are separated from the config model.
 from gateway.config_routes import (
