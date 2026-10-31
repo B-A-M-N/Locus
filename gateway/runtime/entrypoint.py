@@ -871,57 +871,14 @@ def main():
 
         if hasattr(signal, "SIGHUP"):
             signal.signal(signal.SIGHUP, _on_sighup)
-    # The shared guard supplies classification, fingerprinting and the
-    # wasted-work fuse. Bridges are created per logical request in _proxy().
-    if config.log_enabled and config.log_file:
-        try:
-            GatewayHandler.log_file_handle = WatchedLogFile(config.log_file)
-        except OSError as exc:
-            parser.error(f"unable to initialize required gateway telemetry log ({type(exc).__name__})")
-    server = BoundedThreadingHTTPServer(
-        (config.bind, config.port), GatewayHandler,
-        max_workers=config.max_inbound_connections,
-        header_timeout=config.request_header_timeout,
+    from gateway.runtime.serve import serve_gateway
+    serve_gateway(
+        config, GatewayHandler, parser,
+        credential_receiver=credential_receiver,
+        stop_receipt=_stop_receipt,
+        server_factory=BoundedThreadingHTTPServer,
+        log_file_factory=WatchedLogFile,
     )
-    print(f"Locus listening on {config.bind}:{config.port}")
-    print(f"Upstream: {config.upstream}")
-    print(f"Log: {config.log_file}")
-    print(f"Status: http://{config.bind}:{config.port}/__fi_gateway_status")
-    # Operator status/drain/stop control is a separate control-plane boundary.
-    from gateway.runtime.operator_control import start_operator_control
-    try:
-        control_server = start_operator_control(
-            config, GatewayHandler, server, _stop_receipt)
-    except RuntimeError as exc:
-        parser.error(str(exc))
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
-        if control_server is not None:
-            try:
-                control_server.stop()
-            except Exception:
-                pass
-        if credential_receiver is not None:
-            credential_receiver.close()
-        credential_manager = getattr(GatewayHandler, "credential_manager", None)
-        if credential_manager is not None:
-            try:
-                credential_manager.close()
-            except Exception as exc:
-                print(
-                    f"[fi-gateway] credential store close failed ({type(exc).__name__})",
-                    file=sys.stderr,
-                )
-        for controller in (
-                getattr(GatewayHandler, "admission_controllers", None)
-                or {}).values():
-            controller.close()
-        if GatewayHandler.log_file_handle:
-            GatewayHandler.log_file_handle.close()
 
 
 if __name__ == "__main__":
