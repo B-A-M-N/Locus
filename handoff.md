@@ -1,6 +1,6 @@
 # FI Gateway — Handoff
 
-**Repository:** `/home/bamn/FI-gateway-release`
+**Repository:** `/home/bamn/Locus` (renamed from FI-gateway-release)
 **Branch:** `feat/security-principal`
 **Base commit:** `e16cef7` ("fix: enforce gateway environment boundaries")
 **Date:** 2026-10-28
@@ -214,7 +214,7 @@ The sandbox blocks socket creation, so every test that starts a mock upstream
 needs the escalation:
 
 ```bash
-cd /home/bamn/FI-gateway-release
+cd /home/bamn/Locus
 python3 -m pytest -q                                    # 1190 passed, 132 subtests
 python3 verify/run_all.py                               # 11/11 acceptance checks
 git diff --check && git diff --cached --check            # clean

@@ -17,7 +17,8 @@ environment variables, headers, or service units.
 Until a qualified migration is planned, executed, and deployed by
 the operator, ALL of the following keep their exact current values:
 
-- Service paths: `~/.fi-gateway/`, `FI-gateway-release`, port 18769.
+- Runtime state: `~/.fi-gateway/`; source checkout: `/home/bamn/Locus`;
+  service unit: `fi-gateway.service`; port 18769.
 - Environment prefix: `FI_GW_*` (including `FI_GW_JEV_ENABLED` and
   any future control flags).
 - Wire headers: `X-FI-Local-Client`, `X-FI-Gateway-Credential`.

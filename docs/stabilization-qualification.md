@@ -2,10 +2,10 @@
 
 ## Qualified source and policy
 
-Authoritative source remains `/home/bamn/FI-gateway-release`, branch
-`feat/security-principal`; rollout base is `ed32485`. The candidate is the
-existing `fix/streaming-backpressure` branch. The legacy monolith is retained
-under `ARCHIVE/`; executable handler wiring is in `gateway/runtime/entrypoint.py`.
+Authoritative source is `/home/bamn/Locus`, branch `feat/security-principal`;
+rollout base is `ed32485`. The qualified candidate is commit `ec473e6` on that
+branch. The legacy monolith is retained under `ARCHIVE/`; executable handler
+wiring is in `gateway/runtime/entrypoint.py`.
 
 Retain shared admission and configured global 24, Meta client 16, shared client
 16, and model ceiling 8. Other environments retain their local client limits.
