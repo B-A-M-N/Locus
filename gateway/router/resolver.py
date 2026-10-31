@@ -9,7 +9,7 @@ errors so the gateway can map them to different client-facing statuses
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, Tuple
 
 from gateway.models.capabilities import (
     FEATURE_STREAMING,
@@ -29,6 +29,14 @@ from gateway.router.errors import (
 )
 from gateway.router.fallback import FallbackDecision, conservative_fallback
 from gateway.router.policy import RouteTarget, RoutingPolicy
+from gateway.router.rejections import (
+    REJECT_BUDGET,
+    REJECT_CAPABILITY,
+    REJECT_CONTEXT,
+    REJECT_HEALTH,
+    REJECT_PERMISSION,
+    Rejection,
+)
 
 __all__ = [
     "RoutingError",
@@ -44,34 +52,6 @@ __all__ = [
     "REJECT_BUDGET",
     "REJECT_HEALTH",
 ]
-
-#: Rejection reason codes recorded on RoutingDecision.
-REJECT_PERMISSION = "permission"
-REJECT_CAPABILITY = "capability"
-REJECT_CONTEXT = "context_window"
-REJECT_BUDGET = "budget"
-REJECT_HEALTH = "health"
-
-
-@dataclass(frozen=True)
-class Rejection:
-    """One rejected candidate and why."""
-
-    model_id: str
-    provider: str
-    account: str
-    reason: str
-    detail: str
-
-    def as_dict(self) -> dict:
-        return {
-            "model_id": self.model_id,
-            "provider": self.provider,
-            "account": self.account,
-            "reason": self.reason,
-            "detail": self.detail,
-        }
-
 
 @dataclass(frozen=True)
 class RoutingDecision:
@@ -234,108 +214,28 @@ class Router:
 
         candidates = self._candidate_ids(requested_model, via_alias)
         rejections: List[Rejection] = []
-        permitted: List[ModelSpec] = []
+
+        from gateway.router.candidate_evaluation import evaluate_candidate
 
         for model_id in candidates:
             spec = self._registry.get_or_none(model_id)
             if spec is None:
                 continue
             target = self._target_for(spec)
-            # 2. Permission FIRST: a principal may never even see a target it
-            #    is not scoped for, even if it is the only healthy one.
-            if not self._permissions_allow(permissions, spec):
-                rejections.append(
-                    Rejection(
-                        model_id=spec.model_id,
-                        provider=spec.provider,
-                        account=spec.account,
-                        reason=REJECT_PERMISSION,
-                        detail=(
-                            f"principal not scoped for provider={spec.provider!r} "
-                            f"account={spec.account!r} model={spec.model_id!r}"
-                        ),
-                    )
-                )
-                continue
-            permitted.append(spec)
-            # 3. Capability.
-            missing = [f for f in policy.required_features if not spec.capabilities.has_feature(f)]
-            missing += [f for f in required_features if not spec.capabilities.has_feature(f) and f not in missing]
-            if missing:
-                rejections.append(
-                    Rejection(
-                        model_id=spec.model_id,
-                        provider=spec.provider,
-                        account=spec.account,
-                        reason=REJECT_CAPABILITY,
-                        detail=f"target lacks required features: {sorted(missing)}",
-                    )
-                )
-                continue
-            # 4. Context window.
-            if not spec.capabilities.supports_context(context_tokens):
-                rejections.append(
-                    Rejection(
-                        model_id=spec.model_id,
-                        provider=spec.provider,
-                        account=spec.account,
-                        reason=REJECT_CONTEXT,
-                        detail=(
-                            f"required context {context_tokens} exceeds "
-                            f"target window {spec.capabilities.context_window}"
-                        ),
-                    )
-                )
-                continue
-            if not need_caps.supports_context(policy.context_tokens):
-                rejections.append(
-                    Rejection(
-                        model_id=spec.model_id,
-                        provider=spec.provider,
-                        account=spec.account,
-                        reason=REJECT_CONTEXT,
-                        detail=(
-                            f"required context {context_tokens} exceeds "
-                            f"policy window {policy.context_tokens}"
-                        ),
-                    )
-                )
-                continue
-            # 5. Budget: the request's estimated cost against the target's
-            # budget ceiling (per-target override wins over the policy's).
-            effective_budget = spec.capabilities.metadata.get(
-                "max_cost_budget", policy.max_cost_budget
+            rejection = evaluate_candidate(
+                spec=spec,
+                target=target,
+                policy=policy,
+                permissions=permissions,
+                permissions_allow=self._permissions_allow,
+                required_features=required_features,
+                context_tokens=context_tokens,
+                need_caps=need_caps,
+                max_cost=max_cost,
             )
-            if (
-                max_cost is not None
-                and effective_budget is not None
-                and max_cost > effective_budget
-            ):
-                rejections.append(
-                    Rejection(
-                        model_id=spec.model_id,
-                        provider=spec.provider,
-                        account=spec.account,
-                        reason=REJECT_BUDGET,
-                        detail=(
-                            f"cost {max_cost} exceeds budget {effective_budget}"
-                        ),
-                    )
-                )
+            if rejection is not None:
+                rejections.append(rejection)
                 continue
-            # 6. Health.
-            if not policy.is_healthy(target):
-                rejections.append(
-                    Rejection(
-                        model_id=spec.model_id,
-                        provider=spec.provider,
-                        account=spec.account,
-                        reason=REJECT_HEALTH,
-                        detail="target reported unhealthy",
-                    )
-                )
-                continue
-            # Winner.
             return RoutingDecision(
                 requested_model=self._original_request(requested_model, via_alias),
                 served_model=spec.model_id,

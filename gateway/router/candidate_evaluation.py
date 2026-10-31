@@ -1,0 +1,108 @@
+"""Ordered eligibility checks for one router candidate."""
+
+from __future__ import annotations
+
+from typing import Any, Callable, Optional, Sequence
+
+from gateway.router.rejections import (
+    REJECT_BUDGET,
+    REJECT_CAPABILITY,
+    REJECT_CONTEXT,
+    REJECT_HEALTH,
+    REJECT_PERMISSION,
+    Rejection,
+)
+
+
+def evaluate_candidate(
+    *,
+    spec: Any,
+    target: Any,
+    policy: Any,
+    permissions: Any,
+    permissions_allow: Callable[[Any, Any], bool],
+    required_features: Sequence[str],
+    context_tokens: Optional[int],
+    need_caps: Any,
+    max_cost: Optional[float],
+) -> Optional[Rejection]:
+    """Return the first failed eligibility stage, preserving router order."""
+    if not permissions_allow(permissions, spec):
+        return Rejection(
+            model_id=spec.model_id,
+            provider=spec.provider,
+            account=spec.account,
+            reason=REJECT_PERMISSION,
+            detail=(
+                f"principal not scoped for provider={spec.provider!r} "
+                f"account={spec.account!r} model={spec.model_id!r}"
+            ),
+        )
+
+    missing = [
+        feature
+        for feature in policy.required_features
+        if not spec.capabilities.has_feature(feature)
+    ]
+    missing += [
+        feature
+        for feature in required_features
+        if not spec.capabilities.has_feature(feature) and feature not in missing
+    ]
+    if missing:
+        return Rejection(
+            model_id=spec.model_id,
+            provider=spec.provider,
+            account=spec.account,
+            reason=REJECT_CAPABILITY,
+            detail=f"target lacks required features: {sorted(missing)}",
+        )
+
+    if not spec.capabilities.supports_context(context_tokens):
+        return Rejection(
+            model_id=spec.model_id,
+            provider=spec.provider,
+            account=spec.account,
+            reason=REJECT_CONTEXT,
+            detail=(
+                f"required context {context_tokens} exceeds "
+                f"target window {spec.capabilities.context_window}"
+            ),
+        )
+    if not need_caps.supports_context(policy.context_tokens):
+        return Rejection(
+            model_id=spec.model_id,
+            provider=spec.provider,
+            account=spec.account,
+            reason=REJECT_CONTEXT,
+            detail=(
+                f"required context {context_tokens} exceeds "
+                f"policy window {policy.context_tokens}"
+            ),
+        )
+
+    effective_budget = spec.capabilities.metadata.get(
+        "max_cost_budget", policy.max_cost_budget
+    )
+    if (
+        max_cost is not None
+        and effective_budget is not None
+        and max_cost > effective_budget
+    ):
+        return Rejection(
+            model_id=spec.model_id,
+            provider=spec.provider,
+            account=spec.account,
+            reason=REJECT_BUDGET,
+            detail=f"cost {max_cost} exceeds budget {effective_budget}",
+        )
+
+    if not policy.is_healthy(target):
+        return Rejection(
+            model_id=spec.model_id,
+            provider=spec.provider,
+            account=spec.account,
+            reason=REJECT_HEALTH,
+            detail="target reported unhealthy",
+        )
+    return None

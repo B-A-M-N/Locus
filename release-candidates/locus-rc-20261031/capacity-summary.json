@@ -1,0 +1,116 @@
+{
+  "limits": {
+    "client": 64,
+    "global": 256,
+    "meta_client": 64,
+    "model_ceiling": 128,
+    "model_initial": 32
+  },
+  "methodology": {
+    "clients": "four synthetic authenticated clients with Muse, Hermes, HarvardCodex and Codex request shapes; attributed separately",
+    "gateway": "actual GatewayHandler from --repo, served on loopback",
+    "goodput": "requests with HTTP 200 and both finish_reason=stop and [DONE], divided by barrier-to-last-client-completion seconds",
+    "limits": "base global=256, base client=64, META scoped/shared client=64, adaptive per-model initial=32 and absolute ceiling=128, queue=64, per-client queue=32, admission deadline=3s; production shared admission builder; retries disabled",
+    "memory": "sampled process RSS every 5ms during each wave; includes harness and gateway",
+    "provider": "deterministic loopback HTTP/SSE mock; 25ms first-event delay; three terminal-valid SSE frames",
+    "runaway_guard": "pinned shared checkout at /home/bamn/runaway_guard; per-wave discovery source recorded"
+  },
+  "results": [
+    {
+      "admission_wait_ms": {
+        "p50": 1.677,
+        "p95": 213.476,
+        "p99": 249.856
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_within_limit": true,
+        "shared_global_peak_within_limit": true
+      },
+      "client_failures": 0,
+      "completed_terminal_sse": 32,
+      "completion_ms": {
+        "p50": 808.816,
+        "p95": 894.546,
+        "p99": 897.626
+      },
+      "concurrency": 32,
+      "goodput_rps": 35.107,
+      "observed_shared_global_peak": 27,
+      "rejections": 0,
+      "upstream_peak_active": 8
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 1.004,
+        "p95": 229.88,
+        "p99": 277.276
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_within_limit": true,
+        "shared_global_peak_within_limit": true
+      },
+      "client_failures": 0,
+      "completed_terminal_sse": 64,
+      "completion_ms": {
+        "p50": 2030.062,
+        "p95": 2178.883,
+        "p99": 2184.246
+      },
+      "concurrency": 64,
+      "goodput_rps": 29.078,
+      "observed_shared_global_peak": 27,
+      "rejections": 0,
+      "upstream_peak_active": 9
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 213.022,
+        "p95": 576.537,
+        "p99": 674.798
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_within_limit": true,
+        "shared_global_peak_within_limit": true
+      },
+      "client_failures": 0,
+      "completed_terminal_sse": 128,
+      "completion_ms": {
+        "p50": 2221.405,
+        "p95": 2403.134,
+        "p99": 2438.727
+      },
+      "concurrency": 128,
+      "goodput_rps": 51.61,
+      "observed_shared_global_peak": 67,
+      "rejections": 0,
+      "upstream_peak_active": 9
+    },
+    {
+      "admission_wait_ms": {
+        "p50": 718.732,
+        "p95": 2799.884,
+        "p99": 3422.892
+      },
+      "capacity_assertions": {
+        "per_client_reservation_peaks_le_limit": true,
+        "per_model_reservation_peaks_within_limit": true,
+        "shared_global_peak_within_limit": true
+      },
+      "client_failures": 0,
+      "completed_terminal_sse": 256,
+      "completion_ms": {
+        "p50": 7591.298,
+        "p95": 9120.613,
+        "p99": 9173.915
+      },
+      "concurrency": 256,
+      "goodput_rps": 27.655,
+      "observed_shared_global_peak": 113,
+      "rejections": 0,
+      "upstream_peak_active": 9
+    }
+  ]
+}

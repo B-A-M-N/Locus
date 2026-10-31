@@ -43,62 +43,17 @@ from gateway.runtime.http_control import (
 
 
 
-def _terminal_event_present(result: Any) -> bool:
-    """Whether an adapter reported a real provider terminal frame.
-
-    ``terminal_incomplete`` describes inference success, not whether a
-    terminal frame was present. Responses ``response.incomplete`` is a
-    present terminal with an unsuccessful inference outcome.
-    """
-    for event in getattr(result, "events", None) or ():
-        if (getattr(getattr(event, "kind", None), "name", "") == "TERMINAL"
-                and bool(getattr(event, "terminal_kind", ""))):
-            return True
-    return False
-
-
-def _upstream_body_finished(result: Any) -> bool:
-    """Whether the upstream body reached EOF or an explicit terminal frame."""
-    if not int(getattr(result, "status", 0) or 0):
-        return False
-    return (not bool(getattr(result, "terminal_incomplete", False))
-            or _terminal_event_present(result))
-
-
-def _observe(report: Any, *args: Any, **kwargs: Any) -> None:
-    """Emit one telemetry observation, best-effort.
-
-    An observation failure (a views/health sink raising) must never
-    fail the request it observes: telemetry is lossy by design,
-    delivery is not.
-    """
-    try:
-        report(*args, **kwargs)
-    except Exception:
-        pass
+from gateway.runtime.http_guards import (
+    _gateway_shutdown_set,
+    _observe,
+    _terminal_event_present,
+    _upstream_body_finished,
+)
 
 
 from gateway.runtime.http_budget import (
     _output_cap_with_provenance, _output_exposure_tokens,
 )
-
-
-def _gateway_shutdown_set(handler: Any) -> bool:
-    """True when the installed runtime carries a set shutdown signal.
-
-    The operator stop transaction sets this event; request
-    retry/backoff waits observe it so parked waits abort promptly.
-    Only a real ``threading.Event`` counts: mock/fake runtimes in
-    tests (whose attributes auto-materialize) must never read as a
-    shutdown in progress. Never raises.
-    """
-    try:
-        runtime = getattr(handler, "runtime", None)
-        signal = getattr(runtime, "shutdown_signal", None)
-    except Exception:
-        return False
-    return (isinstance(signal, threading.Event)
-            and signal.is_set())
 
 
 def execute_coordinator_request(

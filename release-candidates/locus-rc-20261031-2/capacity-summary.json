@@ -1,0 +1,268 @@
+{
+  "burst_128": {
+    "attempted": 128,
+    "cleanup": {
+      "cleanup_seconds": 0.381,
+      "queue_after_cleanup": 0,
+      "shared_active_after_cleanup": 0,
+      "shared_active_before_shutdown": 0,
+      "shutdown_drained": true,
+      "worker_threads_remaining": 0
+    },
+    "configuration": {
+      "cancel_rate": 0.0,
+      "client_limit": 128,
+      "concurrency": 128,
+      "credential_limit": 128,
+      "duration_seconds": 0,
+      "global_limit": 256,
+      "mock_delay_ms": 10.0,
+      "model_limit": 128,
+      "provider_caps": {
+        "freeinference": 96,
+        "meta": 96,
+        "openrouter": 64
+      },
+      "queue_size": 512,
+      "queue_wait_seconds": 8.0,
+      "runs": 1,
+      "upstreams": "isolated loopback only",
+      "workers": 128
+    },
+    "elapsed_seconds": 1.539,
+    "global_active_peak": 72,
+    "providers": {
+      "freeinference": {
+        "completion_p95_seconds": 1.523,
+        "errors": 0,
+        "gateway_service_p95_seconds": 0.098,
+        "rejected": 0
+      },
+      "meta": {
+        "completion_p95_seconds": 1.507,
+        "errors": 0,
+        "gateway_service_p95_seconds": 0.096,
+        "rejected": 0
+      },
+      "openrouter": {
+        "completion_p95_seconds": 1.515,
+        "errors": 0,
+        "gateway_service_p95_seconds": 0.111,
+        "rejected": 0
+      }
+    },
+    "rss_peak_bytes": 48648192,
+    "status_counts": {
+      "200": 128
+    }
+  },
+  "burst_256": {
+    "attempted": 256,
+    "cleanup": {
+      "cleanup_seconds": 0.318,
+      "queue_after_cleanup": 0,
+      "shared_active_after_cleanup": 0,
+      "shared_active_before_shutdown": 0,
+      "shutdown_drained": true,
+      "worker_threads_remaining": 0
+    },
+    "configuration": {
+      "cancel_rate": 0.0,
+      "client_limit": 128,
+      "concurrency": 256,
+      "credential_limit": 128,
+      "duration_seconds": 0,
+      "global_limit": 256,
+      "mock_delay_ms": 10.0,
+      "model_limit": 128,
+      "provider_caps": {
+        "freeinference": 96,
+        "meta": 96,
+        "openrouter": 64
+      },
+      "queue_size": 512,
+      "queue_wait_seconds": 8.0,
+      "runs": 1,
+      "upstreams": "isolated loopback only",
+      "workers": 128
+    },
+    "elapsed_seconds": 5.843,
+    "global_active_peak": 66,
+    "providers": {
+      "freeinference": {
+        "completion_p95_seconds": 5.759,
+        "errors": 0,
+        "gateway_service_p95_seconds": 0.232,
+        "rejected": 0
+      },
+      "meta": {
+        "completion_p95_seconds": 5.751,
+        "errors": 0,
+        "gateway_service_p95_seconds": 0.245,
+        "rejected": 0
+      },
+      "openrouter": {
+        "completion_p95_seconds": 5.789,
+        "errors": 0,
+        "gateway_service_p95_seconds": 0.583,
+        "rejected": 0
+      }
+    },
+    "queue_peak": 0,
+    "rss_peak_bytes": 56995840,
+    "status_counts": {
+      "200": 256
+    }
+  },
+  "candidate_defaults": {
+    "global_hard_limit": 256,
+    "inbound_workers": 128,
+    "model_ceiling": 128,
+    "per_client": 64,
+    "per_credential": 64,
+    "per_model_initial": 32,
+    "provider_caps": "operator-configured with LOCUS_PROVIDER_LIMITS; no live-provider cap is inferred from mocks"
+  },
+  "controlled_worker_ab": {
+    "interpretation": "128 workers were modestly faster in this single 128-request loopback run; p95 remained roughly 2.9\u20133.0 seconds, so this does not establish an optimal setting.",
+    "same_concurrency_mock_delay_and_limits": {
+      "128": {
+        "concurrency": 128,
+        "elapsed_seconds": 3.086,
+        "global_active_peak": 36,
+        "mock_delay_ms": 10,
+        "providers": {
+          "freeinference": {
+            "completion_p95_seconds": 3.04,
+            "gateway_service_p95_seconds": 0.39
+          },
+          "meta": {
+            "completion_p95_seconds": 2.871,
+            "gateway_service_p95_seconds": 0.199
+          },
+          "openrouter": {
+            "completion_p95_seconds": 2.894,
+            "gateway_service_p95_seconds": 0.203
+          }
+        },
+        "rss_peak_bytes": 45625344,
+        "status_counts": {
+          "200": 128
+        }
+      },
+      "512": {
+        "concurrency": 128,
+        "elapsed_seconds": 3.274,
+        "global_active_peak": 46,
+        "mock_delay_ms": 10,
+        "providers": {
+          "freeinference": {
+            "completion_p95_seconds": 3.106,
+            "gateway_service_p95_seconds": 0.26
+          },
+          "meta": {
+            "completion_p95_seconds": 3.217,
+            "gateway_service_p95_seconds": 0.264
+          },
+          "openrouter": {
+            "completion_p95_seconds": 3.104,
+            "gateway_service_p95_seconds": 0.297
+          }
+        },
+        "rss_peak_bytes": 46489600,
+        "status_counts": {
+          "200": 128
+        }
+      }
+    }
+  },
+  "limitations": [
+    "A 256-client burst completed without HTTP errors, but latency rises sharply at high concurrency.",
+    "The 128-concurrent soak completed all requests but per-wave p95 worsened during the run; this does not establish 256 as an optimal production setting.",
+    "Loopback mocks do not establish FI staging behavior or real provider latency/capacity."
+  ],
+  "methodology": {
+    "limits": "hard global 256; provider caps 96/96/64; client, credential, and model limits 128 for stress; queue 512; retries disabled.",
+    "provider_delay_ms": 10,
+    "rss": "sampled process RSS includes gateway, local mock servers, and benchmark harness.",
+    "runtime": "BoundedThreadingHTTPServer and composed gateway runtime from candidate source; authenticated synthetic clients; three isolated loopback provider mocks (FreeInference, Meta Responses, OpenRouter Chat Completions).",
+    "traffic": "Valid SSE completions with 2% downstream RST cancellation during soak; no external provider traffic.",
+    "workers": "128 worker threads and a bounded listen backlog of 256; excess accepted connections wait for a worker slot."
+  },
+  "schema": "locus.capacity-qualification.v2",
+  "soak_300s_at_128": {
+    "attempted": 7168,
+    "cleanup": {
+      "cleanup_seconds": 0.315,
+      "queue_after_cleanup": 0,
+      "shared_active_after_cleanup": 0,
+      "shared_active_before_shutdown": 0,
+      "shutdown_drained": true,
+      "worker_threads_remaining": 0
+    },
+    "configuration": {
+      "cancel_rate": 0.02,
+      "client_limit": 128,
+      "concurrency": 128,
+      "credential_limit": 128,
+      "duration_seconds": 300.0,
+      "global_limit": 256,
+      "mock_delay_ms": 10.0,
+      "model_limit": 128,
+      "provider_caps": {
+        "freeinference": 96,
+        "meta": 96,
+        "openrouter": 64
+      },
+      "queue_size": 512,
+      "queue_wait_seconds": 8.0,
+      "runs": 3,
+      "upstreams": "isolated loopback only",
+      "workers": 128
+    },
+    "global_active_peak": 128,
+    "providers": {
+      "freeinference": {
+        "cancellation_observed": 60,
+        "cancellation_requested": 60,
+        "errors": 0,
+        "per_wave_completion_p95_seconds_min_median_max": [
+          2.269,
+          5.014,
+          9.298
+        ],
+        "rejections": 0,
+        "upstream_peak_active": 5
+      },
+      "meta": {
+        "cancellation_observed": 51,
+        "cancellation_requested": 51,
+        "errors": 0,
+        "per_wave_completion_p95_seconds_min_median_max": [
+          2.229,
+          4.991,
+          9.292
+        ],
+        "rejections": 0,
+        "upstream_peak_active": 5
+      },
+      "openrouter": {
+        "cancellation_observed": 55,
+        "cancellation_requested": 57,
+        "errors": 0,
+        "per_wave_completion_p95_seconds_min_median_max": [
+          2.362,
+          5.007,
+          9.299
+        ],
+        "rejections": 0,
+        "upstream_peak_active": 5
+      }
+    },
+    "rss_peak_bytes": 202764288,
+    "status_counts": {
+      "200": 7168
+    },
+    "waves": 56
+  }
+}
