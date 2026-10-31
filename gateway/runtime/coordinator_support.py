@@ -1,0 +1,147 @@
+"""Shared request-coordination values and pure protocol helpers."""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from gateway.runtime.context import AdmissionRejection
+
+@dataclass(frozen=True)
+class LogicalOutcome:
+    """Normalized terminal outcome of one logical request execution.
+
+    ``status`` is one of ``completed`` / ``failed`` / ``uncertain`` /
+    ``cancelled``. ``result`` is the last :class:`AttemptResult`;
+    ``attempt_ids`` are the stable ``<request>#a<n>`` identities shared
+    by telemetry, accounting and the lifecycle. Immutable: the outcome
+    is a value, not a handle.
+    """
+
+    status: str
+    result: Any = None
+    attempts: int = 0
+    attempt_ids: Any = ()
+    reason: str = ""
+
+
+def physical_attempt_id(logical_request_id: str, attempt_number: int) -> str:
+    """One constructor for physical-attempt identity.
+
+    The coordinator loop, the HTTP relay (headers + terminal
+    telemetry), dispatch markers, spending records and retry
+    diagnostics must all name the same attempt the same way, or
+    headers-phase and terminal observations update two different
+    records. ``attempt_number`` is 1-based (``PhysicalAttempt.number``).
+    """
+    return "%s#a%d" % (logical_request_id, attempt_number)
+
+
+def new_downstream_commit_state() -> dict:
+    """Fresh explicit downstream commit state for one response.
+
+    Four flags, all clear: ``header_committed`` (a status line went
+    out), ``bytes_committed`` (body-byte count on the wire),
+    ``write_failed`` (a downstream write raised), and
+    ``downstream_disconnected`` (the client is gone). The HTTP relay
+    owns one of these per response; the commitment reading below is
+    the only replay/commitment question the loop may ask it.
+    """
+    return {
+        "header_committed": False,
+        "bytes_committed": 0,
+        "write_failed": False,
+        "downstream_disconnected": False,
+    }
+
+
+def downstream_output_committed(state: Any) -> bool:
+    """Whether any downstream header or byte is committed.
+
+    True once a status line went out OR any body byte did. Delivery
+    failure and disconnect alone never read as committed: they
+    describe HOW delivery ended, not THAT bytes went out. Tolerant of
+    legacy relay states that lack the explicit keys (reads clear).
+    """
+    try:
+        if state.get("header_committed"):
+            return True
+        return int(state.get("bytes_committed") or 0) > 0
+    except Exception:
+        return False
+
+
+def _attempt_category(result: Any) -> str:
+    """Map an AttemptResult to the legacy retry-classification category.
+
+    The adapter's normalized error kind drives the mapping; without an
+    error, truncation and status codes do. Non-transient by default --
+    only the known-transient categories below (plus a bare 429) ever
+    authorize a replay through ``evaluate_retry``.
+    """
+    error = getattr(result, "error", None)
+    kind = getattr(getattr(error, "kind", None), "value", None) or ""
+    if kind:
+        return _ERROR_CATEGORY_BY_KIND.get(kind, "transport")
+    if getattr(result, "terminal_incomplete", False):
+        return "truncated"
+    status = int(getattr(result, "status", 0) or 0)
+    if status == 429:
+        return "rate_limited"
+    if status >= 500:
+        return "upstream_5xx"
+    return "transport"
+
+
+def map_admission_rejection(diagnostic: Any,
+                            controller_status: Any) -> Any:
+    """Map a controller admission diagnostic to a typed rejection.
+
+    Pure function of the diagnostic snapshot: replicates the legacy
+    request path's exact status/code/message/retry-after mapping
+    (cooldown -> 429, circuit/model-pause/timeout/capacity -> 503
+    variants). Imported here so the mapping is unit-testable without
+    a handler; the coordinator calls it from ``acquire_admission``.
+    """
+    from gateway.runtime.context import AdmissionRejection
+
+    diagnostic = dict(diagnostic or {})
+    controller_status = dict(controller_status or {})
+    reason = diagnostic.get("rejection_reason", "")
+    rate_limited = reason == "rate_limit_backoff"
+    circuit_open = reason == "provider_circuit_open"
+    model_paused = reason == "model_paused"
+    retry_after = max(
+        1, int(float(diagnostic.get("retry_after_seconds", 0)) + 0.999))
+    model_rate_limited = (
+        model_paused and diagnostic.get("model_pause_reason") == "429")
+    upstream_rate_limited = rate_limited or model_rate_limited
+    if circuit_open:
+        error_message = (
+            "the requested provider route is temporarily unavailable")
+        error_code = "ALL_PROVIDER_CIRCUITS_OPEN"
+    elif rate_limited:
+        error_message = "upstream rate limit cooldown is active"
+        error_code = "UPSTREAM_RATE_LIMITED_COOLDOWN"
+    elif model_rate_limited:
+        error_message = "upstream model rate limit cooldown is active"
+        error_code = "UPSTREAM_MODEL_RATE_LIMITED_COOLDOWN"
+    elif model_paused:
+        error_message = "model capacity is paused"
+        error_code = "MODEL_CAPACITY_PAUSED"
+    elif reason == "admission_timeout":
+        error_message = "gateway queue wait exceeded its request budget"
+        error_code = "GATEWAY_QUEUE_TIMEOUT"
+    else:
+        error_message = "gateway at capacity"
+        error_code = "GATEWAY_AT_CAPACITY"
+    return AdmissionRejection(
+        reason=reason,
+        downstream_status=429 if upstream_rate_limited else 503,
+        error_code=error_code,
+        error_message=error_message,
+        retry_after=retry_after,
+        upstream_rate_limited=upstream_rate_limited,
+        diagnostic=diagnostic,
+        controller_status=controller_status,
+    )
