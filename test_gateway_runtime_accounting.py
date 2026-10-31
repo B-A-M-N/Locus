@@ -1990,6 +1990,12 @@ class ExclusiveLedgerTests(unittest.TestCase):
     def test_two_processes_race_simultaneously_for_claim(self):
         import subprocess
         import sys
+        # Initialize/migrate the shared database before racing claims. The
+        # behavior under test is exclusive ownership, not simultaneous first
+        # time WAL/schema setup, which can make SQLite reject a child before
+        # either process reaches the claim transaction.
+        initial = SqliteSpendLedger(self.path)
+        initial.close()
         racer_lines = [
             "import sys, time, os",
             "sys.path.insert(0, %r)" % os.path.abspath("."),
