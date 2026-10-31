@@ -1,13 +1,9 @@
-"""SSE framing, stream lifecycle, and provider-usage extraction.
+"""Semantic stream inspection, guard classification, and body lifecycle.
 
-Extracted byte-exact from ``fi_gateway.py``. Owns parsing upstream SSE events,
-the observational stream-diagnostics collector, legacy terminal / no-progress
-classification, provider-usage extraction, and ``_upstream_body`` -- the
-stream-lifecycle entry point that ties the raw transport reader to SSE event
-framing (and buffered/decompressed body delivery).
-
-Depends on the already-extracted ``transport``, ``usage`` and ``guard`` leaves.
-No import cycle: transport is a leaf, streaming builds on it.
+SSE framing, provider usage extraction, and content-free diagnostics live in
+the ``streaming_sse``, ``streaming_usage``, and ``streaming_diagnostics``
+modules. This module owns event semantics, incremental no-progress evidence,
+terminal guard classification, and the upstream body lifecycle.
 """
 from __future__ import annotations
 

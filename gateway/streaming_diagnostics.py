@@ -14,8 +14,6 @@ class StreamDiagnostics:
     fails, so it can be wired into the read loop without coupling
     measurements to scheduling decisions.
 
-    This is the seed for ``gateway/streaming.py`` in the planned
-    decomposition; it lives here only until that extraction lands.
     """
 
     def __init__(self, start_time: float) -> None:
