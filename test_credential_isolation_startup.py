@@ -195,5 +195,112 @@ class GenerationCandidateTests(unittest.TestCase):
             self.assertIn("jev", gen.environments)
 
 
+class LocusLauncherCredentialTests(unittest.TestCase):
+    def test_dedicated_jev_key_is_required_even_with_general_openrouter_key(self):
+        from ops.launch_locus import require_dedicated_jev_credential
+
+        with _env(LOCUS_JEV_API_KEY="jev-specific-test-key",
+                  LOCUS_OPENROUTER_API_KEY="general-openrouter-test-key",
+                  LOCUS_SHARED_CREDENTIAL_POLICY=None):
+            require_dedicated_jev_credential()
+            self.assertEqual(os.environ["LOCUS_JEV_API_KEY"],
+                             "jev-specific-test-key")
+            self.assertEqual(os.environ.get(
+                "LOCUS_SHARED_CREDENTIAL_POLICY"), None)
+
+    def test_general_openrouter_key_never_falls_back_to_jev(self):
+        from ops.launch_locus import require_dedicated_jev_credential
+
+        with _env(LOCUS_JEV_API_KEY=None,
+                  LOCUS_OPENROUTER_API_KEY="general-openrouter-test-key",
+                  LOCUS_SHARED_CREDENTIAL_POLICY=None):
+            with self.assertRaisesRegex(
+                    RuntimeError,
+                    "refusing to reuse LOCUS_OPENROUTER_API_KEY"):
+                require_dedicated_jev_credential()
+            self.assertNotIn("LOCUS_JEV_API_KEY", os.environ)
+            self.assertIsNone(os.environ.get("LOCUS_SHARED_CREDENTIAL_POLICY"))
+
+    def test_launcher_sets_provider_caps_only_when_operator_did_not(self):
+        from ops.launch_locus import (
+            DEFAULT_PROVIDER_LIMITS,
+            configure_provider_limit_defaults,
+        )
+
+        with _env(LOCUS_PROVIDER_LIMITS=None,
+                  FI_GW_PROVIDER_LIMITS=None,
+                  FI_GATEWAY_PROVIDER_LIMITS=None):
+            configure_provider_limit_defaults()
+            self.assertEqual(os.environ["LOCUS_PROVIDER_LIMITS"],
+                             DEFAULT_PROVIDER_LIMITS)
+
+        with _env(LOCUS_PROVIDER_LIMITS="openrouter=24",
+                  FI_GW_PROVIDER_LIMITS="freeinference=16"):
+            configure_provider_limit_defaults()
+            self.assertEqual(os.environ["LOCUS_PROVIDER_LIMITS"],
+                             "openrouter=24")
+
+        with _env(LOCUS_PROVIDER_LIMITS=None,
+                  FI_GW_PROVIDER_LIMITS="freeinference=16"):
+            configure_provider_limit_defaults()
+            self.assertNotIn("LOCUS_PROVIDER_LIMITS", os.environ)
+
+    def test_upgrade_key_map_accepts_a_jev_specific_entry(self):
+        from ops.launch_locus import LABEL_MAP
+
+        self.assertIn(("openrouter1", "LOCUS_JEV_API_KEY"), LABEL_MAP)
+        self.assertIn(("Jev", "LOCUS_JEV_API_KEY"), LABEL_MAP)
+        self.assertIn(("openrouter2", "LOCUS_OPENROUTER_API_KEY"), LABEL_MAP)
+
+    def test_openrouter1_and_openrouter2_load_into_separate_identities(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        import ops.launch_locus as launcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "upgrade.txt"
+            key_file.write_text(
+                "jev-placeholder-secret openrouter1\n"
+                "openrouter-placeholder-secret openrouter2\n",
+                encoding="utf-8")
+            with _env(LOCUS_JEV_API_KEY=None,
+                      LOCUS_OPENROUTER_API_KEY=None), \
+                    mock.patch.object(launcher, "KEYS_FILE", str(key_file)):
+                loaded = launcher.load_keys()
+                self.assertEqual(os.environ["LOCUS_JEV_API_KEY"],
+                                 "jev-placeholder-secret")
+                self.assertEqual(os.environ["LOCUS_OPENROUTER_API_KEY"],
+                                 "openrouter-placeholder-secret")
+                self.assertEqual(set(loaded), {
+                    "LOCUS_JEV_API_KEY", "LOCUS_OPENROUTER_API_KEY"})
+
+    def test_status_secret_is_separate_stable_and_private(self):
+        import stat
+        import tempfile
+        from pathlib import Path
+        from ops.launch_locus import load_or_create_status_secret
+
+        with tempfile.TemporaryDirectory() as tmp, _env(
+                LOCUS_STATUS_API_KEY=None, FI_GW_STATUS_API_KEY=None):
+            secret = load_or_create_status_secret(tmp)
+            path = Path(tmp) / "status_secret"
+            self.assertTrue(secret)
+            self.assertEqual(path.read_text().strip(), secret)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(load_or_create_status_secret(tmp), secret)
+
+    def test_explicit_status_key_is_preserved(self):
+        import tempfile
+        from ops.launch_locus import load_or_create_status_secret
+
+        with tempfile.TemporaryDirectory() as tmp, _env(
+                LOCUS_STATUS_API_KEY="configured-status-test-key",
+                FI_GW_STATUS_API_KEY=None):
+            self.assertEqual(load_or_create_status_secret(tmp),
+                             "configured-status-test-key")
+            self.assertFalse(os.path.exists(os.path.join(tmp, "status_secret")))
+
+
 if __name__ == "__main__":
     unittest.main()
