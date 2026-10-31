@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from gateway.transport import classify_transport_failure
+
 # ---------------------------------------------------------------------------
 # Transport policy (the adapter owns its own transport, not build_opener())
 # ---------------------------------------------------------------------------
