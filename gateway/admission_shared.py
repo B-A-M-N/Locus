@@ -5,7 +5,6 @@ import threading
 import time
 import weakref
 from collections import OrderedDict, defaultdict, deque
-from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -24,6 +23,10 @@ from gateway.routing import (
 )
 from gateway.usage import estimate_serialized_input_tokens
 from gateway.admission_shared_policy import SharedAdmissionPolicyMixin
+from gateway.admission_shared_lifecycle import SharedAdmissionLifecycleMixin
+from gateway.admission_shared_types import (
+    AdmissionDecision, LogicalRequestTicket, SharedReservation,
+)
 from gateway.admission_shared_index import (
     BUDGET_CLIENT_KEY_PREFIX_LENGTH,
     LATENCY_SERIES_VERSION,
@@ -78,7 +81,8 @@ def _shared_scalar(name: str):
 
 
 class SharedAdmissionBudget(
-        SharedAdmissionIndexMixin, SharedAdmissionPolicyMixin):
+        SharedAdmissionLifecycleMixin, SharedAdmissionIndexMixin,
+        SharedAdmissionPolicyMixin):
     """Gateway-wide hierarchical capacity budget shared by every controller.
 
     One instance of this object is handed to every ``AdmissionController`` in
@@ -296,273 +300,21 @@ class SharedAdmissionBudget(
 
     # ---- exactly-once release ---------------------------------------------
 
-    def release(self, reservation: "SharedReservation") -> None:
-        """Release a reservation EXACTLY ONCE.
-
-        A second release of the same ticket is counted in
-        :attr:`accounting_anomalies` and touches no capacity, mirroring
-        ``AdmissionController.release``'s ticket-once guard.
-        """
-        if reservation is None:
-            with self._lock:
-                self.accounting_anomalies += 1
-            return
-        with self._lock:
-            if getattr(reservation, "_released", False):
-                self.accounting_anomalies += 1
-                return
-            reservation._released = True
-            self._gateway_active = max(0, self._gateway_active - 1)
-            for index, key in enumerate((
-                    reservation.model_key, reservation.client_key,
-                    reservation.account_key, reservation.provider_key,
-                    reservation.credential_key)):
-                table = (self._active_by_model, self._active_by_client,
-                         self._active_by_account,
-                         self._active_by_provider,
-                         self._active_by_credential)[index]
-                if not key:
-                    continue
-                count = table.get(key, 0)
-                if count > 1:
-                    table[key] = count - 1
-                elif count == 1:
-                    table.pop(key, None)
-                else:
-                    # A release with no matching reservation is an
-                    # accounting error; count it rather than clamping.
-                    self.accounting_anomalies += 1
-            self._logical_active = max(0, self._logical_active - 1)
 
     # ---- logical vs physical accounting ------------------------------------
 
-    def begin_logical_request(self, client: str, provider: str = "",
-                              model: str = "",
-                              account: str = "") -> Optional["LogicalRequestTicket"]:
-        """Open ONE logical client request for quota/spend accounting.
 
-        A logical request is counted once no matter how many physical provider
-        attempts (retries) it makes. Returns a ticket, or ``None`` when a
-        configured per-client rate-limit or spend quota refuses it.
 
-        Quota/limit lookups and the RPM sliding window use the bare client
-        identity across routes, so one client cannot multiply its allowance
-        by switching provider/account. Spend is global per client as well.
-        """
-        quota_key = self._client_key(client)
-        window_key = quota_key
-        with self._lock:
-            rpm = self._client_rpm_limit_locked(quota_key)
-            if rpm and self._client_rpm_count_locked(window_key) >= rpm:
-                self._last_rejection_reason = "client_rate_limit"
-                return None
-            if self._client_over_spend_locked(quota_key):
-                self._last_rejection_reason = "client_spend_limit"
-                return None
-            # The logical request itself is the rpm quota unit: record it in
-            # the sliding window here. Physical attempts are recorded via
-            # record_physical_attempt() and deliberately do NOT consume rpm
-            # units -- retries must not evade or amplify the quota.
-            window = self._client_rpm.setdefault(
-                window_key, deque(maxlen=MAX_BUDGET_RPM_SAMPLES)
-            )
-            window.append(self._clock())
-            return LogicalRequestTicket(
-                client_key=quota_key,
-                provider_key=self._provider_key(provider),
-                model_key=self._model_key(model),
-            )
 
-    def record_physical_attempt(self, ticket: "LogicalRequestTicket") -> int:
-        """Record one physical provider attempt for a logical request.
-
-        Retries must not evade quotas or undercount costs: the logical request
-        stays a single quota unit while each physical attempt is separately
-        visible. Returns the attempt number (1-based).
-        """
-        if ticket is None:
-            with self._lock:
-                self.accounting_anomalies += 1
-            return 0
-        with self._lock:
-            ticket.attempts += 1
-            self._physical_attempts_total += 1
-            return ticket.attempts
-
-    def record_usage(self, ticket: "LogicalRequestTicket",
-                     estimated_input_tokens: int = 0,
-                     output_tokens: int = 0,
-                     estimated_cost_usd: float = 0.0) -> None:
-        """Accrue token/spend accounting against ONE logical request.
-
-        Estimated input tokens and output-token reservations are counted once
-        per logical request (not per attempt), and any estimated cost accrues
-        toward the client's configured spending limit.
-        """
-        if ticket is None:
-            with self._lock:
-                self.accounting_anomalies += 1
-            return
-        with self._lock:
-            self._estimated_input_tokens_total += max(0, int(estimated_input_tokens))
-            self._output_token_reservations_total += max(0, int(output_tokens))
-            spend = max(0.0, float(estimated_cost_usd))
-            self._estimated_spend_usd_total += spend
-            self._client_spend_usd[ticket.client_key] = (
-                self._client_spend_usd.get(ticket.client_key, 0.0) + spend
-            )
-
-    def complete_logical_request(self, ticket: "LogicalRequestTicket") -> None:
-        """Close a logical request once, when its final attempt settles."""
-        if ticket is None:
-            return
-        with self._lock:
-            ticket.closed = True
 
     # ---- status ------------------------------------------------------------
 
-    def snapshot(self) -> Dict[str, Any]:
-        """Diagnostic snapshot; the gateway-wide figure here is authoritative."""
-        with self._lock:
-            return {
-                "gateway_wide": {
-                    "active": self._gateway_active,
-                    "limit": self.config.max_concurrent_global,
-                },
-                "active_by_provider": dict(self._active_by_provider),
-                "active_by_client": dict(self._active_by_client),
-                "active_by_account": dict(self._active_by_account),
-                "active_by_model": dict(self._active_by_model),
-                # Credential keys are intentionally not returned: even
-                # stable IDs are identity data and must not leak in metrics.
-                "active_credential_scopes": sum(
-                    1 for count in self._active_by_credential.values()
-                    if count
-                ),
-                "tracked_clients": len(self._client_lru),
-                "tracked_accounts": len(self._account_lru),
-                "tracked_models": len(self._model_lru),
-                "accounting_anomalies": self.accounting_anomalies,
-                "logical_requests_total": self._logical_requests_total,
-                "logical_active": self._logical_active,
-                "physical_attempts_total": self._physical_attempts_total,
-                "estimated_input_tokens_total":
-                    self._estimated_input_tokens_total,
-                "output_token_reservations_total":
-                    self._output_token_reservations_total,
-                "estimated_spend_usd_total": round(
-                    self._estimated_spend_usd_total, 6
-                ),
-                "last_rejection_reason": self._last_rejection_reason,
-                "hierarchy_levels": {
-                    "gateway_wide": "enforced",
-                    "provider": "tracked",
-                    "client": "enforced",
-                    "account": (
-                        "represented: enforced when a max_concurrent_requests "
-                        "quota names the account in client_quotas; tracked "
-                        "(atomically reserved/released, not independently "
-                        "limited) otherwise. Account identity is plumbed in "
-                        "by the caller from RouteTarget.account / "
-                        "ModelSpec.account."
-                    ),
-                    "credential": "enforced per selected logical credential; "
-                                  "rotated versions share one scope",
-                    "model_route": "tracked; enforced per-model ceilings "
-                                   "remain in AdmissionController",
-                },
-                "limits": {
-                    "max_tracked_clients": MAX_BUDGET_TRACKED_CLIENTS,
-                    "max_tracked_providers": MAX_BUDGET_TRACKED_PROVIDERS,
-                    "max_tracked_accounts": MAX_BUDGET_TRACKED_ACCOUNTS,
-                    "max_tracked_models": MAX_BUDGET_TRACKED_MODELS,
-                    "max_client_key_length": MAX_BUDGET_CLIENT_KEY_LENGTH,
-                },
-            }
 
     # ---- test/observation helpers --------------------------------------------
 
-    @property
-    def gateway_active(self) -> int:
-        """Current gateway-wide concurrent reservations (lock-protected read)."""
-        with self._lock:
-            return self._gateway_active
-
-    @property
-    def physical_attempts_total(self) -> int:
-        with self._lock:
-            return self._physical_attempts_total
-
-    @property
-    def logical_requests_total(self) -> int:
-        with self._lock:
-            return self._logical_requests_total
 
 
-@dataclass(frozen=True)
-class AdmissionDecision:
-    """Atomic outcome of one admission attempt.
 
-    The decision and its reason are computed under the same lock that
-    evaluates capacity, so a caller never reconstructs a
-    request-specific reason by reading a shared last-error field that
-    another thread may have overwritten. ``reservation`` is set on
-    success; ``rejection_reason`` (and its ``rejection_scope``) on
-    refusal.
-    """
-
-    reservation: Optional["SharedReservation"] = None
-    rejection_scope: str = ""
-    rejection_reason: str = ""
-
-
-class SharedReservation:
-    """One exactly-once hierarchical reservation ticket.
-
-    Carries the bounded keys of every level it reserved. ``_released`` is the
-    once-only guard read by :meth:`SharedAdmissionBudget.release`; it lives on
-    the ticket so it is collected with it rather than accumulating in the
-    budget.
-    """
-
-    __slots__ = ("client_key", "provider_key", "account_key", "model_key",
-                 "credential_key", "_released")
-
-    def __init__(self, client_key: str, provider_key: str, model_key: str,
-                 account_key: str = "", credential_key: str = ""):
-        self.client_key = client_key
-        self.provider_key = provider_key
-        self.account_key = account_key
-        self.model_key = model_key
-        self.credential_key = credential_key
-        self._released = False
-
-    def __repr__(self) -> str:  # pragma: no cover - diagnostics only
-        return (
-            f"SharedReservation(client={self.client_key!r}, "
-            f"provider={self.provider_key!r}, "
-            f"account={self.account_key!r}, "
-            f"model={self.model_key!r}, released={self._released})"
-        )
-
-
-class LogicalRequestTicket:
-    """One logical client request, distinguishable from its physical attempts.
-
-    ``attempts`` counts physical provider attempts recorded against this
-    logical request via
-    :meth:`SharedAdmissionBudget.record_physical_attempt`; the logical request
-    itself is a single quota unit.
-    """
-
-    __slots__ = ("client_key", "provider_key", "model_key", "attempts", "closed")
-
-    def __init__(self, client_key: str, provider_key: str, model_key: str):
-        self.client_key = client_key
-        self.provider_key = provider_key
-        self.model_key = model_key
-        self.attempts = 0
-        self.closed = False
 
 
 #: Process-wide graceful-drain switch (operator control plane).
@@ -591,5 +343,3 @@ def is_gateway_draining() -> bool:
             return bool(_GATEWAY_DRAIN_ACTIVE)
     except Exception:
         return False
-
-
