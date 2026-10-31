@@ -11,6 +11,17 @@ from gateway.runtime.coordinator_support import *  # shared protocol helpers
 from gateway.runtime.coordinator_support import _attempt_category
 
 class CoordinatorCredentialsMixin:
+    _CAPACITY_REASONS = frozenset({
+        "admission_capacity", "model_capacity", "credential_capacity",
+        "provider_circuit_open",
+    })
+    _RETRY_DECISION_FOR_ABANDON_CODE = {
+        "GATEWAY_RETRY_BLOCKED_BY_COOLDOWN": "cooldown_exceeds_budget",
+        "GATEWAY_RETRY_BUDGET_EXHAUSTED": "retry_budget_exhausted",
+        "GATEWAY_RETRY_ADMISSION_TIMEOUT": "admission_capacity_timeout",
+        "GATEWAY_RETRY_ADMISSION_REJECTED": "admission_rejected",
+    }
+
     def acquire_credential(self, plan: RequestPlan,
                            resources: RequestResources,
                            allow_passthrough: Any = None,

@@ -34,19 +34,9 @@ from gateway.accounting.ledger_types import (
     _store_ts, _audit_conflict, _canonical_key, _identity_observation,
     _row_to_entry,
 )
-
-
-#: Same-process exclusive-claim registry: ``realpath -> weakref`` of the
-#: live holder. A second exclusive open of the same file in this process
-#: shares the holder (reference counted) instead of creating an
-#: independently enforced second handle whose in-process state would
-#: silently split limits.
-_EXCLUSIVE_HOLDERS: Dict[str, Any] = {}
-_EXCLUSIVE_HOLDERS_LOCK = threading.Lock()
-
-
-
-
+from gateway.accounting.ledger_support import (
+    _EXCLUSIVE_HOLDERS, _EXCLUSIVE_HOLDERS_LOCK,
+)
 
 
 class SpendLedger:

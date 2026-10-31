@@ -37,6 +37,7 @@ from gateway.usage import estimate_serialized_input_tokens
 #: reservation, an active cooldown, or a circuit that is not CLOSED.
 MAX_MODEL_KEY_LENGTH = 128
 
+from gateway.admission_route_state import RouteCircuit, RateLimitState
 from gateway.admission_shared import (
     MAX_MODEL_KEY_LENGTH, MAX_TRACKED_MODELS, MAX_TRACKED_CLIENTS,
     _bounded_model_state_key, _SharedReservationDenied,
@@ -45,6 +46,33 @@ from gateway.admission_shared import (
 )
 
 class AdmissionStateMixin:
+    # Per-model state evicted as one unit with the LRU key. Keep the route
+    # circuit table and rate-limit map explicit below because they have
+    # dedicated cleanup/order semantics.
+    _MODEL_STATE_DICTS = (
+        "_active_by_model",
+        "_model_limits",
+        "_model_paused_until",
+        "_model_pause_reason",
+        "_model_successes",
+        "_model_ewma_latency",
+        "_model_latency_baseline",
+        "_model_latency_samples",
+        "_latency_contractions",
+        "_model_last_contraction",
+        "_model_latency_basis",
+        "_model_latency_version",
+        "_model_latency_observations",
+        "_model_last_contraction_detail",
+        "_model_last_recovery",
+        "_model_service_ewma",
+        "_model_service_samples",
+        "_model_ttft_samples",
+        "_recent_5xx_by_model",
+        "_recent_transport_error_by_model",
+        "_token_calibration",
+    )
+
     def _is_in_cooldown(self) -> bool:
         return self._clock() < self._account_rate_limit.not_before
 
@@ -257,6 +285,7 @@ class AdmissionStateMixin:
         remaining = max(0.0, deadline - self._clock())
         return datetime.fromtimestamp(time.time() + remaining).astimezone().isoformat()
 
+    @staticmethod
     def _circuit_retry_not_before(route: RouteCircuit, now: float) -> float:
         """Return the earliest useful recheck time for a blocked circuit.
 
@@ -457,6 +486,7 @@ class AdmissionStateMixin:
                 "previous_request_seconds_ago": previous_seconds,
             }
 
+    @staticmethod
     def _large_request_state_key(client: str, fingerprint: str) -> str:
         """Share failed-request cooldown across clients to prevent fan-out.
 

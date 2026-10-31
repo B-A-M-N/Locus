@@ -27,16 +27,16 @@ class StreamChunkContext:
 
 def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
     H = context.handler
-    _arm_precommit_watchdog = context._arm_precommit_watchdog
-    _classify_terminal_event = context._classify_terminal_event
-    _evidence = context._evidence
-    _fail_gate_closed = context._fail_gate_closed
-    _gate = context._gate
-    _gate_endpoint = context._gate_endpoint
-    _gate_input_tokens = context._gate_input_tokens
-    _rearm_precommit_watchdog = context._rearm_precommit_watchdog
-    _release_precommit_live = context._release_precommit_live
-    _send_downstream_headers = context._send_downstream_headers
+    _arm_precommit_watchdog = context.arm_precommit_watchdog
+    _classify_terminal_event = context.classify_terminal_event
+    _evidence = context.evidence
+    _fail_gate_closed = context.fail_gate_closed
+    _gate = context.gate
+    _gate_endpoint = context.gate_endpoint
+    _gate_input_tokens = context.gate_input_tokens
+    _rearm_precommit_watchdog = context.rearm_precommit_watchdog
+    _release_precommit_live = context.release_precommit_live
+    _send_downstream_headers = context.send_downstream_headers
     redactor = context.redactor
     state = context.state
     PRECOMMIT_HOLD_GRACE_S = context.hold_grace_seconds

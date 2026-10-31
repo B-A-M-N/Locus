@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from gateway.runtime.coordinator_credentials import CoordinatorCredentialsMixin
+from gateway.runtime.coordinator_admission import AdmissionHolder
 from gateway.runtime.coordinator_execution import CoordinatorExecutionMixin
 from gateway.runtime.coordinator_preparation import CoordinatorPreparationMixin
 from gateway.runtime.coordinator_settlement import CoordinatorSettlementMixin
@@ -13,6 +14,10 @@ from gateway.runtime.coordinator_support import (
 )
 
 class RequestCoordinator(CoordinatorPreparationMixin, CoordinatorCredentialsMixin, CoordinatorExecutionMixin, CoordinatorSettlementMixin):
+    AdmissionHolder = AdmissionHolder
+    _CAPACITY_REASONS = CoordinatorCredentialsMixin._CAPACITY_REASONS
+    _RETRY_DECISION_FOR_ABANDON_CODE = (
+        CoordinatorCredentialsMixin._RETRY_DECISION_FOR_ABANDON_CODE)
     _PINNED_BINDINGS = (
         "environments",
         "admission_controllers",

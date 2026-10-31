@@ -71,6 +71,29 @@ def downstream_output_committed(state: Any) -> bool:
         return False
 
 
+_ERROR_CATEGORY_BY_KIND = {
+    "rate_limited": "rate_limited",
+    "auth_failure": "authentication",
+    "quota_exhausted": "quota_exhausted",
+    "invalid_request": "client_error",
+    "capability_error": "capability_error",
+    # Administrative refusal: deterministic for this deployment, never
+    # a provider-health signal. Deliberately NOT in the transient set.
+    "route_disabled": "route_disabled",
+    # Known-bad credential: deterministic until requalified, never a
+    # provider-health signal. Deliberately NOT in the transient set.
+    "credential_unavailable": "credential_unavailable",
+    "overload": "upstream_5xx",
+    "upstream_outage": "transport",
+    "protocol_violation": "transport",
+    "incomplete_response": "incomplete_response",
+    "edge_rejection": "edge_rejection",
+    # Downstream delivery outcome, never a provider-health signal and
+    # never a replay trigger on its own.
+    "client_disconnected": "client_disconnected",
+}
+
+
 def _attempt_category(result: Any) -> str:
     """Map an AttemptResult to the legacy retry-classification category.
 
