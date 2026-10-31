@@ -69,9 +69,10 @@ def run_case(adapter, url, requests, reuse):
         for index in range(requests):
             execution = adapter.send(ProviderRequest(
                 method="GET", url=url,
-                headers={"Authorization": "Bearer benchmark-%d" % index,
+                headers={"Authorization": "Bearer benchmark-stable-key",
                  "Connection": "close"},
                 body=b"",
+                connection_scope=("openrouter", "benchmark"),
             ), timeout=3.0)
             stream = execution.response.stream
             if stream is not None:
@@ -90,6 +91,41 @@ def run_case(adapter, url, requests, reuse):
     }
 
 
+def run_isolation_case(adapter, url, requests):
+    """Alternate two accounts on one origin; each should retain its socket."""
+    before = State.connections
+    os.environ["FI_GW_UPSTREAM_CONNECTION_REUSE"] = "1"
+    token = pin_transport_policy(snapshot_transport_policy_from_env())
+    started = time.perf_counter()
+    try:
+        for index in range(requests):
+            account = "jev" if index % 2 == 0 else "general"
+            key = "jev-key" if account == "jev" else "general-key"
+            execution = adapter.send(ProviderRequest(
+                method="GET", url=url,
+                headers={"Authorization": "Bearer " + key,
+                         "Connection": "close"},
+                body=b"",
+                connection_scope=("openrouter", account),
+            ), timeout=3.0)
+            stream = execution.response.stream
+            if stream is not None:
+                try:
+                    while stream.read(16_384):
+                        pass
+                finally:
+                    stream.close()
+    finally:
+        unpin_transport_policy(token)
+    elapsed = time.perf_counter() - started
+    return {
+        "seconds": round(elapsed, 4),
+        "requests_per_second": round(requests / elapsed, 2),
+        "identities": 2,
+        "accepted_connections": State.connections - before,
+    }
+
+
 def main():
     requests = 200
     os.environ["FI_GW_ALLOW_LOOPBACK_HTTP"] = "1"
@@ -103,6 +139,8 @@ def main():
             "requests": requests,
             "fresh_connections": run_case(adapter, url, requests, reuse=False),
             "connection_reuse": run_case(adapter, url, requests, reuse=True),
+            "connection_isolation": run_isolation_case(
+                adapter, url, requests),
         }
         print(json.dumps(result, indent=2, sort_keys=True))
     finally:
