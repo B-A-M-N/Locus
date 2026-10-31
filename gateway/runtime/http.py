@@ -250,23 +250,14 @@ def execute_coordinator_request(
     from gateway.accounting import BudgetExceededError
     from gateway.accounting.usage import UsageObservation
     from gateway.providers import (
-        CanonicalRequest,
         ProviderCredential,
         ProviderTarget,
         TokenCount,
         UsageProvenance,
     )
-    from gateway.providers.execution import (
-        execute_attempt,
-        intent_for,
-        response_is_sse,
-    )
-    from gateway.providers.passthrough import (
-        PassthroughAdapter,
-        passthrough_request,
-    )
+    from gateway.providers.execution import execute_attempt, response_is_sse
     from gateway.retries import max_retries_for_size
-    from gateway.routing import join_upstream_url, safe_rate_limit_metadata
+    from gateway.routing import safe_rate_limit_metadata
     from gateway.router.execution import request_requirements
     from gateway.runtime.coordinator import (
         _attempt_category, downstream_output_committed,
@@ -284,87 +275,29 @@ def execute_coordinator_request(
     env = getattr(route, "environment", "") or ""
     target = getattr(plan, "target", None)
 
-    effective_path = (
-        (getattr(target, "forwarded_path", "") or "")
-        or getattr(route, "forwarded_path", "")
-        or H.path
+    from gateway.runtime.http_request_setup import build_http_request_shape
+    shape = build_http_request_shape(
+        handler=H,
+        generation=generation,
+        route=route,
+        target=target,
+        method=method,
+        body=body,
+        route_model=route_model,
+        route_model_resolved=route_model_resolved,
     )
-    intent = intent_for(method, effective_path)
-    try:
-        payload = json.loads(body.decode("utf-8")) if body else None
-    except (ValueError, UnicodeDecodeError):
-        payload = None
-    # Catalog requests have no JSON body, but their provider adapters own
-    # the correct upstream catalog path (which may differ from the gateway
-    # route prefix). Keep GET /v1/models on the translated adapter path.
-    if intent == "models" and method == "GET" and not body:
-        payload = {}
-    if not isinstance(payload, dict):
-        payload = None
-
-    provider_adapters = (
-        getattr(generation, "provider_adapters", None) or {})
-    environment_adapters = (
-        getattr(generation, "environment_adapters", None) or {})
-    adapter = None
-    target_provider = getattr(target, "provider", "") or ""
-    if target_provider and target_provider in provider_adapters:
-        adapter = provider_adapters[target_provider]
-    elif env in environment_adapters:
-        adapter = environment_adapters[env]
-    if adapter is None:
-        # Same precedence as the legacy outbound scheme: per-environment
-        # table first, then the single global FI_GW_PROVIDER_ADAPTER
-        # binding.
-        adapter = getattr(generation, "provider_adapter", None)
-
-    upstream_root = (
-        (getattr(target, "upstream_root", "") or "")
-        or getattr(route, "upstream_root", ""))
-    # The target carries the upstream ROOT only: translating adapters
-    # append their own endpoint path from the canonical intent (their
-    # contract documents base_url as the root). Joining the effective
-    # path here would make every translating adapter send
-    # <path><adapter-path> (a doubled upstream path).
-    base_url = upstream_root
-    model = route_model_resolved or route_model
-    # Same stream detection the legacy path uses: only an explicit
-    # `"stream": true` member selects SSE; anything else is buffered.
-    wants_stream = (payload or {}).get("stream") is True
-    # P1-04: verbatim requests cannot carry a propagated output cap
-    # (their bytes go out untouched), so only provider-enforced bounds
-    # may price them; translated generation requests get the priced
-    # ceiling injected below so the provider enforces it.
-    provider_headers = (
-        adapter.outbound_extra_headers() if adapter is not None else {}
-    )
-    verbatim = False
-    if intent is None or adapter is None or payload is None:
-        # P0-4: every non-translatable shape -- unmapped endpoint,
-        # missing adapter, empty body, unparsable or non-dict payload
-        # -- runs verbatim through the passthrough adapter on the
-        # shared isolated transport (previously `"fallback"` to the
-        # legacy loop). Same URL, same header hygiene, same credential
-        # rule, same retry/accounting/telemetry pipeline as translated
-        # traffic; only the serialization step is verbatim.
-        verbatim = True
-        adapter = PassthroughAdapter()
-        canonical = passthrough_request(
-            method=method,
-            url=join_upstream_url(upstream_root, effective_path),
-            client_headers=dict(H.headers.items()),
-            body=body,
-            stream=wants_stream,
-            provider_headers=provider_headers,
-        )
-    else:
-        canonical = CanonicalRequest(
-            endpoint=intent,
-            model=model,
-            stream=wants_stream,
-            payload=payload,
-            client_headers=dict(H.headers.items()),
-        )
+    effective_path = shape.effective_path
+    intent = shape.intent
+    target_provider = shape.target_provider
+    upstream_root = shape.upstream_root
+    base_url = shape.base_url
+    model = shape.model
+    wants_stream = shape.wants_stream
+    provider_headers = shape.provider_headers
+    verbatim = shape.verbatim
+    adapter = shape.adapter
+    payload = shape.payload
+    canonical = shape.canonical
     # P0-08: the credential is bound to the validated executable
     # identity so serialization refuses a secret selected for another
     # provider/account. An empty secret stays unbound pass-through.
