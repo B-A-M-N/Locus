@@ -98,11 +98,13 @@ class TestOptInConnectionReuse(unittest.TestCase):
             else:
                 os.environ[name] = value
 
-    def _send(self, url=None, authorization="Bearer test"):
+    def _send(self, url=None, authorization="Bearer test",
+              connection_scope=()):
         execution = self.adapter.send(ProviderRequest(
             method="GET", url=url or self.url,
             headers={"Authorization": authorization, "Connection": "close"},
             body=b"",
+            connection_scope=connection_scope,
         ), timeout=2.0)
         body = execution.response.body
         if execution.response.stream is not None:
@@ -126,15 +128,37 @@ class TestOptInConnectionReuse(unittest.TestCase):
             unpin_transport_policy(token)
         self.assertEqual(self.server.state.connection_count, 2)
 
-    def test_opt_in_reuses_only_fully_consumed_connection_and_keeps_headers_per_request(self):
+    def test_opt_in_keeps_connections_separate_between_credentials(self):
         token = self._pin(reuse=True)
         try:
             self.assertEqual(self._send(authorization="Bearer client-a")[1], b"ok")
             self.assertEqual(self._send(authorization="Bearer client-b")[1], b"ok")
         finally:
             unpin_transport_policy(token)
-        self.assertEqual(self.server.state.connection_count, 1)
+        self.assertEqual(self.server.state.connection_count, 2)
         self.assertEqual(self.server.state.auth_headers, ["Bearer client-a", "Bearer client-b"])
+
+    def test_opt_in_reuses_connection_for_same_credential(self):
+        token = self._pin(reuse=True)
+        try:
+            self.assertEqual(self._send(authorization="Bearer client-a")[1], b"ok")
+            self.assertEqual(self._send(authorization="Bearer client-a")[1], b"ok")
+        finally:
+            unpin_transport_policy(token)
+        self.assertEqual(self.server.state.connection_count, 1)
+
+    def test_opt_in_keeps_same_key_accounts_on_separate_connections(self):
+        token = self._pin(reuse=True)
+        try:
+            self.assertEqual(self._send(
+                authorization="Bearer shared-key",
+                connection_scope=("openrouter", "jev"))[1], b"ok")
+            self.assertEqual(self._send(
+                authorization="Bearer shared-key",
+                connection_scope=("openrouter", "general"))[1], b"ok")
+        finally:
+            unpin_transport_policy(token)
+        self.assertEqual(self.server.state.connection_count, 2)
 
     def test_partial_read_discards_socket(self):
         token = self._pin(reuse=True)

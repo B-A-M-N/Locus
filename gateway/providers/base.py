@@ -22,6 +22,7 @@ gateway scheduling, admission, or transport authority.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import http.client
@@ -257,6 +258,9 @@ class ProviderRequest:
     url: str
     headers: Mapping[str, str]
     body: bytes
+    # Non-secret tenant identity added by the execution boundary. Connection
+    # reuse is scoped to this identity in addition to origin and credential.
+    connection_scope: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -474,6 +478,29 @@ _CREDENTIAL_HEADERS = frozenset({"authorization", "x-api-key"})
 _FORBIDDEN_PREFIXES = (GATEWAY_HEADER_PREFIX, "proxy-")
 
 
+def _credential_connection_fingerprint(headers: Mapping[str, str]) -> str:
+    """Return a non-reversible pool namespace for outbound credentials.
+
+    The raw value is never retained in the pool key or emitted to logs. A
+    separate keep-alive socket per key prevents one account's connection
+    lifecycle from being shared with another account on the same origin.
+    """
+    pairs = sorted(
+        (str(name).lower(), str(value))
+        for name, value in (headers or {}).items()
+        if str(name).lower() in _CREDENTIAL_HEADERS
+    )
+    if not pairs:
+        return "anonymous"
+    digest = hashlib.sha256()
+    for name, value in pairs:
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(value.encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def sanitize_client_headers(headers: Mapping[str, str]) -> Dict[str, str]:
     """Keep only explicitly allowlisted client headers.
 
@@ -689,13 +716,14 @@ class _DirectHTTPConnectionPool:
         self.connections_reused = 0
 
     @staticmethod
-    def _key(parsed):
+    def _key(parsed, isolation_scope=()):
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        return parsed.scheme.lower(), parsed.hostname.lower(), port
+        return (parsed.scheme.lower(), parsed.hostname.lower(), port,
+                *(str(part) for part in isolation_scope))
 
     @staticmethod
     def _new_connection(key, timeout):
-        scheme, host, port = key
+        scheme, host, port = key[:3]
         if scheme == "https":
             return _ReusableHTTPSConnection(
                 host, port, timeout=timeout,
@@ -778,9 +806,9 @@ class _DirectHTTPConnectionPool:
                     items = self._idle.setdefault(key, [])
             items.append((now, conn))
 
-    def request(self, request, timeout):
+    def request(self, request, timeout, *, isolation_scope=()):
         parsed = urllib.request.urlsplit(request.url)
-        key = self._key(parsed)
+        key = self._key(parsed, isolation_scope)
         conn = self.acquire(key, timeout)
         try:
             fresh = conn.sock is None
@@ -1195,8 +1223,12 @@ class ProviderAdapter(ABC):
             headers=headers,
         )
         if reuse_connections:
+            scope = tuple(request.connection_scope or ())
+            scope += (self.name, _credential_connection_fingerprint(
+                request.headers))
             status, headers_map, body, stream, raw_handle = (
-                _DIRECT_CONNECTION_POOL.request(request, timeout))
+                _DIRECT_CONNECTION_POOL.request(
+                    request, timeout, isolation_scope=scope))
             execution.response = ProviderResponse(
                 status=status, headers=headers_map, body=body, stream=stream)
             execution.raw_handle = raw_handle

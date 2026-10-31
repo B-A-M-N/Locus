@@ -25,7 +25,7 @@ import socket
 import threading
 import time
 import urllib.error
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping, Optional, Tuple
 
 from gateway.providers.base import (
@@ -186,6 +186,14 @@ def execute_attempt(
                 feature=feature,
             )
     provider_request = adapter.build_request(request, target, credential)
+    if isinstance(provider_request, ProviderRequest):
+        provider_request = replace(
+            provider_request,
+            connection_scope=(
+                str(target.provider or credential.provider or ""),
+                str(target.account or credential.account or ""),
+            ),
+        )
 
     if on_attempt_start is not None:
         on_attempt_start()
