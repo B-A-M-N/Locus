@@ -77,6 +77,53 @@ def _output_exposure_tokens(
     return cap
 
 
+def _model_output_limit(adapter: Any) -> Any:
+    """Return the adapter-declared output limit, if it exposes one."""
+    if adapter is None:
+        return None
+    try:
+        capabilities = adapter.capabilities()
+    except Exception:
+        capabilities = None
+    if capabilities is None:
+        return None
+    return (getattr(capabilities, "extras", None) or {}).get(
+        "max_output_tokens")
+
+
+def apply_output_cap_policy(
+    *, payload: Any, adapter: Any, intent: Any, verbatim: bool,
+    default_max_output_tokens: Any = None,
+    prefer_default: bool = False,
+) -> Any:
+    """Make the selected output bound real before any accounting branch.
+
+    Explicit valid client limits remain authoritative. Model/operator defaults
+    are inserted only into a missing provider-supported field. Raw verbatim
+    forwarding is never rewritten.
+    """
+    if verbatim or not isinstance(payload, dict):
+        return None
+    model_max = _model_output_limit(adapter)
+    if prefer_default and isinstance(default_max_output_tokens, int) and (
+            default_max_output_tokens > 0):
+        model_max = (min(default_max_output_tokens, model_max)
+                     if isinstance(model_max, int) and not isinstance(
+                         model_max, bool) and model_max > 0
+                     else default_max_output_tokens)
+        default_max_output_tokens = None
+    cap, source = _output_cap_with_provenance(
+        payload, model_max=model_max,
+        default_max=default_max_output_tokens)
+    if cap is None or source == "declared":
+        return cap
+    from gateway.providers.execution import output_cap_field_for_intent
+    field = output_cap_field_for_intent(intent)
+    if field is not None and field not in payload:
+        payload[field] = cap
+    return cap
+
+
 
 @dataclass(frozen=True)
 class HTTPBudgetContext:
@@ -111,29 +158,13 @@ def prepare_http_budget(
     service = getattr(generation, "accounting_service", None)
     reservation = None
     if service is not None:
-        model_max = None
-        if adapter is not None:
-            try:
-                capabilities = adapter.capabilities()
-            except Exception:
-                capabilities = None
-            if capabilities is not None:
-                model_max = (
-                    getattr(capabilities, "extras", None) or {}).get(
-                        "max_output_tokens")
+        model_max = _model_output_limit(adapter)
         output_cap, cap_source = _output_cap_with_provenance(
             payload,
             model_max=model_max,
             default_max=default_max_output_tokens,
         )
-        if (not verbatim and cap_source in ("model", "default")
-                and isinstance(payload, dict)):
-            from gateway.providers.execution import output_cap_field_for_intent
-            cap_field = output_cap_field_for_intent(intent)
-            if cap_field is not None and cap_field not in payload:
-                # The canonical request holds this same payload object.
-                payload[cap_field] = output_cap
-        elif verbatim and cap_source == "default":
+        if verbatim and cap_source == "default":
             # Raw passthrough cannot enforce an operator-only default.
             output_cap, cap_source = None, None
         estimate = service.estimate_for(UsageObservation(

@@ -55,7 +55,7 @@ from gateway.providers.transport_policy import (
 from gateway.providers.types import (
     FEATURE_MULTIMODAL, FEATURE_REASONING, FEATURE_STREAMING,
     FEATURE_STRUCTURED_OUTPUT, FEATURE_TOOLS, FEATURE_USAGE_IN_STREAM,
-    AdapterCapabilitiesError, AuthScheme, CanonicalRequest, Execution,
+    AdapterCapabilitiesError, AuthScheme, CacheTelemetry, CanonicalRequest, Execution,
     PreDispatchValidationError, ProviderCapabilities, ProviderCredential,
     ProviderError, ProviderErrorKind, ProviderRequest, ProviderResponse,
     ProviderTarget, ProviderUnavailableError, ProviderUsage, StreamEvent,

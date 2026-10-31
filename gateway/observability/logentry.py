@@ -185,6 +185,17 @@ class RequestLogEntry:
     guard_reason: str = ""
     cached_input_tokens: int = -1
     raw_cached_input_tokens: int = -1
+    cache_read_tokens: int = -1
+    raw_cache_read_tokens: int = -1
+    cache_read_provenance: str = "absent"
+    cache_write_tokens: int = -1
+    raw_cache_write_tokens: int = -1
+    cache_write_provenance: str = "absent"
+    cache_observation_state: str = "UNKNOWN"
+    cache_eligible_input_tokens: int = -1
+    cache_eligible_input_provenance: str = "absent"
+    cache_accounting_basis: str = "unknown"
+    raw_cache_fields: Dict[str, Any] = field(default_factory=dict)
     usage_observation: str = ""
     output_tokens: int = -1
     cache_ratio: float = -1.0

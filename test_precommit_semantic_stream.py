@@ -27,7 +27,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from verify._harness import running_upstream
+from verify._harness import pinned_env, running_upstream
 from test_gateway_integration_phase25 import (
     CLIENT_SECRET,
     GatewayFixture,
@@ -318,6 +318,15 @@ class StreamEvidenceTests(unittest.TestCase):
         evidence.feed_held(heartbeat_frame() + message_start_frame()
                            + usage_frame())
         self.assertGreaterEqual(evidence.heartbeats, 1)
+
+    def test_reasoning_frames_are_counted_without_qualifying_progress(self):
+        evidence = IncrementalStreamEvidence()
+        evidence.feed_chunk(
+            b'data: {"choices":[{"delta":{"reasoning_content":'
+            b'"private reasoning"}}]}\n\n')
+        self.assertEqual(evidence.reasoning_deltas, 1)
+        self.assertFalse(evidence.progress_seen)
+        self.assertEqual(evidence.text_chars_total, 0)
         self.assertIs(evidence.classify(), GuardOutcome.INCOMPLETE)
 
     def test_multibyte_and_escaped_splits_reassemble(self):
@@ -369,13 +378,15 @@ class SemanticGatewayTests(unittest.TestCase):
     """End-to-end semantic-boundary proof through the real gateway."""
 
     def _start(self, upstream, **config_overrides):
+        adapter = config_overrides.pop("adapter", None)
         config = _base_config(upstream.url, **_AUTH, **config_overrides)
         controllers = _controllers_for(config, {ENV: upstream.url})
         self.manager = CredentialManager()
         self.record = self.manager.register(
             ENV, ENV, UPSTREAM_SECRET, actor="op")
         gateway = GatewayFixture(
-            config, controllers=controllers, manager=self.manager).start()
+            config, controllers=controllers, manager=self.manager,
+            adapter=adapter).start()
         self.addCleanup(gateway.stop)
         self.gateway = gateway
         return gateway
@@ -478,6 +489,40 @@ class SemanticGatewayTests(unittest.TestCase):
             status, _, body = self._post(gateway)
             self.assertEqual(status, 503, body[:300])
             self.assertNotIn(b"warming up", body)
+
+    def test_interactive_no_answer_deadline_cancels_without_replay(self):
+        hits = []
+
+        def responder(hit, handler):
+            hits.append(json.loads(hit["body"]))
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            frame = (
+                b'data: {"choices":[{"delta":{"reasoning_content":'
+                b'"private reasoning that must not be sent"}}]}\n\n')
+            try:
+                for _ in range(40):
+                    handler.wfile.write(frame)
+                    handler.wfile.flush()
+                    time.sleep(0.01)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return None
+
+        with running_upstream(responder) as upstream:
+            from gateway.providers.freeinference import FreeInferenceAdapter
+            gateway = self._start(
+                upstream, stream_response_profile="interactive",
+                interactive_max_uncommitted_seconds=0.05,
+                max_retries_small=3,
+                adapter=FreeInferenceAdapter())
+            with pinned_env({"FI_GW_ALLOW_LOOPBACK_HTTP": "1"}):
+                status, _, body = self._post(gateway)
+        self.assertEqual(status, 504, body[:300])
+        self.assertEqual(len(hits), 1, "an executed stream must not replay")
+        self.assertEqual(hits[0].get("max_tokens"), 1024)
+        self.assertNotIn(b"private reasoning", body)
 
     # -- §1.6: valid output after metadata-only events flows ----------------
 

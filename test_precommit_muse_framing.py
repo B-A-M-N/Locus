@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 
 from gateway.streaming import (
     IncrementalStreamEvidence,
@@ -76,6 +77,74 @@ class MuseFramingFixtureTests(unittest.TestCase):
 
 
 class SSELineEndingTests(unittest.TestCase):
+    def test_four_thousand_events_match_reference_with_linear_framing_work(self):
+        import gateway.streaming_framing_evidence as framing
+        frames = [
+            b'data: {"type":"response.output_text.delta",'
+            b'"delta":{"text":"useful answer"}}\n\n'
+            for _ in range(4000)
+        ]
+        payload = b"".join(frames) + b'data: [DONE]\n\n'
+        expected_terminal, expected_progress, expected_count = (
+            scan_precommit_window(payload, endpoint="/v1/chat/completions"))
+        real_find = framing._find_sse_boundary
+        boundary_calls = 0
+
+        def counting(buf, start=0, eof=False):
+            nonlocal boundary_calls
+            boundary_calls += 1
+            return real_find(buf, start, eof=eof)
+
+        evidence = IncrementalStreamEvidence()
+        with mock.patch.object(framing, "_find_sse_boundary", counting):
+            evidence.feed_chunk(payload, endpoint="/v1/chat/completions")
+        self.assertEqual(evidence.complete_frame_count, expected_count)
+        self.assertEqual(evidence.progress_seen, expected_progress)
+        self.assertEqual(evidence.first_terminal_event, expected_terminal)
+        self.assertLessEqual(boundary_calls, expected_count + 1)
+
+    def test_fragmented_large_frame_boundary_work_is_linear(self):
+        import gateway.streaming_framing_evidence as framing
+        raw = b'data: {"type":"response.output_text.delta","delta":"' \
+            + (b"x" * 8192) + b'"}\n\n'
+        real_find = framing._find_sse_boundary
+        examined = 0
+
+        def counting(buf, start=0, eof=False):
+            nonlocal examined
+            examined += max(0, len(buf) - start)
+            return real_find(buf, start, eof=eof)
+
+        evidence = IncrementalStreamEvidence()
+        with mock.patch.object(framing, "_find_sse_boundary", counting):
+            for byte in raw:
+                evidence.feed_chunk(bytes((byte,)),
+                                    endpoint="/v1/responses")
+        self.assertEqual(evidence.complete_frame_count, 1)
+        self.assertFalse(evidence.frame_error)
+        self.assertLessEqual(examined, len(raw) * 5)
+
+    def test_delta_framing_preserves_split_mixed_line_endings(self):
+        payload = (
+            b'data: {"type":"response.created","response":'
+            b'{"id":"resp_123","status":"in_progress"}}\r\n\r\n'
+            b'data: {"type":"response.completed"}\n\r\n'
+        )
+        reference = IncrementalStreamEvidence()
+        reference.feed_held(payload, endpoint="/v1/responses")
+        self.assertEqual(reference.complete_frame_count, 2)
+        self.assertTrue(reference.progress_seen)
+        self.assertIsNotNone(reference.first_terminal_event)
+        for split in range(1, len(payload)):
+            evidence = IncrementalStreamEvidence()
+            evidence.feed_chunk(payload[:split], endpoint="/v1/responses")
+            evidence.feed_chunk(payload[split:], endpoint="/v1/responses")
+            self.assertEqual(evidence.complete_frame_count, 2, split)
+            self.assertEqual(evidence.progress_seen, reference.progress_seen)
+            self.assertEqual(
+                evidence.first_terminal_event,
+                reference.first_terminal_event, split)
+
     def test_cr_only_delimiter_matches_lf(self):
         first = b"data: " + json.dumps({"type": "ping"}).encode()
         second = b"data: " + json.dumps({"type": "pong"}).encode()

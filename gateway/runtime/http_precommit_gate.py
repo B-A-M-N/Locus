@@ -57,6 +57,7 @@ class PrecommitGate:
     def __init__(
         self, *, window: int = PRECOMMIT_WINDOW_BYTES, generation: int = 0,
         grace_s: float = PRECOMMIT_HOLD_GRACE_S,
+        max_uncommitted_seconds: Optional[float] = None,
     ):
         self.lock = threading.Lock()
         self._created_monotonic = time.monotonic()
@@ -73,7 +74,13 @@ class PrecommitGate:
         self.committed = False
         self.closed = False
         self.grace_s = max(0.05, float(grace_s))
-        self.deadline = time.monotonic() + self.grace_s
+        now = time.monotonic()
+        self._idle_deadline = now + self.grace_s
+        self.max_uncommitted_seconds = (
+            max(0.05, float(max_uncommitted_seconds))
+            if max_uncommitted_seconds is not None else None)
+        self.uncommitted_deadline: Optional[float] = None
+        self.deadline = self._idle_deadline
         self.best_effort = _precommit_best_effort_enabled()
 
     @property
@@ -95,8 +102,25 @@ class PrecommitGate:
             if self.closed or self.committed:
                 return
             effective_grace = self.grace_s if grace_s is None else grace_s
-            self.deadline = time.monotonic() + max(
+            self._idle_deadline = time.monotonic() + max(
                 0.05, float(effective_grace))
+            self._refresh_effective_deadline()
+
+    def _refresh_effective_deadline(self) -> None:
+        deadline = self._idle_deadline
+        if self.uncommitted_deadline is not None:
+            deadline = min(deadline, self.uncommitted_deadline)
+        self.deadline = deadline
+
+    def _expire_interactive_locked(self, now: float) -> None:
+        deadline = self.uncommitted_deadline
+        if (deadline is None or now < deadline or not self.buffer
+                or self.closed or self.committed
+                or self.policy is not PrecommitPolicy.HOLDING):
+            return
+        self.policy = PrecommitPolicy.STALLED_UNCLASSIFIED
+        self.stall_reason = "interactive_no_answer_deadline"
+        self.stalled.set()
 
     def signal_stall(
         self, generation: int, reason: str = "precommit_stall_timeout"
@@ -112,7 +136,8 @@ class PrecommitGate:
                 return False
             if self.policy is not PrecommitPolicy.HOLDING:
                 return False
-            if time.monotonic() < self.deadline:
+            now = time.monotonic()
+            if now < self.deadline:
                 # A cancelled watchdog may already be running when a fresh
                 # chunk rearms the deadline. Recheck under the gate lock.
                 return False
@@ -121,7 +146,10 @@ class PrecommitGate:
                 # idle upstream with zero bytes is the transport's
                 # first-byte timeout domain, not the gate's.
                 return False
-            if self.best_effort:
+            if (self.uncommitted_deadline is not None
+                    and now >= self.uncommitted_deadline):
+                reason = "interactive_no_answer_deadline"
+            if self.best_effort and reason != "interactive_no_answer_deadline":
                 # Explicit opt-in: caller (request thread) may forward
                 # early; the watchdog itself still writes nothing.
                 return False
@@ -154,16 +182,39 @@ class PrecommitGate:
         """Publish bytes and optional liveness renewal in one lock transaction."""
         with self.lock:
             if chunk:
+                now = time.monotonic()
+                self._expire_interactive_locked(now)
                 self.buffer.extend(chunk)
+                if (self.uncommitted_deadline is None
+                        and self.max_uncommitted_seconds is not None):
+                    self.uncommitted_deadline = (
+                        now + self.max_uncommitted_seconds)
                 if (grace_s is not None and not self.closed
                         and not self.committed
                         and self.policy is PrecommitPolicy.HOLDING):
-                    self.deadline = time.monotonic() + max(0.05, float(grace_s))
-            return (
-                bytes(self.buffer),
-                self.stalled.is_set(),
-                self.stall_reason,
-            )
+                    self._idle_deadline = now + max(
+                        0.05, float(grace_s))
+                self._refresh_effective_deadline()
+            return (bytes(self.buffer), self.stalled.is_set(),
+                    self.stall_reason)
+
+    def append_chunk(self, chunk: bytes, *, grace_s: Optional[float] = None) -> Tuple[int, bool, str]:
+        """Append without copying the entire held window on every chunk."""
+        with self.lock:
+            if chunk:
+                now = time.monotonic()
+                self._expire_interactive_locked(now)
+                self.buffer.extend(chunk)
+                if (self.uncommitted_deadline is None
+                        and self.max_uncommitted_seconds is not None):
+                    self.uncommitted_deadline = (
+                        now + self.max_uncommitted_seconds)
+                if (grace_s is not None and not self.closed
+                        and not self.committed
+                        and self.policy is PrecommitPolicy.HOLDING):
+                    self._idle_deadline = now + max(0.05, float(grace_s))
+                self._refresh_effective_deadline()
+            return (len(self.buffer), self.stalled.is_set(), self.stall_reason)
 
     def snapshot(self) -> bytes:
         with self.lock:

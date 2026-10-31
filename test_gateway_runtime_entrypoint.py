@@ -221,7 +221,7 @@ class TestReloadPublication:
 class TestLiveEntrypoint:
     """P0-01 proof: the real ``fi_gateway.py`` entrypoint serves."""
 
-    def test_real_entrypoint_serves_liveness(self):
+    def test_real_entrypoint_serves_liveness(self, tmp_path):
         probe = socket.socket()
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -238,6 +238,9 @@ class TestLiveEntrypoint:
             "FI_GW_FUSE": "0",
             "FI_GW_CONFIG_RELOAD": "1",
             "FI_GW_STATUS_API_KEY": "entrypoint-key",
+            # Isolate this subprocess from an active developer/service
+            # gateway that may own the default operator control socket.
+            "FI_GW_CONTROL_SOCKET": str(tmp_path / "control.sock"),
         })
         proc = subprocess.Popen(
             [sys.executable, os.path.join(REPO, "fi_gateway.py"),

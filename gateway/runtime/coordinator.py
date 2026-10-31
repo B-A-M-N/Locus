@@ -36,6 +36,7 @@ class RequestCoordinator(
         "model_router",
         "provider_adapter",
         "environment_adapters",
+        "adapter_terminal_detection",
         "operational_views",
         "health_service",
         "lifecycle_v2",

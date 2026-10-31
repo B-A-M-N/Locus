@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Mapping, Optional
 
-from gateway.providers.base import TokenCount, UsageProvenance
+from gateway.providers.base import CacheTelemetry, TokenCount, UsageProvenance
 from gateway.usage import (
     estimate_serialized_input_tokens,
     estimate_tokens,
@@ -166,6 +166,7 @@ class UsageObservation:
     cached_input_tokens: Optional[TokenCount] = None
     cache_read_tokens: Optional[TokenCount] = None
     cache_write_tokens: Optional[TokenCount] = None
+    cache_telemetry: CacheTelemetry = field(default_factory=CacheTelemetry)
     raw_usage: Mapping[str, Any] = field(default_factory=dict)
 
     def reported_fields(self) -> tuple:
@@ -207,6 +208,36 @@ def observation_from_attempt(
     estimated, never zero-filled) through settlement.
     """
     usage = getattr(result, "usage", None)
+    cache = getattr(usage, "cache_telemetry", None)
+    if (not isinstance(cache, CacheTelemetry)
+            or (cache.observation_state == "UNKNOWN" and any(
+                getattr(usage, name, None) is not None
+                for name in ("cache_read_tokens", "cached_input_tokens",
+                             "cache_write_tokens")))):
+        input_tc = getattr(usage, "input_tokens", None)
+        read_tc = (getattr(usage, "cache_read_tokens", None)
+                   or getattr(usage, "cached_input_tokens", None))
+        write_tc = getattr(usage, "cache_write_tokens", None)
+        provider_name = str(getattr(usage, "provider", "") or
+                            getattr(getattr(result, "target", None),
+                                    "provider", ""))
+        if "anthropic" in provider_name.lower():
+            if all(tc is not None and tc.provenance is UsageProvenance.REPORTED
+                   for tc in (input_tc, read_tc, write_tc)):
+                eligible_tc = TokenCount(
+                    input_tc.value + read_tc.value + write_tc.value,
+                    UsageProvenance.REPORTED,
+                )
+            else:
+                eligible_tc = None
+            basis = "anthropic_input_plus_cache_read_plus_cache_write"
+        else:
+            eligible_tc = input_tc
+            basis = "reported_input_includes_cache_read"
+        cache = CacheTelemetry.from_tokens(
+            read=read_tc, write=write_tc, eligible_input=eligible_tc,
+            accounting_basis=basis,
+        )
     return UsageObservation(
         provider=getattr(getattr(result, "target", None), "provider", ""),
         account=account,
@@ -221,8 +252,13 @@ def observation_from_attempt(
         input_tokens=getattr(usage, "input_tokens", None),
         output_tokens=getattr(usage, "output_tokens", None),
         cached_input_tokens=getattr(usage, "cached_input_tokens", None),
-        cache_read_tokens=getattr(usage, "cache_read_tokens", None),
+        cache_read_tokens=(
+            getattr(usage, "cache_read_tokens", None)
+            or (TokenCount(cache.read_tokens, UsageProvenance.REPORTED)
+                if cache.read_tokens is not None else None)
+        ),
         cache_write_tokens=getattr(usage, "cache_write_tokens", None),
+        cache_telemetry=cache,
     )
 
 
@@ -362,12 +398,15 @@ def normalize_usage(
         if openai_cached is not None
         else None
     )
+    from gateway.usage import normalize_cache_telemetry
+    cache_telemetry = normalize_cache_telemetry(block, provider=provider)
+    cache_read_tc = (
+        TokenCount(cache_telemetry.read_tokens, UsageProvenance.REPORTED)
+        if cache_telemetry.read_tokens is not None else None
+    )
     cache_write_tc = (
-        TokenCount(
-            value=anthropic_cache_write, provenance=UsageProvenance.REPORTED
-        )
-        if anthropic_cache_write is not None
-        else None
+        TokenCount(cache_telemetry.write_tokens, UsageProvenance.REPORTED)
+        if cache_telemetry.write_tokens is not None else None
     )
 
     return UsageObservation(
@@ -386,6 +425,7 @@ def normalize_usage(
         cached_input_tokens=cached_input_tc,
         cache_read_tokens=cache_read_tc,
         cache_write_tokens=cache_write_tc,
+        cache_telemetry=cache_telemetry,
         raw_usage=block if raw_payload is None else dict(raw_payload),
     )
 

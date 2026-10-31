@@ -84,6 +84,9 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_REQUEST_BODY_TIMEOUT` | 120 | Aggregate upload deadline in seconds |
 | `LOCUS_MAX_SSE_EVENT_SIZE` | 1048576 | Maximum buffered SSE event size in bytes |
 | `LOCUS_SSE_READ_SIZE` | 16384 | Upstream streaming read size; maximum 16384 bytes |
+| `LOCUS_STREAM_RESPONSE_PROFILE` | `long_running` | `long_running` preserves long generations; explicit `interactive` bounds uncommitted SSE responses |
+| `LOCUS_INTERACTIVE_MAX_UNCOMMITTED_SECONDS` | 30 | Interactive no-answer deadline; accepted calibration values are 15, 30, or 45 seconds, independent of the idle timeout |
+| `LOCUS_INTERACTIVE_DEFAULT_MAX_OUTPUT_TOKENS` | 1024 | Interactive-profile output default used only when the client provides no valid output limit; model maximum can lower it |
 | `LOCUS_MAX_USAGE_JSON_BYTES` | 4194304 | Maximum response JSON retained for usage extraction |
 | `LOCUS_CLIENT_IDENTITY_MODE` | cooperative | `cooperative` (self-declared local labels) or `authenticated` (gateway credential required) |
 | `LOCUS_CLIENT_CREDENTIALS` | (unset) | Comma-separated `name:secret` pairs; REQUIRED when identity mode is `authenticated` |
@@ -91,6 +94,8 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_CLIENT_QUOTAS` | (empty) | Per-client quotas, format `name:key=value;other:key=value` |
 | `LOCUS_PRIORITY_CLIENTS` | (empty) | Authenticated client names allowed to assert request priority |
 | `LOCUS_STATUS_API_KEY` | (unset) | Separate credential required by status endpoint when any environment uses authenticated identity |
+| `LOCUS_CONTROL_SOCKET` | state-directory default | Authenticated Unix socket for operator status, drain, stop, and route enable/disable commands; uses `LOCUS_STATUS_API_KEY` |
+| `LOCUS_CREDENTIAL_HEALTH_FILE` | (unset) | Persist managed-credential quota/auth exclusions across restarts; unreadable snapshots refuse startup/reload |
 | `LOCUS_ALLOW_INSECURE_UPSTREAM_AUTH` | 0 | Explicitly permit sending an upstream key to a remote HTTP endpoint |
 | `LOCUS_ALLOW_LOOPBACK_HTTP` | 0 | Explicitly permit cleartext HTTP to loopback upstreams through strict HTTPS-only adapters (local test/sidecar fixtures) |
 | `LOCUS_MAX_CONCURRENT` | 256 | Hard gateway-wide concurrent request ceiling |
@@ -124,6 +129,31 @@ when transport or provider evidence proves the previous attempt was never sent
 or executed; an upstream 429/5xx is returned with its `Retry-After` metadata
 instead of triggering another potentially billable generation. `LOCUS_RETRY_TOTAL`
 covers admission, the first attempt, backoff, and retry admission.
+
+The interactive stream profile is opt-in. It fails a response with a typed
+incomplete outcome if no response-qualifying evidence (answer/tool output or a
+validated Responses start) arrives before its absolute uncommitted deadline,
+even while reasoning or other bytes continue to arrive. It does not expose
+reasoning or replay the inference request. The default `long_running` profile
+keeps the existing long-generation behavior.
+
+### Operating limits and administrative controls
+
+- A multi-route generation uses one gateway-wide admission budget. A
+  single-route deployment uses a shared budget only when
+  `LOCUS_SHARED_ADMISSION=1` is set.
+- Client concurrency allowances are scoped to the provider/account route. The
+  same client label can therefore have separate allowances on separate routes.
+- Enforced admission and reservation coordination are single-process. Locus
+  refuses enforced multi-process accounting rather than claiming a shared
+  reservation authority it does not provide.
+- Provider-confirmed quota and authentication failures are recorded against
+  the exact managed credential ID and version. They block later dispatches
+  for that version; a rotated version or sibling key remains independent.
+  Set `LOCUS_CREDENTIAL_HEALTH_FILE` to preserve exclusions across restarts.
+- The Unix control socket uses `LOCUS_STATUS_API_KEY` as its operator token.
+  `disable_route` is checked again at dispatch and prevents new upstream
+  calls; `enable_route` restores the route when no static policy disables it.
 
 ## Operations dashboard
 
@@ -550,7 +580,10 @@ The SQLite metadata store (`SqliteMetadataStore`, `credentials.sqlite3`)
 holds METADATA ONLY: credential records, versions, statuses, and audit
 events. It never holds plaintext provider keys.
 
-> Integration status: **wired into the live request path, opt-in.** The handler
+> Integration status: **wired into the live request path, opt-in.** Set
+> `LOCUS_OPERATIONAL_VIEWS=1` in the gateway service environment to create both
+> the operational views and readiness service; restart the service for startup
+> construction to pick them up. The handler
 > attribute `GatewayHandler.credential_manager` is `None` by default, so an
 > unconfigured deployment keeps the environment-variable behaviour byte for
 > byte. When a manager IS configured, the live path selects the ACTIVE
@@ -975,6 +1008,14 @@ provider's route, not the whole gateway.
 >   route, and the gateway becomes unready only when no CORE provider is
 >   usable.
 >
+> The dashboard's **Provider availability** section reads the authenticated
+> status snapshot and labels each configured route `Up`, `Down`, or
+> `Configured · unverified`. Readiness is passive: it is seeded from configured
+> routes and updated by real upstream outcomes; it does not send synthetic
+> probes. **Provider outcomes** and the other operational views summarize
+> observed request traffic. They do not expose request bodies or provide a raw
+> all-request feed; detailed per-request records remain in the request log.
+>
 
 ## Routing clients through the gateway
 
@@ -1086,6 +1127,14 @@ Circuits and cooldowns recover as their configured probe and expiry windows allo
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider
 ```
+
+For risk-based focused selection, `python3 ops/test_impact.py --list` shows
+the existing test groups. For example, `python3 ops/test_impact.py coordinator`
+prints the focused command, and `python3 ops/test_impact.py coordinator --check`
+confirms that every listed test file exists. The manifest is a selector, not
+evidence that a test has passed. When using a group, record its elapsed time,
+result, and any failures in `TASK-LEDGER.md` so later selections can use
+observed cost and coverage.
 
 Admission behavior is tested against the live `gateway.admission.AdmissionController`
 and gateway request paths. The superseded `fi_governor.py` implementation and

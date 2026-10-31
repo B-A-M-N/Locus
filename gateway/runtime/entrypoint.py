@@ -55,6 +55,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import MappingProxyType
 from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import urlsplit
 
@@ -220,6 +221,7 @@ from gateway.runtime.server import (
 from gateway.runtime import coordinator as _runtime_coordinator_mod
 from gateway.runtime import http as _runtime_http_mod
 from gateway.runtime.handler_control import GatewayControlMixin
+from gateway.runtime.handler_muse_catalog import GatewayMuseCatalogMixin
 from gateway.runtime.handler_request import GatewayRequestMixin
 from gateway.runtime.handler_logging import GatewayLoggingMixin
 from gateway.runtime.handler_proxy import GatewayProxyMixin
@@ -405,7 +407,9 @@ from gateway.security.secrets import redact_header_values, redact_stream
 
 
 
-def _make_guard_bridge(logical_request_id: str):
+def _make_guard_bridge(
+    logical_request_id: str, config: Optional[GatewayConfig] = None,
+):
     """
     Build a shared-guard bridge for one logical request, or None when the
     package is unavailable.
@@ -417,7 +421,9 @@ def _make_guard_bridge(logical_request_id: str):
         return None
 
 
-    config = GatewayHandler.config
+    # Live requests pass their pinned generation explicitly. The class-level
+    # fallback preserves the pre-runtime helper contract for direct callers.
+    config = config if config is not None else GatewayHandler.config
     try:
         bridge_config = _GuardConfig(
             retry=_RetryPolicy(
@@ -443,9 +449,6 @@ from gateway.runtime.deployment_identity import (
     dependency_revision as _dependency_revision,
     startup_build_identity as _startup_build_identity,
 )
-
-
-    # Any remaining bytes are incomplete framing and are intentionally dropped.
 
 
 
@@ -476,7 +479,7 @@ BoundedThreadingHTTPServer = _RuntimeBoundedServer
 WatchedLogFile = _RuntimeWatchedLogFile
 
 
-class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayControlMixin, GatewayLoggingMixin, AdmissionCoordinator, LifecycleCoordinator,
+class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayMuseCatalogMixin, GatewayControlMixin, GatewayLoggingMixin, AdmissionCoordinator, LifecycleCoordinator,
                    StreamResponseWriter, RequestIdentity,
                    ProviderHealthReporter, BaseHTTPRequestHandler):
     """HTTP handler for Locus."""
@@ -488,20 +491,9 @@ class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayControlMixin
     config: GatewayConfig = None
     #: One controller per upstream, keyed by route name. Single-upstream
     #: deployments have exactly one entry under ``provider_id``.
-    admission_controllers: Dict[str, AdmissionController] = {}
+    admission_controllers: Dict[str, AdmissionController] = MappingProxyType({})
     #: Environment table keyed by environment name. Set by main().
-    environments: Dict[str, str] = {}
-    #: The route selected for the request currently being served. Set in
-    #: _proxy() before any controller or upstream access; threading means each
-    #: handler instance serves exactly one request at a time.
-    active_route: Optional[RouteContext] = None
-    #: Set when _select_route() could not resolve an environment, so the
-    #: request fails locally instead of reaching any upstream.
-    route_error: Optional[RouteResolutionError] = None
-    #: Shared-guard bridge for the logical request currently in flight. Created
-    #: once per logical request so transient retries keep the same logical turn
-    #: and share fingerprint/fuse state.
-    guard_bridge = None
+    environments: Dict[str, str] = MappingProxyType({})
     log_file_handle = None
     log_lock = threading.Lock()
     log_degraded = False
@@ -580,9 +572,6 @@ class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayControlMixin
     #: lifecycle.py does not model it.
     lifecycle_v2: bool = True
 
-    #: Installed gateway.runtime.Runtime (Wave 1+: set by composition-aware
-    #: startup). When None the handler uses legacy class attributes.
-    runtime = None
     #: Immutable deployment receipt pinned at startup (Gate 1). Never
     #: mutated per request. No credentials: commit, release ID, config
     #: fingerprint, dependency revision, PID, startup time.
@@ -669,7 +658,7 @@ class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayControlMixin
 
     def _new_guard_bridge(self, logical_request_id: str):
         """One bridge per logical request: retries share logical-turn state."""
-        bridge = _make_guard_bridge(logical_request_id)
+        bridge = _make_guard_bridge(logical_request_id, self.config)
         self.guard_bridge = bridge
         return bridge
 
@@ -724,126 +713,14 @@ from gateway.runtime.entrypoint_policies import (
 
 
 def main():
-    parser = argparse.ArgumentParser(description="FreeInference local gateway")
-    parser.add_argument("--port", type=int, default=None)
-    parser.add_argument("--bind", default=None)
-    parser.add_argument("--upstream", default=None)
-    parser.add_argument("--log-file", default=None)
-    parser.add_argument("--config", default=None,
-                        help="TOML configuration file; keys present in the "
-                        "file override FI_GW_* environment variables, and "
-                        "explicit CLI flags override the file")
-    args = parser.parse_args()
-
-    if args.config is not None:
-        # TOML/file configuration path: the file supplies the base
-        # policy (validated declared providers/accounts/models included)
-        # and generation construction below compiles it exactly like an
-        # env-built config. CLI flags applied next keep overriding.
-        try:
-            config = build_config_from_file(args.config)
-        except ConfigFileError as exc:
-            parser.error(str(exc))
-    else:
-        config = GatewayConfig.from_env()
-    if args.port is not None:
-        config.port = args.port
-    if args.bind is not None:
-        config.bind = args.bind
-    if args.upstream is not None:
-        config.upstream = args.upstream
-    if args.log_file is not None:
-        config.log_file = args.log_file
-    if not config.log_file:
-        config.log_file = default_request_log_path()
-        os.makedirs(os.path.dirname(config.log_file), mode=0o700, exist_ok=True)
-    # C2-03: remember how this process was configured so a SIGHUP reload
-    # rebuilds from the same source (see gateway.runtime.composition).
-    from gateway.runtime.composition import (
-        record_startup_source as _record_startup_source,
-    )
-    GatewayHandler.startup_config_source = _record_startup_source(
-        kind="toml" if args.config is not None else "env",
-        path=args.config,
-        cli={
-            key: value for key, value in (
-                ("port", args.port), ("bind", args.bind),
-                ("upstream", args.upstream),
-                ("log_file", args.log_file),
-            ) if value is not None
-        },
-    )
-
-    # Compose and publish the initial runtime with its deployment receipt.
-    from gateway.runtime.startup import initialize_gateway_runtime
-    initialize_gateway_runtime(config, GatewayHandler, parser)
-    credential_receiver = None
-    credential_socket = os.environ.get("FI_GW_CREDENTIAL_SOCKET", "").strip()
-    if credential_socket:
-        if GatewayHandler.credential_manager is None:
-            parser.error(
-                "FI_GW_CREDENTIAL_SOCKET requires FI_GW_CREDENTIAL_MANAGER=1"
-            )
-        raw_uids = os.environ.get("FI_GW_CREDENTIAL_UIDS", "").strip()
-        try:
-            allowed_uids = {
-                int(item.strip(), 10) for item in raw_uids.split(",")
-                if item.strip()
-            }
-            if not allowed_uids or any(uid < 0 for uid in allowed_uids):
-                raise ValueError("empty or negative UID list")
-            from gateway.credentials.recipient import CredentialRecipient
-
-            credential_receiver = CredentialRecipient(
-                GatewayHandler.credential_manager,
-                credential_socket,
-                allowed_uids,
-            )
-        except Exception as exc:
-            parser.error(
-                "unable to start the credential recipient socket "
-                f"({type(exc).__name__})"
-            )
-    # OPT-IN configuration generation management (FI_GW_CONFIG_RELOAD):
-    # the runtime owns the ConfigManager and audit log (or None when the
-    # flag is off, mirrored above). SIGHUP triggers an env-based reload,
-    # and POST /__fi_gateway_reload performs the authenticated
-    # administrative reload. Unset -> None: the startup config is the only
-    # generation and none of the reload machinery runs.
-    if GatewayHandler.config_manager is not None:
-        def _on_sighup(signum, frame):
-            # Signal handlers may only do async-safe work: hand the reload to
-            # a short-lived worker thread so the accept loop never blocks and
-            # a reload failure can never kill the process.
-            def _worker():
-                try:
-                    result = _reload_config_from_env()
-                    if result is None:
-                        return
-                    previous, new_generation = result
-                    print(
-                        f"[fi-gateway] SIGHUP: configuration generation "
-                        f"{previous} -> {new_generation}",
-                        file=sys.stderr,
-                    )
-                except Exception as exc:
-                    print(
-                        f"[fi-gateway] SIGHUP reload rejected; previous "
-                        f"generation remains active ({exc})",
-                        file=sys.stderr,
-                    )
-            threading.Thread(target=_worker, name="sighup-reload",
-                             daemon=True).start()
-
-        if hasattr(signal, "SIGHUP"):
-            signal.signal(signal.SIGHUP, _on_sighup)
-    from gateway.runtime.serve import serve_gateway
-    serve_gateway(
-        config, GatewayHandler, parser,
-        credential_receiver=credential_receiver,
-        stop_receipt=_stop_receipt,
+    from gateway.runtime.cli import run_gateway_cli
+    return run_gateway_cli(
+        GatewayHandler,
+        reload_config=_reload_config_from_env,
         server_factory=BoundedThreadingHTTPServer,
         log_file_factory=WatchedLogFile,
+        stop_receipt=_stop_receipt,
+        log_path_factory=default_request_log_path,
     )
 
 

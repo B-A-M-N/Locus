@@ -40,6 +40,18 @@ from gateway.runtime.context import (
 )
 
 
+class RuntimePublicationError(RuntimeError):
+    """A generation is active, but one or more required effects failed."""
+
+    def __init__(self, generation: int, effects: tuple[str, ...]):
+        self.generation = int(generation)
+        self.effects = tuple(effects)
+        super().__init__(
+            "generation %d was installed but runtime publication effects "
+            "failed (%s); dispatch is blocked" % (
+                self.generation, ", ".join(self.effects)))
+
+
 @dataclass
 class Runtime:
     """Live gateway runtime: active generation plus install lock."""
@@ -48,10 +60,23 @@ class Runtime:
     manager: Any = None
     audit_log: Any = None
     _lock: Any = field(default_factory=threading.Lock, repr=False)
+    _publication_failure: tuple[str, ...] = field(
+        default=(), init=False, repr=False)
 
     @property
     def config(self) -> Any:
         return self.generation.config
+
+    @property
+    def publication_failure(self) -> tuple[str, ...]:
+        """Required post-swap effects that failed for the active generation."""
+        return self._publication_failure
+
+    def assert_dispatch_ready(self) -> None:
+        """Fail closed while required generation registries are uncertain."""
+        if self._publication_failure:
+            raise RuntimePublicationError(
+                self.generation.generation, self._publication_failure)
 
     def prepare_generation(self, candidate: Any, source: str = "") -> RuntimeGeneration:
         """Validate candidate and build components without publishing."""
@@ -81,7 +106,9 @@ class Runtime:
         installed generation -- including its accounting policy --
         unchanged. Old-generation resources are NOT closed here:
         in-flight requests hold their own references (pinned
-        generation) and drain naturally.
+        generation) and drain naturally. A post-swap registry-effect failure
+        raises :class:`RuntimePublicationError` and blocks new dispatch while
+        preserving the manager/runtime generation already committed.
         """
         from dataclasses import replace as _replace
 
@@ -105,6 +132,19 @@ class Runtime:
                 # loser is disposed; the winner keeps everything.
                 discard_generation(prepared, self.generation)
                 raise GenerationConflict(base, self.generation.generation)
+            # Resolve imports and derive the exact route set before changing
+            # either the manager or the active generation. These operations
+            # are pure preparation; registry mutations remain post-swap.
+            try:
+                effect_plan = self._prepare_generation_effects(prepared)
+            except Exception:
+                discard_generation(prepared, self.generation)
+                raise
+            previous_publication_failure = self._publication_failure
+            # Block request planning before the manager transaction starts:
+            # requests do not acquire this install lock, and the manager
+            # publishes its own snapshot before Runtime adopts that snapshot.
+            self._publication_failure = ("publication_in_progress",)
             if self.manager is not None:
                 # Supported manager transaction (owns its lock, counter,
                 # and validation): never assign manager internals directly.
@@ -114,10 +154,22 @@ class Runtime:
                         source=prepared.source or "reload",
                         expected_generation=expected,
                     )
+                    installed_config = self.manager.snapshot.config
                 except Exception:
-                    # Validation/conflict: the candidate is rejected, so
-                    # dispose its solely-owned handles; the installed
-                    # generation and its accounting policy are unchanged.
+                    manager_generation = getattr(
+                        self.manager, "generation", self.generation.generation)
+                    if manager_generation != self.generation.generation:
+                        # The manager advanced but Runtime could not adopt
+                        # its snapshot. Keep dispatch blocked: rolling back
+                        # only one side would create a mixed generation.
+                        self._publication_failure = (
+                            "manager_runtime_divergence",)
+                        raise RuntimePublicationError(
+                            manager_generation,
+                            self._publication_failure)
+                    self._publication_failure = previous_publication_failure
+                    # Validation/conflict before manager publication: the
+                    # candidate is rejected and its handles can be disposed.
                     discard_generation(prepared, self.generation)
                     raise
                 # The manager seals its own stamped copy on install. Adopt
@@ -128,7 +180,6 @@ class Runtime:
                 # prepared copy the components were built from (freeze is
                 # deterministic; only the installed generation stamp is
                 # added), so no binding observes a different policy.
-                installed_config = self.manager.snapshot.config
                 published = _replace(
                     prepared, generation=installed_number,
                     config=installed_config)
@@ -137,20 +188,70 @@ class Runtime:
                     prepared,
                     generation=self.generation.generation + 1,
                 )
+            # The barrier remains raised through the manager/runtime swap and
+            # required registry effects. Requests cannot observe a partially
+            # published generation.
             self.generation = published
+            # Keep post-swap effects in install order. Otherwise a slower
+            # earlier route-set sync can overwrite a newer generation's
+            # route set after the later install has already returned.
+            try:
+                self._publish_generation_effects(published, effect_plan)
+            except RuntimePublicationError:
+                raise
+            except Exception as exc:
+                self._publication_failure = ("generation_publication",)
+                raise RuntimePublicationError(
+                    published.generation,
+                    self._publication_failure) from exc
+            return published
+
+    @staticmethod
+    def _prepare_generation_effects(prepared: RuntimeGeneration) -> dict:
+        """Resolve required effect owners and candidate route identities."""
+        from gateway.credentials.health import activate_credential_health
+        from gateway.credentials import route_state
+        from gateway.credentials.resolution import MANAGED_ONLY_ENVIRONMENTS
+
+        controllers = getattr(prepared, "controllers", None) or {}
+        known_routes = set(controllers.keys()) | set(
+            MANAGED_ONLY_ENVIRONMENTS)
+        provider_primary = (getattr(
+            getattr(prepared, "config", None), "provider_id", "") or ""
+        ).strip()
+        if provider_primary:
+            known_routes.add(provider_primary)
+        return {
+            "activate_health": activate_credential_health,
+            "route_state": route_state,
+            "known_routes": frozenset(known_routes),
+        }
+
+    def _publish_generation_effects(
+        self, published: RuntimeGeneration, effect_plan: dict,
+    ) -> None:
+        """Apply required registry effects and latch failures fail-closed."""
+        failures = []
         # The candidate passed validation (health snapshot included):
         # now adopt its durable exclusions into the live registry.
         # Post-publication by design -- a rejected candidate never
         # reaches this point, so preparation cannot pollute live
-        # state. Load failures here are recorded on the registry for
-        # readiness; there is no validated prior state to roll back
-        # to, so installation itself is not unwound.
+        # state. There is no validated prior state to roll back to after the
+        # swap, so effect failures keep the installed generation but are
+        # surfaced to the caller and retain the dispatch barrier.
         try:
-            from gateway.credentials.health import (
-                activate_credential_health)
-            activate_credential_health()
-        except Exception:
-            pass
+            from gateway.credentials.health_types import LOAD_CORRUPT
+            _loaded, _error, category = effect_plan["activate_health"]()
+            if category == LOAD_CORRUPT:
+                failures.append("credential_health_activation")
+        except Exception as exc:
+            failures.append("credential_health_activation")
+            try:
+                from gateway.credentials.health import default_registry
+                default_registry().note_load_result(
+                    0, "activation failed: %s" % type(exc).__name__)
+            except Exception:
+                pass
         # Publish the administrable route set for the installed
         # generation: a reload that adds an environment makes it
         # administrable (and dispatchable); a reload that removes one
@@ -158,22 +259,22 @@ class Runtime:
         # states carry forward for retained routes; see
         # sync_known_environments for removal semantics.
         try:
-            from gateway.credentials import route_state as _route_state
-            from gateway.credentials.resolution import (
-                MANAGED_ONLY_ENVIRONMENTS)
-            _controllers = (
-                getattr(published, "controllers", None) or {})
-            _known_routes = set(_controllers.keys()) | set(
-                MANAGED_ONLY_ENVIRONMENTS)
-            _provider_primary = (
-                getattr(getattr(published, "config", None),
-                        "provider_id", "") or "").strip()
-            if _provider_primary:
-                _known_routes.add(_provider_primary)
-            _route_state.sync_known_environments(_known_routes)
+            route_state = effect_plan["route_state"]
+            result = route_state.sync_known_environments(
+                effect_plan["known_routes"])
+            if (not isinstance(result, dict)
+                    or set(result.get("known", ()))
+                    != set(effect_plan["known_routes"])
+                    or set(route_state.known_environments())
+                    != set(effect_plan["known_routes"])):
+                failures.append("route_set_synchronization")
         except Exception:
-            pass
-        return self.generation
+            failures.append("route_set_synchronization")
+
+        self._publication_failure = tuple(failures)
+        if failures:
+            raise RuntimePublicationError(published.generation,
+                                          tuple(failures))
 
 
 #: Settings that CANNOT be hot-reloaded: they bind the listener socket or

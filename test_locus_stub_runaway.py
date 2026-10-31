@@ -130,6 +130,31 @@ class TestConfigTranslation:
         finally:
             fi.GatewayHandler.config = saved_cfg
 
+    def test_bridge_uses_request_pinned_config_during_reload(self):
+        saved_cfg = fi.GatewayHandler.config
+        try:
+            pinned = fi.GatewayConfig()
+            pinned.stub_retry_budget = 2
+            pinned.stub_large_prompt_tokens = 12345
+            newer = fi.GatewayConfig()
+            newer.stub_retry_budget = 7
+            newer.stub_large_prompt_tokens = 54321
+
+            class RequestScope:
+                config = pinned
+                guard_bridge = None
+
+            # Model an accepted request shadowing its pinned generation while
+            # the process-wide class binding has already advanced on reload.
+            fi.GatewayHandler.config = newer
+            bridge = fi.GatewayHandler._new_guard_bridge(
+                RequestScope(), "req-pinned")
+            assert bridge.config.retry.transient_attempts == 2
+            assert bridge.config.large_prompt_tokens == 12345
+            assert fi.GatewayHandler.config is newer
+        finally:
+            fi.GatewayHandler.config = saved_cfg
+
     def test_phrase_detection_off_yields_no_phrases(self):
         saved_cfg = fi.GatewayHandler.config
         try:

@@ -110,6 +110,8 @@ class PrecommitClassificationMixin:
                     window=int(state.get("precommit_window") or PRECOMMIT_WINDOW_BYTES),
                     generation=int(state.get("precommit_generation", 0) or 0),
                     grace_s=self.context.grace_seconds,
+                    max_uncommitted_seconds=state.get(
+                        "precommit_max_uncommitted_seconds"),
                 )
             except Exception:
                 return None

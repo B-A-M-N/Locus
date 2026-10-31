@@ -271,6 +271,98 @@ class TokenCount:
 
 
 @dataclass(frozen=True)
+class CacheTelemetry:
+    """Normalized provider cache evidence for one physical attempt.
+
+    The read state is explicit: absence is UNKNOWN, a reported zero is MISS,
+    a positive reported count is HIT, contradictory fields are CONFLICT, and
+    UNSUPPORTED is reserved for an adapter that explicitly knows the provider
+    cannot report this measurement. Eligible input carries its own provenance
+    and provider-specific accounting basis so consumers do not guess a ratio.
+    """
+
+    read_tokens: Optional[int] = None
+    write_tokens: Optional[int] = None
+    read_provenance: str = "absent"
+    write_provenance: str = "absent"
+    observation_state: str = "UNKNOWN"
+    anomaly: Optional[str] = None
+    accounting_basis: str = "unknown"
+    eligible_input_tokens: Optional[int] = None
+    eligible_input_provenance: str = "absent"
+    raw_read_tokens: Optional[int] = None
+    raw_write_tokens: Optional[int] = None
+
+    @classmethod
+    def from_tokens(
+        cls,
+        *,
+        read: Optional[TokenCount] = None,
+        write: Optional[TokenCount] = None,
+        eligible_input: Optional[TokenCount] = None,
+        read_supported: Optional[bool] = None,
+        anomaly: Optional[str] = None,
+        accounting_basis: str = "unknown",
+        raw_read_tokens: Optional[int] = None,
+        raw_write_tokens: Optional[int] = None,
+    ) -> "CacheTelemetry":
+        def reported(token: Optional[TokenCount]) -> Optional[int]:
+            value = getattr(token, "value", None)
+            provenance = getattr(token, "provenance", None)
+            if (provenance is UsageProvenance.REPORTED
+                    and isinstance(value, int)
+                    and not isinstance(value, bool) and value >= 0):
+                return value
+            return None
+
+        read_value = reported(read)
+        write_value = reported(write)
+        eligible_value = reported(eligible_input)
+        if (not anomaly and read_value is not None
+                and eligible_value is not None
+                and read_value > eligible_value):
+            anomaly = "cache_read_exceeds_eligible_input"
+        if anomaly:
+            state = "CONFLICT"
+            read_value = None
+            read_source = "conflict"
+        elif read_supported is False and read_value is None:
+            state = "UNSUPPORTED"
+            read_source = "unsupported"
+        elif read_value is None:
+            state = "UNKNOWN"
+            read_source = "absent"
+        else:
+            state = "HIT" if read_value > 0 else "MISS"
+            read_source = "reported"
+        if anomaly and write is not None:
+            write_source = "conflict"
+        elif write_value is not None:
+            write_source = "reported"
+        elif read_supported is False and write is None:
+            write_source = "unsupported"
+        else:
+            write_source = "absent"
+        eligible_source = (
+            "reported" if eligible_value is not None
+            else ("estimated" if eligible_input is not None else "absent")
+        )
+        return cls(
+            read_tokens=read_value,
+            write_tokens=write_value,
+            read_provenance=read_source,
+            write_provenance=write_source,
+            observation_state=state,
+            anomaly=anomaly,
+            accounting_basis=accounting_basis,
+            eligible_input_tokens=eligible_value,
+            eligible_input_provenance=eligible_source,
+            raw_read_tokens=raw_read_tokens,
+            raw_write_tokens=raw_write_tokens,
+        )
+
+
+@dataclass(frozen=True)
 class ProviderUsage:
     """Provider-reported (or estimated) token accounting.
 
@@ -285,6 +377,10 @@ class ProviderUsage:
     cache_write_tokens: Optional[TokenCount] = None
     model: str = ""
     raw: Mapping[str, Any] = field(default_factory=dict)
+    # `cached_input_tokens` remains for compatibility with older consumers;
+    # new telemetry uses the semantically explicit cache-read field.
+    cache_read_tokens: Optional[TokenCount] = None
+    cache_telemetry: CacheTelemetry = field(default_factory=CacheTelemetry)
 
 
 @dataclass(frozen=True)

@@ -91,3 +91,89 @@ service restart, never a force reset of uncommitted work. No push is included.
 Live qualification is separate from the mock results. A short low-traffic
 window cannot establish sustained production goodput or circuit rates. Record
 post-rollout evidence separately without changing qualified source identity.
+
+## 2026-10-31 controlled-rollout addendum
+
+This addendum records the later controlled rollout. It is distinct from the
+historical candidate results above and from the installed-wheel smoke test.
+The active unit launches the Locus checkout through
+`/home/bamn/.fi-gateway/launch.py` and `ops/launch_locus.py`; it is not running
+the installed wheel. The startup receipt reports commit
+`ed4980d1dc9149de992b07b5a4eab0f2015cb23e`, source identity
+`9bd89718aebe21b08cd77edf0d660d6ed61a57ce9269e927fb52c779e64363bd`, and
+config fingerprint
+`a8c7f52bdd97ee44d7c402cdb58b5aeaf7862d39482e0843ec8471d9ca667bec`.
+
+The drop-in sets canonical `LOCUS_MAX_PER_CLIENT=4`; this is the local base
+client cap. The Meta environment has its own cap of 16, and the cross-route
+shared client cap is 16. The active runtime receipt confirms global 24, model
+initial and ceiling 8, and those local/shared client limits. Configured
+provider caps are freeinference 96, `meta_model_api` 96, and OpenRouter 64.
+The service—not `/proc` environment inspection—provided this effective-config
+evidence.
+
+The Meta canary used `/meta/v1/responses`, model `muse-spark-1.3`, and the
+managed Meta provider credential. A first 24-token attempt ended with
+`UPSTREAM_RESPONSE_INCOMPLETE` after reasoning consumed the output budget; it
+was one physical attempt, was not retried, and released admission. The bounded
+follow-up set minimal reasoning and a 64-token ceiling and completed with HTTP
+200 SSE, `response.completed`, and `LOCUS-CANARY-OK` (56 total tokens). Before
+and after the successful request the gateway recorded no queueing or
+accounting anomaly, and the canary client/model reservations returned to zero.
+
+These are separate authentication and isolation claims:
+
+- The successful Meta response proves the managed **Meta upstream** credential
+  was accepted for that Meta request. The gateway's caller identity mode was
+  **cooperative**, using a local client label; the canary does not prove an
+  authenticated gateway caller.
+- The Meta canary did **not** exercise Jev and is not evidence of Jev key
+  isolation. Jev isolation is established separately: the launcher requires
+  `LOCUS_JEV_API_KEY`; generation construction compares configured
+  environment-key fingerprints and rejects aliases unless an explicit shared
+  credential policy allows them; the active generation started with Jev and
+  OpenRouter routes and no shared-key override configured. The focused Jev
+  isolation/boundary/routing suites passed 55 tests. No live Jev request was
+  made during this rollout.
+
+The installed-wheel smoke remains packaging evidence only. The active service
+receipt separately identifies the checkout source it loaded. Full pytest,
+acceptance, and wheel-smoke results remain tied to the source state recorded
+in `TASK-LEDGER.md`; no executable source changed during this rollout.
+
+## 2026-10-31 passive traffic observation
+
+Read-only observation of the active user service at PID 653821, started at
+11:57:01 CDT. The request log `/home/bamn/.fi-gateway/gateway-requests.jsonl`
+was aggregated from service start through 12:20:29 CDT; request content,
+client identities, request IDs, and credentials were not printed. Two
+canary-tagged records were excluded. The remaining 364 finalized records had
+362 `success` outcomes and two `upstream_error` outcomes. The two failures were
+staging-route HTTP 530 responses, each with one physical attempt, no retry,
+and no gateway or provider error code; their underlying cause is not
+established. The 361 naturally observed SSE records all completed successfully;
+no incomplete SSE outcome recurred in this window.
+
+An authenticated shared-budget poll from 12:21:21 to 12:21:31 CDT observed
+logical active reservations change 4 → 3 → 1 → 3 → 3 → 2 while the logical
+request total increased 405 → 409. Queue depth and accounting anomalies
+remained zero at every sample. This demonstrates normal admission turnover
+under continuing traffic, but aggregate counters do not identify the release
+of each individual request reservation.
+
+At approximately 12:19 CDT, liveness returned HTTP 200 `healthy`; readiness
+returned HTTP 503 with `status: unknown` because the optional HealthService was
+not configured. Runtime publication was ready at generation 1. Credential
+health persistence reported `configured: false`, `degraded: false`; this is no
+evidence of a persistence failure, but credential-health telemetry itself is
+not configured and cannot be certified from this observation. The authenticated
+status payload had no operational views or provider-readiness inventory.
+Therefore the controller's `healthy` / closed-circuit snapshot and successful
+traffic on active routes do not establish live availability for idle routes.
+
+The provider-availability dashboard/code changes recorded in ledger row 87
+were made after this process started and are not loaded by the active service.
+The operational views and HealthService remain opt-in with
+`LOCUS_OPERATIONAL_VIEWS=1`; no service environment change or restart was
+performed as part of this observation. This evidence does not certify
+credential health, idle-provider reachability, or the active dashboard change.

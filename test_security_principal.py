@@ -617,6 +617,7 @@ class TestBuildOutboundHeaders(unittest.TestCase):
             body_length=7,
             extra_headers={
                 "X-Trace-Id": "trace-1",
+                "Referer": "https://provider.example/client",
                 "Authorization": "Bearer extra-caller-value",
                 "X-Api-Key": "extra-key",
                 "Content-Length": "100",
@@ -625,6 +626,8 @@ class TestBuildOutboundHeaders(unittest.TestCase):
             },
         )
         self.assertEqual(outbound["X-Trace-Id"], "trace-1")
+        self.assertEqual(
+            outbound["Referer"], "https://provider.example/client")
         self.assertEqual(outbound["Authorization"], "Bearer managed-key")
         self.assertEqual(outbound["Content-Length"], "7")
         self.assertEqual(outbound["Connection"], "close")

@@ -25,6 +25,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -543,6 +544,31 @@ class SecretRedactionIntegrationTests(unittest.TestCase):
 
 
 class RedactionHelperUnitTests(unittest.TestCase):
+    def test_log_preserves_token_basis_labels_but_scrubs_secret_values(self):
+        from gateway.observability.redaction import (
+            register_secret,
+            sanitize_log_record,
+        )
+
+        secret = "token-field-secret-" + uuid.uuid4().hex
+        register_secret(secret)
+        record = {
+            "estimated_tokens_basis": "serialized_json_bytes_conservative",
+            "actual_token_estimate_basis": "usage_calibrated",
+            "token_estimator_calibration_samples": 17,
+            "output_tokens": "reported value included " + secret,
+            "prompt_text": "never persist this prompt",
+        }
+        clean = sanitize_log_record(record)
+        self.assertEqual(
+            clean["estimated_tokens_basis"],
+            "serialized_json_bytes_conservative")
+        self.assertEqual(
+            clean["actual_token_estimate_basis"], "usage_calibrated")
+        self.assertEqual(clean["token_estimator_calibration_samples"], 17)
+        self.assertNotIn(secret, clean["output_tokens"])
+        self.assertNotIn("prompt_text", clean)
+
     def test_redact_text_replaces_every_occurrence(self):
         secret = "supersecretkey-001"
         text = f"a {secret} b {secret} c invalid api key: {secret}"

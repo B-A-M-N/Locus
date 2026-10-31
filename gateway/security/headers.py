@@ -11,8 +11,11 @@ recomputed by the gateway itself.
 `extra_headers` is applied FIRST and is sanitized: provider metadata
 (Referer, titles) may pass, but gateway-prefix, authentication,
 transport-owned, and other protected headers are dropped from extras.
-Authentication and transport headers are applied after extras and always
-win.  There is no internal override path for protected headers.
+This closes the earlier override path where extras could replace
+authentication or transport-owned values such as `Authorization`,
+`Content-Length`, and `Connection`. Authentication and transport headers
+are applied after extras and always win; metadata headers such as
+`Referer` intentionally remain supplied by `extra_headers`.
 """
 
 from __future__ import annotations

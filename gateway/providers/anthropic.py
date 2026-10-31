@@ -268,6 +268,10 @@ class AnthropicAdapter(FramedStreamAdapter):
         input_count = input_value if isinstance(input_value, int) else None
         output_count = output_value if isinstance(output_value, int) else None
         estimate = max(1, len(request_body) // 4) if request_body else 0
+        from gateway.usage import normalize_cache_telemetry
+        cache = normalize_cache_telemetry(dict(usage), provider="anthropic")
+        cache_read = cache.read_tokens
+        cache_write = cache.write_tokens
         return ProviderUsage(
             input_tokens=TokenCount(
                 input_count if input_count is not None else estimate,
@@ -279,7 +283,11 @@ class AnthropicAdapter(FramedStreamAdapter):
             ),
             cached_input_tokens=(
                 TokenCount(int(cache_read), UsageProvenance.REPORTED)
-                if isinstance(cache_read, int) and not isinstance(cache_read, bool) and cache_read >= 0
+                if cache_read is not None else None
+            ),
+            cache_read_tokens=(
+                TokenCount(int(cache_read), UsageProvenance.REPORTED)
+                if cache_read is not None
                 else None
             ),
             cache_write_tokens=(
@@ -287,6 +295,7 @@ class AnthropicAdapter(FramedStreamAdapter):
                 if isinstance(cache_write, int) and not isinstance(cache_write, bool) and cache_write >= 0
                 else None
             ),
+            cache_telemetry=cache,
             model=(request.model if request else ""),
             raw=dict(usage),
         )

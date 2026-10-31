@@ -6,7 +6,8 @@ from typing import Any, Dict
 
 from gateway.streaming_sse import _find_sse_boundary, _parse_sse_event
 from gateway.streaming_semantics import (
-    _extract_output_text, _payload_has_tool, _sse_is_responses_start,
+    _extract_output_text, _payload_has_tool, _sse_has_assistant_output,
+    _payload_has_reasoning, _sse_is_responses_start,
     _sse_terminal_result,
 )
 
@@ -31,57 +32,67 @@ class FramedEvidenceMixin:
         except Exception:
             return
         try:
-            if len(data) < self._framed_offset:
+            if len(data) < int(getattr(
+                    self, "_legacy_held_offset", 0) or 0):
                 # Window replaced under us (new attempt reusing a stale
                 # object): restart rather than double-count.
                 self.reset()
-            offset = self._framed_offset
+            offset = int(getattr(self, "_legacy_held_offset", 0) or 0)
+            if len(data) < offset:
+                self.reset()
+                offset = 0
             if offset >= len(data):
                 return
-            pending = len(data) - offset
-            if pending > self._max_pending + 2 * 1024 * 1024:
-                # Defensive: the gate window bounds this in practice;
-                # never retain an unbounded tail here.
-                self.frame_error = True
-                self.frame_error_reason = "precommit_evidence_overflow"
-                self._framed_offset = len(data)
+            self._legacy_held_offset = len(data)
+            self.feed_chunk(data[offset:], endpoint=endpoint, adapter=adapter)
+        except Exception:
+            pass
+
+    def feed_chunk(self, chunk: Any, *, endpoint: str = "",
+                   adapter: Any = None) -> None:
+        """Consume only newly received bytes with a bounded incremental tail."""
+        try:
+            part = bytes(chunk or b"")
+            if not part:
                 return
-            cursor = offset
-            length = len(data)
-            while cursor < length:
-                found = _find_sse_boundary(data, cursor)
+            pending = self._stream_pending
+            pending.extend(part)
+            total = int(self._held_bytes_total) + len(part)
+            self._held_bytes_total = total
+            self._last_chunk_at = time.monotonic()
+            self.incomplete_frame_bytes = len(pending)
+            search_from = int(self._stream_scan_from)
+            consumed = 0
+            while search_from < len(pending):
+                found = _find_sse_boundary(pending, search_from)
                 if found is None:
                     break
                 boundary, sep = found
                 frame_end = boundary + sep
-                if frame_end - cursor > self._max_pending:
+                if frame_end - consumed > self._max_pending:
                     self.frame_error = True
                     self.frame_error_reason = "sse_frame_too_large"
-                    cursor = frame_end
-                    continue
-                try:
-                    self._observe_frame(
-                        data[cursor:frame_end],
-                        endpoint=endpoint, adapter=adapter)
-                except Exception:
-                    pass
-                cursor = frame_end
-            self._framed_offset = cursor
-            tail = length - cursor
-            self.incomplete_frame_bytes = tail
-            if cursor > offset:
+                else:
+                    self._observe_frame(bytes(pending[consumed:frame_end]),
+                                        endpoint=endpoint, adapter=adapter)
+                consumed = frame_end
+                search_from = frame_end
+            if consumed:
+                # Compact once after the chunk. Deleting per frame shifts
+                # the remaining tail repeatedly when one read contains many
+                # SSE events, recreating quadratic work for coalesced input.
+                del pending[:consumed]
+                self._framed_offset += consumed
                 self.delimiter_observed = True
-                self._bytes_at_last_frame = cursor
-            if length > self._held_bytes_total:
-                self._held_bytes_total = length
-                try:
-                    self._last_chunk_at = time.monotonic()
-                except Exception:
-                    pass
-            if tail > self._max_pending:
+                self._bytes_at_last_frame = self._framed_offset
+            if len(pending) > self._max_pending:
                 self.frame_error = True
                 self.frame_error_reason = "sse_frame_too_large"
-                self._framed_offset = length
+                pending.clear()
+            self.incomplete_frame_bytes = len(pending)
+            # A CR/LF delimiter can span four bytes. Retain that overlap
+            # so a split CRLFCRLF separator is never skipped.
+            self._stream_scan_from = max(0, len(pending) - 4)
         except Exception:
             pass
 
@@ -149,6 +160,16 @@ class FramedEvidenceMixin:
         payload = parsed.get("json")
         if _sse_is_responses_start(frame):
             self.responses_started = True
+        try:
+            assistant_or_tool = _sse_has_assistant_output(frame)
+            if assistant_or_tool:
+                self.progress_seen = True
+                if self.first_answer_or_tool_monotonic is None:
+                    self.first_answer_or_tool_monotonic = time.monotonic()
+        except Exception:
+            assistant_or_tool = False
+        if self.responses_started:
+            self.progress_seen = True
         # Protocol vocabulary only: arbitrary provider strings must never
         # become log fields, even when a malformed type contains content.
         known_types = {
@@ -186,7 +207,16 @@ class FramedEvidenceMixin:
         if completed:
             self.terminal_seen = True
             self.terminal_kind = str(completed or "")
+            if not failed and not self.first_terminal_event:
+                self.first_terminal_event = bytes(frame)
         text = ""
+        try:
+            if _payload_has_reasoning(payload):
+                self.reasoning_deltas += 1
+                if self.first_reasoning_monotonic is None:
+                    self.first_reasoning_monotonic = time.monotonic()
+        except Exception:
+            pass
         try:
             if isinstance(payload, dict):
                 text = _extract_output_text(payload) or ""

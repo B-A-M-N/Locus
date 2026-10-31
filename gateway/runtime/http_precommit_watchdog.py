@@ -120,9 +120,7 @@ class PrecommitWatchdog:
                     remaining = PRECOMMIT_HOLD_GRACE_S
             else:
                 remaining = PRECOMMIT_HOLD_GRACE_S
-            if remaining <= 0:
-                remaining = PRECOMMIT_HOLD_GRACE_S
-            self.schedule(remaining)
+            self.schedule(max(0.05, remaining))
         except Exception:
             pass
 

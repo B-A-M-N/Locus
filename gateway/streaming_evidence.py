@@ -74,6 +74,11 @@ class IncrementalStreamEvidence(FramedEvidenceMixin):
         self._max_pending = max(1, int(max_pending_bytes or 0))
         self._max_events = max(1, int(max_events or 0))
         self._framed_offset = 0
+        self._legacy_held_offset = 0
+        self._stream_pending = bytearray()
+        self._stream_scan_from = 0
+        self.first_terminal_event = None
+        self.progress_seen = False
         self.events_seen = 0
         #: Framing-progress clocks (content-free): distinguish transport
         #: progress (bytes/chunks arriving) from parser progress
@@ -83,6 +88,8 @@ class IncrementalStreamEvidence(FramedEvidenceMixin):
         self.delimiter_observed = False
         self.last_event_type = ""
         self._last_frame_at: Optional[float] = None
+        self.first_reasoning_monotonic: Optional[float] = None
+        self.first_answer_or_tool_monotonic: Optional[float] = None
         self._last_chunk_at: Optional[float] = None
         self._held_bytes_total = 0
         self._bytes_at_last_frame = 0
@@ -282,12 +289,19 @@ class IncrementalStreamEvidence(FramedEvidenceMixin):
         try:
             self._matcher.reset()
             self._framed_offset = 0
+            self._legacy_held_offset = 0
+            self._stream_pending = bytearray()
+            self._stream_scan_from = 0
+            self.first_terminal_event = None
+            self.progress_seen = False
             self.events_seen = 0
             self.complete_frame_count = 0
             self.incomplete_frame_bytes = 0
             self.delimiter_observed = False
             self.last_event_type = ""
             self._last_frame_at = None
+            self.first_reasoning_monotonic = None
+            self.first_answer_or_tool_monotonic = None
             self._last_chunk_at = None
             self._held_bytes_total = 0
             self._bytes_at_last_frame = 0

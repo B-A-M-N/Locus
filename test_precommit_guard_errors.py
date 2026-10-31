@@ -102,10 +102,10 @@ class GuardErrorTests(unittest.TestCase):
         self.assertTrue(lines)
         return _json.loads(lines[-1])
 
-    def test_scan_failure_fails_closed(self):
+    def test_incremental_evidence_failure_fails_closed(self):
         with mock.patch(
-                "gateway.streaming.scan_precommit_window",
-                side_effect=RuntimeError("scan boom")):
+                "gateway.streaming.IncrementalStreamEvidence.feed_chunk",
+                side_effect=RuntimeError("evidence boom")):
             with running_upstream(self._serve(GENUINE_BODY)) as upstream:
                 gateway = self._start(upstream)
                 status, _, body = gateway.post(
@@ -127,7 +127,7 @@ class GuardErrorTests(unittest.TestCase):
         real_factory = _fi._make_guard_bridge
         with mock.patch.object(
                 _fi, "_make_guard_bridge",
-                side_effect=lambda request_id: _BoomBridge()):
+                side_effect=lambda request_id, config=None: _BoomBridge()):
             with running_upstream(self._serve(_stub_body())) as upstream:
                 gateway = self._start(upstream)
                 status, _, body = gateway.post(
@@ -148,7 +148,7 @@ class GuardErrorTests(unittest.TestCase):
 
         with mock.patch.object(
                 _fi, "_make_guard_bridge",
-                side_effect=lambda request_id: _BoomBridge()), \
+                side_effect=lambda request_id, config=None: _BoomBridge()), \
             mock.patch("gateway.streaming._legacy_classify_terminal",
                        side_effect=RuntimeError("legacy down")), \
             mock.patch("gateway.streaming._legacy_non_progressing",

@@ -2243,6 +2243,42 @@ class OutputCapProvenanceTests(unittest.TestCase):
         self.assertIsNone(output_cap_field_for_intent(None))
         self.assertIsNone(output_cap_field_for_intent("embeddings"))
 
+    def test_request_preparation_enforces_defaults_without_accounting(self):
+        from types import SimpleNamespace
+        from gateway.runtime.http_budget import apply_output_cap_policy
+
+        class Adapter:
+            def __init__(self, model_max):
+                self.model_max = model_max
+
+            def capabilities(self):
+                return SimpleNamespace(extras={
+                    "max_output_tokens": self.model_max})
+
+        # Model ceiling lowers the interactive default; the helper is
+        # independent of the optional accounting service.
+        payload = {"model": "m"}
+        apply_output_cap_policy(
+            payload=payload, adapter=Adapter(512), intent="chat",
+            verbatim=False, default_max_output_tokens=1024,
+            prefer_default=True)
+        self.assertEqual(payload["max_tokens"], 512)
+
+        # A valid explicit client limit remains authoritative even when it
+        # exceeds the interactive default.
+        explicit = {"model": "m", "max_tokens": 2048}
+        apply_output_cap_policy(
+            payload=explicit, adapter=Adapter(512), intent="chat",
+            verbatim=False, default_max_output_tokens=1024,
+            prefer_default=True)
+        self.assertEqual(explicit["max_tokens"], 2048)
+
+        verbatim = {"model": "m"}
+        apply_output_cap_policy(
+            payload=verbatim, adapter=Adapter(512), intent="chat",
+            verbatim=True, default_max_output_tokens=1024,
+            prefer_default=True)
+        self.assertNotIn("max_tokens", verbatim)
 
 class RecoveryConcurrencyTests(unittest.TestCase):
     """P0-04: degraded state and recovery under concurrency."""

@@ -7,17 +7,14 @@ from typing import Any
 
 def settle_precommit_result(context: Any, result: Any) -> Any:
     """Finalize held stream evidence and amend its terminal attempt result."""
-    H = context.handler
-    _disarm_precommit_watchdog = context.disarm_precommit_watchdog
-    _gate_input_tokens = context.gate_input_tokens
-    _classify_terminal_event = context.classify_terminal_event
-    _release_precommit_live = context.release_precommit_live
+    H = context.wire_writer.handler
+    precommit = context.precommit
     intent = context.intent
     state = context.state
     # The pump is done: pin the gate before settling. A racing
     # watchdog fire either fully precedes (settle sees the stall
     # event) or fully follows (disarmed: the fire is a no-op).
-    _disarm_precommit_watchdog()
+    precommit.disarm_precommit_watchdog()
     attempt_started = float(
         state.get("attempt_started_monotonic", 0.0) or 0.0)
     service_seconds = (
@@ -85,7 +82,7 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
                     pass
                 terminal_event = None
             if terminal_event is not None:
-                input_tokens = _gate_input_tokens()
+                input_tokens = precommit.gate_input_tokens()
                 try:
                     usage_now = getattr(result, "usage", None)
                     token = getattr(usage_now, "input_tokens",
@@ -97,7 +94,7 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
                         input_tokens = value
                 except Exception:
                     pass
-                verdict = _classify_terminal_event(
+                verdict = precommit.classify_terminal_event(
                     terminal_event, input_tokens,
                     held=bytes(held))
         try:
@@ -294,7 +291,7 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
             # truth stands and True is returned.
             nonlocal result
             try:
-                return bool(_release_precommit_live())
+                return bool(precommit.release_precommit_live())
             except Exception as _flush_exc:
                 try:
                     if state.get("headers_sent"):

@@ -4,6 +4,7 @@ from __future__ import annotations
 import sys
 
 from gateway.runtime.operator_control import start_operator_control
+from gateway.runtime.application import GatewayApplication
 
 
 def serve_gateway(
@@ -23,6 +24,8 @@ def serve_gateway(
         max_workers=config.max_inbound_connections,
         header_timeout=config.request_header_timeout,
     )
+    server.application = GatewayApplication(
+        runtime=getattr(handler, "runtime", None))
     print(f"Locus listening on {config.bind}:{config.port}")
     print(f"Upstream: {config.upstream}")
     print(f"Log: {config.log_file}")

@@ -12,6 +12,7 @@ import pytest
 
 from fi_gateway import _cache_evidence, _provider_usage
 from gateway.usage import _cache_ratio
+from gateway.usage import normalize_cache_telemetry
 
 
 class TestCacheEvidenceStates:
@@ -71,6 +72,50 @@ class TestCacheEvidenceStates:
         assert ev.reported is True
         assert ev.anomaly == "cache_fields_disagree"
         assert ev.raw == 5
+
+
+class TestNormalizedProviderCacheTelemetry:
+    @pytest.mark.parametrize(("provider", "usage", "state", "read", "write", "eligible"), [
+        ("openai", {
+            "prompt_tokens": 120, "prompt_tokens_details": {"cached_tokens": 40},
+        }, "HIT", 40, None, 120),
+        ("anthropic", {
+            "input_tokens": 70, "cache_read_input_tokens": 20,
+            "cache_creation_input_tokens": 10,
+        }, "HIT", 20, 10, 100),
+        ("deepseek", {
+            "prompt_tokens": 100, "prompt_cache_hit_tokens": 0,
+            "prompt_cache_miss_tokens": 100,
+        }, "MISS", 0, None, 100),
+        ("freeinference", {
+            "input_tokens": 100, "input_tokens_details": {"cached_tokens": 0},
+            "cache_read_reported": False,
+        }, "UNKNOWN", None, None, 100),
+        ("openai", {"prompt_tokens": 100}, "UNKNOWN", None, None, 100),
+        ("deepseek", {
+            "prompt_tokens": 101, "prompt_cache_hit_tokens": 20,
+            "prompt_cache_miss_tokens": 80,
+        }, "CONFLICT", None, None, 101),
+    ])
+    def test_normalizes_provider_specific_evidence(
+        self, provider, usage, state, read, write, eligible,
+    ):
+        cache = normalize_cache_telemetry(usage, provider=provider)
+        assert cache.observation_state == state
+        assert cache.read_tokens == read
+        assert cache.write_tokens == write
+        assert cache.eligible_input_tokens == eligible
+
+    def test_explicit_unsupported_is_not_unknown_or_zero(self):
+        from gateway.providers.types import CacheTelemetry
+        assert CacheTelemetry.from_tokens(read_supported=False).observation_state == "UNSUPPORTED"
+
+    def test_anthropic_ratio_uses_total_eligible_input(self):
+        cache = normalize_cache_telemetry({
+            "input_tokens": 70, "cache_read_input_tokens": 20,
+            "cache_creation_input_tokens": 10,
+        }, provider="anthropic")
+        assert cache.read_tokens / cache.eligible_input_tokens == 0.2
 
 
 class TestGatewayConsumesTheResponsesFlag:

@@ -67,6 +67,18 @@ class TestLivenessReadiness(unittest.TestCase):
         self.assertIn("opt-b", readiness["degraded_providers"])
         self.assertIn("core-a", readiness["core_usable"])
 
+    def test_readiness_lists_provider_availability_and_verification(self) -> None:
+        health = HealthService()
+        health.report_provider("core-a", ROLE_CORE, usable=True,
+                               verified=False)
+        health.report_provider("opt-b", ROLE_OPTIONAL, usable=False)
+        self.assertEqual(health.readiness()["providers"], [
+            {"provider": "core-a", "role": ROLE_CORE,
+             "usable": True, "verified": False},
+            {"provider": "opt-b", "role": ROLE_OPTIONAL,
+             "usable": False, "verified": True},
+        ])
+
     def test_one_optional_provider_down_does_not_degrade_other_routes(self) -> None:
         health = HealthService()
         health.report_provider("core-a", ROLE_CORE, usable=True)

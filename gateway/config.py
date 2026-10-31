@@ -196,6 +196,13 @@ class GatewayConfig:
     first_byte_timeout: float = 30.0
     read_idle_timeout: float = 150.0
     stream_overall_timeout: float = 600.0
+    #: Default stream lifecycle remains long-running. The interactive
+    #: profile is an explicit operator opt-in with an independent precommit
+    #: no-answer deadline; transport-idle and total lifecycle limits remain
+    #: separate controls.
+    stream_response_profile: str = "long_running"
+    interactive_max_uncommitted_seconds: float = 30.0
+    interactive_default_max_output_tokens: int = 1024
     sse_read_size: int = 16 * 1024
     max_sse_event_size: int = 1024 * 1024
     max_usage_json_bytes: int = 4 * 1024 * 1024

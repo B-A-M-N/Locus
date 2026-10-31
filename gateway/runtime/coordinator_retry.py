@@ -36,6 +36,7 @@ class RetryContext:
     authorize_retry_attempt: Any
     money_is_resolved: Any
     reenter_for_retry: Any
+    retry_wait_observed: Any = None
 
 
 def authorize_retry(context: RetryContext) -> RetryTransition:
@@ -114,6 +115,13 @@ def authorize_retry(context: RetryContext) -> RetryTransition:
                 0.0, context.retry_deadline_s - time.monotonic())
             wait_s = min(float(wait_s or 0.0), remaining_s)
         if wait_s and wait_s > 0:
+            wait_started = time.monotonic()
             time.sleep(wait_s)
+            if context.retry_wait_observed is not None:
+                try:
+                    context.retry_wait_observed(
+                        max(0.0, time.monotonic() - wait_started))
+                except Exception:
+                    pass
     return RetryTransition(
         current_reservation, context.terminal_override, True)

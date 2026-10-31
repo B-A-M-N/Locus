@@ -91,6 +91,20 @@ CACHE_TOKEN_FIELDS: Tuple[str, ...] = (
     "prompt_tokens_details.cached_tokens",
 )
 
+# Narrow diagnostic allowlist persisted beside normalized cache telemetry.
+# Values from this set may be shown as provider evidence; arbitrary usage
+# payload fields (which can contain prompt or response material) never are.
+CACHE_WRITE_FIELDS: Tuple[str, ...] = (
+    "cache_write_tokens",
+    "cache_creation_input_tokens",
+    "cache_creation.ephemeral_5m_input_tokens",
+    "cache_creation.ephemeral_1h_input_tokens",
+)
+CACHE_TELEMETRY_FIELDS: Tuple[str, ...] = (
+    *CACHE_TOKEN_FIELDS, *CACHE_WRITE_FIELDS, "prompt_cache_miss_tokens",
+    "cache_read_reported",
+)
+
 
 @dataclass(frozen=True)
 class CacheEvidence:
@@ -119,9 +133,15 @@ class CacheEvidence:
     anomaly: str = ""
     raw: Optional[int] = None
     reported: bool = False
+    write_authoritative: Optional[int] = None
+    write_anomaly: str = ""
+    raw_write: Optional[int] = None
+    eligible_input_tokens: Optional[int] = None
+    eligible_input_provenance: str = "absent"
+    accounting_basis: str = "unknown"
 
 
-def _cache_evidence(usage: dict) -> CacheEvidence:
+def _cache_evidence(usage: dict, *, provider: str = "") -> CacheEvidence:
     """Cached-token evidence from an upstream usage block.
 
     ``authoritative`` is the first reported count, unless two authoritative
@@ -145,18 +165,19 @@ def _cache_evidence(usage: dict) -> CacheEvidence:
     # while the Responses translator serializes cached_tokens: 0 for SDK
     # compatibility — exactly the ambiguity this flag exists to resolve.
     explicit = usage.get("cache_read_reported")
+    suppress_read_fields = False
     if isinstance(explicit, bool):
         if not explicit:
             # The producer asserts nothing was measured. Even if a numeric
             # field leaked through, honor the assertion: it is the one state
             # that must not be read as a miss.
-            return CacheEvidence(authoritative=None, reported=False)
-        reported_flag = True
+            suppress_read_fields = True
+        reported_flag = explicit
     else:
         reported_flag = False
 
     reported: List[int] = []
-    for field in CACHE_TOKEN_FIELDS:
+    for field in (() if suppress_read_fields else CACHE_TOKEN_FIELDS):
         if "." in field:
             parent, _, child = field.partition(".")
             node = usage.get(parent)
@@ -165,13 +186,134 @@ def _cache_evidence(usage: dict) -> CacheEvidence:
             value = usage.get(field)
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             reported.append(value)
-    if not reported:
-        return CacheEvidence(authoritative=None, reported=reported_flag)
+    read_anomaly = ""
+    raw_read = reported[0] if reported else None
     if len(set(reported)) > 1:
         # Contradictory counters: keep the first for diagnostics, publish nothing.
-        return CacheEvidence(authoritative=None, anomaly="cache_fields_disagree",
-                             raw=reported[0], reported=True)
-    return CacheEvidence(authoritative=reported[0], reported=True)
+        read_anomaly = "cache_fields_disagree"
+    read_count = (None if read_anomaly or not reported else reported[0])
+    read_reported = bool(reported) or reported_flag
+
+    # Cache writes have separate provider fields. Anthropic may report a flat
+    # aggregate or both TTL buckets; only sum the detailed form when every
+    # documented bucket is present, and flag disagreement instead of choosing.
+    write_values: List[int] = []
+    for field in ("cache_write_tokens", "cache_creation_input_tokens"):
+        value = usage.get(field)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            write_values.append(value)
+    creation = usage.get("cache_creation")
+    if isinstance(creation, dict):
+        short = creation.get("ephemeral_5m_input_tokens")
+        long = creation.get("ephemeral_1h_input_tokens")
+        if (isinstance(short, int) and not isinstance(short, bool) and short >= 0
+                and isinstance(long, int) and not isinstance(long, bool) and long >= 0):
+            write_values.append(short + long)
+    write_anomaly = ""
+    raw_write = write_values[0] if write_values else None
+    if len(set(write_values)) > 1:
+        write_anomaly = "cache_write_fields_disagree"
+    write_count = None if write_anomaly or not write_values else write_values[0]
+
+    anthropic_shape = (
+        "anthropic" in str(provider or "").lower()
+        or "cache_read_input_tokens" in usage
+        or "cache_creation_input_tokens" in usage
+        or isinstance(creation, dict)
+    )
+    if anthropic_shape:
+        input_count = usage.get("input_tokens")
+        # Anthropic reports uncached input separately from the cache buckets.
+        # A ratio is valid only when all three terms are explicitly measured.
+        if (isinstance(input_count, int) and not isinstance(input_count, bool)
+                and input_count >= 0 and read_count is not None
+                and write_count is not None and not read_anomaly
+                and not write_anomaly):
+            eligible = input_count + read_count + write_count
+            eligible_source = "reported"
+        else:
+            eligible, eligible_source = None, "absent"
+        basis = "anthropic_input_plus_cache_read_plus_cache_write"
+    else:
+        input_count = usage.get("prompt_tokens", usage.get("input_tokens"))
+        if isinstance(input_count, int) and not isinstance(input_count, bool) and input_count >= 0:
+            eligible, eligible_source = input_count, "reported"
+        else:
+            eligible, eligible_source = None, "absent"
+        basis = "reported_input_includes_cache_read"
+        # DeepSeek's native contract gives an exact identity: prompt tokens
+        # are the sum of cache hits and misses. A contradictory total is not
+        # a usable cache observation (keep the raw hit for diagnostics).
+        prompt_total = usage.get("prompt_tokens")
+        deepseek_hit = usage.get("prompt_cache_hit_tokens")
+        deepseek_miss = usage.get("prompt_cache_miss_tokens")
+        if (isinstance(prompt_total, int) and not isinstance(prompt_total, bool)
+                and isinstance(deepseek_hit, int)
+                and not isinstance(deepseek_hit, bool) and deepseek_hit >= 0
+                and isinstance(deepseek_miss, int)
+                and not isinstance(deepseek_miss, bool) and deepseek_miss >= 0
+                and prompt_total != deepseek_hit + deepseek_miss):
+            read_anomaly = "deepseek_prompt_cache_total_disagrees"
+            read_count = None
+
+    return CacheEvidence(
+        authoritative=read_count,
+        anomaly=read_anomaly,
+        raw=raw_read,
+        reported=read_reported,
+        write_authoritative=write_count,
+        write_anomaly=write_anomaly,
+        raw_write=raw_write,
+        eligible_input_tokens=eligible,
+        eligible_input_provenance=eligible_source,
+        accounting_basis=basis,
+    )
+
+
+def normalize_cache_telemetry(
+    usage: dict, *, provider: str = "", read_supported: Optional[bool] = None,
+):
+    """Normalize provider cache fields once, at the adapter boundary.
+
+    Downstream accounting/logging consumes this typed result and never reparses
+    provider raw usage. ``read_supported`` is adapter-owned knowledge; absence
+    of response fields alone is never treated as unsupported.
+    """
+    from gateway.providers.types import (
+        CacheTelemetry, TokenCount, UsageProvenance,
+    )
+
+    if not isinstance(usage, dict):
+        return CacheTelemetry.from_tokens(read_supported=read_supported)
+    evidence = _cache_evidence(usage, provider=provider)
+    read = (
+        TokenCount(evidence.authoritative, UsageProvenance.REPORTED)
+        if evidence.authoritative is not None else None
+    )
+    write = (
+        TokenCount(evidence.write_authoritative, UsageProvenance.REPORTED)
+        if evidence.write_authoritative is not None else None
+    )
+    eligible = (
+        TokenCount(evidence.eligible_input_tokens, UsageProvenance.REPORTED)
+        if evidence.eligible_input_tokens is not None else None
+    )
+    anomaly = evidence.anomaly or evidence.write_anomaly or None
+    # The input-token denominator is invalid if the read count exceeds it.
+    if (read is not None and eligible is not None
+            and read.value > eligible.value):
+        anomaly = "cache_read_exceeds_eligible_input"
+    if evidence.reported and evidence.authoritative is None and evidence.anomaly:
+        anomaly = evidence.anomaly
+    elif evidence.write_anomaly:
+        anomaly = evidence.write_anomaly
+    return CacheTelemetry.from_tokens(
+        read=read, write=write, eligible_input=eligible,
+        read_supported=read_supported, anomaly=anomaly,
+        accounting_basis=evidence.accounting_basis,
+        raw_read_tokens=evidence.raw,
+        raw_write_tokens=evidence.raw_write,
+    )
 
 
 def _cache_usage_anomaly(cached_tokens: int, total_tokens: int) -> str:

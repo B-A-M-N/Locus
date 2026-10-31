@@ -9,6 +9,7 @@ from typing import Any
 @dataclass
 class StreamChunkContext:
     handler: Any
+    wire_writer: Any
     arm_precommit_watchdog: Any
     classify_terminal_event: Any
     evidence: Any
@@ -42,14 +43,17 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
     PRECOMMIT_HOLD_GRACE_S = context.hold_grace_seconds
     PRECOMMIT_WINDOW_BYTES = context.window_bytes
     state["last_stream_chunk_monotonic"] = time.monotonic()
+    if state.get("first_upstream_byte_monotonic") is None:
+        state["first_upstream_byte_monotonic"] = time.monotonic()
+        started = float(state.get("attempt_started_monotonic", 0.0) or 0.0)
+        if started:
+            latency = max(
+                0.0, state["first_upstream_byte_monotonic"] - started) * 1000
+            state["first_upstream_byte_latency_ms"] = latency
+            # Compatibility field historically described the first chunk.
+            state["first_event_latency_ms"] = latency
     state["stream_chunk_count"] = int(
         state.get("stream_chunk_count", 0) or 0) + 1
-    if not state.get("first_event_latency_ms"):
-        started = float(
-            state.get("attempt_started_monotonic", 0.0) or 0.0)
-        if started:
-            state["first_event_latency_ms"] = max(
-                0.0, time.monotonic() - started) * 1000
     state["upstream_bytes"] += len(chunk)
     state["attempt_upstream_bytes"] += len(chunk)
     if not 200 <= state["headers_status"] < 300:
@@ -79,21 +83,20 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
             return _fail_gate_closed(
                 "disconnect_check: %s: %s"
                 % (type(exc).__name__, exc))
-        # Append under the gate lock; snapshot outside IO.
+        # Append under the gate lock without copying the growing window.
         try:
             if gate is not None:
-                held_bytes, stalled, stall_reason = gate.append(
+                held_size, stalled, stall_reason = gate.append_chunk(
                     chunk, grace_s=PRECOMMIT_HOLD_GRACE_S)
-                # gate.append already snapshots the window: the
-                # immutable bytes need no second copy here.
-                state["precommit_held"] = held_bytes
+                held_bytes = state["precommit_held"]
             else:
                 held = state["precommit_held"]
                 if not isinstance(held, bytearray):
                     held = bytearray(held or b"")
                     state["precommit_held"] = held
                 held.extend(chunk)
-                held_bytes = bytes(held)
+                held_bytes = held
+                held_size = len(held)
                 stalled = False
                 stall_reason = ""
         except Exception as exc:
@@ -109,8 +112,10 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
         # opt-in alone may still forward (documented, no stub
         # guarantee).
         if stalled:
-            if gate is not None and bool(getattr(
-                    gate, "best_effort", False)):
+            reason = (stall_reason or "precommit_stall_timeout")
+            if (reason != "interactive_no_answer_deadline"
+                    and gate is not None and bool(getattr(
+                        gate, "best_effort", False))):
                 try:
                     _release_precommit_live()
                 except Exception as exc:
@@ -118,8 +123,7 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
                         "best_effort_commit: %s: %s"
                         % (type(exc).__name__, exc))
                 return True
-            return _fail_gate_closed(
-                stall_reason or "precommit_stall_timeout")
+            return _fail_gate_closed(reason)
         # Bounded memory: the byte ceiling never implicitly
         # declares success. Without trustworthy classification it
         # applies the explicit overflow policy (fail-closed unless
@@ -128,7 +132,7 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
             window = int(state["precommit_window"])
         except Exception:
             window = PRECOMMIT_WINDOW_BYTES
-        if len(held_bytes) > window:
+        if held_size > window:
             if gate is not None and bool(getattr(
                     gate, "best_effort", False)):
                 try:
@@ -144,64 +148,42 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
                 except Exception:
                     pass
             return _fail_gate_closed("precommit_window_overflow")
-        # Fold new bytes into the attempt's incremental evidence
-        # first (delta-only framing under the hood; the evidence
-        # shares the scan's terminal vocabulary, so the two
-        # cannot disagree on what a terminal is). The expensive
-        # whole-window scan below runs only when new complete
-        # frame(s) arrived since the last scan: the window only
-        # grows by appending frames, so a cached (terminal,
-        # progress) pair stays valid while the evidence frame
-        # count is unchanged. A scan failure is
-        # CLASSIFICATION_ERROR: fail closed, never release, never
-        # treat as progress. Scans run OUTSIDE the gate lock
-        # (bounded CPU over bounded bytes; never a network read).
+        # Consume only newly arrived bytes. The incremental parser owns
+        # terminal and progress evidence; commit/classification snapshots
+        # the raw held window only when needed.
         ev = _evidence()
         if ev is not None:
+            parse_started = time.perf_counter()
             try:
-                ev.feed_held(bytes(held_bytes),
-                             endpoint=gate_endpoint)
-            except Exception:
-                pass
-        try:
-            frames_now = int(
-                getattr(ev, "complete_frame_count", 0) or 0) \
-                if ev is not None else -1
-        except Exception:
-            frames_now = -1
-        scanned_at = state.get("precommit_scanned_frames")
-        if ev is None or scanned_at is None or (
-                frames_now >= 0 and frames_now > scanned_at):
-            try:
-                from gateway.streaming import (
-                    scan_precommit_window,
-                )
-                terminal_event, progress, frame_count = (
-                    scan_precommit_window(
-                        bytes(held_bytes), endpoint=gate_endpoint))
+                ev.feed_chunk(chunk, endpoint=gate_endpoint)
             except Exception as exc:
-                try:
-                    from gateway.streaming import TerminalGuardVerdict
-                    verdict = TerminalGuardVerdict(
-                        no_progress=True,
-                        classification_error=True,
-                        classification_error_reason=(
-                            "scan: %s: %s"
-                            % (type(exc).__name__, exc)),
-                        detector="scan_precommit_window",
-                        guard_reason="precommit scan failure")
-                except Exception:
-                    verdict = None
                 return _fail_gate_closed(
-                    "precommit_scan_error", verdict)
-            state["precommit_scanned_frames"] = (
-                frames_now if frames_now >= 0 else frame_count)
-            state["precommit_scan_terminal"] = terminal_event
-            state["precommit_scan_progress"] = bool(progress)
-        else:
-            terminal_event = state.get("precommit_scan_terminal")
-            progress = bool(
-                state.get("precommit_scan_progress", False))
+                    "precommit_evidence_error: %s: %s"
+                    % (type(exc).__name__, exc))
+            finally:
+                state["gateway_parse_cpu_ms"] = float(
+                    state.get("gateway_parse_cpu_ms", 0.0) or 0.0) + max(
+                        0.0, time.perf_counter() - parse_started) * 1000
+        if ev is None:
+            return _fail_gate_closed("precommit_evidence_unavailable")
+        started = float(state.get("attempt_started_monotonic", 0.0) or 0.0)
+        if started:
+            first_reasoning = getattr(
+                ev, "first_reasoning_monotonic", None)
+            if first_reasoning is not None and state.get(
+                    "first_reasoning_latency_ms") is None:
+                state["first_reasoning_latency_ms"] = max(
+                    0.0, float(first_reasoning) - started) * 1000
+            first_output = getattr(
+                ev, "first_answer_or_tool_monotonic", None)
+            if first_output is not None and state.get(
+                    "first_answer_or_tool_latency_ms") is None:
+                state["first_answer_or_tool_latency_ms"] = max(
+                    0.0, float(first_output) - started) * 1000
+        state["precommit_scanned_frames"] = int(
+            getattr(ev, "complete_frame_count", 0) or 0)
+        terminal_event = getattr(ev, "first_terminal_event", None)
+        progress = bool(getattr(ev, "progress_seen", False))
         try:
             if ev is not None and bool(
                     getattr(ev, "frame_error", False)):
@@ -341,20 +323,17 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
         _send_downstream_headers(state["headers_status"])
     try:
         out = redactor.feed(chunk)
-        if out:
-            H.wfile.write(out)
-            state["bytes_relayed"] += len(out)
-            state["bytes_committed"] += len(out)
-            # Raw incremental relay: no Content-Length or chunk
-            # framing goes out, so only connection close can
-            # delimit this response (legacy closed streamed
-            # responses too). Record that termination needs close.
-            state["streamed_raw"] = True
+        if out and not context.wire_writer.write_stream_bytes(out):
+            return False
     except (BrokenPipeError, ConnectionResetError,
             ConnectionAbortedError):
         state["write_failed"] = True
         state["downstream_disconnected"] = True
         return False
+    # Raw incremental relay: no Content-Length or chunk framing goes
+    # out, so only connection close can delimit this response.
+    if out:
+        state["streamed_raw"] = True
     if H._client_is_disconnected():
         state["downstream_disconnected"] = True
         return False

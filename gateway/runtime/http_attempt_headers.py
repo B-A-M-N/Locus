@@ -18,6 +18,9 @@ class HeaderPhaseContext:
     environment: str
     request_id: str
     observe: Any
+    hold_grace_seconds: float = PRECOMMIT_HOLD_GRACE_S
+    window_bytes: int = PRECOMMIT_WINDOW_BYTES
+    max_uncommitted_seconds: Any = None
 
 
 def report_attempt_headers(context: HeaderPhaseContext, status: int,
@@ -37,6 +40,15 @@ def report_attempt_headers(context: HeaderPhaseContext, status: int,
     # A new physical attempt starts its own byte count here, ahead
     # of any body byte (buffered bodies are filled in at _deliver).
     state["attempt_upstream_bytes"] = 0
+    state["first_event_latency_ms"] = 0.0
+    state["first_upstream_byte_latency_ms"] = 0.0
+    state["first_reasoning_latency_ms"] = None
+    state["first_answer_or_tool_latency_ms"] = None
+    state["first_downstream_commit_latency_ms"] = None
+    state["precommit_hold_ms"] = None
+    state["first_upstream_byte_monotonic"] = None
+    state["gateway_parse_cpu_ms"] = 0.0
+    state["downstream_write_block_ms"] = 0.0
     # A new physical attempt re-arms the precommit window: held
     # bytes from a previous attempt must never leak into this
     # one's gate (and a previous verdict stays on its own
@@ -87,11 +99,16 @@ def report_attempt_headers(context: HeaderPhaseContext, status: int,
     state["precommit_generation"] = new_generation
     try:
         state["precommit_gate"] = PrecommitGate(
-            window=int(state.get("precommit_window") or PRECOMMIT_WINDOW_BYTES),
+            window=int(state.get("precommit_window") or context.window_bytes),
             generation=new_generation,
-            grace_s=PRECOMMIT_HOLD_GRACE_S)
+            grace_s=context.hold_grace_seconds,
+            max_uncommitted_seconds=context.max_uncommitted_seconds)
     except Exception:
         state["precommit_gate"] = None
+    # The request state and gate expose one append-only held window. The
+    # gate lock owns mutations; snapshots are made only at commit/settle.
+    if state.get("precommit_gate") is not None:
+        state["precommit_held"] = state["precommit_gate"].buffer
     # A new physical attempt starts with empty semantic evidence:
     # an earlier attempt's text buffer must never leak into this
     # one's gate (and a previous verdict stays on its own attempt

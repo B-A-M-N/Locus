@@ -6,9 +6,20 @@ from typing import Any
 from gateway.runtime.context import (
     RequestPlan, RequestResources, RuntimeGeneration, new_logical_request_id,
 )
-from gateway.runtime.coordinator_support import *  # shared protocol helpers
 
 class CoordinatorPreparationMixin:
+    def _runtime_for_request(self) -> Any:
+        """Return the application runtime only when manager ownership agrees."""
+        server = getattr(self.handler, "server", None)
+        application = getattr(server, "application", None)
+        runtime = getattr(application, "runtime", None)
+        if runtime is None:
+            runtime = getattr(self.handler, "runtime", None)
+        if (runtime is not None and getattr(runtime, "manager", None)
+                is getattr(self.handler, "config_manager", None)):
+            return runtime
+        return None
+
     def prepare_request(self) -> RuntimeGeneration:
         """Pin one generation for the whole logical request.
 
@@ -19,13 +30,8 @@ class CoordinatorPreparationMixin:
         mid-flight reload can never mix two generations inside one
         logical request.
         """
-        runtime = getattr(self.handler, "runtime", None)
-        # Trust an attached runtime only when it belongs to the handler's
-        # current manager: a directly swapped manager (or a runtime leaked
-        # from an unrelated serving setup) must fall back to legacy
-        # pinning, never to a stale generation.
-        if (runtime is not None and getattr(runtime, "manager", None)
-                is getattr(self.handler, "config_manager", None)):
+        runtime = self._runtime_for_request()
+        if runtime is not None:
             generation = runtime.generation
             # Shadow as instance attributes so a mid-flight reload can
             # never mix two generations inside one logical request.
@@ -89,6 +95,13 @@ class CoordinatorPreparationMixin:
         )
 
         handler = self.handler
+        runtime = self._runtime_for_request()
+        if runtime is not None and runtime.publication_failure:
+            return (
+                "error", 503, "runtime_publication_incomplete",
+                "gateway runtime publication is incomplete; dispatch is "
+                "temporarily unavailable",
+            )
         route = handler._select_route()
         if route is None:
             return ("route_error", None)

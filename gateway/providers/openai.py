@@ -275,7 +275,9 @@ class OpenAIAdapter(FramedStreamAdapter):
         output_value = usage.get("output_tokens", usage.get("completion_tokens"))
         input_count = input_value if isinstance(input_value, int) else None
         output_count = output_value if isinstance(output_value, int) else None
-        cached = _nested_cached_tokens(usage)
+        from gateway.usage import normalize_cache_telemetry
+        cache = normalize_cache_telemetry(usage, provider=self.name)
+        cached = cache.read_tokens
         return ProviderUsage(
             input_tokens=TokenCount(
                 input_count if input_count is not None else self._estimate(request_body),
@@ -288,6 +290,15 @@ class OpenAIAdapter(FramedStreamAdapter):
             cached_input_tokens=(
                 TokenCount(cached, UsageProvenance.REPORTED) if cached is not None else None
             ),
+            cache_read_tokens=(
+                TokenCount(cached, UsageProvenance.REPORTED)
+                if cached is not None else None
+            ),
+            cache_write_tokens=(
+                TokenCount(cache.write_tokens, UsageProvenance.REPORTED)
+                if cache.write_tokens is not None else None
+            ),
+            cache_telemetry=cache,
             model=(request.model if request else ""),
             raw=dict(usage),
         )
@@ -396,7 +407,9 @@ class OpenAIAdapter(FramedStreamAdapter):
             return None
         input_value = node.get("input_tokens", node.get("prompt_tokens"))
         output_value = node.get("output_tokens", node.get("completion_tokens"))
-        cached = _nested_cached_tokens(node)
+        from gateway.usage import normalize_cache_telemetry
+        cache = normalize_cache_telemetry(node, provider="openai")
+        cached = cache.read_tokens
         return ProviderUsage(
             input_tokens=(
                 TokenCount(int(input_value), UsageProvenance.REPORTED)
@@ -411,5 +424,14 @@ class OpenAIAdapter(FramedStreamAdapter):
             cached_input_tokens=(
                 TokenCount(cached, UsageProvenance.REPORTED) if cached is not None else None
             ),
+            cache_read_tokens=(
+                TokenCount(cached, UsageProvenance.REPORTED)
+                if cached is not None else None
+            ),
+            cache_write_tokens=(
+                TokenCount(cache.write_tokens, UsageProvenance.REPORTED)
+                if cache.write_tokens is not None else None
+            ),
+            cache_telemetry=cache,
             raw=dict(node),
         )

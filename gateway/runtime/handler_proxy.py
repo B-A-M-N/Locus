@@ -1,18 +1,21 @@
 """Provider forwarding and request transport methods for the HTTP handler."""
 from __future__ import annotations
 
-import json
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from gateway.credentials.resolution import ManagedCredentialUnavailable
 from gateway.lifecycle import retry_delay, retryable_failure
 from gateway.observability.logentry import RequestLogEntry, bounded_log_field as _bounded_log_field
-from gateway.routing import _safe_provider_identifier, canonical_model_id
+from gateway.routing import _safe_provider_identifier
 from gateway.retries import classify_request_size
-from gateway.runtime import http as _runtime_http_mod
-from gateway.runtime.schema import sanitize_unsupported_schema_patterns
+from gateway.runtime.proxy_request import (
+    PreparedProxyRequest,
+    ProxyRequestBodyUnavailable,
+    ProxyRequestRejected,
+    prepare_proxy_request,
+)
+from gateway.runtime.proxy_execution import execute_admitted_proxy_request
 from gateway.usage import estimate_tokens
 
 from gateway.runtime.proxy_admission import ProxyAdmissionResponseMixin
@@ -80,41 +83,27 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
         # reference on every early return (invalid body, denied model,
         # routing failure, admission rejection) before the settling
         # cleanup ran.
-        # Bodyless requests (notably GET /v1/models) do not require or expect
-        # Content-Length. Only body-bearing methods go through _read_body().
-        body = b"" if method in {"GET", "HEAD", "DELETE"} else self._read_body()
-        if body is None:
+        prepared = prepare_proxy_request(self, _coordinator, _plan, method)
+        if isinstance(prepared, ProxyRequestBodyUnavailable):
             return
-        request_has_safeguards = False
-        if body:
-            try:
-                request_payload = json.loads(body)
-                request_has_safeguards = (
-                    isinstance(request_payload, dict)
-                    and "safeguards" in request_payload
-                )
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                pass
-        body, sanitized_patterns = sanitize_unsupported_schema_patterns(body)
-        session_id = _safe_provider_identifier(
-            self.headers.get("X-FI-Local-Session", "")
-            or self.headers.get("X-Session-Id", ""),
-            128,
-        )
-        raw_model = self._extract_model(body)
-        route_model = canonical_model_id(raw_model)
         # Model scope, executable routing, and target binding run through
         # the coordinator: a denied or unroutable request fails here,
         # before admission, without consuming a queue slot or contacting
         # the upstream. The bound plan carries the validated target every
         # downstream stage reads from.
-        _bound = _coordinator.bind_executable_plan(
-            _plan, body, raw_model, route_model, method)
-        if _bound[0] != "ok":
-            _, _status, _code, _message = _bound
-            self._send_client_error(_status, _code, _message)
+        if isinstance(prepared, ProxyRequestRejected):
+            self._send_client_error(
+                prepared.status, prepared.code, prepared.message)
             return
-        _, _plan, body, route_model, route_model_resolved = _bound
+        assert isinstance(prepared, PreparedProxyRequest)
+        _plan = prepared.plan
+        body = prepared.body
+        request_has_safeguards = prepared.request_has_safeguards
+        sanitized_patterns = prepared.sanitized_patterns
+        session_id = prepared.session_id
+        raw_model = prepared.raw_model
+        route_model = prepared.route_model
+        route_model_resolved = prepared.route_model_resolved
         # Bridge for the downstream readers below (credential selection,
         # destination, logging): they consume the bound target until the
         # execution stages own them.
@@ -262,99 +251,15 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
             priority=priority)
         admission_holder.attach(admission_event)
 
-        # C1-01: one cleanup scope owns everything acquired after
-        # admission -- the holder, the request scope, the credential
-        # lease and the log. Every failure below settles through
-        # settle_delegation (holder released, scope closed, log
-        # completed exactly once); only the response mapping differs.
-        # Resolve and acquire the upstream credential once for this
-        # logical request, AFTER validation and admission, and preserve
-        # it across every retry and streaming attempt (see below).
-        # Credential selection follows the bound executable target
-        # through the coordinator: the target's actual provider/account
-        # when a router decided, the route-derived identity otherwise.
-        # Leases register with the request scope immediately.
-        # C1-05: passthrough only through explicit validated policy.
-        # The default (None) keeps the coordinator's fail-closed rule:
-        # a configured manager with no assignable key raises a typed
-        # local failure with zero upstream calls instead of silently
-        # forwarding the client's credential as a substitute.
-        # allow_legacy_credential_passthrough=True is the deliberate
-        # operator opt-in to the historical silent downgrade.
-        request_resources = None
-        try:
-            request_resources = _coordinator.reserve_resources(_plan)
-            if getattr(self.config,
-                       "allow_legacy_credential_passthrough", False):
-                _credential_policy = True
-            else:
-                _credential_policy = None
-            try:
-                _credential_binding = _coordinator.acquire_credential(
-                    _plan, request_resources,
-                    allow_passthrough=_credential_policy,
-                    selected_credential=_credential_selection)
-            except ManagedCredentialUnavailable as exc:
-                # Typed local failure: record the gateway error, send
-                # it, then settle (release holder, close scope,
-                # complete log) and return without dispatching.
-                log_entry.http_status = exc.status
-                log_entry.downstream_status = exc.status
-                log_entry.gateway_error_code = exc.code
-                log_entry.error = str(exc)
-                log_entry.failure_category = "gateway_identity"
-                log_entry.final_gateway_outcome = exc.code
-                self._send_client_error(exc.status, exc.code, str(exc))
-                _coordinator.settle_delegation(
-                    admission_holder, request_resources, log_entry)
-                return
-            credential_lease = _credential_binding.lease
-            credential_record = (
-                credential_lease.record
-                if credential_lease is not None else None)
-            upstream_api_key = _credential_binding.secret
-            # Collect, once per logical request, every secret VALUE that
-            # could be echoed back by the upstream and cross the
-            # gateway->client boundary in a response header or body:
-            #   1. the managed upstream credential used for THIS request
-            #      (the critical one);
-            #   2. in pass-through mode (no managed key) the client's own
-            #      Authorization / X-Api-Key values, which
-            #      build_outbound_headers forwards upstream AS the
-            #      upstream credential;
-            #   3. defense in depth: the gateway's own configured secrets
-            #      (client credential secrets and the status API key),
-            #      which a hostile or misbehaving upstream could learn
-            #      and echo.
-            # Invariant: a value sent upstream must never reappear
-            # downstream. Redaction is DOWNSTREAM-ONLY — what is sent
-            # upstream is untouched.
-            downstream_secrets = self._collect_downstream_secrets(
-                upstream_api_key,
-            )
-            # One shared-guard bridge per logical request: retries share
-            # its state.
-            self._new_guard_bridge(request_id)
-
-            # The gateway.runtime.http executor owns the attempt loop for
-            # adapter-translated traffic and verbatim passthrough for
-            # everything else (still inside the single C1-01 cleanup
-            # scope opened after admission).
-            _runtime_http_mod.execute_coordinator_request(
-                self, _coordinator, _plan, request_resources,
-                _credential_binding, method=method, body=body,
-                route_model=route_model,
-                route_model_resolved=route_model_resolved,
-                downstream_secrets=downstream_secrets,
-                log_entry=log_entry, request_id=request_id,
-                client=client, est_tokens=est_tokens,
-                size_bucket=size_bucket,
-                admission_holder=admission_holder,
-            )
-        except Exception:
-            _coordinator.settle_delegation(
-                admission_holder, request_resources, log_entry)
-            raise
-        _coordinator.settle_delegation(
-            admission_holder, request_resources, log_entry)
-        return
+        execute_admitted_proxy_request(
+            self, _coordinator, _plan,
+            selected_credential=_credential_selection,
+            method=method, body=body,
+            route_model=route_model,
+            route_model_resolved=route_model_resolved,
+            log_entry=log_entry, request_id=request_id,
+            client=client, est_tokens=est_tokens,
+            size_bucket=size_bucket,
+            admission_holder=admission_holder,
+            new_guard_bridge=lambda: self._new_guard_bridge(request_id),
+        )

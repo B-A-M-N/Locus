@@ -33,6 +33,7 @@ import argparse
 import hashlib
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -721,6 +722,89 @@ def check_pinning():
         up.close()
 
 
+@check("9-control-route-kill-switch")
+def check_control_route_kill_switch():
+    """Exercise the installed Unix control plane against a live gateway."""
+    from gateway.credentials import route_state
+    from gateway.runtime.operator_control import start_operator_control
+
+    saved_socket = os.environ.get("FI_GW_CONTROL_SOCKET")
+    up = MockUpstream()
+    gw = None
+    control_server = None
+    try:
+        up.responder = lambda h: chunked(h, [GENUINE_SSE])
+        gw = Gateway(up.url)
+        gw.config.status_api_key = "control-smoke-token"
+        with tempfile.TemporaryDirectory(prefix="locus-control-smoke-") as td:
+            socket_path = os.path.join(td, "control.sock")
+            os.environ["FI_GW_CONTROL_SOCKET"] = socket_path
+            control_server = start_operator_control(
+                gw.config, GatewayHandler, gw.server,
+                stop_receipt=lambda *args: {},
+            )
+            _expect(control_server is not None,
+                    "operator control server did not start")
+
+            def command(name, arguments):
+                request = json.dumps({
+                    "token": "control-smoke-token",
+                    "command": name,
+                    "arguments": arguments,
+                }).encode("utf-8") + b"\n"
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                    conn.settimeout(5.0)
+                    conn.connect(socket_path)
+                    conn.sendall(request)
+                    chunks = []
+                    while True:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        if b"\n" in chunk:
+                            break
+                return json.loads(b"".join(chunks).split(b"\n", 1)[0])
+
+            disabled = command("disable_route", {
+                "environment": "freeinference",
+                "reason": "installed smoke",
+            })
+            _expect(disabled.get("ok") is True,
+                    "disable_route failed: %r" % disabled)
+            status, _, _ = gw.post("/v1/chat/completions", CHAT_BODY)
+            _expect(status != 200,
+                    "disabled route returned success: %r" % status)
+            _expect(up.hit_count() == 0,
+                    "disabled route dispatched upstream traffic")
+
+            enabled = command("enable_route", {
+                "environment": "freeinference",
+            })
+            _expect(enabled.get("ok") is True,
+                    "enable_route failed: %r" % enabled)
+            status, _, body = gw.post("/v1/chat/completions", CHAT_BODY)
+            _expect(status == 200,
+                    "enabled route failed: %r %r" % (status, body[:160]))
+            _expect(up.hit_count() == 1,
+                    "enabled route did not dispatch exactly once")
+        return "disable blocked dispatch; enable restored one successful dispatch"
+    finally:
+        try:
+            route_state.enable_route("freeinference")
+        except Exception:
+            pass
+        if control_server is not None:
+            control_server.stop()
+        if gw is not None:
+            gw.stop()
+        up.close()
+        if saved_socket is None:
+            os.environ.pop("FI_GW_CONTROL_SOCKET", None)
+        else:
+            os.environ["FI_GW_CONTROL_SOCKET"] = saved_socket
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--wheel", required=True)
@@ -740,6 +824,7 @@ def main():
         check_retry()
         check_disconnect()
         check_pinning()
+        check_control_route_kill_switch()
     finally:
         for name, value in saved_managed.items():
             os.environ[name] = value

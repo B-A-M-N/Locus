@@ -114,6 +114,12 @@ def gateway_config_from_env(config_type, max_queue_wait_seconds: float):
         first_byte_timeout=float(os.environ.get("FI_GW_FIRST_BYTE_TIMEOUT", "30")),
         read_idle_timeout=float(os.environ.get("FI_GW_READ_IDLE_TIMEOUT", "150")),
         stream_overall_timeout=float(os.environ.get("FI_GW_STREAM_TIMEOUT", "600")),
+        stream_response_profile=os.environ.get(
+            "FI_GW_STREAM_RESPONSE_PROFILE", "long_running").strip().lower(),
+        interactive_max_uncommitted_seconds=float(os.environ.get(
+            "FI_GW_INTERACTIVE_MAX_UNCOMMITTED_SECONDS", "30")),
+        interactive_default_max_output_tokens=int(os.environ.get(
+            "FI_GW_INTERACTIVE_DEFAULT_MAX_OUTPUT_TOKENS", "1024")),
         sse_read_size=int(os.environ.get("FI_GW_SSE_READ_SIZE", str(16 * 1024))),
         max_sse_event_size=int(os.environ.get("FI_GW_MAX_SSE_EVENT_SIZE", str(1024 * 1024))),
         max_usage_json_bytes=int(os.environ.get("FI_GW_MAX_USAGE_JSON_BYTES", str(4 * 1024 * 1024))),

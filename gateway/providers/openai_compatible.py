@@ -290,7 +290,9 @@ class OpenAICompatibleAdapter(FramedStreamAdapter):
         input_count = raw_value if isinstance(raw_value, int) else None
         raw_out = usage.get("completion_tokens")
         output_count = raw_out if isinstance(raw_out, int) else None
-        cached = _nested_cached_tokens(usage)
+        from gateway.usage import normalize_cache_telemetry
+        cache = normalize_cache_telemetry(usage, provider=self.name)
+        cached = cache.read_tokens
         return ProviderUsage(
             input_tokens=TokenCount(
                 input_count if input_count is not None else self._estimate(request_body),
@@ -304,6 +306,15 @@ class OpenAICompatibleAdapter(FramedStreamAdapter):
                 TokenCount(cached, UsageProvenance.REPORTED)
                 if cached is not None else None
             ),
+            cache_read_tokens=(
+                TokenCount(cached, UsageProvenance.REPORTED)
+                if cached is not None else None
+            ),
+            cache_write_tokens=(
+                TokenCount(cache.write_tokens, UsageProvenance.REPORTED)
+                if cache.write_tokens is not None else None
+            ),
+            cache_telemetry=cache,
             model=(request.model if request else str(usage.get("model") or "")),
             raw=dict(usage),
         )
@@ -345,15 +356,27 @@ class OpenAICompatibleAdapter(FramedStreamAdapter):
             return
         usage = payload.get("usage")
         if isinstance(usage, dict):
+            from gateway.usage import normalize_cache_telemetry
+            cache = normalize_cache_telemetry(usage, provider=self.name)
+            cached = cache.read_tokens
             yield StreamEvent(
                 kind=StreamEventKind.USAGE,
                 usage=ProviderUsage(
                     input_tokens=_reported_or_none(usage.get("prompt_tokens")),
                     output_tokens=_reported_or_none(usage.get("completion_tokens")),
                     cached_input_tokens=(
-                        TokenCount(c, UsageProvenance.REPORTED)
-                        if (c := _nested_cached_tokens(usage)) is not None else None
+                        TokenCount(cached, UsageProvenance.REPORTED)
+                        if cached is not None else None
                     ),
+                    cache_read_tokens=(
+                        TokenCount(cached, UsageProvenance.REPORTED)
+                        if cached is not None else None
+                    ),
+                    cache_write_tokens=(
+                        TokenCount(cache.write_tokens, UsageProvenance.REPORTED)
+                        if cache.write_tokens is not None else None
+                    ),
+                    cache_telemetry=cache,
                     raw=dict(usage),
                 ),
             )
@@ -394,14 +417,5 @@ def _reported_or_none(value: Any) -> Optional[TokenCount]:
 
 
 def _nested_cached_tokens(usage: Mapping[str, Any]) -> Optional[int]:
-    for direct in ("cached_tokens", "cache_read_tokens"):
-        value = usage.get(direct)
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            return value
-    for parent in ("prompt_tokens_details", "input_tokens_details"):
-        node = usage.get(parent)
-        if isinstance(node, dict):
-            value = node.get("cached_tokens")
-            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                return value
-    return None
+    from gateway.usage import normalize_cache_telemetry
+    return normalize_cache_telemetry(dict(usage)).read_tokens

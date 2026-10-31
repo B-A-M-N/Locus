@@ -14,6 +14,7 @@ import tempfile
 import threading
 import unittest
 import urllib.request
+from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from fi_gateway import GatewayHandler
@@ -115,6 +116,47 @@ class TestGatewayCacheEvidenceOverHttp(unittest.TestCase):
         })
         self.assertEqual(entry["cached_input_tokens"], 241000)
         self.assertAlmostEqual(entry["cache_ratio"], 241000 / 241678, places=6)
+
+    def test_log_has_cache_write_and_provenance(self):
+        entry = self._run_once({
+            "input_tokens": 70,
+            "cache_read_input_tokens": 20,
+            "cache_creation_input_tokens": 10,
+            "output_tokens": 4,
+        })
+        self.assertEqual(entry["cache_read_tokens"], 20)
+        self.assertEqual(entry["cache_write_tokens"], 10)
+        self.assertEqual(entry["cache_eligible_input_tokens"], 100)
+        self.assertEqual(entry["cache_observation_state"], "HIT")
+        self.assertEqual(entry["cache_accounting_basis"],
+                         "anthropic_input_plus_cache_read_plus_cache_write")
+        self.assertEqual(entry["cache_ratio"], 0.2)
+
+    def test_attempt_identity_uses_pinned_environment_and_bound_target(self):
+        from gateway.runtime.http_attempt_record import record_delivery_attempt
+
+        state = {
+            "attempt_upstream_bytes": 0,
+            "upstream_bytes": 0,
+            "upstream_is_sse": False,
+        }
+        log_entry = SimpleNamespace(
+            physical_attempts=[], physical_attempt_count=0,
+            timeout_phase="",
+        )
+        result = SimpleNamespace(
+            status=200, body=b"ok", error=None, terminal_incomplete=False,
+            target=SimpleNamespace(provider="meta", account="account-7"),
+        )
+        record_delivery_attempt(
+            state=state, log_entry=log_entry, result=result,
+            attempt_id="attempt-1", attempt_number=1, service_seconds=0.01,
+            identity_metadata={}, environment="jev",
+        )
+        attempt = log_entry.physical_attempts[0]
+        self.assertEqual(attempt["environment"], "jev")
+        self.assertEqual(attempt["provider"], "meta")
+        self.assertEqual(attempt["account"], "account-7")
 
 
 if __name__ == "__main__":

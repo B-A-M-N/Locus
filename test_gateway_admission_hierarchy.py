@@ -13,7 +13,12 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from dataclasses import FrozenInstanceError, replace
 
+from gateway.admission_policy import (
+    AdmissionPolicySnapshot,
+    evaluate_admission_policy,
+)
 from gateway.admission import (
     MAX_BUDGET_CLIENT_KEY_LENGTH,
     MAX_BUDGET_TRACKED_ACCOUNTS,
@@ -47,6 +52,69 @@ class SharedBudgetTestBase(unittest.TestCase):
         return AdmissionController(
             config or make_config(), shared_budget=budget
         )
+
+
+class TestAdmissionPolicySnapshot(unittest.TestCase):
+    def test_first_rejection_preserves_hierarchical_order(self):
+        snapshot = AdmissionPolicySnapshot(
+            gateway_active=0, gateway_limit=1,
+            provider_active=0, provider_limit=1,
+            client_active=0, client_limit=1,
+            client_rpm_count=0, client_rpm_limit=0,
+            client_spend=0.0, client_spend_limit=0.0,
+            account_active=0, account_limit=0,
+            credential_active=0, credential_limit=0,
+            has_credential=False,
+        )
+        self.assertEqual(
+            evaluate_admission_policy(replace(snapshot, gateway_active=1)),
+            "gateway_capacity",
+        )
+        self.assertEqual(
+            evaluate_admission_policy(replace(
+                snapshot, provider_active=1)),
+            "provider_capacity",
+        )
+        self.assertEqual(
+            evaluate_admission_policy(replace(snapshot, client_active=1)),
+            "client_capacity",
+        )
+        self.assertEqual(
+            evaluate_admission_policy(replace(
+                snapshot, client_rpm_count=1, client_rpm_limit=1)),
+            "client_rate_limit",
+        )
+        self.assertEqual(
+            evaluate_admission_policy(replace(
+                snapshot, client_spend=1.0, client_spend_limit=1.0)),
+            "client_spend_limit",
+        )
+        self.assertEqual(
+            evaluate_admission_policy(replace(
+                snapshot, account_active=1, account_limit=1)),
+            "account_capacity",
+        )
+        self.assertEqual(
+            evaluate_admission_policy(replace(
+                snapshot, has_credential=True,
+                credential_active=1, credential_limit=1)),
+            "credential_capacity",
+        )
+
+    def test_snapshot_is_immutable_and_logical_retries_skip_rpm(self):
+        snapshot = AdmissionPolicySnapshot(
+            gateway_active=0, gateway_limit=1,
+            provider_active=0, provider_limit=0,
+            client_active=0, client_limit=1,
+            client_rpm_count=8, client_rpm_limit=1,
+            client_spend=0.0, client_spend_limit=0.0,
+            account_active=0, account_limit=0,
+            credential_active=0, credential_limit=0,
+            has_credential=False, skip_rpm_count=True,
+        )
+        self.assertEqual(evaluate_admission_policy(snapshot), "")
+        with self.assertRaises(FrozenInstanceError):
+            snapshot.client_limit = 10
 
 
 class TestGatewayWideSharedBudget(SharedBudgetTestBase):

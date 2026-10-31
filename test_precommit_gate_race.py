@@ -33,6 +33,20 @@ from gateway.runtime.http import (
 
 
 class GateOwnershipTests(unittest.TestCase):
+    def test_interactive_deadline_is_absolute_and_distinct_from_idle_grace(self):
+        gate = PrecommitGate(
+            generation=10, grace_s=0.2, max_uncommitted_seconds=0.05)
+        gate.append_chunk(b"reasoning-1", grace_s=0.2)
+        absolute_deadline = gate.uncommitted_deadline
+        time.sleep(0.03)
+        gate.append_chunk(b"reasoning-2", grace_s=0.2)
+        self.assertEqual(gate.deadline, absolute_deadline)
+        time.sleep(0.03)
+        _size, stalled, reason = gate.append_chunk(b"late-answer")
+        self.assertTrue(stalled)
+        self.assertEqual(reason, "interactive_no_answer_deadline")
+        self.assertEqual(gate.stall_reason, "interactive_no_answer_deadline")
+
     def test_watchdog_signal_writes_nothing(self):
         # The signal-only contract: firing from a timer thread mutates
         # gate state (policy + event) but performs no IO. There is no

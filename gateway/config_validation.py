@@ -148,6 +148,16 @@ def validate_gateway_config(config: GatewayConfig) -> str:
     if config.default_max_output_tokens < 0:
         raise ValueError(
             "default maximum output tokens must not be negative")
+    if config.stream_response_profile not in {"long_running", "interactive"}:
+        raise ValueError(
+            "LOCUS_STREAM_RESPONSE_PROFILE must be 'long_running' or 'interactive'")
+    if config.interactive_max_uncommitted_seconds not in {15, 30, 45, 15.0, 30.0, 45.0}:
+        raise ValueError(
+            "LOCUS_INTERACTIVE_MAX_UNCOMMITTED_SECONDS must be 15, 30, or 45")
+    if (isinstance(config.interactive_default_max_output_tokens, bool)
+            or config.interactive_default_max_output_tokens <= 0):
+        raise ValueError(
+            "LOCUS_INTERACTIVE_DEFAULT_MAX_OUTPUT_TOKENS must be positive")
     if config.circuit_breaker_threshold <= 0:
         raise ValueError("circuit breaker threshold must be positive")
     if config.circuit_breaker_window_seconds <= 0:

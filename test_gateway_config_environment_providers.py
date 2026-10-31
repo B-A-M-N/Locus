@@ -9,7 +9,9 @@ binding table must map EVERY configured environment.
 from __future__ import annotations
 
 import unittest
+import os
 from dataclasses import replace
+from unittest import mock
 
 from gateway.config import (
     ClientCredential,
@@ -37,6 +39,37 @@ def _base_config(**overrides) -> GatewayConfig:
 
 
 class TestParseEnvironmentProviders(unittest.TestCase):
+    def test_stream_profile_honors_locus_precedence_and_legacy_alias(self) -> None:
+        with mock.patch.dict(os.environ, {
+            "LOCUS_STREAM_RESPONSE_PROFILE": "interactive",
+            "FI_GW_STREAM_RESPONSE_PROFILE": "long_running",
+            "LOCUS_INTERACTIVE_MAX_UNCOMMITTED_SECONDS": "45",
+            "FI_GW_INTERACTIVE_MAX_UNCOMMITTED_SECONDS": "15",
+        }, clear=True):
+            config = GatewayConfig.from_env()
+            self.assertEqual(config.stream_response_profile, "interactive")
+            self.assertEqual(config.interactive_max_uncommitted_seconds, 45)
+        with mock.patch.dict(os.environ, {
+            "FI_GW_STREAM_RESPONSE_PROFILE": "interactive",
+            "FI_GW_INTERACTIVE_MAX_UNCOMMITTED_SECONDS": "15",
+        }, clear=True):
+            config = GatewayConfig.from_env()
+            self.assertEqual(config.stream_response_profile, "interactive")
+            self.assertEqual(config.interactive_max_uncommitted_seconds, 15)
+
+    def test_interactive_profile_is_explicit_and_budget_is_calibrated(self) -> None:
+        config = _base_config(stream_response_profile="interactive")
+        validate_gateway_config(config)
+        for seconds in (15, 30, 45):
+            validate_gateway_config(replace(
+                config, interactive_max_uncommitted_seconds=seconds))
+        with self.assertRaises(ValueError):
+            validate_gateway_config(replace(
+                config, interactive_max_uncommitted_seconds=20))
+        with self.assertRaises(ValueError):
+            validate_gateway_config(replace(
+                config, stream_response_profile="unknown"))
+
     def test_empty_spec_yields_empty_table(self) -> None:
         self.assertEqual(parse_environment_providers(""), {})
         self.assertEqual(parse_environment_providers("   "), {})

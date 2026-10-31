@@ -300,7 +300,13 @@ class LockFileTests(unittest.TestCase):
             os.path.join(REPO_ROOT, 'gateway', 'config.py')
         )
         self.assertNotIn('tomllib', eager | lazy)
-        self.assertIn('tomli', lazy)
+        # TOML parsing lives in config_file.py; its compatibility import is
+        # lazy so bare-CPython imports of gateway.config stay dependency-free.
+        config_file_eager, config_file_lazy = _third_party_imports(
+            os.path.join(REPO_ROOT, 'gateway', 'config_file.py')
+        )
+        self.assertNotIn('tomli', config_file_eager)
+        self.assertIn('tomli', config_file_lazy)
 
     def test_third_party_imports_are_all_lazy(self):
         # A module level third-party import would break the standard

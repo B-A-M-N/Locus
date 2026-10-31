@@ -6,7 +6,7 @@ from typing import Any
 
 
 def amend_stalled_precommit_result(context: Any, result: Any) -> Any:
-    H = context.handler
+    H = context.wire_writer.handler
     state = context.state
     try:
         _gate_obj = state.get("precommit_gate")
@@ -77,6 +77,9 @@ def amend_stalled_precommit_result(context: Any, result: Any) -> Any:
                     ProviderErrorKind,
                 )
                 from gateway.transport import OutcomeEvidence
+                _interactive_deadline = (
+                    _merr == "interactive_no_answer_deadline"
+                    or _gate_reason == "interactive_no_answer_deadline")
 
                 _msg = _merr or _gate_reason or "precommit stall: upstream incomplete"
                 # Sanitized: reason token only -- no prompt text,
@@ -92,7 +95,9 @@ def amend_stalled_precommit_result(context: Any, result: Any) -> Any:
                         else getattr(result, "guard_verdict", None)
                     ),
                     error=ProviderError(
-                        kind=ProviderErrorKind.UPSTREAM_OUTAGE,
+                        kind=(ProviderErrorKind.INCOMPLETE_RESPONSE
+                              if _interactive_deadline
+                              else ProviderErrorKind.UPSTREAM_OUTAGE),
                         message=(
                             "upstream incomplete before commit "
                             "(%s)" % (_safe_reason or "precommit_stall")

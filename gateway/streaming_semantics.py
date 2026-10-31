@@ -176,3 +176,34 @@ def _payload_has_tool(payload: Any) -> bool:
         return bool(has_tool(payload))
     except Exception:
         return False
+
+
+def _payload_has_reasoning(payload: Any) -> bool:
+    """Whether one provider frame contains a reasoning-only delta.
+
+    This reports presence only; it never returns or retains reasoning text.
+    """
+    def has_reasoning(node: Any, depth: int = 0) -> bool:
+        if depth > 8:
+            return False
+        if isinstance(node, list):
+            return any(has_reasoning(item, depth + 1) for item in node)
+        if not isinstance(node, dict):
+            return False
+        kind = str(node.get("type") or "").lower()
+        if kind in {"reasoning", "reasoning_delta", "thinking",
+                    "thinking_delta", "signature_delta"}:
+            return True
+        for key in ("reasoning_content", "reasoning"):
+            value = node.get(key)
+            if isinstance(value, str) and value:
+                return True
+        return any(has_reasoning(value, depth + 1)
+                   for key, value in node.items()
+                   if key in {"choices", "delta", "message", "content",
+                              "response", "output", "items"})
+
+    try:
+        return has_reasoning(payload)
+    except Exception:
+        return False

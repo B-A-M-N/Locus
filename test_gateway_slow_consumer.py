@@ -54,6 +54,18 @@ class SlowConsumerTests(unittest.TestCase):
                 handler.wfile.write(prefix)
                 handler.wfile.flush()
                 note_progress(len(prefix))
+                # Establish an explicitly qualified answer before the
+                # deliberately high-volume body. Repetitive filler alone
+                # must remain behind the fail-closed precommit gate, so it
+                # cannot serve as a valid backpressure fixture.
+                qualified = (
+                    b'event: content_block_delta\ndata: '
+                    b'{"delta":{"text":"Here is a useful response with '
+                    b'several distinct words and concrete details."}}\n\n'
+                )
+                handler.wfile.write(qualified)
+                handler.wfile.flush()
+                note_progress(len(qualified))
                 payload = b"x" * CHUNK_BYTES
                 frame_prefix = b'event: content_block_delta\ndata: {"delta":{"text":"'
                 frame_suffix = b'"}}\n\n'

@@ -36,7 +36,7 @@ class LifecycleCoordinator:
         succeeded), so they surface instead of being swallowed.
         """
         logical = LogicalRequest(request_id=request_id)
-        route_context = self.active_route or route
+        route_context = getattr(self, "active_route", None) or route
         credential_id = getattr(credential_record, "credential_id", "") or ""
         credential_version = str(
             getattr(credential_record, "version", "") or "")

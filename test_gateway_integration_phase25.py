@@ -1257,6 +1257,9 @@ class Phase25IntegrationTestCase(unittest.TestCase):
         response = urllib.request.urlopen(request, timeout=10)
         payload = json.loads(response.read())
         self.assertNotIn("operational_views", payload)
+        self.assertEqual(payload["provider_readiness"], {
+            "status": "unknown", "ready": False, "providers": [],
+        })
         # BUT: without the status credential the endpoint stays gated 401.
         try:
             urllib.request.urlopen(

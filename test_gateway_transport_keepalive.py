@@ -7,6 +7,7 @@ import ssl
 import threading
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from gateway.providers.base import (
     ProviderRequest,
@@ -16,6 +17,7 @@ from gateway.providers.base import (
     unpin_transport_policy,
 )
 from gateway.providers.openai_compatible import OpenAICompatibleAdapter
+from gateway.providers.transport_policy import pinned_transport_policy
 
 
 class _State:
@@ -204,6 +206,80 @@ class TestOptInConnectionReuse(unittest.TestCase):
         self.assertTrue(context.check_hostname)
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
         connection.close()
+
+
+class TestHTTPTransportPolicyRequestScope(unittest.TestCase):
+    def test_consecutive_http_lifecycles_repin_and_unpin_policy(self):
+        from gateway.runtime.http_execution import execute_http_lifecycle
+
+        observed = []
+
+        class Coordinator:
+            def __init__(self, fail=False):
+                self.fail = fail
+
+            def execute_logical_request(self, *_args, **_kwargs):
+                observed.append(pinned_transport_policy())
+                if self.fail:
+                    raise RuntimeError("coordinator fault")
+                return object()
+
+        handler = SimpleNamespace(config=SimpleNamespace(
+            retry_total_seconds=0, fuse_enabled=False,
+            stub_retry_budget=0))
+
+        def run(generation, coordinator):
+            state = {"headers_status": 0, "bytes_relayed": 0,
+                     "upstream_bytes": 0}
+            log_entry = SimpleNamespace()
+            return execute_http_lifecycle(
+                handler=handler,
+                coordinator=coordinator,
+                plan=object(),
+                generation=generation,
+                resources=object(),
+                request=object(),
+                credential=object(),
+                adapter=object(),
+                target=SimpleNamespace(account="a"),
+                base_url="https://upstream.example",
+                target_provider="test",
+                reservation=None,
+                budget_ownership=None,
+                credential_id="credential",
+                credential_version="1",
+                max_attempts=1,
+                timeout=1.0,
+                cancel_check=lambda: False,
+                execute=lambda **_kwargs: None,
+                retry_wait=lambda *_args, **_kwargs: None,
+                deliver=lambda **_kwargs: None,
+                admission=None,
+                log_entry=log_entry,
+                state=state,
+                idempotent=False,
+                downstream_may_emit_status=lambda _state: False,
+            )
+
+        allow = SimpleNamespace(
+            transport_allow_loopback_plaintext=False,
+            transport_allow_insecure_auth=False,
+            transport_allow_connection_reuse=True)
+        deny = SimpleNamespace(
+            transport_allow_loopback_plaintext=False,
+            transport_allow_insecure_auth=False,
+            transport_allow_connection_reuse=False)
+        run(allow, Coordinator())
+        self.assertIsNone(pinned_transport_policy())
+        run(deny, Coordinator())
+        self.assertIsNone(pinned_transport_policy())
+        with self.assertRaisesRegex(RuntimeError, "coordinator fault"):
+            run(allow, Coordinator(fail=True))
+        self.assertIsNone(pinned_transport_policy())
+        self.assertEqual(len(observed), 3)
+        self.assertTrue(observed[0].allow_upstream_connection_reuse)
+        self.assertFalse(observed[1].allow_upstream_connection_reuse)
+        self.assertTrue(observed[2].allow_upstream_connection_reuse)
 
     def test_generation_snapshot_defaults_off_and_reads_explicit_opt_in(self):
         with patch.dict(os.environ, {}, clear=False):

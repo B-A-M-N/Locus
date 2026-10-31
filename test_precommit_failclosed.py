@@ -606,7 +606,7 @@ class PrecommitScanCacheTests(unittest.TestCase):
                 manager.inflight_count(
                     self.record.credential_id, self.record.version), 0)
 
-    def test_fragmented_stub_scans_per_frame_not_per_chunk(self):
+    def test_fragmented_stub_does_not_scan_growing_window(self):
         import gateway.streaming as streaming
         full = stub_terminal()
         step = max(1, len(full) // 20)
@@ -628,18 +628,12 @@ class PrecommitScanCacheTests(unittest.TestCase):
                 handler.wfile.flush()
             return None
 
-        real_scan = streaming.scan_precommit_window
-        scan_sizes = []
-
-        def counting(held, endpoint=""):
-            scan_sizes.append(len(held))
-            return real_scan(held, endpoint=endpoint)
-
         body = json.dumps(
             {"model": "m", "messages": [{"role": "user", "content": "hi"}],
              "stream": True}).encode()
         with mock.patch.object(
-                streaming, "scan_precommit_window", counting):
+                streaming, "scan_precommit_window",
+                side_effect=AssertionError("whole-window scan used")):
             with running_upstream(responder) as upstream:
                 gateway = self._start(upstream)
                 status, _, resp_body = gateway.post(
@@ -647,10 +641,8 @@ class PrecommitScanCacheTests(unittest.TestCase):
         # Identical verdict: the stub is still withheld, never 200.
         self.assertEqual(status, 503, resp_body[:300])
         self.assertNotIn(STUB_TEXT.encode(), resp_body)
-        # Incremental cost: scans track frames (first window +
-        # terminal frame + at most one settle scan), not chunks.
-        self.assertLessEqual(len(scan_sizes), 4)
-        self.assertGreater(max(scan_sizes), len(full) // 2)
+        # The reference scanner remains available to tests and diagnostics;
+        # the live precommit path is delta-fed.
 
 
 if __name__ == "__main__":

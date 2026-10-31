@@ -437,13 +437,11 @@ class TestHealthyStreamIsNeverWithheld:
         # whenever a guard bridge exists.
         #
         # The streaming writer OWNS this rule. It was extracted from
-        # fi_gateway.py into gateway/streaming.py (the module that owns the
-        # stream-terminal vocabulary), so the invariant is asserted against
-        # the module that now enforces it. The assertion is deliberately
-        # checked in the OWNER, so the rule cannot silently regress into a
-        # file that no longer implements it.
+        # fi_gateway.py into gateway/streaming_writer.py, which owns
+        # incremental downstream writes. Assert against that owner so the
+        # invariant cannot silently regress into a compatibility facade.
         repo_root = os.path.dirname(os.path.abspath(__file__))
-        owner = os.path.join(repo_root, "gateway", "streaming.py")
+        owner = os.path.join(repo_root, "gateway", "streaming_writer.py")
         source = open(owner, encoding="utf-8").read()
         assert "legacy_may_speak" in source, (
             "the legacy probe must be gated on guard availability"

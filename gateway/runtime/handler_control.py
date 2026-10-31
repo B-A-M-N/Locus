@@ -12,7 +12,10 @@ from gateway.config import (
 )
 from gateway.observability.health import credential_health_readiness
 from gateway.runtime import http as _runtime_http_mod
-from gateway.runtime.composition import restart_required_changes
+from gateway.runtime.composition import (
+    RuntimePublicationError,
+    restart_required_changes,
+)
 
 class GatewayControlMixin:
     def _handle_status(self):
@@ -80,6 +83,14 @@ class GatewayControlMixin:
         if not environments:
             environments[status.get("environment", "primary")] = status
         status["environments"] = environments
+        # Provider availability is separate from request-outcome aggregates.
+        # Keep this readiness snapshot behind the status credential.
+        health = getattr(self, "health_service", None)
+        status["provider_readiness"] = (
+            health.readiness() if health is not None else {
+                "status": "unknown", "ready": False, "providers": [],
+            }
+        )
         # OPT-IN operational views: an ADDITIONAL sub-object behind the SAME
         # auth gate (or absent entirely when the views are unconfigured).
         views = getattr(self, "operational_views", None)
@@ -167,6 +178,24 @@ class GatewayControlMixin:
             payload["status"] = "unready"
             payload.setdefault("degraded_reasons", []).append(
                 "credential_health_persistence_degraded")
+        runtime = getattr(
+            getattr(getattr(self, "server", None), "application", None),
+            "runtime", None)
+        if runtime is None:
+            runtime = getattr(self, "runtime", None)
+        publication_failure = tuple(
+            getattr(runtime, "publication_failure", ()) or ())
+        payload["runtime_publication"] = {
+            "generation": int(getattr(
+                getattr(runtime, "generation", None), "generation", 0) or 0),
+            "ready": not bool(publication_failure),
+            "failed_effects": list(publication_failure),
+        }
+        if publication_failure:
+            payload["ready"] = False
+            payload["status"] = "unready"
+            payload.setdefault("degraded_reasons", []).append(
+                "runtime_publication_incomplete")
         body = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(200 if payload.get("ready") else 503)
         self.send_header("Content-Type", "application/json")
@@ -286,6 +315,10 @@ class GatewayControlMixin:
             new_generation = installed.generation
         except GenerationConflict as exc:
             self._send_client_error(409, exc.code, str(exc))
+            return
+        except RuntimePublicationError as exc:
+            self._send_client_error(
+                503, "runtime_publication_incomplete", str(exc))
             return
         except Exception as exc:
             # ConfigValidationError (or any candidate-construction failure):

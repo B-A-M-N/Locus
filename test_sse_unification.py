@@ -98,6 +98,18 @@ class TestFragmentation(unittest.TestCase):
 
 
 class TestAdapterAgreement(unittest.TestCase):
+    def test_freeinference_terminal_result_accepts_bare_cr_frame(self) -> None:
+        from gateway.providers.freeinference import FreeInferenceAdapter
+
+        adapter = FreeInferenceAdapter()
+        frame = (
+            b"event: response.completed\r"
+            b'data: {"type":"response.completed",'
+            b'"response":{"id":"resp_1","status":"completed"}}\r\r'
+        )
+        self.assertEqual(
+            adapter.terminal_result(frame), ("completed", None))
+
     def test_framed_adapter_matches_streaming_direct(self) -> None:
         wire = _frames(b'{"k": "v"}', b"[DONE]")
         direct = [_parse_sse_event(e) for e in _iter_sse_events([wire])]

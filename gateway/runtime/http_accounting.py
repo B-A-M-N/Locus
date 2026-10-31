@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict
+from typing import Any, Dict, Mapping
 
 
 @dataclass
@@ -20,7 +20,8 @@ def usage_provenance_fields(result: Any) -> Dict[str, Any]:
     if usage is None:
         return fields
     for name in ("input_tokens", "output_tokens",
-                 "cached_input_tokens", "cache_write_tokens"):
+                 "cached_input_tokens", "cache_read_tokens",
+                 "cache_write_tokens"):
         token = getattr(usage, name, None)
         value = getattr(token, "value", None)
         if value is None:
@@ -30,17 +31,43 @@ def usage_provenance_fields(result: Any) -> Dict[str, Any]:
             getattr(token, "provenance", None), "value", "") or ""
         if provenance:
             fields[name + "_provenance"] = provenance
+    cache = _cache_telemetry(result, usage)
+    raw = getattr(usage, "raw", {})
+    raw_cache_fields: Dict[str, Any] = {}
+    if isinstance(raw, Mapping):
+        from gateway.usage import CACHE_TELEMETRY_FIELDS
+        for field in CACHE_TELEMETRY_FIELDS:
+            value = raw
+            for part in field.split("."):
+                value = value.get(part) if isinstance(value, Mapping) else None
+            if isinstance(value, bool) or (isinstance(value, int) and value >= 0):
+                raw_cache_fields[field] = value
+    fields.update({
+        "cache_observation_state": cache.observation_state,
+        "cache_read_provenance": cache.read_provenance,
+        "cache_write_provenance": cache.write_provenance,
+        "cache_accounting_basis": cache.accounting_basis,
+        "cache_eligible_input_provenance": cache.eligible_input_provenance,
+        "raw_cache_fields": raw_cache_fields,
+    })
+    if cache.read_tokens is not None:
+        fields["cache_read_tokens"] = cache.read_tokens
+    if cache.raw_read_tokens is not None:
+        fields["raw_cache_read_tokens"] = cache.raw_read_tokens
+    if cache.write_tokens is not None:
+        fields["cache_write_tokens"] = cache.write_tokens
+    if cache.raw_write_tokens is not None:
+        fields["raw_cache_write_tokens"] = cache.raw_write_tokens
+    if cache.eligible_input_tokens is not None:
+        fields["cache_eligible_input_tokens"] = cache.eligible_input_tokens
+    if cache.anomaly:
+        fields["cache_usage_anomaly"] = cache.anomaly
     return fields
 
 
 
 def apply_usage_to_log_entry(log_entry: Any, result: Any) -> None:
     from gateway.providers.base import UsageProvenance
-    from gateway.usage import (
-        _cache_evidence,
-        _cache_ratio,
-        _cache_usage_anomaly,
-    )
     usage = getattr(result, "usage", None)
     if usage is None:
         return
@@ -61,29 +88,75 @@ def apply_usage_to_log_entry(log_entry: Any, result: Any) -> None:
     output_count = _reported("output_tokens")
     if output_count is not None:
         log_entry.actual_output_tokens = output_count
-    raw = getattr(usage, "raw", None)
-    block = dict(raw) if isinstance(raw, dict) else {}
-    evidence = _cache_evidence(block)
-    if evidence.anomaly:
-        log_entry.cache_usage_anomaly = evidence.anomaly
-    if not evidence.reported and evidence.raw is None:
-        return
-    if (evidence.raw is not None
-            and evidence.raw != evidence.authoritative):
-        log_entry.raw_cached_input_tokens = evidence.raw
-    if evidence.authoritative is not None:
-        log_entry.cached_input_tokens = evidence.authoritative
-    total = (input_count if input_count is not None else -1)
-    log_entry.cache_ratio = _cache_ratio(
-        (evidence.authoritative
-         if evidence.authoritative is not None else -1),
-        total,
+    cache = _cache_telemetry(result, usage)
+    log_entry.raw_cache_fields = usage_provenance_fields(result).get(
+        "raw_cache_fields", {})
+    log_entry.cache_observation_state = cache.observation_state
+    log_entry.cache_read_provenance = cache.read_provenance
+    log_entry.cache_write_provenance = cache.write_provenance
+    log_entry.cache_accounting_basis = cache.accounting_basis
+    log_entry.cache_eligible_input_provenance = (
+        cache.eligible_input_provenance)
+    log_entry.cache_read_tokens = (
+        cache.read_tokens if cache.read_tokens is not None else -1)
+    log_entry.cache_write_tokens = (
+        cache.write_tokens if cache.write_tokens is not None else -1)
+    log_entry.cache_eligible_input_tokens = (
+        cache.eligible_input_tokens
+        if cache.eligible_input_tokens is not None else -1)
+    log_entry.raw_cache_read_tokens = (
+        cache.raw_read_tokens if cache.raw_read_tokens is not None else -1)
+    log_entry.raw_cache_write_tokens = (
+        cache.raw_write_tokens if cache.raw_write_tokens is not None else -1)
+    # Keep the former cache field names as compatibility aliases.
+    log_entry.cached_input_tokens = log_entry.cache_read_tokens
+    log_entry.raw_cached_input_tokens = log_entry.raw_cache_read_tokens
+    log_entry.cache_usage_anomaly = cache.anomaly or ""
+    eligible, read = cache.eligible_input_tokens, cache.read_tokens
+    if (cache.observation_state in {"HIT", "MISS"}
+            and cache.eligible_input_provenance == "reported"
+            and eligible is not None and eligible > 0 and read is not None):
+        log_entry.cache_ratio = read / eligible
+    else:
+        log_entry.cache_ratio = -1.0
+
+
+def _cache_telemetry(result: Any, usage: Any):
+    """Return normalized cache evidence; never parse provider raw usage here."""
+    from gateway.providers.base import CacheTelemetry, TokenCount, UsageProvenance
+
+    cache = getattr(usage, "cache_telemetry", None)
+    has_fields = any(getattr(usage, name, None) is not None for name in (
+        "cache_read_tokens", "cached_input_tokens", "cache_write_tokens"))
+    if isinstance(cache, CacheTelemetry) and (
+            cache.observation_state != "UNKNOWN" or not has_fields):
+        return cache
+
+    read = (getattr(usage, "cache_read_tokens", None)
+            or getattr(usage, "cached_input_tokens", None))
+    write = getattr(usage, "cache_write_tokens", None)
+    input_tokens = getattr(usage, "input_tokens", None)
+    provider = str(
+        getattr(getattr(result, "target", None), "provider", "")
+        or getattr(result, "adapter_name", "") or "")
+    if "anthropic" in provider.lower():
+        if all(token is not None
+               and getattr(token, "provenance", None) is UsageProvenance.REPORTED
+               for token in (input_tokens, read, write)):
+            eligible = TokenCount(
+                input_tokens.value + read.value + write.value,
+                UsageProvenance.REPORTED,
+            )
+        else:
+            eligible = None
+        basis = "anthropic_input_plus_cache_read_plus_cache_write"
+    else:
+        eligible = input_tokens
+        basis = "reported_input_includes_cache_read"
+    return CacheTelemetry.from_tokens(
+        read=read, write=write, eligible_input=eligible,
+        accounting_basis=basis,
     )
-    if evidence.authoritative is not None:
-        anomaly = _cache_usage_anomaly(
-            evidence.authoritative, total)
-        if anomaly:
-            log_entry.cache_usage_anomaly = anomaly
 
 
 

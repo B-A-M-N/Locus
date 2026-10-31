@@ -3,7 +3,65 @@
 Live tracking doc for the monolith -> `gateway/` package decomposition of
 `fi_gateway.py`. Written to disk because session context keeps getting compacted.
 
-Last updated: 2026-10-28
+Last updated: 2026-10-31
+
+## 2026-10-31 systems-audit implementation update
+
+The coordinator now delegates attempt preparation/execution, retry transitions,
+and terminal settlement. HTTP request preparation, lifecycle invocation,
+request-local callback state, and response finalization have separate owners.
+Proxy body/target preparation and post-admission resource execution are split;
+shared admission evaluation and reservation rollback are split. Request-local
+handler state is reset on keep-alive boundaries, and generation-specific guard
+and adapter-terminal policies are pinned per request.
+
+Current spans: coordinator `execute_logical_request()` 244 lines;
+`execute_coordinator_request()` 186; proxy `_proxy()` 208; admission `decide()`
+74. These are orchestration functions whose policy/state owners are documented
+below; size alone is not the acceptance criterion.
+
+Qualification on the final handler-generation source: full pytest 1849 passed,
+1 skipped, 179 subtests; `verify/run_all.py` 12/12; installed-wheel smoke 10/10.
+Focused generation/guard tests passed 8/8. Wheel SHA-256:
+`d63855acf92bc19dcc53eed9c5361b7655e69b3ebf1ba802096269f20b25b730`.
+The full run includes two corrected source-location assertions, now checking
+`gateway/config_file.py` and `gateway/streaming_writer.py`.
+
+Remaining audit work: F-04 entrypoint compatibility import fanout is above its
+numeric target; F-06 shared live-HTTP test-helper migration and reconciliation
+of older `FINAL_CORRECTNESS_AUDIT.md` / `handoff.md` snapshots remain open.
+Evidence and ownership details are in `TASK-LEDGER.md` row 78 and
+`docs/runtime-ownership.md`.
+
+### Hotspot responsibility audit — 2026-10-31
+
+The three remaining execution boundaries were reviewed after the latest
+extractions. `execute_logical_request()` owns lifecycle setup and loop ordering;
+attempt preparation, one-attempt execution, retry authorization, and terminal
+settlement are separate owners. `execute_coordinator_request()` orders typed
+preparation, budget-denial response, session construction, lifecycle execution,
+and response finalization; callback assembly/state and wire effects are owned
+by the session, execution, and response modules. `_proxy()` orders request
+authorization, typed body/target preparation, admission, typed rejection
+responses, and the post-admission executor; request estimation and admission
+policy execute through their controller/coordinator owners. These functions
+remain sizable because they preserve stage order, but this pass found no
+second implementation of retry, budget, admission, or wire policy inside them.
+No further splitting is justified by this audit alone.
+
+`GatewayHandler` now avoids mutable class defaults for request-local route,
+identity, target, and guard state. Process-wide config/runtime services remain
+class-bound for compatibility and reload publication; request reset and the
+persistent-connection probe cover the demonstrated isolation risk. The broad
+entrypoint fanout and old compatibility bindings remain a separate cleanup,
+not a reason to move the handler class without a concrete ownership defect.
+
+Still open from the audit: F-04's entrypoint dependency fanout remains above
+its numeric target, although its CLI, control handling, proxy boundary and
+request-local state have moved to owners. F-06 shared HTTP test-helper
+migration and reconciliation of older `FINAL_CORRECTNESS_AUDIT.md` /
+`handoff.md` snapshots also remain open. See `TASK-LEDGER.md` row 78 and the
+implementation follow-up in `audit/SYSTEMS-AUDIT-2026-10-30.md`.
 
 ## 2026-10-27/28 security and central-gateway programme closeout
 

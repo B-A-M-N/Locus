@@ -23,6 +23,7 @@ from gateway.runtime.http_precommit_classification import (
 @dataclass
 class PrecommitContext:
     handler: Any
+    wire_writer: Any
     body: bytes
     intent: Any
     route_model: str
@@ -46,43 +47,7 @@ class PrecommitController(PrecommitClassificationMixin):
         self.watchdog = PrecommitWatchdog(context.state, self.gate)
 
     def send_downstream_headers(self, status: int) -> None:
-        _observe = self.context.observe
-        H = self.context.handler
-        client = self.context.client
-        downstream_secrets = self.context.downstream_secrets
-        env = self.context.environment
-        redact_header_values = self.context.redact_header_values
-        request_id = self.context.request_id
-        route_model = self.context.route_model
-        state = self.context.state
-        views = self.context.views
-        if not downstream_may_emit_status(state):
-            # Committed output already owns the wire: a second status
-            # line can never be emitted.
-            return
-        filtered = {
-            key: value
-            for key, value in state["headers"].items()
-            if key.lower()
-            not in (
-                "set-cookie",
-                "set-cookie2",
-                "content-length",
-                "transfer-encoding",
-                "connection",
-            )
-        }
-        filtered.update(H._gateway_response_headers(route_model, state["attempt_no"]))
-        redacted_headers = redact_header_values(filtered, downstream_secrets)
-        H.send_response(status)
-        for key, value in redacted_headers.items():
-            H.send_header(key, str(value))
-        H.end_headers()
-        state["headers_sent"] = True
-        state["header_committed"] = True
-        if views is not None:
-            state["stream_view_id"] = "%s-s%d" % (request_id, state["attempt_no"])
-            _observe(views.record_stream_opened, state["stream_view_id"], client, env)
+        self.context.wire_writer.send_stream_headers(status)
 
     def take_and_redact_held(
         self,
@@ -127,24 +92,7 @@ class PrecommitController(PrecommitClassificationMixin):
         # Request-thread only, phase 2 of the commit: write already
         # redacted bytes to the wire (headers must already be
         # committed by the caller). Pure wire IO -- no redaction.
-        H = self.context.handler
-        state = self.context.state
-        if not out:
-            return
-        try:
-            H.wfile.write(out)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            state["write_failed"] = True
-            state["downstream_disconnected"] = True
-            return
-        state["bytes_relayed"] += len(out)
-        state["bytes_committed"] += len(out)
-        state["streamed_raw"] = True
-        try:
-            if H._client_is_disconnected():
-                state["downstream_disconnected"] = True
-        except Exception:
-            pass
+        self.context.wire_writer.write_stream_bytes(out)
 
     def release_precommit_live(
         self,
@@ -274,7 +222,12 @@ class PrecommitController(PrecommitClassificationMixin):
             best_effort = bool(getattr(gate, "best_effort", False))
         except Exception:
             best_effort = False
-        if best_effort:
+        interactive_deadline = (
+            str(getattr(gate, "stall_reason", "") or "")
+            == "interactive_no_answer_deadline"
+            or (getattr(gate, "uncommitted_deadline", None) is not None
+                and time.monotonic() >= gate.uncommitted_deadline))
+        if best_effort and not interactive_deadline:
             try:
                 _release_precommit_live()
             except Exception as exc:
@@ -292,9 +245,13 @@ class PrecommitController(PrecommitClassificationMixin):
             gate.signal_stall(generation, "precommit_stall_timeout")
         except Exception:
             pass
+        stall_reason = str(
+            getattr(gate, "stall_reason", "")
+            or ("interactive_no_answer_deadline" if interactive_deadline
+                else "precommit_stall_timeout"))
         try:
             with state["gate_lock"]:
-                state["precommit_stall_reason"] = "precommit_stall_timeout"
+                state["precommit_stall_reason"] = stall_reason
         except Exception:
             pass
         return False

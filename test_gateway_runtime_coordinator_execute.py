@@ -19,6 +19,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import fi_gateway
 from gateway.config import GatewayConfig
@@ -44,10 +45,129 @@ from gateway.providers.base import (
 from gateway.runtime import http as runtime_http
 from gateway.runtime.context import RequestResources
 from gateway.runtime.coordinator import RequestCoordinator
+from gateway.runtime.coordinator_execution import (
+    ExecutionState,
+    _dispatch_one_attempt,
+)
+from gateway.accounting.service import SettlementOutcome
 from gateway.admission import AdmissionController
 from gateway.accounting import BudgetExceededError
 from gateway.observability.logentry import RequestLogEntry
 from gateway.observability.views import OperationalViews
+
+
+class CoordinatorExecutionUnitTests(unittest.TestCase):
+    def test_one_attempt_marks_dispatch_before_adapter_invocation(self):
+        events = []
+        result = object()
+
+        class Ownership:
+            def mark_dispatched(self):
+                events.append("ownership")
+
+        dispatch = _dispatch_one_attempt(
+            run_attempt=lambda **_kwargs: events.append("adapter") or result,
+            eligibility=SimpleNamespace(route_generation=4),
+            plan=SimpleNamespace(),
+            physical=SimpleNamespace(number=1),
+            adapter=object(),
+            target=object(),
+            request=object(),
+            credential=object(),
+            required_features=(),
+            timeout=1.0,
+            deadline_monotonic=None,
+            max_body_bytes=None,
+            max_stream_bytes=None,
+            adapter_terminal_detection=False,
+            adapter_name="test",
+            reservation=object(),
+            budget_ownership=Ownership(),
+            record_dispatch=lambda *_args, **_kwargs: events.append("marker"),
+        )
+
+        self.assertIs(dispatch.result, result)
+        self.assertEqual(events, ["marker", "ownership", "adapter"])
+
+    def test_executor_exception_after_dispatch_settles_uncertain_once(self):
+        coordinator = RequestCoordinator(handler=SimpleNamespace())
+        dispatches = []
+        settlements = []
+        ownership_events = []
+
+        class Ownership:
+            def mark_dispatched(self):
+                ownership_events.append("dispatch_possible")
+
+            def mark_settled(self):
+                ownership_events.append("settled")
+
+        plan = SimpleNamespace(
+            logical_request_id="executor-raises-after-dispatch",
+            generation=SimpleNamespace(accounting_service=None),
+            route=SimpleNamespace(environment="test-env"),
+            target=SimpleNamespace(provider="probe", account="test-account"),
+            target_model="m",
+            upstream_model_id="m",
+            principal=SimpleNamespace(
+                name="client", permissions=(), credential_id="cred"),
+        )
+
+        def execute(**_kwargs):
+            # The simulated provider operation began before the exception;
+            # invoke_attempt must normalize this to UNKNOWN evidence.
+            dispatches.append("provider-operation-started")
+            raise RuntimeError("response adapter failed after send")
+
+        coordinator.settle_budget = lambda _plan, _reservation, outcome=(
+                "completed"): settlements.append(outcome)
+        outcome = coordinator.execute_logical_request(
+            plan,
+            RequestResources(),
+            adapter=SimpleNamespace(name="probe"),
+            target=plan.target,
+            request=SimpleNamespace(),
+            credential=SimpleNamespace(),
+            reservation=object(),
+            budget_ownership=Ownership(),
+            execute=execute,
+            max_attempts=3,
+        )
+
+        self.assertEqual(dispatches, ["provider-operation-started"])
+        self.assertEqual(outcome.attempts, 1)
+        self.assertEqual(outcome.status, "uncertain")
+        self.assertEqual(
+            getattr(getattr(outcome.result, "evidence", None), "name", None),
+            "UNKNOWN",
+        )
+        self.assertEqual(settlements, [SettlementOutcome.UNCERTAIN_EXECUTION])
+        self.assertEqual(
+            ownership_events, ["dispatch_possible", "settled"])
+
+    def test_terminal_finalizer_is_idempotent(self):
+        coordinator = RequestCoordinator(handler=SimpleNamespace())
+        coordinator._settlement_for = Mock(
+            return_value=SettlementOutcome.COMPLETED)
+        coordinator._money_is_resolved = Mock(return_value=True)
+        coordinator.settle_budget = Mock()
+        ownership = SimpleNamespace(mark_settled=Mock())
+        state = ExecutionState(
+            logical=None,
+            current_reservation=object(),
+            terminal_disposition="completed",
+        )
+
+        coordinator._finalize_execution(
+            plan=SimpleNamespace(), state=state,
+            budget_ownership=ownership)
+        coordinator._finalize_execution(
+            plan=SimpleNamespace(), state=state,
+            budget_ownership=ownership)
+
+        coordinator.settle_budget.assert_called_once()
+        ownership.mark_settled.assert_called_once_with()
+        self.assertTrue(state.settlement_started)
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -99,6 +219,8 @@ class Upstream(BaseHTTPRequestHandler):
         mode = self._record()
         if mode == "ok":
             self._json(200, {"ok": True, "model": "m"})
+        elif mode == "quota":
+            self._json(403, {"error": "Key limit exceeded daily limit"})
         elif mode == "error":
             self._json(500, {"error": "boom"})
         elif mode == "auth":
@@ -190,6 +312,10 @@ class CutoverAdapter(ProviderAdapter):
         if response.status == 429:
             return ProviderError(kind=ProviderErrorKind.RATE_LIMITED,
                                  message="cutover: throttled", status=429)
+        if response.status == 403:
+            return ProviderError(
+                kind=ProviderErrorKind.QUOTA_EXHAUSTED,
+                message="cutover: key daily limit exceeded", status=403)
         if response.status == 401:
             return ProviderError(kind=ProviderErrorKind.AUTH_FAILURE,
                                  message="cutover: bad key", status=401)
@@ -349,6 +475,7 @@ class CoordinatorExecuteTests(unittest.TestCase):
 
     def _run(self, mode, body=b'{"model": "m", "stream": false}',
              service=None, generation=None, principal=None,
+             binding=None,
              **config_overrides):
         handler = self._handler(**config_overrides)
         Upstream.scenario = mode
@@ -358,8 +485,9 @@ class CoordinatorExecuteTests(unittest.TestCase):
             plan.generation = generation
         if principal is not None:
             plan.principal = principal
-        binding = SimpleNamespace(secret="upstream-secret-001",
-                                  lease=None)
+        if binding is None:
+            binding = SimpleNamespace(secret="upstream-secret-001",
+                                      lease=None)
         outcome = runtime_http.execute_coordinator_request(
             handler, self.coord, plan, RequestResources(), binding,
             method="POST", body=body, route_model="m",
@@ -369,6 +497,51 @@ class CoordinatorExecuteTests(unittest.TestCase):
             est_tokens=10, size_bucket="small",
         )
         return handler, outcome
+
+    def test_managed_credential_quota_is_recorded_and_blocks_only_that_key(self):
+        import uuid
+
+        from gateway.credentials.health import default_registry
+
+        tag = uuid.uuid4().hex
+        credential_a = "managed-http-a-" + tag
+        credential_b = "managed-http-b-" + tag
+        binding_a = SimpleNamespace(
+            secret="synthetic-managed-upstream-key-a",
+            lease=None,
+            credential_health_identity=credential_a,
+        )
+        binding_b = SimpleNamespace(
+            secret="synthetic-managed-upstream-key-b",
+            lease=None,
+            credential_health_identity=credential_b,
+        )
+
+        Upstream.scenario = "quota"
+        first_handler, first_handled = self._run("quota", binding=binding_a)
+        self.assertTrue(first_handled)
+        self.assertEqual(self._downstream(first_handler)[0], 403)
+        self.assertEqual(Upstream.hits.get("quota"), 1)
+        dispatchable, state, _reason = default_registry().dispatchable(
+            credential_a)
+        self.assertFalse(dispatchable)
+        self.assertEqual(state, "quota_exhausted")
+
+        # This is the live execute_coordinator_request path: it must reject
+        # the same exact identity before calling the adapter again.
+        repeated_handler, repeated_handled = self._run(
+            "quota", binding=binding_a)
+        self.assertTrue(repeated_handled)
+        self.assertNotEqual(self._downstream(repeated_handler)[0], 200)
+        self.assertEqual(Upstream.hits.get("quota"), 1)
+
+        # A different managed key for the same provider remains dispatchable.
+        Upstream.scenario = "ok"
+        sibling_handler, sibling_handled = self._run("ok", binding=binding_b)
+        self.assertTrue(sibling_handled)
+        self.assertEqual(self._downstream(sibling_handler)[0], 200)
+        self.assertEqual(Upstream.hits.get("ok"), 1)
+        self.assertTrue(default_registry().dispatchable(credential_b)[0])
 
     def _downstream(self, handler):
         raw = handler.wfile.getvalue()
@@ -1389,6 +1562,23 @@ class CoordinatorReadmitAdversarialTests(unittest.TestCase):
         finally:
             coord.settle_delegation(holder, resources, entry)
         return outcome, holder, entry
+
+    def test_transport_policy_pin_failure_prevents_upstream_dispatch(self):
+        from unittest import mock
+
+        handler, ctl = self._live()
+        Upstream.scenario = "ok"
+        plan = self._plan(self._url(), "transport-pin-failure")
+        entry = self._entry("transport-pin-failure")
+        with mock.patch(
+                "gateway.providers.base.pin_transport_policy",
+                side_effect=RuntimeError("pin failure")):
+            with self.assertRaisesRegex(RuntimeError, "pin failure"):
+                self._admit_and_run(
+                    handler, ctl, plan, "m", "client-a", entry)
+        self.assertEqual(Upstream.hits.get("ok", 0), 0)
+        self.assertEqual(entry.failure_category, "gateway_error")
+        self.assertEqual(entry.final_gateway_outcome, "gateway_error")
 
     @staticmethod
     def _dechunk(raw):

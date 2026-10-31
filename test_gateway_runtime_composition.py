@@ -4,7 +4,11 @@ import os
 
 import fi_gateway
 from gateway.config import GatewayConfig
-from gateway.runtime.composition import build_generation, build_runtime
+from gateway.runtime.composition import (
+    RuntimePublicationError,
+    build_generation,
+    build_runtime,
+)
 from gateway.runtime.context import RuntimeGeneration
 
 
@@ -250,6 +254,255 @@ def test_concurrent_reload_loser_gets_conflict():
             runtime.install_generation(second)
     finally:
         _restore_env(saved)
+
+
+def test_generation_side_effects_are_serialized_with_install(monkeypatch):
+    """Older post-swap route sync cannot overtake a newer installation."""
+    import threading
+
+    from gateway.credentials import route_state
+
+    saved = _with_env(FI_GW_REQUIRE_PRICING=None,
+                      FI_GW_BUDGET_MODE=None,
+                      FI_GW_PROVIDER_ADAPTER=None)
+    try:
+        runtime = build_runtime(_minimal_config(), source="test")
+        base = runtime.generation.generation
+        first = runtime.prepare_generation(
+            _minimal_config(), source="first-publication")
+
+        first_sync_entered = threading.Event()
+        release_first_sync = threading.Event()
+        second_sync_entered = threading.Event()
+        original_sync = route_state.sync_known_environments
+        call_lock = threading.Lock()
+        call_number = 0
+
+        def ordered_sync(environments):
+            nonlocal call_number
+            with call_lock:
+                call_number += 1
+                number = call_number
+            if number == 1:
+                first_sync_entered.set()
+                if not release_first_sync.wait(timeout=5):
+                    raise AssertionError("first route sync was never released")
+            else:
+                second_sync_entered.set()
+            return original_sync(environments)
+
+        monkeypatch.setattr(route_state, "sync_known_environments", ordered_sync)
+        first_result = []
+        second_result = []
+        errors = []
+
+        def install_first():
+            try:
+                first_result.append(runtime.install_generation(
+                    first, expected=base))
+            except Exception as exc:  # captured for assertion in main thread
+                errors.append(exc)
+
+        first_thread = threading.Thread(target=install_first)
+        first_thread.start()
+        assert first_sync_entered.wait(timeout=5)
+        first_published = runtime.generation
+        import pytest
+        with pytest.raises(RuntimePublicationError):
+            runtime.assert_dispatch_ready()
+
+        # Generation N is now installed, though its route state is blocked.
+        second = runtime.prepare_generation(
+            _minimal_config(), source="second-publication")
+
+        def install_second():
+            try:
+                second_result.append(runtime.install_generation(
+                    second, expected=base + 1))
+            except Exception as exc:
+                errors.append(exc)
+
+        second_thread = threading.Thread(target=install_second)
+        second_thread.start()
+        try:
+            # If post-swap work escapes the install lock, the second route
+            # sync enters here and can overtake the paused first sync.
+            assert not second_sync_entered.wait(timeout=0.2)
+        finally:
+            release_first_sync.set()
+        first_thread.join(timeout=5)
+        second_thread.join(timeout=5)
+
+        assert not first_thread.is_alive()
+        assert not second_thread.is_alive()
+        assert errors == []
+        assert first_result == [first_published]
+        assert second_result == [runtime.generation]
+        assert runtime.generation.generation == base + 2
+        runtime.assert_dispatch_ready()
+        assert second_sync_entered.is_set()
+    finally:
+        _restore_env(saved)
+
+
+def test_required_route_publication_failure_blocks_dispatch_until_recovered(
+        monkeypatch):
+    from gateway.credentials import route_state
+    from gateway.config import ConfigManager
+    from gateway.runtime.coordinator import RequestCoordinator
+    from types import SimpleNamespace
+    import pytest
+
+    runtime = build_runtime(_minimal_config(), source="publication-failure")
+    manager = ConfigManager(runtime.config, source="publication-failure")
+    runtime.manager = manager
+    original_sync = route_state.sync_known_environments
+    prepared = runtime.prepare_generation(
+        _minimal_config(), source="broken-route-publication")
+
+    def fail_sync(_routes):
+        raise OSError("injected registry outage")
+
+    monkeypatch.setattr(route_state, "sync_known_environments", fail_sync)
+    with pytest.raises(RuntimePublicationError) as error:
+        runtime.install_generation(
+            prepared, expected=runtime.generation.generation)
+
+    assert error.value.generation == runtime.generation.generation
+    assert manager.generation == runtime.generation.generation
+    assert manager.snapshot.config == runtime.generation.config
+    assert runtime.publication_failure == ("route_set_synchronization",)
+    with pytest.raises(RuntimePublicationError):
+        runtime.assert_dispatch_ready()
+    coordinator = RequestCoordinator(SimpleNamespace(
+        runtime=runtime, config_manager=manager,
+        _select_route=lambda: pytest.fail("route selected during outage")))
+    blocked = coordinator.resolve_plan(runtime.generation)
+    assert blocked[:3] == (
+        "error", 503, "runtime_publication_incomplete")
+
+    # A later complete publication repairs the registry and clears the
+    # fail-closed latch; candidate failures before swap still leave the
+    # currently installed generation alone.
+    monkeypatch.setattr(route_state, "sync_known_environments", original_sync)
+    recovered = runtime.prepare_generation(
+        _minimal_config(), source="recovered-route-publication")
+    runtime.install_generation(
+        recovered, expected=runtime.generation.generation)
+    assert runtime.publication_failure == ()
+    runtime.assert_dispatch_ready()
+
+
+def test_dispatch_barrier_covers_manager_to_runtime_swap(monkeypatch):
+    import threading
+    import pytest
+    from gateway.config import ConfigManager
+
+    runtime = build_runtime(_minimal_config(), source="manager-swap")
+    manager = ConfigManager(runtime.config, source="manager-swap")
+    runtime.manager = manager
+    base = runtime.generation.generation
+    prepared = runtime.prepare_generation(
+        _minimal_config(), source="manager-swap-next")
+    manager_advanced = threading.Event()
+    finish_manager_install = threading.Event()
+    original_install = manager.install
+    results = []
+    errors = []
+
+    def paused_install(*args, **kwargs):
+        installed = original_install(*args, **kwargs)
+        manager_advanced.set()
+        if not finish_manager_install.wait(timeout=5):
+            raise AssertionError("manager install was not released")
+        return installed
+
+    monkeypatch.setattr(manager, "install", paused_install)
+
+    def install():
+        try:
+            results.append(runtime.install_generation(prepared, expected=base))
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=install)
+    thread.start()
+    assert manager_advanced.wait(timeout=5)
+    try:
+        assert runtime.generation.generation == base
+        assert manager.generation == base + 1
+        with pytest.raises(RuntimePublicationError):
+            runtime.assert_dispatch_ready()
+    finally:
+        finish_manager_install.set()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert errors == []
+    assert results == [runtime.generation]
+    assert runtime.generation.generation == manager.generation
+    runtime.assert_dispatch_ready()
+
+
+def test_required_health_activation_failure_is_observable_and_closed(
+        monkeypatch):
+    import io
+    import json
+    import pytest
+    from types import SimpleNamespace
+    from gateway.credentials import health
+    from gateway.credentials.health import default_registry
+    from gateway.runtime.application import GatewayApplication
+    from gateway.runtime.handler_control import GatewayControlMixin
+
+    runtime = build_runtime(_minimal_config(), source="health-publication")
+    prepared = runtime.prepare_generation(
+        _minimal_config(), source="corrupt-health-publication")
+
+    def fail_activation():
+        raise RuntimeError("injected activation")
+
+    original_activation = health.activate_credential_health
+    monkeypatch.setattr(
+        health, "activate_credential_health", fail_activation,
+    )
+
+    with pytest.raises(RuntimePublicationError):
+        runtime.install_generation(
+            prepared, expected=runtime.generation.generation)
+    assert runtime.publication_failure == (
+        "credential_health_activation",)
+    assert default_registry().persistence_status()[
+        "last_load_category"] == "corrupt"
+    with pytest.raises(RuntimePublicationError):
+        runtime.assert_dispatch_ready()
+
+    class ReadinessHandler:
+        health_service = SimpleNamespace(readiness=lambda: {
+            "status": "healthy", "ready": True,
+            "core_usable": ["test"], "degraded_providers": [],
+        })
+        server = SimpleNamespace(
+            application=GatewayApplication(runtime=runtime))
+        wfile = io.BytesIO()
+
+        def send_response(self, status):
+            self.status = status
+
+        def send_header(self, *_args):
+            pass
+
+        def end_headers(self):
+            pass
+
+    readiness = ReadinessHandler()
+    GatewayControlMixin._handle_readiness(readiness)
+    payload = json.loads(readiness.wfile.getvalue())
+    assert readiness.status == 503
+    assert payload["runtime_publication"]["ready"] is False
+    assert "runtime_publication_incomplete" in payload[
+        "degraded_reasons"]
+    original_activation()
 
 
 def _write_prices_file(path, payload):

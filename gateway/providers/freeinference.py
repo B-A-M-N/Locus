@@ -377,12 +377,11 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
             )
         input_value = usage.get("input_tokens", usage.get("prompt_tokens"))
         output_value = usage.get("output_tokens", usage.get("completion_tokens"))
-        cache_read = usage.get("cache_read_input_tokens")
         input_count = input_value if isinstance(input_value, int) else None
         output_count = output_value if isinstance(output_value, int) else None
-        cached = _nested_cached_tokens(usage)
-        if cached is None and isinstance(cache_read, int) and not isinstance(cache_read, bool):
-            cached = cache_read if cache_read >= 0 else None
+        from gateway.usage import normalize_cache_telemetry
+        cache = normalize_cache_telemetry(usage, provider=self.name)
+        cached = cache.read_tokens
         return ProviderUsage(
             input_tokens=TokenCount(
                 input_count if input_count is not None else (
@@ -397,6 +396,15 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
             cached_input_tokens=(
                 TokenCount(cached, UsageProvenance.REPORTED) if cached is not None else None
             ),
+            cache_read_tokens=(
+                TokenCount(cached, UsageProvenance.REPORTED)
+                if cached is not None else None
+            ),
+            cache_write_tokens=(
+                TokenCount(cache.write_tokens, UsageProvenance.REPORTED)
+                if cache.write_tokens is not None else None
+            ),
+            cache_telemetry=cache,
             model=(request.model if request else ""),
             raw=dict(usage),
         )

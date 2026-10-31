@@ -182,6 +182,14 @@ class HealthService:
             "ready": ready,
             "core_usable": core_usable,
             "degraded_providers": degraded,
+            # Bounded configured-provider inventory for operator surfaces.
+            # This reflects request outcomes, not active probes.
+            "providers": [
+                {"provider": name, "role": state["role"],
+                 "usable": bool(state["usable"]),
+                 "verified": bool(state.get("verified", False))}
+                for name, state in sorted(providers.items())
+            ],
             # Explicit readiness policy: configured-but-unverified
             # providers are assumed usable until a live outcome proves
             # otherwise (so the gateway is ready before first traffic),

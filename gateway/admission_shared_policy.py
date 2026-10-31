@@ -1,10 +1,16 @@
 """Hierarchical capacity checks and atomic admission decisions."""
 from __future__ import annotations
 
-from collections import deque
-from typing import Dict, Optional
+from typing import Optional
 
-from gateway.admission_shared_index import MAX_BUDGET_RPM_SAMPLES
+from gateway.admission_shared_reservation import (
+    AdmissionReservationKeys,
+    acquire_hierarchy,
+)
+from gateway.admission_policy import (
+    AdmissionPolicySnapshot,
+    evaluate_admission_policy,
+)
 
 
 class SharedAdmissionPolicyMixin:
@@ -33,42 +39,56 @@ class SharedAdmissionPolicyMixin:
                       account: str = "",
                       skip_rpm_count: bool = False,
                       credential: str = "") -> str:
-        if self._gateway_active >= self.config.max_concurrent_global:
-            return "gateway_capacity"
         provider_key = self._provider_key(provider)
-        provider_limit = self._provider_limit_locked(provider_key)
-        if provider_limit > 0 and self._active_by_provider.get(
-                provider_key, 0) >= provider_limit:
-            return "provider_capacity"
-        # Quota grants are configured under bare names and apply to every
-        # scope that name appears in; occupancy counters are scope-qualified
-        # so one identity cannot consume another scope's allowance.
         quota_key = self._client_key(client)
-        client_limit = self._client_limit_locked(quota_key)
-        if self._active_by_client.get(quota_key, 0) >= client_limit:
-            return "client_capacity"
-        rpm = self._client_rpm_limit_locked(quota_key)
-        if rpm and not skip_rpm_count and self._client_rpm_count_locked(
-                quota_key) >= rpm:
-            return "client_rate_limit"
-        # Spend is global per client identity: one wallet across routes.
-        if self._client_over_spend_locked(quota_key):
-            return "client_spend_limit"
         account_key = self._account_key(account)
-        account_limit = self._account_limit_locked(account_key)
-        if account_limit > 0 and self._active_by_account.get(
-                account_key, 0) >= account_limit:
-            return "account_capacity"
-        if credential:
-            credential_key = self._credential_key(
-                provider, account, credential)
+        rpm_limit = self._client_rpm_limit_locked(quota_key)
+        rpm_window = self._client_rpm.get(quota_key) or ()
+        rpm_cutoff = self._clock() - 60.0
+        rpm_count = sum(timestamp > rpm_cutoff for timestamp in rpm_window)
+        has_credential = bool(credential)
+        credential_key = (
+            self._credential_key(provider, account, credential)
+            if has_credential else "")
+        if has_credential:
             credential_limit = max(1, int(getattr(
                 self.config, "max_concurrent_per_credential",
                 self.config.max_concurrent_per_client) or
                 self.config.max_concurrent_per_client))
-            if self._active_by_credential.get(credential_key, 0) >= credential_limit:
-                return "credential_capacity"
-        return ""
+        else:
+            credential_limit = 0
+
+        snapshot = AdmissionPolicySnapshot(
+            gateway_active=self._gateway_active,
+            gateway_limit=self.config.max_concurrent_global,
+            provider_active=self._active_by_provider.get(provider_key, 0),
+            provider_limit=self._provider_limit_locked(provider_key),
+            client_active=self._active_by_client.get(quota_key, 0),
+            client_limit=self._client_limit_locked(quota_key),
+            client_rpm_count=rpm_count,
+            client_rpm_limit=rpm_limit,
+            client_spend=self._client_spend_usd.get(quota_key, 0.0),
+            client_spend_limit=self._client_spend_limit_locked(quota_key),
+            account_active=self._active_by_account.get(account_key, 0),
+            account_limit=self._account_limit_locked(account_key),
+            credential_active=self._active_by_credential.get(
+                credential_key, 0) if has_credential else 0,
+            credential_limit=credential_limit,
+            has_credential=has_credential,
+            skip_rpm_count=skip_rpm_count,
+        )
+        reason = evaluate_admission_policy(snapshot)
+
+        # Preserve the old lazy expiry point: the legacy check cleaned the RPM
+        # deque only after gateway/provider/client concurrency checks passed,
+        # and only when RPM enforcement applied.
+        if (rpm_limit and not skip_rpm_count
+                and reason not in {
+                    "gateway_capacity", "provider_capacity",
+                    "client_capacity",
+                }):
+            self._client_rpm_count_locked(quota_key)
+        return reason
 
     def _provider_limit_locked(self, provider_key: str) -> int:
         """Per-provider concurrency cap, or 0 when TRACKED-only.
@@ -206,111 +226,19 @@ class SharedAdmissionPolicyMixin:
                         reason, ""),
                     rejection_reason=reason,
                 )
-            # --- take, in hierarchy order, under one lock ---------------
-            self._gateway_active += 1
-            taken = set()
-            taken.add("gateway")
-            try:
-                self._active_by_provider[provider_key] = (
-                    self._active_by_provider.get(provider_key, 0) + 1
-                )
-                taken.add("provider")
-                # The marker is recorded BEFORE the touch helper so
-                # that a raising helper still unwinds the counter.
-                self._touch_provider(provider_key)
-                self._active_by_client[client_key] = (
-                    self._active_by_client.get(client_key, 0) + 1
-                )
-                taken.add("client")
-                # The marker is recorded BEFORE the touch helper so
-                # that a raising helper still unwinds the counter.
-                self._touch_client(client_key)
-                self._active_by_account[account_key] = (
-                    self._active_by_account.get(account_key, 0) + 1
-                )
-                taken.add("account")
-                # The marker is recorded BEFORE the touch helper so
-                # that a raising helper still unwinds the counter.
-                self._touch_account(account_key)
-                if credential_key:
-                    self._active_by_credential[credential_key] = (
-                        self._active_by_credential.get(credential_key, 0) + 1)
-                    taken.add("credential")
-                    self._touch_credential(credential_key)
-                if logical is not None:
-                    # The logical request consumed its one RPM unit at
-                    # begin time; this physical attempt only observes.
-                    logical.attempts += 1
-                    taken.add("logical_attempt")
-                else:
-                    window = self._client_rpm.setdefault(
-                        client_key, deque(maxlen=MAX_BUDGET_RPM_SAMPLES)
-                    )
-                    window.append(self._clock())
-                    taken.add("rpm")
-                self._active_by_model[model_key] = (
-                    self._active_by_model.get(model_key, 0) + 1
-                )
-                taken.add("model")
-                # The marker is recorded BEFORE the touch helper so
-                # that a raising helper still unwinds the counter.
-                self._touch_model(model_key)
-                self._logical_requests_total += 1
-                taken.add("logical_total")
-                self._logical_active += 1
-                taken.add("logical_active")
-                # Every successful reserve is one physical execution
-                # attempt at the real admission boundary. The ticketed
-                # logical-request API (begin/record/complete) is still
-                # test-only, so without this the production
-                # physical_attempts_total stayed 0 while logical counts
-                # grew -- a misleading dashboard. Retries re-enter via
-                # reserve(), so each physical attempt stays visible
-                # here; per-logical RPM quota split is follow-on work.
-                self._physical_attempts_total += 1
-                taken.add("physical_total")
-            except Exception:
-                # Roll back EXACTLY what was taken, in reverse order.
-                #
-                # Only a level that was actually incremented is
-                # unwound.  Decrementing a counter that was never
-                # incremented would raise KeyError and mask the
-                # original error; leaving a taken counter in place
-                # would leak a capacity slot for ever.  Each rollback
-                # uses the same safe idiom as release().
-                if "model" in taken:
-                    self._rollback_counter(self._active_by_model, model_key)
-                if "logical_attempt" in taken and logical is not None:
-                    logical.attempts = max(0, logical.attempts - 1)
-                if "rpm" in taken:
-                    rpm_window = self._client_rpm.get(client_key)
-                    if rpm_window:
-                        try:
-                            rpm_window.pop()
-                        except IndexError:
-                            pass
-                        if not rpm_window:
-                            self._client_rpm.pop(client_key, None)
-                if "account" in taken:
-                    self._rollback_counter(self._active_by_account, account_key)
-                if "credential" in taken:
-                    self._rollback_counter(self._active_by_credential,
-                                           credential_key)
-                if "client" in taken:
-                    self._rollback_counter(self._active_by_client, client_key)
-                if "provider" in taken:
-                    self._rollback_counter(self._active_by_provider, provider_key)
-                if "gateway" in taken:
-                    self._gateway_active = max(0, self._gateway_active - 1)
-                if "logical_active" in taken:
-                    self._logical_active = max(0, self._logical_active - 1)
-                if "logical_total" in taken:
-                    self._logical_requests_total = max(
-                        0, self._logical_requests_total - 1)
-                if "physical_total" in taken:
-                    self._physical_attempts_total = max(
-                        0, self._physical_attempts_total - 1)
-                raise
+            # The caller holds self._lock from the scope check through this
+            # all-or-nothing hierarchy mutation.
+            acquire_hierarchy(
+                self,
+                AdmissionReservationKeys(
+                    client=client_key,
+                    provider=provider_key,
+                    account=account_key,
+                    model=model_key,
+                    credential=credential_key,
+                ),
+                logical=logical,
+            )
             reservation = SharedReservation(
                 client_key=client_key,
                 provider_key=provider_key,

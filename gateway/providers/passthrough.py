@@ -234,7 +234,7 @@ class PassthroughAdapter(ProviderAdapter):
             UsageProvenance,
             usage_block_from,
         )
-        from gateway.usage import _cache_evidence
+        from gateway.usage import normalize_cache_telemetry
 
         try:
             body = bytes(getattr(response, "body", None) or b"")
@@ -256,9 +256,10 @@ class PassthroughAdapter(ProviderAdapter):
 
         input_count = _reported_int("input_tokens", "prompt_tokens")
         output_count = _reported_int("output_tokens", "completion_tokens")
-        evidence = _cache_evidence(usage)
+        cache = normalize_cache_telemetry(usage, provider=self.name)
         if (input_count is None and output_count is None
-                and not evidence.reported):
+                and cache.observation_state not in {
+                    "HIT", "MISS", "CONFLICT", "UNSUPPORTED"}):
             # A usage-shaped block that measured nothing: stay unknown.
             return None
         return ProviderUsage(
@@ -271,9 +272,18 @@ class PassthroughAdapter(ProviderAdapter):
                 if output_count is not None else None
             ),
             cached_input_tokens=(
-                TokenCount(evidence.authoritative, UsageProvenance.REPORTED)
-                if evidence.authoritative is not None else None
+                TokenCount(cache.read_tokens, UsageProvenance.REPORTED)
+                if cache.read_tokens is not None else None
             ),
+            cache_read_tokens=(
+                TokenCount(cache.read_tokens, UsageProvenance.REPORTED)
+                if cache.read_tokens is not None else None
+            ),
+            cache_write_tokens=(
+                TokenCount(cache.write_tokens, UsageProvenance.REPORTED)
+                if cache.write_tokens is not None else None
+            ),
+            cache_telemetry=cache,
             model=str(usage.get("model") or ""),
             raw=dict(usage),
         )

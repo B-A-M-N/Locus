@@ -1,14 +1,51 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, replace
-from typing import Any, Optional
+from dataclasses import dataclass, field
+from typing import Any
 
-from gateway.runtime.context import (
-    RequestPlan, RequestResources, RuntimeGeneration, new_logical_request_id,
+from gateway.runtime.context import RequestPlan, RequestResources
+from gateway.runtime.coordinator_support import LogicalOutcome
+from gateway.runtime.coordinator_attempt_execution import (
+    _deliver_attempt,
+    _dispatch_one_attempt,
 )
-from gateway.runtime.coordinator_support import *  # shared protocol helpers
-from gateway.runtime.coordinator_support import _attempt_category
+
+
+@dataclass(frozen=True)
+class ExecutionOptions:
+    """Immutable policy inputs for one logical execution."""
+
+    timeout: float
+    max_attempts: int
+    idempotent: bool
+    policy: str
+    provider_supports_retry: bool
+    retry_total_seconds: float
+    adapter_terminal_detection: bool
+    lifecycle_v2: bool
+    guard_fuse_enabled: bool
+    stub_retry_budget: int
+
+
+@dataclass
+class ExecutionState:
+    """Request-local lifecycle facts; deliberately not a dependency bag."""
+
+    logical: Any
+    current_reservation: Any
+    terminal_disposition: str = "failed"
+    terminal_reason: str = "no attempts executed"
+    latest_attempt: Any = None
+    latest_result: Any = None
+    attempt_count: int = 0
+    attempt_ids: list[str] = field(default_factory=list)
+    recorded_entry: Any = None
+    terminal_override: Any = None
+    may_have_executed: bool = False
+    stub_strikes: int = 0
+    settlement_started: bool = False
+
 
 class CoordinatorExecutionMixin:
     def execute_logical_request(
@@ -35,6 +72,7 @@ class CoordinatorExecutionMixin:
         cancel_check: Any = None,
         execute: Any = None,
         retry_wait: Any = None,
+        retry_wait_observed: Any = None,
         deliver: Any = None,
         output_committed: Any = None,
         admission: Any = None,
@@ -86,15 +124,23 @@ class CoordinatorExecutionMixin:
         elsewhere (unit tests).
         """
         from gateway.lifecycle import (
-            ExecutionOutcome,
             LogicalRequest,
-            ReplayBlocked,
             RequestState,
-            TerminalAlreadyRecorded,
         )
         from gateway.providers.execution import execute_attempt
-        from gateway.runtime.coordinator_dispatch import invoke_attempt
 
+        options = ExecutionOptions(
+            timeout=timeout,
+            max_attempts=max_attempts,
+            idempotent=idempotent,
+            policy=policy,
+            provider_supports_retry=provider_supports_retry,
+            retry_total_seconds=retry_total_seconds,
+            adapter_terminal_detection=adapter_terminal_detection,
+            lifecycle_v2=lifecycle_v2,
+            guard_fuse_enabled=guard_fuse_enabled,
+            stub_retry_budget=stub_retry_budget,
+        )
         run_attempt = execute or execute_attempt
         logical = LogicalRequest(request_id=plan.logical_request_id)
         route_name = (
@@ -111,18 +157,16 @@ class CoordinatorExecutionMixin:
             RequestState.QUEUED, "coordinator: admission acquired")
         logical.transition(
             RequestState.ADMITTED, "coordinator: execution starting")
+        state = ExecutionState(logical=logical,
+                               current_reservation=reservation)
 
         adapter_name = getattr(adapter, "name", "unknown") or "unknown"
         # Hoisted out of the hot attempt path: feature validation input
         # is fixed for the whole logical request.
         features = tuple(required_features or ())
-        outcome = "failed"
-        reason = "no attempts executed"
-        last_result: Any = None
         # P0-01: strikes of classified warmup stubs this logical
         # request (fuse-only no-progress verdicts charge only the
         # guard's own backstop, never this counter -- legacy parity).
-        stub_strikes = 0
         # One monotonic budget covers queue time, the first provider attempt,
         # backoff, re-admission, and later attempts. The handler records the
         # logical request start before admission; direct coordinator callers
@@ -137,15 +181,13 @@ class CoordinatorExecutionMixin:
             except (TypeError, ValueError):
                 pass
         retry_deadline_s: Any = (
-            request_started_s + retry_total_seconds
-            if retry_total_seconds > 0 else None)
-        attempt_ids: list = []
+            request_started_s + options.retry_total_seconds
+            if options.retry_total_seconds > 0 else None)
         # Provenance for the terminal settlement: money may have moved
         # only when an attempt's evidence is not proven non-dispatch.
         # Unknown/None evidence counts as possibly executed (the
         # conservative direction); only NOT_SENT/NOT_EXECUTED prove
         # the provider never ran.
-        may_have_executed = False
         # P0-03: one reservation does not authorize unlimited attempts.
         # The reservation that covered attempt N is reconciled before
         # attempt N+1 is authorized (see the retry branch); the terminal
@@ -156,396 +198,118 @@ class CoordinatorExecutionMixin:
         # coarse outcome mapping cannot see (budget-denied retry after
         # fully recorded spend; re-admission abandon of a hold whose
         # attempt provably never dispatched).
-        current_reservation = reservation
-        recorded_entry: Any = None
-        terminal_override: Any = None
         try:
             while True:
-                if cancel_check is not None and cancel_check():
-                    logical.cancel("cancel requested before next attempt")
-                    outcome, reason = "cancelled", "cancel requested"
-                    break
-                if logical.cancellation_requested:
-                    logical.cancel("cancellation requested")
-                    outcome, reason = "cancelled", "cancellation requested"
-                    break
-                if (retry_deadline_s is not None
-                        and time.monotonic() >= retry_deadline_s):
-                    outcome = "failed"
-                    reason = "end-to-end request budget expired before dispatch"
-                    break
-                try:
-                    physical = logical.begin_attempt()
-                except ReplayBlocked:
-                    # Committed output must never replay: the last
-                    # result stands as the terminal truth. The attempt
-                    # provably executed (commitment implies dispatch),
-                    # so uncertain liability is retained, never erased.
-                    may_have_executed = True
-                    break
-                attempt_id = physical_attempt_id(
-                    plan.logical_request_id, physical.number)
-                attempt_ids.append(attempt_id)
-                # Mutable route/key eligibility must be checked again at the
-                # last boundary before every physical dispatch, including retries.
-                from gateway.runtime.coordinator_dispatch import authorize_dispatch
-                eligibility = authorize_dispatch(
+                from gateway.runtime.coordinator_attempt_preparation import (
+                    prepare_next_attempt,
+                )
+                preparation = prepare_next_attempt(
+                    logical=logical,
+                    state=state,
+                    options=options,
+                    plan=plan,
                     route_name=route_name,
-                    credential_id=credential_id or "",
-                    credential_version=credential_version or "",
+                    credential_id=credential_id,
+                    credential_version=credential_version,
                     adapter_name=adapter_name,
                     target=target,
                     request=request,
+                    cancel_check=cancel_check,
+                    retry_deadline_s=retry_deadline_s,
+                    log_entry=log_entry,
                 )
-                dispatch_generation = eligibility.route_generation
-                if eligibility.refusal is not None:
-                    result = eligibility.refusal
-                    last_result = result
-                    reason = eligibility.reason
-                    if log_entry is not None:
-                        try:
-                            log_entry.gateway_error_code = eligibility.error_code
-                            log_entry.retry_decision = eligibility.retry_decision
-                        except Exception:
-                            pass
-                    try:
-                        logical.transition(
-                            RequestState.FAILED,
-                            eligibility.transition_reason)
-                    except Exception:
-                        pass
-                    outcome = "failed"
+                if not preparation.should_dispatch:
                     break
-                attempt_timeout = timeout
-                if retry_deadline_s is not None:
-                    remaining_s = retry_deadline_s - time.monotonic()
-                    if remaining_s <= 0:
-                        logical.complete_attempt(
-                            physical, status=0,
-                            outcome_category="request_deadline",
-                            execution_outcome=ExecutionOutcome.NOT_SENT)
-                        outcome = "failed"
-                        reason = (
-                            "end-to-end request budget expired before dispatch")
-                        break
-                    attempt_timeout = min(float(timeout), remaining_s)
-                self.note_attempt_dispatch(
-                    plan, attempt_id=attempt_id,
-                    # P0-02: the marker must cite the reservation that
-                    # actually authorized THIS attempt (reauthorized on
-                    # retry), never the original logical reservation.
-                    reservation=current_reservation)
-                if budget_ownership is not None:
-                    # P0-03: dispatch is now possible; scope cleanup
-                    # from here on retains uncertain liability instead
-                    # of proving non-execution.
-                    budget_ownership.mark_dispatched()
-                result = invoke_attempt(
-                    run_attempt,
+                physical = preparation.physical
+                from gateway.runtime.coordinator_attempt_execution import (
+                    run_prepared_attempt,
+                )
+                step = run_prepared_attempt(
+                    coordinator=self,
+                    plan=plan,
+                    logical=logical,
+                    state=state,
+                    options=options,
+                    preparation=preparation,
+                    credential_id=credential_id,
+                    credential_version=credential_version,
                     adapter=adapter,
                     target=target,
                     request=request,
                     credential=credential,
                     required_features=features,
-                    timeout=attempt_timeout,
                     deadline_monotonic=retry_deadline_s,
                     max_body_bytes=max_body_bytes,
                     max_stream_bytes=max_stream_bytes,
-                    adapter_terminal_detection=adapter_terminal_detection,
-                    adapter_name=adapter_name,
+                    budget_ownership=budget_ownership,
+                    run_attempt=run_attempt,
+                    deliver=deliver,
+                    output_committed=output_committed,
+                    log_entry=log_entry,
                 )
-                deliver_error = ""
-                if deliver is not None:
-                    try:
-                        amended = deliver(
-                            attempt_id=attempt_id,
-                            attempt_number=physical.number,
-                            result=result,
-                        )
-                    except Exception as exc:
-                        # C1-02: a delivery/observation failure must
-                        # not rewrite the attempt's execution history.
-                        # The adapter-produced result stands (its
-                        # evidence still drives dispatch truth below);
-                        # the delivery failure is recorded in the
-                        # reason and never settles as proven
-                        # non-execution.
-                        deliver_error = "%s: %s" % (
-                            type(exc).__name__, exc)
-                        amended = None
-                    if amended is not None:
-                        result = amended
-                # Pin the authorizing policy generation on the final
-                # result (delivery may have replaced the object above):
-                # dispatch records cite the exact route-policy version
-                # that authorized this attempt. Best-effort; never
-                # breaks the attempt record.
-                try:
-                    if getattr(result, "route_disable_generation", 0) in (
-                            0, None):
-                        result.route_disable_generation = (
-                            dispatch_generation)
-                except Exception:
-                    pass
-                if output_committed is not None:
-                    try:
-                        committed = bool(output_committed())
-                    except Exception:
-                        # The wire observation itself failed: commitment
-                        # is UNCERTAIN, and uncertain commitment never
-                        # permits replay. Assume committed (block any
-                        # further attempt) rather than risk
-                        # double-delivering bytes the downstream may
-                        # already hold.
-                        committed = True
-                    if committed:
-                        try:
-                            logical.commit_output(
-                                "downstream output committed")
-                        except (TerminalAlreadyRecorded, ReplayBlocked):
-                            pass
-                        except Exception:
-                            # C1-02: the commitment record itself
-                            # failed -- lifecycle state is now
-                            # untrustworthy, so no further attempt may
-                            # dispatch. Terminal UNCERTAIN retains the
-                            # liability; last_result carries the
-                            # adapter truth for the outcome.
-                            last_result = result
-                            outcome = "uncertain"
-                            reason = ("output-commitment recording "
-                                      "failed; no further attempts")
-                            break
-                from gateway.runtime.coordinator_attempt_record import (
-                    record_attempt_outcome,
+                if not step.should_retry:
+                    break
+                _decision = step.retry_decision
+                result = state.latest_result
+                from gateway.runtime.coordinator_retry import (
+                    RetryContext, authorize_retry,
                 )
-                last_result = result
-                evidence_name = getattr(
-                    getattr(result, "evidence", None), "name",
-                    getattr(result, "evidence", None))
-                if evidence_name not in ("NOT_SENT", "NOT_EXECUTED"):
-                    may_have_executed = True
-                attempt_record = record_attempt_outcome(
+                transition = authorize_retry(RetryContext(
                     logical=logical,
                     physical=physical,
                     plan=plan,
+                    current_reservation=state.current_reservation,
+                    recorded_entry=state.recorded_entry,
+                    last_result=state.latest_result,
                     result=result,
-                    attempt_id=attempt_id,
-                    credential_id=credential_id,
-                    credential_version=credential_version,
-                    record_attempt_result=self.record_attempt_result,
-                )
-                category = attempt_record.category
-                succeeded = attempt_record.succeeded
-                if attempt_record.error:
-                    outcome = "uncertain"
-                    reason = attempt_record.error
-                    break
-                recorded_entry = attempt_record.recorded_entry
-                if succeeded:
-                    if deliver_error:
-                        # P1-03: upstream succeeded but downstream
-                        # delivery failed. The provider truth stands --
-                        # the attempt record, usage and spend above are
-                        # already persisted and provider-health success
-                        # was already observed -- but the logical
-                        # request did NOT complete end-to-end. Never
-                        # retry: downstream commitment is possible or
-                        # uncertain, so redispatch could double-deliver.
-                        logical.transition(
-                            RequestState.RESPONSE_STARTED,
-                            "upstream response accepted",
-                        )
-                        logical.transition(
-                            RequestState.FAILED,
-                            "downstream delivery failed: %s"
-                            % deliver_error[:200],
-                        )
-                        outcome, reason = (
-                            "failed",
-                            "delivery failed: %s (upstream %s accepted)"
-                            % (deliver_error, result.status),
-                        )
-                        break
-                    logical.transition(
-                        RequestState.RESPONSE_STARTED,
-                        "upstream response accepted",
-                    )
-                    logical.transition(
-                        RequestState.COMPLETED,
-                        "attempt %d completed" % physical.number,
-                    )
-                    outcome, reason = "completed", ""
-                    break
-                if result.terminal_incomplete:
-                    reason = ("truncated upstream response "
-                              "(status=%s)" % (result.status,))
-                else:
-                    reason = (
-                        result.error.message if result.error is not None
-                        else "upstream failure (status=%s)" % (result.status,)
-                    )
-                if deliver_error:
-                    # C1-02: keep provider execution and downstream
-                    # delivery outcomes separate -- the upstream truth
-                    # above stands, the delivery failure is appended,
-                    # never substituted.
-                    reason = (("%s; delivery failed: %s"
-                               % (reason, deliver_error))
-                              if reason else
-                              "delivery failed: %s" % deliver_error)
-                if (getattr(getattr(getattr(result, "error", None),
-                                    "kind", None), "value", "")
-                        == "incomplete_response"):
-                    # An explicit provider terminal says execution occurred
-                    # but did not complete. Never replay it, including when
-                    # the client is idempotent or legacy unknown-retry is on.
-                    if log_entry is not None:
-                        try:
-                            log_entry.retry_decision = "no_retry_incomplete"
-                            log_entry.gateway_error_code = (
-                                "UPSTREAM_RESPONSE_INCOMPLETE")
-                        except Exception:
-                            pass
-                    try:
-                        logical.transition(
-                            RequestState.FAILED,
-                            "provider returned an incomplete terminal response")
-                    except Exception:
-                        pass
-                    outcome, reason = (
-                        "failed", "UPSTREAM_RESPONSE_INCOMPLETE: " + reason)
-                    break
-                from gateway.runtime.coordinator_guard import handle_no_progress
-                guard_decision = handle_no_progress(
-                    logical=logical,
-                    result=result,
-                    output_committed=output_committed,
-                    guard_fuse_enabled=guard_fuse_enabled,
+                    decision=_decision,
+                    retry_wait=retry_wait,
+                    retry_wait_observed=retry_wait_observed,
+                    cancel_check=cancel_check,
+                    admission=admission,
+                    retry_deadline_s=retry_deadline_s,
                     log_entry=log_entry,
-                    stub_strikes=stub_strikes,
-                    stub_retry_budget=stub_retry_budget,
-                )
-                stub_strikes = guard_decision.stub_strikes
-                stub_reason = guard_decision.stub_reason
-                if guard_decision.terminal_reason:
-                    outcome, reason = "failed", guard_decision.terminal_reason
-                    break
-                verdict, _decision = self.decide_after_failure(
-                    logical,
-                    physical,
-                    idempotent=idempotent,
-                    provider_supports_retry=provider_supports_retry,
-                    policy=policy,
-                    max_attempts=max_attempts,
-                    lifecycle_v2=lifecycle_v2,
-                )
-                if stub_reason and verdict == "refuse":
-                    # A no-progress completion is a classified provider
-                    # response even when large-request retry policy is zero.
-                    # Surface it as a gateway stub failure instead of
-                    # collapsing it into the generic upstream-transport 502.
-                    try:
-                        logical.transition(
-                            RequestState.FAILED,
-                            "provider stub retry refused by request policy")
-                    except Exception:
-                        pass
-                    if log_entry is not None:
-                        try:
-                            log_entry.retry_decision = "stub_retry_refused"
-                            log_entry.failure_category = "provider_stub"
-                            log_entry.final_gateway_outcome = "provider_stub"
-                        except Exception:
-                            pass
-                    outcome, reason = (
-                        "failed",
-                        "GATEWAY_PROVIDER_STUB: provider returned %s; "
-                        "retry is unavailable for this request"
-                        % stub_reason,
-                    )
-                    break
-                if verdict == "retry":
-                    from gateway.runtime.coordinator_retry import (
-                        RetryContext, authorize_retry,
-                    )
-                    transition = authorize_retry(RetryContext(
-                        logical=logical,
-                        physical=physical,
-                        plan=plan,
-                        current_reservation=current_reservation,
-                        recorded_entry=recorded_entry,
-                        last_result=last_result,
-                        result=result,
-                        decision=_decision,
-                        retry_wait=retry_wait,
-                        cancel_check=cancel_check,
-                        admission=admission,
-                        retry_deadline_s=retry_deadline_s,
-                        log_entry=log_entry,
-                        terminal_override=terminal_override,
-                        authorize_retry_attempt=self._authorize_retry_attempt,
-                        money_is_resolved=self._money_is_resolved,
-                        reenter_for_retry=self._reenter_for_retry,
-                    ))
-                    current_reservation = transition.current_reservation
-                    terminal_override = transition.terminal_override
-                    if transition.continue_attempts:
-                        continue
-                    outcome, reason = transition.outcome, transition.reason
-                    break
-                if verdict == "uncertain":
-                    outcome = "uncertain"
-                    break
-                logical.transition(
-                    RequestState.FAILED,
-                    "attempt %d failed: %s"
-                    % (physical.number, reason[:200]),
-                )
-                outcome = "failed"
+                    terminal_override=state.terminal_override,
+                    authorize_retry_attempt=self._authorize_retry_attempt,
+                    money_is_resolved=self._money_is_resolved,
+                    reenter_for_retry=self._reenter_for_retry,
+                ))
+                state.current_reservation = transition.current_reservation
+                state.terminal_override = transition.terminal_override
+                if transition.continue_attempts:
+                    continue
+                state.terminal_disposition = transition.outcome
+                state.terminal_reason = transition.reason
                 break
         finally:
-            from gateway.accounting.service import SettlementOutcome
-            terminal = terminal_override or self._settlement_for(
-                outcome, may_have_executed)
-            if (terminal_override is None
-                    and terminal == SettlementOutcome.UNCERTAIN_EXECUTION
-                    and outcome != "uncertain"
-                    and self._money_is_resolved(
-                        last_result, recorded_entry)):
-                # The last attempt's spend is fully accounted --
-                # recorded actuals or proven non-execution -- so
-                # retaining the estimate on top of the books would
-                # double-count it. Release instead. (A lifecycle-
-                # UNKNOWN outcome keeps its retain: the transport may
-                # have moved money the books cannot see.)
-                terminal = SettlementOutcome.COMPLETED
-            if (terminal_override is None
-                    and terminal == SettlementOutcome.COMPLETED
-                    and outcome == "completed"
-                    and current_reservation is not None
-                    and not self._money_is_resolved(
-                        last_result, recorded_entry)):
-                # C1-03: a 2xx whose spend was never durably recorded
-                # (missing/unpriced usage) must not release the hold
-                # as COMPLETED. Retain the conservative exposure --
-                # successful HTTP delivery is not proven financial
-                # settlement. Observation-only requests (no
-                # reservation) keep their legacy COMPLETED path.
-                terminal = SettlementOutcome.UNCERTAIN_EXECUTION
-            try:
-                self.settle_budget(plan, current_reservation, terminal)
-            finally:
-                if budget_ownership is not None:
-                    # P0-03: the coordinator settled (release or
-                    # retained liability, both durable-or-degraded);
-                    # scope cleanup from here on is a no-op and can
-                    # never release a retained uncertain liability.
-                    budget_ownership.mark_settled()
+            self._finalize_execution(
+                plan=plan,
+                state=state,
+                budget_ownership=budget_ownership,
+            )
         return LogicalOutcome(
-            status=outcome,
-            result=last_result,
-            attempts=len(attempt_ids),
-            attempt_ids=tuple(attempt_ids),
-            reason=reason,
+            status=state.terminal_disposition,
+            result=state.latest_result,
+            attempts=state.attempt_count,
+            attempt_ids=tuple(state.attempt_ids),
+            reason=state.terminal_reason,
+        )
+
+    def _finalize_execution(
+        self,
+        *,
+        plan: RequestPlan,
+        state: ExecutionState,
+        budget_ownership: Any,
+    ) -> None:
+        """Compatibility seam delegating to terminal settlement authority."""
+        from gateway.runtime.coordinator_terminal import settle_terminal_execution
+
+        settle_terminal_execution(
+            plan=plan,
+            state=state,
+            budget_ownership=budget_ownership,
+            settle_budget=self.settle_budget,
+            settlement_for=self._settlement_for,
+            money_is_resolved=self._money_is_resolved,
         )

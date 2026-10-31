@@ -873,3 +873,30 @@ top of this report): 228 failures and 130 errors, every one of them
 concurrently-edited working tree. All behavioural claims were established by
 black-box probing outside the audit sandbox; no claim rests on the project's own
 tests, documentation, or prior audits.*
+
+---
+
+## Implementation follow-up — 2026-10-31
+
+This section records follow-up work against the findings above. The audit
+snapshot and its original measurements remain historical; this is the current
+implementation status.
+
+| Finding | Current status | Evidence / remaining work |
+|---|---|---|
+| F-01 managed credential health identity | **Implemented** | The resolved credential identity is passed into the coordinator on the live HTTP path; quota and key-isolation regression coverage is recorded in `TASK-LEDGER.md` row 78. |
+| F-02 divergent SSE / URL authority | **Implemented** | SSE parsing and URL joining now have canonical owners; `verify/check_no_duplicate_authority.py` guards against duplicate definitions. |
+| F-03 telemetry basis-field redaction | **Implemented** | Token-basis fields survive telemetry scrubbing while secret-valued fields remain redacted; regression tests cover the fields. |
+| F-04 entrypoint God module | **Partial** | Runtime CLI, Muse catalog, control handlers, proxy handling, request-state reset, coordinator and HTTP execution responsibilities have owners outside `entrypoint.py`. Current module is 724 lines and still has 41 direct `gateway.*` imports, many retained for the `fi_gateway` compatibility surface. Reduce actual implementation coupling after class identity and monkeypatch seams are mapped; do not treat compatibility re-exports alone as a completed reduction. |
+| F-06 test fixture/helper defects | **Partial** | HTTP execution no longer owns request-shape, credential binding, budget preflight, attempt state, and lifecycle invocation in one method. Centralizing shared live-HTTP fixtures remains open. |
+| C16 installed control-plane smoke | **Verified** | A freshly built and installed wheel passed `ops/smoke_installed.py` 10/10, including disabling a route with zero upstream hits and re-enabling it for one successful dispatch. The same smoke caught and verified the fix for a gate grace value that was not reaching gate creation at response headers. |
+| Coordinator / HTTP / proxy concentration | **Decomposed, continued review** | Current spans are 244 lines for `execute_logical_request()`, 186 for `execute_coordinator_request()`, and 208 for `_proxy()`. Attempt preparation/execution/retry/settlement, HTTP preparation/lifecycle/session, proxy request preparation/post-admission execution, and shared admission reservation now have separate owners. Span alone is not a pass criterion; retain ordering and state-ownership review. |
+
+The broader responsibility audit still has open work: entrypoint dependency
+fanout is above its numeric target, F-06's shared fixture migration is
+unfinished, and the older `FINAL_CORRECTNESS_AUDIT.md` / `handoff.md` snapshots
+need reconciliation. Final verification after request-generation pin fixes: full pytest 1849 passed,
+1 skipped, 179 subtests, 0 failures; focused generation/guard tests 8 passed;
+`verify/run_all.py` 12/12; installed-wheel smoke 10/10. The former two failures
+were stale source-location assertions, corrected to inspect `config_file.py` and
+`streaming_writer.py` without weakening their checks. Precise wheel and focused evidence is maintained in ledger row 78.

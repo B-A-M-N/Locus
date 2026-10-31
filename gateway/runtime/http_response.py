@@ -14,6 +14,7 @@ _ERROR_BODY_RELAY_CAP = 65 * 536
 @dataclass
 class HTTPResponseContext:
     handler: Any
+    wire_writer: Any
     outcome: Any
     route_model: str
     state: Any
@@ -186,7 +187,7 @@ def finalize_coordinator_response(context: HTTPResponseContext) -> bool:
 
     def _append_sse_truncation_marker() -> bool:
         return append_sse_truncation_marker(
-            handler=H,
+            wire_writer=context.wire_writer,
             state=state,
             result=result,
             wants_stream=wants_stream,

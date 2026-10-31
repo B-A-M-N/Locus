@@ -130,15 +130,27 @@ class FreeInferenceStreamingMixin:
         if isinstance(usage, dict):
             input_value = usage.get("input_tokens", usage.get("prompt_tokens"))
             output_value = usage.get("output_tokens", usage.get("completion_tokens"))
+            from gateway.usage import normalize_cache_telemetry
+            cache = normalize_cache_telemetry(usage, provider="freeinference")
+            cached = cache.read_tokens
             yield StreamEvent(
                 kind=StreamEventKind.USAGE,
                 usage=ProviderUsage(
                     input_tokens=_reported_or_none(input_value),
                     output_tokens=_reported_or_none(output_value),
                     cached_input_tokens=(
-                        TokenCount(c, UsageProvenance.REPORTED)
-                        if (c := _nested_cached_tokens(usage)) is not None else None
+                        TokenCount(cached, UsageProvenance.REPORTED)
+                        if cached is not None else None
                     ),
+                    cache_read_tokens=(
+                        TokenCount(cached, UsageProvenance.REPORTED)
+                        if cached is not None else None
+                    ),
+                    cache_write_tokens=(
+                        TokenCount(cache.write_tokens, UsageProvenance.REPORTED)
+                        if cache.write_tokens is not None else None
+                    ),
+                    cache_telemetry=cache,
                     raw=dict(usage),
                 ),
             )
