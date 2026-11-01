@@ -232,6 +232,27 @@ class ManifestTests(unittest.TestCase):
     def test_console_script_points_at_the_launcher(self):
         self.assertEqual(self.project["scripts"]["fi-gateway"], "gateway.runtime.entrypoint:main")
 
+    def test_home_shim_bootstraps_gateway_imports_from_external_cwd(self):
+        script = os.path.join(REPO_ROOT, "ops", "launch_locus.py")
+        program = (
+            "import runpy, sys;"
+            " ns=runpy.run_path(sys.argv[1]);"
+            " ns['bootstrap_repo_import_path']();"
+            " ns['configure_provider_limit_defaults']();"
+            " from gateway.environment import gateway_env;"
+            " assert gateway_env('PROVIDER_LIMITS') == ns['DEFAULT_PROVIDER_LIMITS']"
+        )
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        for name in ("LOCUS_PROVIDER_LIMITS", "FI_GW_PROVIDER_LIMITS",
+                     "FI_GATEWAY_PROVIDER_LIMITS"):
+            env.pop(name, None)
+        with tempfile.TemporaryDirectory() as external_cwd:
+            result = subprocess.run(
+                [sys.executable, "-c", program, script], cwd=external_cwd,
+                env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_extras_are_version_pinned(self):
         extras = self.project["optional-dependencies"]
         self.assertIn("credentials", extras)

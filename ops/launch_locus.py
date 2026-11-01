@@ -14,6 +14,12 @@ import hashlib
 KEYS_FILE = "/home/bamn/upgrade.txt"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+
+def bootstrap_repo_import_path():
+    """Make gateway imports work when launched from the home shim."""
+    if REPO not in sys.path:
+        sys.path.insert(0, REPO)
+
 LABEL_MAP = [
     ("JevSlot", "LOCUS_JEV_API_KEY"),
     ("openrouter1", "LOCUS_OPENROUTER_API_KEY"),
@@ -177,6 +183,7 @@ def load_or_create_status_secret(state):
 
 
 def main():
+    bootstrap_repo_import_path()
     port = 18769
     args = sys.argv[1:]
     for index, arg in enumerate(args[:-1]):
@@ -207,7 +214,6 @@ def main():
         fh.write("local:%s\n" % client_secret)
     os.chmod(secret_path, 0o600)
     os.environ["LOCUS_LOG_FILE"] = os.path.join(state, "gateway-requests.jsonl")
-    sys.path.insert(0, REPO)
     os.chdir(REPO)
     print("keys loaded: %s" % ", ".join(sorted(loaded)), flush=True)
     if missing:
