@@ -87,6 +87,7 @@ GROUPS = {
             "test_cache_states_http.py",
             "test_gateway_observability.py",
             "test_gateway_dashboard.py",
+            "test_locus_gateway_integration.py",
             "test_gateway_packaging.py",
         ),
         "commands": (

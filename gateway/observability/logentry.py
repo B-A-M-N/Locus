@@ -89,6 +89,10 @@ class RequestLogEntry:
     upstream_service_ms: float = 0.0
     stream_requested: bool = False
     client: str = ""
+    #: Loopback TCP peer tuple for joining a request to OS-level socket
+    #: provenance. Empty for non-loopback peers; never an identity signal.
+    peer_address: str = ""
+    peer_port: int = 0
     #: Non-reversible fingerprint of the credential that authenticated this
     #: request (empty for cooperative identities). Proves which credential
     #: generation served the attempt without ever recording the secret.

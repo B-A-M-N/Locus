@@ -1,6 +1,7 @@
 """Provider forwarding and request transport methods for the HTTP handler."""
 from __future__ import annotations
 
+import ipaddress
 import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -129,6 +130,17 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
             client=client,
         )
         size_bucket = classify_request_size(est_tokens, self.config)
+        peer_address = ""
+        peer_port = 0
+        try:
+            raw_peer = self.client_address
+            parsed_peer = ipaddress.ip_address(str(raw_peer[0]).split("%", 1)[0])
+            parsed_port = int(raw_peer[1])
+            if parsed_peer.is_loopback and 1 <= parsed_port <= 65535:
+                peer_address = parsed_peer.compressed
+                peer_port = parsed_port
+        except (AttributeError, IndexError, TypeError, ValueError):
+            pass
         priority = self._request_priority(body, client)
         request_kind = {0: "primary", 1: "unknown", 2: "classifier"}.get(
             priority, "unknown"
@@ -150,6 +162,8 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
             monotonic_started=logical_monotonic_started,
             timestamp_started=time.time(),
             client=client,
+            peer_address=peer_address,
+            peer_port=peer_port,
             credential_id=principal.credential_id,
             client_identity_mode=principal.identity_mode,
             session_id=session_id,
