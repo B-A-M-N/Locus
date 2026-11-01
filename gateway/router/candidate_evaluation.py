@@ -23,7 +23,6 @@ def evaluate_candidate(
     permissions_allow: Callable[[Any, Any], bool],
     required_features: Sequence[str],
     context_tokens: Optional[int],
-    need_caps: Any,
     max_cost: Optional[float],
 ) -> Optional[Rejection]:
     """Return the first failed eligibility stage, preserving router order."""
@@ -69,7 +68,15 @@ def evaluate_candidate(
                 f"target window {spec.capabilities.context_window}"
             ),
         )
-    if not need_caps.supports_context(policy.context_tokens):
+    # Direct comparison: the request need exceeds the policy window.
+    # (The previous form reused supports_context with the operands
+    # swapped, rejecting small requests under a large window while
+    # passing oversized ones. None on either side means no constraint.)
+    if (
+        policy.context_tokens is not None
+        and context_tokens is not None
+        and context_tokens > policy.context_tokens
+    ):
         return Rejection(
             model_id=spec.model_id,
             provider=spec.provider,

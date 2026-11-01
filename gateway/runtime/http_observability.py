@@ -23,11 +23,36 @@ class HTTPAttemptObserver:
     def attempt_start(self) -> None:
         state = self.state
         import time
-        state["attempt_started_monotonic"] = time.monotonic()
+        started = time.monotonic()
+        state["attempt_started_monotonic"] = started
+        if state.get("proxy_entry_to_first_attempt_start_ms") is None:
+            proxy_entry = float(getattr(
+                self.handler, "_proxy_entry_monotonic", 0.0) or 0.0)
+            if proxy_entry > 0:
+                elapsed_ms = max(0.0, started - proxy_entry) * 1000.0
+                state["proxy_entry_to_first_attempt_start_ms"] = elapsed_ms
+                self.log_entry.proxy_entry_to_first_attempt_start_ms = elapsed_ms
+                pre_admission_ms = getattr(
+                    self.handler, "_proxy_entry_to_admission_ms", None)
+                if isinstance(pre_admission_ms, (int, float)) and not isinstance(
+                        pre_admission_ms, bool):
+                    self.log_entry.proxy_entry_to_admission_ms = max(
+                        0.0, float(pre_admission_ms))
+                admission_return = float(getattr(
+                    self.handler, "_proxy_admission_return_monotonic",
+                    0.0) or 0.0)
+                if admission_return > 0:
+                    self.log_entry.admission_return_to_first_attempt_start_ms = (
+                        max(0.0, started - admission_return) * 1000.0)
         state["header_latency_ms"] = 0.0
         state["first_event_latency_ms"] = 0.0
         state["stream_chunk_count"] = 0
         state["last_stream_chunk_monotonic"] = 0.0
+        state["upstream_wait_poll_mode"] = "unknown"
+        state["upstream_wait_poll_count"] = 0
+        state["downstream_disconnect_detected_by_wait_poll"] = False
+        state["downstream_disconnect_detected_monotonic"] = None
+        state["downstream_disconnect_probe_failed"] = False
 
     def observe_upstream_completion(self, attempt_id: str,
                                     result: Any) -> bool:

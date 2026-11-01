@@ -33,6 +33,7 @@ class CoordinatorCredentialBindingMixin:
         """
         from gateway.credentials.resolution import (
             credential_identity_for,
+            default_credential_passthrough_policy,
             ManagedCredentialUnavailable,
             resolve_credential_binding,
             route_account_identity,
@@ -53,7 +54,12 @@ class CoordinatorCredentialBindingMixin:
             account = route_account_identity(environment)
         manager = getattr(generation, "credential_manager", None)
         if allow_passthrough is None:
-            allow_passthrough = manager is None
+            allow_passthrough = default_credential_passthrough_policy(
+                manager_configured=manager is not None,
+                legacy_allowed=bool(getattr(
+                    getattr(generation, "config", None),
+                    "allow_legacy_credential_passthrough", False)),
+            )
         # Fail fast on an exhausted/invalid credential: zero upstream
         # contact. The resolution layer re-checks after lease selection;
         # this pre-check covers the env-var path before any dispatch.

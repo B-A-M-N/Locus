@@ -10,7 +10,7 @@ from gateway.providers.base import (
     ProviderCredential, ProviderTarget,
 )
 from gateway.transport import (
-    OutcomeEvidence, _iter_bytes, classify_url_error_reason,
+    OutcomeEvidence, _iter_bytes, classify_dispatch_url_error,
 )
 
 
@@ -144,10 +144,14 @@ def forward_via_adapter(*, adapter: Any, base_url: str, raw_path: str,
     try:
         execution = adapter.send(provider_request, timeout=timeout)
     except urllib.error.URLError as exc:
-        # Same evidence rule as the legacy path: only pre-dispatch
-        # failures (DNS, refused/unreachable network) prove NOT_SENT.
+        # Only DNS or an observed connect/TLS failure can prove that request
+        # bytes were not sent. A familiar errno after a write is UNKNOWN.
         reason = getattr(exc, "reason", exc)
-        if classify_url_error_reason(reason) is OutcomeEvidence.NOT_SENT:
+        diagnostic = getattr(exc, "_gw_transport_diagnostic", None)
+        phase = (diagnostic.get("phase", "unknown")
+                 if isinstance(diagnostic, dict) else "unknown")
+        if classify_dispatch_url_error(
+                reason, phase=str(phase)) is OutcomeEvidence.NOT_SENT:
             outcome_phase = "not_sent"
         else:
             outcome_phase = "unknown"

@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import Any, Union
 
 from gateway.routing import _safe_provider_identifier, canonical_model_id
-from gateway.runtime.schema import sanitize_unsupported_schema_patterns
 
 
 @dataclass(frozen=True)
@@ -31,7 +30,6 @@ class PreparedProxyRequest:
     plan: Any
     body: bytes
     request_has_safeguards: bool
-    sanitized_patterns: int
     session_id: str
     raw_model: str
     route_model: str
@@ -71,7 +69,10 @@ def prepare_proxy_request(
             )
         except (json.JSONDecodeError, UnicodeDecodeError):
             pass
-    body, sanitized_patterns = sanitize_unsupported_schema_patterns(body)
+    # F-01: the gateway never rewrites caller schemas. Provider-specific
+    # compatibility is decided per bound provider inside
+    # bind_executable_plan, which refuses unrepresentable tool schemas
+    # with a typed error instead of mutating them.
     session_id = _safe_provider_identifier(
         handler.headers.get("X-FI-Local-Session", "")
         or handler.headers.get("X-Session-Id", ""),
@@ -91,7 +92,6 @@ def prepare_proxy_request(
         plan=bound_plan,
         body=body,
         request_has_safeguards=request_has_safeguards,
-        sanitized_patterns=sanitized_patterns,
         session_id=session_id,
         raw_model=raw_model,
         route_model=route_model,

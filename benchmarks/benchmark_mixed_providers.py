@@ -43,10 +43,11 @@ MODEL = {
     "codex": "codex-qualification",
 }
 TEST_ENV_KEYS = (
-    "FI_GW_API_KEY", "FI_GW_META_API_KEY", "FI_GW_OPENROUTER_API_KEY",
-    "FI_GW_ALLOW_LOOPBACK_HTTP", "FI_GW_SHARED_ADMISSION",
-    "FI_GW_CREDENTIAL_HEALTH_FILE", "FI_GW_CONFIG_RELOAD",
-    "FI_GW_LOG_FILE", "FI_GW_STATUS_API_KEY", "RUNAWAY_GUARD_HOME",
+    "LOCUS_API_KEY", "LOCUS_META_API_KEY", "LOCUS_OPENROUTER_API_KEY",
+    "LOCUS_ALLOW_LOOPBACK_HTTP", "LOCUS_SHARED_ADMISSION",
+    "LOCUS_CREDENTIAL_HEALTH_FILE", "LOCUS_CONFIG_RELOAD",
+    "LOCUS_LOG_FILE", "LOCUS_STATUS_API_KEY", "RUNAWAY_GUARD_HOME",
+    "LOCUS_UPSTREAM_CONNECTION_REUSE",
 )
 
 
@@ -68,6 +69,31 @@ def distribution(values, digits=3):
     }
 
 
+def _ms_distribution(values):
+    values = [max(0.0, float(value)) * 1000.0 for value in values
+              if isinstance(value, (int, float))
+              and not isinstance(value, bool)]
+    return {"samples": len(values), **distribution(values, digits=3)}
+
+
+def _phase_distribution(values):
+    values = [max(0.0, float(value)) for value in values
+              if isinstance(value, (int, float))
+              and not isinstance(value, bool)]
+    return {"samples": len(values), **distribution(values, digits=3)}
+
+
+ATTEMPT_PHASE_FIELDS = (
+    "upstream_service_ms", "header_latency_ms",
+    "first_upstream_byte_latency_ms", "first_reasoning_latency_ms",
+    "first_answer_or_tool_latency_ms", "precommit_hold_ms",
+    "first_downstream_commit_latency_ms", "semantic_output_to_commit_ms",
+    "gateway_parse_cpu_ms", "downstream_write_block_ms",
+    "transport_connect_setup_ms", "transport_request_write_ms",
+    "transport_response_headers_wait_ms",
+)
+
+
 def rss_bytes():
     try:
         with open("/proc/self/statm", "r", encoding="ascii") as f:
@@ -85,6 +111,11 @@ class ProviderMetrics:
         self.requests = 0
         self.completed = 0
         self.errors = 0
+        self.connections = 0
+
+    def connection_opened(self):
+        with self.lock:
+            self.connections += 1
 
     def enter(self):
         with self.lock:
@@ -104,7 +135,7 @@ class ProviderMetrics:
         with self.lock:
             return {"active": self.active, "peak_active": self.peak_active,
                     "requests": self.requests, "completed": self.completed,
-                    "errors": self.errors}
+                    "errors": self.errors, "connections": self.connections}
 
 
 def sse_bytes(provider, request_id, delay):
@@ -135,10 +166,19 @@ def sse_bytes(provider, request_id, delay):
         yield b"data: [DONE]\n\n"
 
 
-def make_mock_handler(provider, metrics, delay):
+def make_mock_handler(provider, metrics, delay, *, keep_alive=False):
     class MockHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "QualificationMock/1"
+
+        def setup(self):
+            super().setup()
+            # Do not let the mock upstream's delayed-ACK/Nagle interaction
+            # dominate the no-generation baseline. This is transport-fixture
+            # hygiene, not a setting applied to the gateway or live provider.
+            self.connection.setsockopt(
+                socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            metrics.connection_opened()
 
         def log_message(self, *_args):
             return
@@ -159,28 +199,40 @@ def make_mock_handler(provider, metrics, delay):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
+                if keep_alive:
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "keep-alive")
+                else:
+                    self.send_header("Connection", "close")
                 self.end_headers()
                 for chunk in sse_bytes(provider, self.headers.get("X-Request-ID", "req"), delay):
-                    self.wfile.write(chunk)
+                    if keep_alive:
+                        self.wfile.write(("%X\r\n" % len(chunk)).encode("ascii"))
+                        self.wfile.write(chunk + b"\r\n")
+                    else:
+                        self.wfile.write(chunk)
+                    self.wfile.flush()
+                if keep_alive:
+                    self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
                 ok = True
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
             finally:
                 metrics.leave(ok)
-                self.close_connection = True
+                self.close_connection = not (keep_alive and ok)
 
     return MockHandler
 
 
 @contextlib.contextmanager
-def mock_upstream(provider, metrics, delay):
+def mock_upstream(provider, metrics, delay, *, keep_alive=False):
     class Server(ThreadingHTTPServer):
         daemon_threads = True
         request_queue_size = 512
 
-    server = Server(("127.0.0.1", 0), make_mock_handler(provider, metrics, delay))
+    server = Server(("127.0.0.1", 0), make_mock_handler(
+        provider, metrics, delay, keep_alive=keep_alive))
     thread = threading.Thread(target=server.serve_forever,
                               name=f"mock-{provider}", daemon=True)
     thread.start()
@@ -193,19 +245,21 @@ def mock_upstream(provider, metrics, delay):
 
 
 @contextlib.contextmanager
-def isolated_environment(temp_dir):
+def isolated_environment(temp_dir, *, connection_reuse=False):
     old = {key: os.environ.get(key) for key in TEST_ENV_KEYS}
     try:
         for key in TEST_ENV_KEYS:
             os.environ.pop(key, None)
         os.environ.update({
-            "FI_GW_ALLOW_LOOPBACK_HTTP": "1",
-            "FI_GW_SHARED_ADMISSION": "1",
-            "FI_GW_CREDENTIAL_HEALTH_FILE": str(Path(temp_dir) / "credential-health.json"),
+            "LOCUS_ALLOW_LOOPBACK_HTTP": "1",
+            "LOCUS_SHARED_ADMISSION": "1",
+            "LOCUS_CREDENTIAL_HEALTH_FILE": str(Path(temp_dir) / "credential-health.json"),
             "RUNAWAY_GUARD_HOME": str(Path(temp_dir) / "runaway-guard"),
-            "FI_GW_API_KEY": "qualification-upstream-freeinference",
-            "FI_GW_META_API_KEY": "qualification-upstream-meta",
-            "FI_GW_OPENROUTER_API_KEY": "qualification-upstream-openrouter",
+            "LOCUS_API_KEY": "qualification-upstream-freeinference",
+            "LOCUS_META_API_KEY": "qualification-upstream-meta",
+            "LOCUS_OPENROUTER_API_KEY": "qualification-upstream-openrouter",
+            "LOCUS_UPSTREAM_CONNECTION_REUSE": (
+                "1" if connection_reuse else "0"),
         })
         yield
     finally:
@@ -224,6 +278,84 @@ def make_jobs(concurrency, run_index, rng):
             for i in range(concurrency)]
 
 
+def summarize_single_request_samples(requests):
+    """Summarize request-level timings without exposing request identities."""
+    result = {}
+    for provider in PROVIDERS:
+        group = [item for item in requests if item["provider"] == provider]
+        phases = {}
+        for field in ATTEMPT_PHASE_FIELDS:
+            values = [item["gateway_phase_ms"][field]
+                      for item in group
+                      if field in item.get("gateway_phase_ms", {})]
+            if values:
+                phases[field] = _phase_distribution(values)
+        result[provider] = {
+            "requests": len(group),
+            "completed": sum(
+                item["status"] == 200 and not item["error"]
+                and not item["cancel_requested"] for item in group),
+            "client_completion_ms": _ms_distribution([
+                item["completion_seconds"] for item in group
+                if item["completion_seconds"] is not None]),
+            "client_ttft_ms": _ms_distribution([
+                item["ttft_seconds"] for item in group
+                if item["ttft_seconds"] is not None]),
+            "admission_wait_ms": _ms_distribution([
+                item["admission_wait_seconds"] for item in group]),
+            "proxy_entry_to_first_attempt_start_ms": _phase_distribution([
+                item["proxy_entry_to_first_attempt_start_ms"] for item in group
+                if isinstance(item.get(
+                    "proxy_entry_to_first_attempt_start_ms"),
+                    (int, float))
+                and not isinstance(item.get(
+                    "proxy_entry_to_first_attempt_start_ms"), bool)]),
+            "proxy_entry_to_admission_ms": _phase_distribution([
+                item["proxy_entry_to_admission_ms"] for item in group
+                if isinstance(item.get("proxy_entry_to_admission_ms"),
+                              (int, float))
+                and not isinstance(item.get("proxy_entry_to_admission_ms"),
+                                   bool)]),
+            "admission_return_to_first_attempt_start_ms": _phase_distribution([
+                item["admission_return_to_first_attempt_start_ms"]
+                for item in group
+                if isinstance(item.get(
+                    "admission_return_to_first_attempt_start_ms"),
+                    (int, float))
+                and not isinstance(item.get(
+                    "admission_return_to_first_attempt_start_ms"), bool)]),
+            "gateway_service_ms": _ms_distribution([
+                item["gateway_service_seconds"] for item in group
+                if item["gateway_service_seconds"] > 0]),
+            "gateway_phases_ms": phases,
+        }
+        paired = [item for item in group
+                  if item.get("direct_completion_seconds") is not None
+                  and item.get("completion_seconds") is not None]
+        if paired:
+            result[provider]["direct_baseline"] = {
+                "requests": len(paired),
+                "completed": sum(
+                    item.get("direct_status") == 200 for item in paired),
+                "client_completion_ms": _ms_distribution([
+                    item["direct_completion_seconds"] for item in paired]),
+                "client_ttft_ms": _ms_distribution([
+                    item["direct_ttft_seconds"] for item in paired
+                    if item["direct_ttft_seconds"] is not None]),
+                "gateway_minus_direct_completion_ms": _phase_distribution([
+                    (item["completion_seconds"]
+                     - item["direct_completion_seconds"]) * 1000
+                    for item in paired]),
+                "gateway_minus_direct_ttft_ms": _phase_distribution([
+                    (item["ttft_seconds"] - item["direct_ttft_seconds"])
+                    * 1000 for item in paired
+                    if item["ttft_seconds"] is not None
+                    and item["direct_ttft_seconds"] is not None]),
+                "order": "alternates by sample; sequential loopback requests",
+            }
+    return result
+
+
 def request_url(gateway_url, provider):
     if provider == "freeinference":
         return gateway_url + "/v1/chat/completions"
@@ -232,7 +364,13 @@ def request_url(gateway_url, provider):
     return gateway_url + "/openrouter/v1/chat/completions"
 
 
-def issue_request(url, request_id, provider, client, model, cancel):
+def direct_request_url(upstream_url, provider):
+    path = "/v1/responses" if provider == "meta" else "/v1/chat/completions"
+    return upstream_url.rstrip("/") + path
+
+
+def issue_request(url, request_id, provider, client, model, cancel,
+                  *, through_gateway=True):
     started = time.monotonic()
     result = {"request_id": request_id, "provider": provider, "client": client,
               "model": model, "status": None, "error": None, "cancel_requested": cancel,
@@ -242,8 +380,12 @@ def issue_request(url, request_id, provider, client, model, cancel):
     target = parsed.path
     body = {"model": model, "stream": True, "input": "qualify"} if provider == "meta" else {
         "model": model, "stream": True, "messages": [{"role": "user", "content": "qualify"}]}
-    headers = {"Content-Type": "application/json", "X-Request-ID": request_id,
-               "X-FI-Gateway-Credential": SECRETS[client]}
+    headers = {"Content-Type": "application/json", "X-Request-ID": request_id}
+    if through_gateway:
+        headers["X-FI-Gateway-Credential"] = SECRETS[client]
+    else:
+        headers["Authorization"] = (
+            "Bearer qualification-upstream-" + provider)
     try:
         conn.request("POST", target, body=json.dumps(body), headers=headers)
         response = conn.getresponse()
@@ -341,7 +483,8 @@ def runtime_snapshot(controllers):
     }
 
 
-def run_wave(args, server, controllers, base_url, run_index, rng):
+def run_wave(args, server, controllers, base_url, upstream_urls,
+             run_index, rng):
     jobs = make_jobs(args.concurrency, run_index, rng)
     barrier = threading.Barrier(len(jobs) + 1)
     results = []
@@ -353,8 +496,25 @@ def run_wave(args, server, controllers, base_url, run_index, rng):
         request_id, provider, client = job
         model = MODEL[client]
         barrier.wait()
-        result = issue_request(request_url(base_url, provider), request_id,
-                               provider, client, model, request_id in cancels)
+        direct_result = None
+        if args.direct_baseline and run_index % 2:
+            direct_result = issue_request(
+                direct_request_url(upstream_urls[provider], provider),
+                request_id, provider, client, model, False,
+                through_gateway=False)
+        result = issue_request(
+            request_url(base_url, provider), request_id, provider, client,
+            model, request_id in cancels)
+        if args.direct_baseline and direct_result is None:
+            direct_result = issue_request(
+                direct_request_url(upstream_urls[provider], provider),
+                request_id, provider, client, model, False,
+                through_gateway=False)
+        if direct_result is not None:
+            result["direct_status"] = direct_result["status"]
+            result["direct_completion_seconds"] = (
+                direct_result["completion_seconds"])
+            result["direct_ttft_seconds"] = direct_result["ttft_seconds"]
         with lock:
             results.append(result)
 
@@ -397,9 +557,35 @@ def run_wave(args, server, controllers, base_url, run_index, rng):
         by_id.setdefault(key, {}).update(item)
     for result in results:
         record = by_id.get(result["request_id"], {})
+        result["proxy_entry_to_first_attempt_start_ms"] = record.get(
+            "proxy_entry_to_first_attempt_start_ms")
+        result["proxy_entry_to_admission_ms"] = record.get(
+            "proxy_entry_to_admission_ms")
+        result["admission_return_to_first_attempt_start_ms"] = record.get(
+            "admission_return_to_first_attempt_start_ms")
         result["admission_wait_seconds"] = max(0.0, float(record.get("admission_wait_ms", 0) or 0) / 1000)
         result["gateway_service_seconds"] = max(
             0.0, float(record.get("upstream_service_ms", 0) or 0) / 1000)
+        attempts = record.get("physical_attempts")
+        if not isinstance(attempts, list):
+            attempts = []
+        phase_values = {}
+        for field in ATTEMPT_PHASE_FIELDS:
+            observed = []
+            for attempt in attempts:
+                value = attempt.get(field) if isinstance(attempt, dict) else None
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    observed.append(max(0.0, float(value)))
+            if observed:
+                # Service/CPU/blocking durations accumulate across physical
+                # attempts; first-event timings belong to the first attempt.
+                cumulative = field in {
+                    "upstream_service_ms", "gateway_parse_cpu_ms",
+                    "downstream_write_block_ms",
+                }
+                phase_values[field] = (
+                    sum(observed) if cumulative else observed[0])
+        result["gateway_phase_ms"] = phase_values
         result["cancellation_observed"] = record.get("cancellation_cause") == "client_disconnected"
         result["gateway_error"] = record.get("error_code") or record.get("error")
     counts = Counter(result["provider"] for result in results)
@@ -421,6 +607,16 @@ def run_wave(args, server, controllers, base_url, run_index, rng):
             "gateway_service_seconds": distribution([
                 r["gateway_service_seconds"] for r in group
                 if r["gateway_service_seconds"] > 0]),
+            "gateway_phases_ms": {
+                field: distribution([
+                    result["gateway_phase_ms"][field]
+                    for result in group
+                    if field in result["gateway_phase_ms"]
+                ])
+                for field in ATTEMPT_PHASE_FIELDS
+                if any(field in result["gateway_phase_ms"]
+                       for result in group)
+            },
             "cancellation_requested": sum(r["cancel_requested"] for r in group),
             "cancellation_observed": sum(r["cancellation_observed"] for r in group),
             "error_kinds": dict(Counter(r["error"] or r["gateway_error"] for r in errors)),
@@ -453,6 +649,9 @@ def build_parser():
     parser.add_argument("--queue-wait-seconds", type=float, default=8)
     parser.add_argument("--mock-delay-ms", type=float, default=35)
     parser.add_argument("--cancel-rate", type=float, default=0.05)
+    parser.add_argument(
+        "--direct-baseline", action="store_true",
+        help="pair sequential gateway/direct requests to the same loopback fixture (requires --concurrency 1)")
     parser.add_argument("--seed", type=int, default=1729)
     parser.add_argument("--output", type=Path)
     return parser
@@ -474,6 +673,8 @@ def validate_args(args):
         raise SystemExit("each provider cap must be <= the hard global limit")
     if args.cancel_rate < 0 or args.cancel_rate > 0.5:
         raise SystemExit("--cancel-rate must be in [0, 0.5]")
+    if args.direct_baseline and args.concurrency != 1:
+        raise SystemExit("--direct-baseline requires --concurrency 1")
     if args.queue_wait_seconds <= 0 or args.mock_delay_ms < 0:
         raise SystemExit("queue wait must be positive and mock delay non-negative")
     return duration
@@ -502,6 +703,7 @@ def run(args):
                   "model_limit": args.model_limit, "queue_size": args.queue_size,
                   "queue_wait_seconds": args.queue_wait_seconds,
                   "cancel_rate": args.cancel_rate,
+                  "direct_baseline": args.direct_baseline,
                   "mock_delay_ms": args.mock_delay_ms,
                   "upstreams": "isolated loopback only"},
               "runs": [], "cancellation_cleanup": {}}
@@ -564,13 +766,15 @@ def run(args):
             sampler = threading.Thread(target=sample_runtime, daemon=True)
             sampler.start()
             rng = random.Random(args.seed)
+            request_samples = []
             try:
                 deadline = time.monotonic() + duration if duration else None
                 index = 1
                 while ((index <= args.runs) if deadline is None
                        else time.monotonic() < deadline):
                     wave = run_wave(args, server, runtime.generation.controllers,
-                                    base_url, index, rng)
+                                    base_url, urls, index, rng)
+                    request_samples.extend(wave["private_results"])
                     result["runs"].append({k: v for k, v in wave.items()
                                            if k != "private_results"})
                     index += 1
@@ -605,6 +809,8 @@ def run(args):
                     "worker_threads_remaining": server.active_requests,
                 }
     result["provider_upstreams"] = {name: metric.snapshot() for name, metric in providers.items()}
+    result["single_request_summary"] = summarize_single_request_samples(
+        request_samples)
     result["observed"] = {
         "global_active_peak": max((s["global_active"] for s in samples), default=0),
         "active_by_provider_peak": {p: max((s["active_by_provider"].get(p, 0) for s in samples), default=0)

@@ -40,6 +40,27 @@ from gateway.security import PrincipalResolver  # noqa: E402
 #: loopback exclusion for its duration so no ambient proxy intercepts the
 #: mock-upstream or gateway traffic.
 LOOPBACK_NO_PROXY = "127.0.0.1,localhost"
+TEST_SERVER_POLL_INTERVAL_SECONDS = float(
+    os.environ.get("LOCUS_TEST_SERVER_POLL_INTERVAL_SECONDS", "0.02"))
+if not 0.001 <= TEST_SERVER_POLL_INTERVAL_SECONDS <= 0.1:
+    raise ValueError(
+        "LOCUS_TEST_SERVER_POLL_INTERVAL_SECONDS must be between 0.001 and 0.1")
+
+
+def record_qualification_fixture(name, phase, duration):
+    path = os.environ.get("LOCUS_QUALIFY_TIMING_FILE", "")
+    if not path:
+        return
+    event = {
+        "type": "fixture", "fixture": name, "phase": phase,
+        "duration_seconds": duration,
+        "nodeid": os.environ.get("LOCUS_QUALIFY_CURRENT_TEST", ""),
+    }
+    try:
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(event, sort_keys=True) + "\n")
+    except OSError:
+        pass
 PROXY_ENV_VARS = (
     "NO_PROXY", "no_proxy",
     "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
@@ -73,6 +94,18 @@ def pin_loopback_env():
         if name not in updates:
             updates[name] = None
     return pinned_env(updates)
+
+
+def start_test_server(server, name):
+    """Start a test-owned server with prompt, deterministic shutdown polling."""
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": TEST_SERVER_POLL_INTERVAL_SECONDS},
+        name=name,
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 
 # ---------------------------------------------------------------------------
@@ -232,10 +265,7 @@ class MockUpstream:
         self.server.daemon_threads = True
         self.host = "127.0.0.1"
         self.port = self.server.server_port
-        self._thread = threading.Thread(
-            target=self.server.serve_forever, name="mock-upstream", daemon=True
-        )
-        self._thread.start()
+        self._thread = start_test_server(self.server, "mock-upstream")
 
     @property
     def url(self):
@@ -245,9 +275,14 @@ class MockUpstream:
         return len(self.hits)
 
     def close(self):
+        started = time.monotonic()
         self.server.shutdown()
         self.server.server_close()
         self._thread.join(timeout=5)
+        record_qualification_fixture("mock-upstream", "teardown",
+                                     time.monotonic() - started)
+        if self._thread.is_alive():
+            raise RuntimeError("mock-upstream server thread did not stop")
 
 
 @contextlib.contextmanager
@@ -348,10 +383,7 @@ class GatewayHarness:
         handler.log_file_handle = self._log_file
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.server.daemon_threads = True
-        self._thread = threading.Thread(
-            target=self.server.serve_forever, name="gateway-harness", daemon=True
-        )
-        self._thread.start()
+        self._thread = start_test_server(self.server, "gateway-harness")
         return self
 
     def log_text(self):
@@ -402,9 +434,14 @@ class GatewayHarness:
 
     def stop(self):
         if self.server is not None:
+            started = time.monotonic()
             self.server.shutdown()
             self.server.server_close()
             self._thread.join(timeout=5)
+            record_qualification_fixture("gateway-harness", "teardown",
+                                         time.monotonic() - started)
+            if self._thread.is_alive():
+                raise RuntimeError("gateway-harness server thread did not stop")
             self.server = None
         for controller in self.controllers.values():
             controller.close()

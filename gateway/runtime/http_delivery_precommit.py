@@ -102,7 +102,8 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
             if not _gone2:
                 _gone2 = bool(H._client_is_disconnected())
         except Exception:
-            _gone2 = bool(state.get("downstream_disconnected"))
+            _gone2 = True
+            state["downstream_disconnected"] = True
         if _gone2:
             state["downstream_disconnected"] = True
         if (verdict is not None and not _gone2 and bool(
@@ -374,8 +375,8 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
                     not bool(state.get("downstream_disconnected"))
                     and not bool(H._client_is_disconnected()))
             except Exception:
-                _down_alive = not bool(
-                    state.get("downstream_disconnected"))
+                _down_alive = False
+                state["downstream_disconnected"] = True
             if (_interrupted and _held_now and _ev_ok and _down_alive
                     and (_err_now is not None or _truncated)
                     and 200 <= int(result.status or 0) < 300):

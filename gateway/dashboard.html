@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#101914">
+    <meta name="theme-color" content="#0b1119">
   <title>Locus · Operations</title>
   <link rel="stylesheet" href="/static/dashboard.css">
   <script src="/static/dashboard.js" defer></script>
@@ -20,12 +20,14 @@
       <a class="brand brand-desktop" href="#overview"><span class="brand-mark">L</span><span>LOCUS<small>Operations console</small></span></a>
       <div class="nav-caption">Workspace</div>
       <nav class="nav" aria-label="Main navigation">
-        <button class="nav-item active" data-view="overview"><span class="nav-icon">◫</span>Overview</button>
-        <button class="nav-item" data-view="traffic"><span class="nav-icon">⌁</span>Traffic</button>
-        <button class="nav-item" data-view="providers"><span class="nav-icon">◎</span>Providers</button>
-        <button class="nav-item" data-view="cache"><span class="nav-icon">◈</span>Cache</button>
-        <button class="nav-item" data-view="diagnostics"><span class="nav-icon">⌕</span>Diagnostics</button>
-        <button class="nav-item" data-view="settings"><span class="nav-icon">⚙</span>Settings</button>
+        <button class="nav-item active" data-view="overview"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="1"/><rect x="13.5" y="3.5" width="7" height="7" rx="1"/><rect x="3.5" y="13.5" width="7" height="7" rx="1"/><rect x="13.5" y="13.5" width="7" height="7" rx="1"/></svg>Overview</button>
+        <button class="nav-item" data-view="traffic"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>Traffic</button>
+        <button class="nav-item" data-view="providers"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3"/></svg>Providers</button>
+        <button class="nav-item" data-view="cache"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="2.5"/><path d="M4 5v7c0 1.4 3.6 2.5 8 2.5s8-1.1 8-2.5V5M4 12v7c0 1.4 3.6 2.5 8 2.5s8-1.1 8-2.5v-7"/></svg>Cache</button>
+        <button class="nav-item" data-view="diagnostics"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 2.8 20h18.4L12 3Z"/><path d="M12 9v4m0 3h.01"/></svg>Diagnostics</button>
+        <button class="nav-item" data-view="settings"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3.5v2m0 13v2m8.5-8.5h-2m-13 0h-2m14.5-6-1.4 1.4m-9.2 9.2L6 18m12 0-1.4-1.4M6 6l1.4 1.4"/><circle cx="12" cy="12" r="5"/></svg>Settings</button>
+        <button class="nav-item" data-view="policies">Policies</button>
+        <button class="nav-item" data-view="credentials">Credentials</button>
       </nav>
       <div class="sidebar-bottom">
         <div class="connection-line"><span class="signal unknown" id="connection-signal"></span><span id="connection-label">Connecting</span></div>
@@ -42,6 +44,7 @@
           <p class="page-description" id="page-description">A current view of traffic, capacity, provider health, and evidence.</p>
         </div>
         <div class="header-actions">
+          <button class="button secondary" id="logout-button" type="button">Sign out</button>
           <label class="filter-label" for="time-range">Window</label>
           <select id="time-range" aria-label="Telemetry time range">
             <option value="5m">5 minutes</option>
@@ -59,6 +62,7 @@
 
       <section class="view active" id="view-overview" data-view-panel="overview" aria-labelledby="overview-heading">
         <h2 class="visually-hidden" id="overview-heading">Gateway overview</h2>
+        <div class="panel-resource-status" id="overview-summary-status" role="status" aria-live="polite" hidden></div>
         <div class="signal-grid">
           <article class="signal-card" id="gateway-card">
             <div class="card-kicker">Serving readiness</div>
@@ -85,23 +89,43 @@
           <article class="metric-card"><div class="metric-label">Requests / min</div><div class="metric-value" id="kpi-rpm">—</div><div class="metric-note" id="kpi-rpm-note">No measurement</div></article>
           <article class="metric-card"><div class="metric-label">Active / queued</div><div class="metric-value" id="kpi-active">—</div><div class="metric-note" id="kpi-active-note">Capacity unavailable</div></article>
           <article class="metric-card"><div class="metric-label">Cache reuse</div><div class="metric-value" id="kpi-cache">—</div><div class="metric-note" id="kpi-cache-note">No valid cache observations</div></article>
-          <article class="metric-card"><div class="metric-label">Provider errors</div><div class="metric-value" id="kpi-errors">—</div><div class="metric-note" id="kpi-errors-note">No measured window</div></article>
+          <article class="metric-card"><div class="metric-label">Non-success requests</div><div class="metric-value" id="kpi-errors">—</div><div class="metric-note" id="kpi-errors-note">All significant outcomes, not only provider failures</div></article>
         </div>
         <div class="content-grid overview-grid">
           <article class="panel chart-panel">
             <div class="panel-heading"><div><h2>Request activity</h2><p>Aligned request outcomes and queue exposure</p></div><span class="panel-meta" id="overview-series-meta">—</span></div>
+            <div class="panel-resource-status" id="overview-chart-status" role="status" aria-live="polite" hidden></div>
             <div class="chart-container"><canvas id="overview-chart" role="img" aria-label="Requests and failures over the selected time range"></canvas></div>
-            <div class="chart-legend"><span><i class="legend-mark requests"></i>Requests</span><span><i class="legend-mark success"></i>Successes</span><span><i class="legend-mark failures"></i>Failures</span></div>
+            <div class="chart-legend outcome-legend"><span>Success</span><span>Upstream</span><span>Disconnect</span><span>Uncertain</span><span>Precommit</span><span>Delivery</span><span>Denial</span><span>Other / unknown</span></div>
+            <div class="chart-tooltip" id="overview-chart-tooltip" aria-live="polite">Hover over a time bucket to inspect its measured values.</div>
+            <details class="chart-data"><summary>Read chart data</summary><div id="overview-chart-data"></div></details>
           </article>
           <article class="panel">
             <div class="panel-heading"><div><h2>Provider health</h2><p>Outcome evidence, not an active probe</p></div><button class="text-button" data-open-view="providers" type="button">View all</button></div>
             <div class="provider-list" id="overview-providers"><div class="empty-state">Provider telemetry is unavailable.</div></div>
           </article>
         </div>
+        <article class="panel outcome-panel">
+          <div class="panel-heading"><div><h2>Request outcomes</h2><p>One final category per logical request · select a category to inspect matching traffic.</p></div><span class="panel-meta" id="outcome-summary">—</span></div>
+          <div class="outcome-list" id="outcome-breakdown" aria-label="Request outcome counts"><div class="empty-state">Outcome counts are unavailable.</div></div>
+        </article>
         <article class="panel table-panel">
           <div class="panel-heading"><div><h2>Recent requests</h2><p>Finalized logical requests from the local telemetry index</p></div><button class="text-button" data-open-view="traffic" type="button">Open traffic</button></div>
-          <div class="table-scroll"><table><thead><tr><th>Completed</th><th>Route / provider</th><th>Model</th><th>Outcome</th><th>Duration</th><th>Attempts</th></tr></thead><tbody id="overview-requests"><tr><td colspan="6" class="empty-cell">No indexed request history.</td></tr></tbody></table></div>
+          <div class="panel-resource-status" id="overview-history-status" role="status" aria-live="polite" hidden></div>
+          <div class="table-scroll"><table><thead><tr><th>Completed</th><th>Route / provider</th><th>Model</th><th>Outcome</th><th>Duration</th><th>Latency evidence</th><th>Attempts</th></tr></thead><tbody id="overview-requests"><tr><td colspan="7" class="empty-cell">No indexed request history.</td></tr></tbody></table></div>
         </article>
+      </section>
+      <section class="view" id="view-policies" data-view-panel="policies" aria-labelledby="policies-heading">
+        <div class="view-heading"><div><h2 id="policies-heading">Policies</h2><p>Manage route availability, client permissions and quotas, and provider/model routing.</p></div><span class="badge" id="policy-generation">Generation —</span></div>
+        <article class="panel"><div class="panel-heading"><div><h2>Environment routes</h2><p>Disabling a route blocks new requests; in-flight requests retain their pinned generation.</p></div></div><div id="route-controls" class="settings-fields"><div class="empty-state">Loading routes…</div></div><p class="form-message" id="route-message" aria-live="polite"></p></article>
+        <article class="panel"><div class="panel-heading"><div><h2>Client and routing rules</h2><p>Enter JSON values matching the active configuration. Applying publishes a validated new generation.</p></div></div>
+          <form id="policy-form" autocomplete="off"><div id="policy-fields" class="policy-fields"></div><div class="form-actions"><button class="button primary" type="submit">Review and apply policy</button><button class="button secondary" id="policy-reload" type="button">Reload active values</button><span id="policy-message" class="form-message" aria-live="polite"></span></div></form>
+        </article>
+      </section>
+      <section class="view" id="view-credentials" data-view-panel="credentials" aria-labelledby="credentials-heading">
+        <div class="view-heading"><div><h2 id="credentials-heading">Credentials</h2><p>Rotate managed provider keys. Values are sent once to the local gateway and never shown again.</p></div></div>
+        <article class="panel table-panel"><div class="panel-heading"><div><h2>Managed keys</h2><p id="credentials-status">Loading credential store…</p></div><button class="button secondary" id="credentials-refresh" type="button">Refresh</button></div><div class="table-scroll"><table><thead><tr><th>Provider</th><th>Account</th><th>Version</th><th>Status</th><th>Fingerprint</th><th>In flight</th></tr></thead><tbody id="credential-rows"><tr><td colspan="6" class="empty-cell">Loading…</td></tr></tbody></table></div></article>
+        <article class="panel"><div class="panel-heading"><div><h2>Rotate provider key</h2><p>Rotation uses the configured managed credential store. Environment-based keys must be changed in deployment configuration.</p></div></div><form id="rotation-form" class="settings-fields" autocomplete="off"><label>Provider<input name="provider" required maxlength="96"></label><label>Account<input name="account" required maxlength="96"></label><label>New provider key<input name="secret" type="password" autocomplete="new-password" required maxlength="8192"></label><button class="button primary" type="submit">Review key rotation</button><span class="form-message" id="rotation-message" aria-live="polite"></span></form></article>
       </section>
 
       <section class="view" id="view-traffic" data-view-panel="traffic" aria-labelledby="traffic-heading">
@@ -109,31 +133,68 @@
         <div class="filter-row">
           <label>Provider <select id="provider-filter"><option value="">All providers</option></select></label>
           <label>Model <select id="model-filter"><option value="">All models</option></select></label>
-          <label>Outcome <select id="outcome-filter"><option value="">All outcomes</option><option value="success">Success</option><option value="upstream_error">Upstream error</option><option value="delivery_failed">Delivery failed</option><option value="uncertain_outcome">Uncertain</option><option value="upstream_incomplete">Incomplete</option><option value="denied">Denied</option></select></label>
+          <label>Outcome <select id="outcome-filter"><option value="">All outcomes</option><option value="verified_success">Verified success</option><option value="upstream_failure">Upstream failure / incomplete</option><option value="client_disconnect">Client disconnect</option><option value="uncertain_outcome">Uncertain execution</option><option value="precommit_failure">Precommit failure</option><option value="delivery_failure">Delivery failure</option><option value="admission_denial">Admission denial</option><option value="other_failure">Other failure</option><option value="unknown">Unknown</option></select></label>
+          <label>Source IP<input id="source-ip-filter" type="text" inputmode="text" maxlength="128" placeholder="IPv4 or IPv6"></label>
+          <label>Authenticated caller<input id="caller-filter" type="text" maxlength="96" placeholder="Exact caller ID"></label>
           <button class="button secondary" id="apply-filters" type="button">Apply filters</button>
         </div>
         <article class="panel chart-panel">
           <div class="panel-heading"><div><h2>Traffic by interval</h2><p>Server-generated aligned buckets; no client-side historical estimates.</p></div><span class="panel-meta" id="traffic-series-meta">—</span></div>
+          <div class="panel-resource-status" id="traffic-chart-status" role="status" aria-live="polite" hidden></div>
           <div class="chart-container tall"><canvas id="traffic-chart" role="img" aria-label="Aligned request, success, failure, and queue buckets"></canvas></div>
-          <div class="chart-legend"><span><i class="legend-mark requests"></i>Requests</span><span><i class="legend-mark success"></i>Successes</span><span><i class="legend-mark failures"></i>Failures</span></div>
+          <div class="chart-legend outcome-legend"><span>Success</span><span>Upstream</span><span>Disconnect</span><span>Uncertain</span><span>Precommit</span><span>Delivery</span><span>Denial</span><span>Other / unknown</span></div>
+          <div class="chart-tooltip" id="traffic-chart-tooltip" aria-live="polite">Hover over a time bucket to inspect its measured values.</div>
+          <details class="chart-data"><summary>Read chart data</summary><div id="traffic-chart-data"></div></details>
+        </article>
+        <article class="panel chart-panel latency-panel">
+          <div class="panel-heading"><div><h2>Queue and provider time</h2><p>Average time for requests that entered the queue and measured upstream service.</p></div></div>
+          <div class="chart-container"><canvas id="traffic-latency-chart" role="img" aria-label="Average queue wait and upstream service time by interval"></canvas></div>
+          <div class="chart-legend"><span><i class="legend-mark queued"></i>Queue wait · queued requests</span><span><i class="legend-mark success"></i>Upstream service</span></div>
+          <div class="chart-tooltip" id="traffic-latency-tooltip" aria-live="polite">Hover over a time bucket to inspect measured durations.</div>
+          <details class="chart-data"><summary>Read chart data</summary><div id="traffic-latency-data"></div></details>
+        </article>
+        <div class="coverage-strip live-activity" id="traffic-live" aria-live="polite">Waiting for authenticated live gateway capacity.</div>
+        <div class="panel-resource-status" id="traffic-live-status" role="status" aria-live="polite" hidden></div>
+        <article class="panel table-panel">
+          <div class="panel-heading"><div><h2>Traffic by caller</h2><p>Exact-window outcome splits per calling client label. Downstream disconnects belong to whoever hung up, not to the provider. Labels are client-asserted unless the identity mode is authenticated.</p></div><span class="panel-meta" id="caller-meta">Waiting for request evidence</span></div>
+          <div class="panel-resource-status" id="traffic-caller-status" role="status" aria-live="polite" hidden></div>
+          <div class="table-scroll"><table><thead><tr><th>Caller</th><th>Mode</th><th>Requests</th><th>Verified</th><th>Upstream failures</th><th>Downstream disconnects</th><th>Clean close</th><th>Uncertain</th></tr></thead><tbody id="caller-rows"><tr><td colspan="8" class="empty-cell">No attributed requests in this window.</td></tr></tbody></table></div>
+        </article>
+        <article class="panel table-panel">
+          <div class="panel-heading"><div><h2>Traffic by source IP</h2><p>Accepted-peer or explicitly trusted-proxy evidence. An IP can represent a proxy or shared NAT; it does not identify a physical machine.</p></div></div>
+          <div class="table-scroll"><table><thead><tr><th>Effective source IP</th><th>Evidence</th><th>Logical requests</th><th>Caller identities</th><th>Authenticated callers</th><th>Physical attempts</th><th>Retries</th></tr></thead><tbody id="source-ip-rows"><tr><td colspan="7" class="empty-cell">No source attribution in this window.</td></tr></tbody></table></div>
+        </article>
+        <article class="panel table-panel">
+          <div class="panel-heading"><div><h2>Muse request attribution</h2><p>Recent settled requests grouped by client-asserted instance and session IDs. These labels are not authenticated identity.</p></div><span class="panel-meta" id="muse-activity-meta">Waiting for correlation data</span></div>
+          <div class="panel-resource-status" id="traffic-muse-status" role="status" aria-live="polite" hidden></div>
+          <div class="coverage-strip" id="muse-activity-note">Current per-session active or idle state is unavailable from settled request logs.</div>
+          <div class="table-scroll"><table><thead><tr><th>Instance / session</th><th>Caller auth ref</th><th>Requests</th><th>Reported input</th><th>Estimated input</th><th>Reported output</th><th>Cache read</th><th>Last outcome</th><th>Last stream evidence</th></tr></thead><tbody id="muse-activity-rows"><tr><td colspan="9" class="empty-cell">No correlated Muse requests in this window.</td></tr></tbody></table></div>
+        </article>
+        <article class="panel table-panel">
+          <div class="panel-heading"><div><h2>Token consumption investigation</h2><p>Content-free request attribution and growth signals from settled records. Estimates, cache evidence, and completion evidence retain their provenance.</p></div><span class="panel-meta" id="token-investigation-meta">Waiting for request evidence</span></div>
+          <div class="coverage-strip" id="token-investigation-summary">Input range and cache reuse are unavailable until the index contains usable token evidence.</div>
+          <div class="table-scroll"><table><thead><tr><th>Caller identity</th><th>Muse instance / session</th><th>Observed input range</th><th>Growth steps</th><th>Repeated fingerprints</th><th>Largest input</th><th>Cache reuse</th><th>Policy / spend signals</th><th>Attempts / completion</th><th>Request detail</th></tr></thead><tbody id="token-investigation-rows"><tr><td colspan="10" class="empty-cell">No token investigation data.</td></tr></tbody></table></div>
         </article>
         <article class="panel table-panel">
           <div class="panel-heading"><div><h2>Request history</h2><p id="request-result-meta">—</p></div></div>
-          <div class="table-scroll"><table><thead><tr><th>Completed</th><th>Route / provider</th><th>Account</th><th>Model</th><th>Outcome</th><th>Queue</th><th>Provider</th><th>Delivery</th><th>Attempts</th></tr></thead><tbody id="request-rows"><tr><td colspan="9" class="empty-cell">No indexed request history.</td></tr></tbody></table></div>
+          <div class="panel-resource-status" id="traffic-history-status" role="status" aria-live="polite" hidden></div>
+          <div class="table-scroll"><table><thead><tr><th>Completed</th><th>Caller</th><th>Source IP / host</th><th>Provider</th><th>Model</th><th>Input tokens</th><th>Cache read</th><th>Outcome</th><th>Total</th><th>Admission</th><th>Upstream</th><th>Delivery</th><th>Latency evidence</th><th>Attempts</th></tr></thead><tbody id="request-rows"><tr><td colspan="14" class="empty-cell">No indexed request history.</td></tr></tbody></table></div>
           <div class="pagination"><button class="button secondary" id="load-more" type="button" disabled>Load more</button><span id="pagination-note">—</span></div>
         </article>
       </section>
 
       <section class="view" id="view-providers" data-view-panel="providers" aria-labelledby="providers-heading">
         <div class="view-heading"><div><h2 id="providers-heading">Providers</h2><p>Route and model identities stay separate even when providers expose the same model name.</p></div></div>
-        <article class="panel table-panel"><div class="panel-heading"><div><h2>Provider and model health</h2><p>Configured route, account, credential reference, and measured request outcomes.</p></div></div>
-          <div class="table-scroll"><table><thead><tr><th>Route</th><th>Provider</th><th>Account</th><th>Model</th><th>Credential ref</th><th>Availability</th><th>Requests</th><th>Errors</th><th>Provider time</th></tr></thead><tbody id="provider-rows"><tr><td colspan="9" class="empty-cell">Provider telemetry is unavailable.</td></tr></tbody></table></div>
+        <div class="panel-resource-status" id="providers-status" role="status" aria-live="polite" hidden></div>
+        <article class="panel table-panel"><div class="panel-heading"><div><h2>Provider and model health</h2><p>Latency percentiles use up to the 2,000 newest requests in the selected window.</p></div></div>
+          <div class="table-scroll"><table><thead><tr><th>Route</th><th>Provider</th><th>Account</th><th>Model</th><th>Client auth ref</th><th>Routing state</th><th>Availability</th><th>Requests</th><th>Provider errors</th><th>Client disconnects</th><th>Uncertain</th><th>Delivery failures</th><th>Completed / s</th><th>Total p50 / p95 / p99</th><th>Admission p50 / p95 / p99</th><th>Upstream p50 / p95 / p99</th><th>Upstream avg</th></tr></thead><tbody id="provider-rows"><tr><td colspan="17" class="empty-cell">Provider telemetry is unavailable.</td></tr></tbody></table></div>
         </article>
         <div class="coverage-strip" id="provider-coverage">Provider reporting coverage is unknown.</div>
       </section>
 
       <section class="view" id="view-cache" data-view-panel="cache" aria-labelledby="cache-heading">
         <div class="view-heading"><div><h2 id="cache-heading">Cache telemetry</h2><p>Provider-reported cache evidence with provenance and provider-specific denominators.</p></div></div>
+        <div class="panel-resource-status" id="cache-status" role="status" aria-live="polite" hidden></div>
         <div class="metric-grid cache-kpis">
           <article class="metric-card"><div class="metric-label">Cache reads</div><div class="metric-value" id="cache-reads">—</div><div class="metric-note">Reported reused tokens</div></article>
           <article class="metric-card"><div class="metric-label">Cache writes</div><div class="metric-value" id="cache-writes">—</div><div class="metric-note">Reported written tokens</div></article>
@@ -148,9 +209,14 @@
 
       <section class="view" id="view-diagnostics" data-view-panel="diagnostics" aria-labelledby="diagnostics-heading">
         <div class="view-heading"><div><h2 id="diagnostics-heading">Diagnostics</h2><p>Typed denials, retries, uncertain outcomes, incomplete responses, and telemetry gaps.</p></div></div>
+        <div class="panel-resource-status" id="diagnostics-status" role="status" aria-live="polite" hidden></div>
         <div class="diagnostic-grid" id="diagnostic-cards"><div class="empty-state">Diagnostic evidence is unavailable.</div></div>
+        <article class="panel table-panel">
+          <div class="panel-heading"><div><h2>Request log integrity</h2><p>Cumulative counts are exact; the table retains the 500 newest issue details. Unknown record time keeps current-window completeness qualified.</p></div><span class="panel-meta" id="ingestion-issue-summary">No integrity diagnostics loaded</span></div>
+          <div class="table-scroll"><table><thead><tr><th>Encountered</th><th>Ingestion reason</th><th>Record time</th><th>Time coverage</th></tr></thead><tbody id="ingestion-issue-rows"><tr><td colspan="4" class="empty-cell">No ingestion diagnostics.</td></tr></tbody></table></div>
+        </article>
         <article class="panel table-panel"><div class="panel-heading"><div><h2>Recent failures and uncertainty</h2><p>Sanitized categories only; request and response content are never exposed.</p></div></div>
-          <div class="table-scroll"><table><thead><tr><th>Completed</th><th>Route</th><th>Provider</th><th>Failure</th><th>Retry</th><th>Settlement</th></tr></thead><tbody id="diagnostic-rows"><tr><td colspan="6" class="empty-cell">No indexed diagnostics.</td></tr></tbody></table></div>
+          <div class="table-scroll"><table><thead><tr><th>Completed</th><th>Route</th><th>Provider</th><th>Event classification</th><th>Retry</th><th>Settlement</th></tr></thead><tbody id="diagnostic-rows"><tr><td colspan="6" class="empty-cell">No indexed diagnostics.</td></tr></tbody></table></div>
         </article>
       </section>
 
@@ -183,6 +249,8 @@
       <footer class="app-footer"><span>Locus Operations</span><span>Telemetry is evidence, not inference.</span></footer>
     </main>
   </div>
+
+  <div id="login-gate" class="login-gate" hidden><form id="login-form" class="login-card" autocomplete="on"><div class="eyebrow">LOCAL OPERATOR ACCESS</div><h2>Sign in to Locus</h2><p>Use the administrator account created with <code>locus admin create</code>.</p><label>Username<input id="login-username" type="text" autocomplete="username" required maxlength="64"></label><label>Password<input id="login-password" type="password" autocomplete="current-password" required maxlength="1024"></label><button class="button primary" type="submit">Sign in</button><div id="login-message" class="form-message error" role="status" aria-live="polite"></div></form></div>
 
   <dialog class="request-dialog" id="request-dialog" aria-labelledby="request-dialog-title">
     <div class="dialog-header"><div><div class="eyebrow">REQUEST EVIDENCE</div><h2 id="request-dialog-title">Request detail</h2></div><button class="icon-button" id="close-request" type="button" aria-label="Close request detail">×</button></div>

@@ -12,6 +12,7 @@ from gateway.credentials.store import (
     CredentialUnavailable, PlaintextStoreRefused, SecretStore, SecretStoreError,
     SecretStoreUnavailable, SecretValue,
 )
+from gateway.environment import gateway_env
 
 _logger = logging.getLogger("gateway.credentials.store")
 
@@ -21,7 +22,7 @@ def _import_keyring() -> object | None:
     from gateway.credentials.store import _import_keyring as import_keyring
     return import_keyring()
 
-MASTER_KEY_ENV_VAR = "FI_GATEWAY_CREDENTIALS_MASTER_KEY"
+MASTER_KEY_ENV_VAR = "LOCUS_CREDENTIALS_MASTER_KEY"
 
 
 MASTER_KEY_SERVICE = "fi-gateway-credentials"
@@ -36,7 +37,7 @@ class EncryptedFileSecretStore(SecretStore):
     Master-key resolution order (never hard-coded, never logged):
       1. explicit `master_key` argument;
       2. the environment variable `master_key_env`
-         (default FI_GATEWAY_CREDENTIALS_MASTER_KEY);
+         (default LOCUS_CREDENTIALS_MASTER_KEY; legacy names remain aliases);
       3. the OS keyring (`keyring_service`/`keyring_user`);
       4. generate a fresh Fernet key and PERSIST it to the keyring — if
          the keyring is unavailable there is no durable place for a
@@ -106,7 +107,10 @@ class EncryptedFileSecretStore(SecretStore):
             return master_key if isinstance(master_key, bytes) else (
                 master_key.encode("utf-8")
             )
-        env_value = os.environ.get(master_key_env)
+        env_value = (
+            gateway_env(master_key_env)
+            if master_key_env.startswith(("LOCUS_", "FI_GW_", "FI_GATEWAY_"))
+            else os.environ.get(master_key_env))
         if env_value:
             self._key_source = f"env:{master_key_env}"
             return env_value.encode("utf-8")
@@ -221,7 +225,7 @@ class EncryptedFileSecretStore(SecretStore):
             self._persist(entries)
 
 
-_PLAINTEXT_OPT_IN_ENV = "FI_GATEWAY_ALLOW_PLAINTEXT_SECRETS"
+_PLAINTEXT_OPT_IN_ENV = "LOCUS_ALLOW_PLAINTEXT_SECRETS"
 
 
 _PLAINTEXT_OPT_IN_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -230,7 +234,7 @@ _PLAINTEXT_OPT_IN_VALUES = frozenset({"1", "true", "yes", "on"})
 def _plaintext_opted_in(allow_plaintext: bool) -> bool:
     """Explicit operator opt-in for the last-resort plaintext store."""
     return allow_plaintext or (
-        os.environ.get(_PLAINTEXT_OPT_IN_ENV, "").strip().lower()
+        (gateway_env(_PLAINTEXT_OPT_IN_ENV, "") or "").strip().lower()
         in _PLAINTEXT_OPT_IN_VALUES
     )
 
@@ -239,7 +243,7 @@ class PlaintextFileSecretStore(SecretStore):
     """LAST-RESORT local plaintext store (0600), never a silent default.
 
     Refuses to initialise unless the operator explicitly opts in via
-    `allow_plaintext=True` or the FI_GATEWAY_ALLOW_PLAINTEXT_SECRETS
+    `allow_plaintext=True` or the LOCUS_ALLOW_PLAINTEXT_SECRETS
     environment variable, and logs a loud warning when it does run.
     """
 

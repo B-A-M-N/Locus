@@ -40,6 +40,11 @@ from gateway.observability.views import OperationalViews
 from gateway.providers import registry
 from gateway.streaming import _sse_terminal_result
 
+
+def setUpModule():
+    from gateway.credentials import route_state
+    route_state.sync_known_environments(())
+
 CLIENT_SECRET = "ci-secret-provider-routing"
 REQUEST_BODY = b'{"model":"code-fast","messages":[]}'
 CHAT_ENDPOINT = "/v1/chat/completions"

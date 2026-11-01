@@ -11,6 +11,51 @@ from gateway.runtime.http_wire_delivery import append_sse_truncation_marker
 _ERROR_BODY_RELAY_CAP = 65 * 536
 
 
+def _delivered_then_closed(*, state: Any, log_entry: Any, result: Any,
+                           disconnect_kind: str,
+                           response_is_sse: bool) -> bool:
+    """True only when every relayed byte provably landed and the peer has
+    since closed orderly (FIN).
+
+    Requires, all at once: a 2xx upstream result with no error and no
+    terminal-incomplete flag; no failed downstream write and no
+    mid-relay disconnect recorded; an observed terminal event (SSE) or
+    finished body; and ``disconnect_kind == "orderly_close"``. A reset,
+    any relay anomaly, or a missing terminal keeps the legacy
+    client_disconnected classification (fail-closed): a completed
+    upstream response alone never proves complete downstream delivery.
+
+    The kind must be observed exactly once by the caller and passed in:
+    a disconnect indication is one-shot (the first recv consumes an
+    RST, later peeks read EOF), so re-probing here could mistake a
+    consumed reset for an orderly FIN and wrongly upgrade it.
+    """
+    try:
+        if disconnect_kind != "orderly_close":
+            return False
+        if getattr(result, "error", None) is not None:
+            return False
+        status = int(getattr(result, "status", 0) or 0)
+        if not 200 <= status < 300:
+            return False
+        if bool(getattr(result, "terminal_incomplete", False)):
+            return False
+        if bool(state.get("write_failed")):
+            return False
+        if bool(state.get("downstream_disconnected")):
+            # A disconnect observed during the relay (as opposed to the
+            # post-settle probe) leaves terminal delivery in doubt.
+            return False
+        if response_is_sse:
+            if getattr(log_entry, "terminal_event_present", None) is not True:
+                return False
+        elif not bool(getattr(log_entry, "body_finished", False)):
+            return False
+    except Exception:
+        return False
+    return True
+
+
 @dataclass
 class HTTPResponseContext:
     handler: Any
@@ -43,6 +88,14 @@ def finalize_coordinator_response(context: HTTPResponseContext) -> bool:
     status = int(getattr(result, "status", 0) or 0)
     category = _attempt_category(result) if result is not None else (
         "gateway_error")
+    log_entry.lifecycle_attempt_count = (
+        int(getattr(outcome, "attempts", 0) or 0)
+        if outcome is not None else 0)
+    # `physical_attempts` are recorded only after the provider adapter has
+    # been invoked. A lifecycle slot refused by the final route/credential
+    # check must not appear as an upstream attempt in logs or the dashboard.
+    log_entry.physical_attempt_count = len(
+        getattr(log_entry, "physical_attempts", ()) or ())
 
     if outcome is not None and outcome.status == "abandoned":
         from gateway.runtime.http_response_abandoned import (
@@ -128,7 +181,8 @@ def finalize_coordinator_response(context: HTTPResponseContext) -> bool:
         log_entry.upstream_outcome = "unknown"
         log_entry.downstream_outcome = "rejected_precommit"
         log_entry.final_gateway_outcome = "precommit_failed"
-        log_entry.physical_attempt_count = int(getattr(outcome, "attempts", 0) or 0)
+        log_entry.physical_attempt_count = len(
+            getattr(log_entry, "physical_attempts", ()) or ())
         log_entry.retry_decision = "precommit_unknown_no_replay"
         _record_request_views()
         return True
@@ -139,8 +193,8 @@ def finalize_coordinator_response(context: HTTPResponseContext) -> bool:
         result.error.message if result is not None
         and result.error is not None else "")
     log_entry.failure_category = category
-    log_entry.physical_attempt_count = (
-        int(outcome.attempts) if outcome is not None else 0)
+    log_entry.physical_attempt_count = len(
+        getattr(log_entry, "physical_attempts", ()) or ())
 
     # P1-03: upstream success and downstream delivery are separate
     # facts. A 200 the client never received is not end-to-end
@@ -259,14 +313,36 @@ def finalize_coordinator_response(context: HTTPResponseContext) -> bool:
         log_entry.logical_status = status
         log_entry.downstream_bytes = state["bytes_relayed"]
         log_entry.final_gateway_outcome = "success"
-        if not log_entry.cancellation_cause and H._client_is_disconnected():
-            # The downstream RST after a full relay: writes succeeded
-            # into a dying socket, so no write failed, but the client
-            # is gone. Record it exactly like the legacy relay did.
-            state["downstream_disconnected"] = True
-            log_entry.cancellation_cause = "client_disconnected"
-            log_entry.downstream_outcome = "disconnected"
-            log_entry.final_gateway_outcome = "client_disconnected"
+        if not log_entry.cancellation_cause:
+            # Observe the disconnect kind exactly once: the indication
+            # is one-shot (first recv consumes an RST), so this single
+            # observation is shared by the branch below instead of
+            # probing twice and mistaking a consumed reset for a FIN.
+            disconnect_kind = H._client_disconnect_kind()
+            if disconnect_kind == "connected":
+                # Client still present: clean end-to-end success,
+                # nothing further to record.
+                pass
+            elif _delivered_then_closed(
+                    state=state, log_entry=log_entry, result=result,
+                    disconnect_kind=disconnect_kind,
+                    response_is_sse=bool(response_is_sse)):
+                # Orderly FIN after a clean, terminal-complete relay:
+                # transport delivery is complete (pre-FIN bytes are
+                # reliably delivered), so keep the success outcome and
+                # record the post-delivery close separately. Per-client
+                # attribution survives without polluting failure counts.
+                log_entry.cancellation_cause = (
+                    "client_closed_after_delivery")
+                log_entry.downstream_outcome = "closed_after_delivery"
+            else:
+                # Reset, incomplete terminal, or any relay anomaly:
+                # the client may never have received the response.
+                # Record it exactly like the legacy relay did.
+                state["downstream_disconnected"] = True
+                log_entry.cancellation_cause = "client_disconnected"
+                log_entry.downstream_outcome = "disconnected"
+                log_entry.final_gateway_outcome = "client_disconnected"
         # Report the final physical attempt's monotonic service duration
         # and reported output-token count. Admission queue time is
         # excluded because the attempt clock starts at dispatch.

@@ -48,9 +48,28 @@ def start_operator_control(config: Any, handler: Any, server: Any,
             uptime = max(0.0, time.time() - float(started))
         except (TypeError, ValueError):
             uptime = 0.0
+        application = getattr(server, "application", None)
+        generation = getattr(application, "generation", None)
+        if generation is None:
+            generation = getattr(
+                getattr(handler, "runtime", None), "generation", None)
+        if generation is None:
+            transport_policy = {"available": False}
+        else:
+            transport_policy = {
+                "connection_reuse_enabled_globally": bool(getattr(
+                    generation, "transport_allow_connection_reuse", False)),
+                "connection_reuse_providers": list(getattr(
+                    generation, "transport_connection_reuse_providers", ())
+                    or ()),
+            }
+        from gateway.runtime.server import runtime_capacity_snapshot
         return {
             "deployment_receipt": receipt,
             "uptime_seconds": round(uptime, 3),
+            "upstream_transport_policy": transport_policy,
+            "runtime_capacity": runtime_capacity_snapshot(
+                server, controllers()),
             "controllers": {
                 name: snapshot(controller)
                 for name, controller in controllers().items()

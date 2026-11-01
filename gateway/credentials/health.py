@@ -300,7 +300,7 @@ def default_registry() -> CredentialHealthRegistry:
 #: exclusions. When set, sticky exclusions (exhausted/quarantined
 #: keys) survive restarts; candidate validation then requires the
 #: snapshot to load, and readiness reports durability.
-CREDENTIAL_HEALTH_FILE_ENV = "FI_GW_CREDENTIAL_HEALTH_FILE"
+CREDENTIAL_HEALTH_FILE_ENV = "LOCUS_CREDENTIAL_HEALTH_FILE"
 
 
 def activate_credential_health(
@@ -318,8 +318,8 @@ def activate_credential_health(
     """
     registry = default_registry()
     try:
-        target = (path or os.environ.get(
-            CREDENTIAL_HEALTH_FILE_ENV, "") or "").strip()
+        from gateway.environment import gateway_env
+        target = (path or gateway_env(CREDENTIAL_HEALTH_FILE_ENV, "") or "").strip()
         if not target:
             registry.note_load_result(0, None)
             return 0, None, LOAD_UNCONFIGURED

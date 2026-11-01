@@ -78,10 +78,13 @@ class CoordinatorSettlementMixin:
                 _legacy_tp, "allow_insecure_upstream_auth", False))
             _legacy_reuse = bool(getattr(
                 _legacy_tp, "allow_upstream_connection_reuse", False))
+            _legacy_reuse_providers = tuple(getattr(
+                _legacy_tp, "upstream_connection_reuse_providers", ()) or ())
         except Exception:
             _legacy_loop = False
             _legacy_insec = False
             _legacy_reuse = False
+            _legacy_reuse_providers = ()
         return RuntimeGeneration(
             generation=getattr(config, "generation", 0) or 0,
             config=config,
@@ -99,5 +102,6 @@ class CoordinatorSettlementMixin:
             transport_allow_loopback_plaintext=_legacy_loop,
             transport_allow_insecure_auth=_legacy_insec,
             transport_allow_connection_reuse=_legacy_reuse,
+            transport_connection_reuse_providers=_legacy_reuse_providers,
             source="legacy-handler",
         )

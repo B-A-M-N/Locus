@@ -34,6 +34,9 @@ class AdmissionQueueRequestMixin:
                 client, provider, budget_model, account=account,
                 credential=getattr(entry, "_budget_credential", "")
                 if entry is not None else "",
+                skip_rpm_count=bool(getattr(
+                    entry, "_logical_ticket", None)) if entry is not None
+                else False,
             )
             if shared_reason:
                 self._last_rejection_reason = shared_reason
@@ -179,6 +182,7 @@ class AdmissionQueueRequestMixin:
                     entry._budget_model,
                     account=entry._budget_account,
                     credential=entry._budget_credential,
+                    skip_rpm_count=logical is not None,
                 )
                 if shared_reason in {"client_rate_limit", "client_spend_limit"}:
                     return reject(shared_reason, {

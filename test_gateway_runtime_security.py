@@ -25,6 +25,8 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+import io
+import json
 
 from gateway.config import (
     ClientCredential,
@@ -463,10 +465,14 @@ class BindingStrictnessTests(unittest.TestCase):
     def _unbound_config(self):
         return GatewayConfig(
             upstream="https://freeinference.org",
-            upstreams={"staging": "https://staging.example.com"},
+            upstreams={
+                "staging": "https://staging.example.com",
+                "jev": "https://openrouter.example.com/api/v1",
+            },
             environment_providers={
                 "freeinference": "freeinference",
-                "staging": "freeinference",
+                "staging": "freeinference_staging",
+                "jev": "openrouter_jev",
             },
         )
 
@@ -523,6 +529,20 @@ class BindingStrictnessTests(unittest.TestCase):
         handler = _StubHandler(config)
         binding.bind_provider_adapters(handler)
         self.assertIn("staging", handler.environment_adapters)
+        self.assertEqual(
+            handler.environment_adapters["freeinference"].name, "freeinference")
+        self.assertEqual(
+            handler.environment_adapters["staging"].name,
+            "freeinference_staging")
+        self.assertIsNot(
+            handler.environment_adapters["freeinference"],
+            handler.environment_adapters["staging"],
+        )
+        self.assertEqual(handler.environment_adapters["jev"].name, "openrouter_jev")
+        self.assertIsNot(
+            handler.environment_adapters["freeinference"],
+            handler.environment_adapters["jev"],
+        )
 
 
 # ===========================================================================
@@ -584,6 +604,280 @@ class GuardLoudFailureTests(unittest.TestCase):
             self.assertFalse(status["degraded"])
         finally:
             guard.GUARD_ENABLED = saved
+
+
+class AuthThrottleWiringTests(unittest.TestCase):
+    def _host(self, secret="", env="test-env"):
+        from unittest import mock
+        from gateway.config import GATEWAY_CREDENTIAL_HEADER
+        from gateway.security.identity import RequestIdentity
+        host = mock.Mock()
+        host.headers = {GATEWAY_CREDENTIAL_HEADER: secret}
+        host.route = mock.Mock(environment=env)
+        host.config = mock.Mock(client_credentials=())
+        ctl_config = mock.Mock(client_identity_mode="authenticated")
+        host._ctl.return_value.config = ctl_config
+        host.principal_resolver = PrincipalResolver()
+        host._resolve_authenticated_credential = (
+            RequestIdentity._resolve_authenticated_credential.__get__(host))
+        host._identify_client = (
+            RequestIdentity._identify_client.__get__(host))
+        return host
+
+    def test_repeated_bad_secrets_throttle_through_identify(self):
+        host = self._host(secret="wrong-secret")
+        for _ in range(AUTH_FAILURE_LIMIT):
+            with self.assertRaises(AuthenticationFailed):
+                host._identify_client()
+        with self.assertRaises(AuthenticationThrottled):
+            host._identify_client()
+
+    def test_valid_credential_resets_throttle(self):
+        from gateway.config import GATEWAY_CREDENTIAL_HEADER
+        host = self._host(secret="wrong-secret")
+        for _ in range(AUTH_FAILURE_LIMIT - 1):
+            with self.assertRaises(AuthenticationFailed):
+                host._identify_client()
+        host.headers = {GATEWAY_CREDENTIAL_HEADER: "valid-secret-12345"}
+        host.config = unittest.mock.Mock(client_credentials=(
+            unittest.mock.Mock(
+                name="alice", secret="valid-secret-12345"),))
+        # Resolve success path with a real credential list.
+        from gateway.config import ClientCredential
+        host.config = unittest.mock.Mock(client_credentials=(
+            ClientCredential("alice", "valid-secret-12345"),))
+        principal = host._identify_client()
+        self.assertEqual(principal.identity, "alice")
+
+    def test_missing_header_attempts_share_environment_bucket(self):
+        host = self._host(secret="")
+        for _ in range(AUTH_FAILURE_LIMIT):
+            with self.assertRaises(AuthenticationFailed):
+                host._identify_client()
+        with self.assertRaises(AuthenticationThrottled):
+            host._identify_client()
+
+    def test_throttle_isolated_between_environments(self):
+        first = self._host(secret="wrong", env="staging")
+        second = self._host(secret="wrong", env="production")
+        second.principal_resolver = first.principal_resolver
+        for _ in range(AUTH_FAILURE_LIMIT):
+            with self.assertRaises(AuthenticationFailed):
+                first._identify_client()
+        with self.assertRaises(AuthenticationThrottled):
+            first._identify_client()
+        with self.assertRaises(AuthenticationFailed):
+            second._identify_client()
+
+    def test_concurrent_bad_credentials_are_counted(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        host = self._host(secret="rotating-guess")
+        barrier = Barrier(AUTH_FAILURE_LIMIT)
+
+        def fail_together(_):
+            barrier.wait(timeout=2.0)
+            try:
+                host._identify_client()
+            except AuthenticationFailed as exc:
+                return type(exc)
+            self.fail("bad credential unexpectedly authenticated")
+
+        with ThreadPoolExecutor(max_workers=AUTH_FAILURE_LIMIT) as pool:
+            outcomes = list(pool.map(fail_together, range(AUTH_FAILURE_LIMIT)))
+        self.assertEqual(outcomes, [AuthenticationFailed] * AUTH_FAILURE_LIMIT)
+        with self.assertRaises(AuthenticationThrottled):
+            host._identify_client()
+
+    def test_success_resets_environment_bucket_after_concurrent_failures(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from gateway.config import ClientCredential, GATEWAY_CREDENTIAL_HEADER
+
+        host = self._host(secret="wrong")
+        barrier = Barrier(AUTH_FAILURE_LIMIT - 1)
+
+        def fail_together(_):
+            barrier.wait(timeout=2.0)
+            try:
+                host._identify_client()
+            except AuthenticationFailed:
+                return
+            self.fail("bad credential unexpectedly authenticated")
+
+        with ThreadPoolExecutor(max_workers=AUTH_FAILURE_LIMIT - 1) as pool:
+            list(pool.map(fail_together, range(AUTH_FAILURE_LIMIT - 1)))
+        host.headers = {GATEWAY_CREDENTIAL_HEADER: "valid-secret-12345"}
+        host.config = unittest.mock.Mock(client_credentials=(
+            ClientCredential("alice", "valid-secret-12345"),))
+        self.assertEqual(host._identify_client().identity, "alice")
+        host.headers = {GATEWAY_CREDENTIAL_HEADER: "wrong-again"}
+        with self.assertRaises(AuthenticationFailed):
+            host._identify_client()
+
+    def test_foreground_priority_is_bound_to_authenticated_client_identity(self):
+        import json
+        from unittest import mock
+        from gateway.config import ClientCredential, GATEWAY_CREDENTIAL_HEADER
+        from gateway.security.identity import RequestIdentity
+
+        secret = "muse-priority-secret-12345"
+        host = mock.Mock()
+        host.headers = {
+            GATEWAY_CREDENTIAL_HEADER: secret,
+            "X-FI-Request-Intent": "primary",
+        }
+        host.config = mock.Mock(client_credentials=(
+            ClientCredential("muse", secret),
+            ClientCredential("other", "other-client-secret-12345"),
+        ))
+        effective = mock.Mock(
+            client_identity_mode="authenticated",
+            priority_clients=("muse",),
+        )
+        host._ctl.return_value.config = effective
+        host.path = "/v1/chat/completions"
+        host.command = "POST"
+        host.principal_resolver = PrincipalResolver()
+        host._resolve_authenticated_credential = (
+            RequestIdentity._resolve_authenticated_credential.__get__(host))
+        host._identify_client = (
+            RequestIdentity._identify_client.__get__(host))
+        host._request_priority = (
+            RequestIdentity._request_priority.__get__(host))
+
+        body = json.dumps({"model": "MiniMax-M3.1-Flash"}).encode()
+        authenticated = host._identify_client()
+        self.assertEqual(authenticated.identity, "muse")
+        self.assertEqual(
+            host._request_priority(body, authenticated.identity), 0)
+
+        host.headers[GATEWAY_CREDENTIAL_HEADER] = "other-client-secret-12345"
+        host.headers["X-FI-Request-Intent"] = "primary"
+        other = host._identify_client()
+        self.assertEqual(other.identity, "other")
+        self.assertEqual(host._request_priority(body, other.identity), 1)
+
+
+class DashboardCredentialControlTests(unittest.TestCase):
+    class Harness:
+        from gateway.runtime.handler_control import GatewayControlMixin
+        _handle_credentials = GatewayControlMixin._handle_credentials
+        _authorize_control_endpoint = lambda self: True
+
+        def _active_config(self):
+            return self.active_config
+
+        def _send_control_json(self, status, payload):
+            self.result = (status, payload)
+
+        def _send_client_error(self, status, code, message):
+            self.result = (status, {"code": code, "message": message})
+
+    def test_credential_inventory_and_rotation_never_return_secret_or_ref(self):
+        manager = CredentialManager(MemoryCredentialStore())
+        manager.register("test-provider", "test-account", "test-old-secret-123")
+        harness = self.Harness()
+        harness.credential_manager = manager
+        from types import SimpleNamespace
+        harness.active_config = SimpleNamespace(
+            security_profile="compatibility",
+            allow_unverified_credential_rotation=False,
+        )
+        harness._handle_credentials(False)
+        status, inventory = harness.result
+        self.assertEqual(status, 200)
+        serialized = json.dumps(inventory)
+        self.assertNotIn("test-old-secret-123", serialized)
+        self.assertNotIn("secret_ref", serialized)
+        body = json.dumps({"provider": "test-provider", "account": "test-account",
+                           "secret": "test-new-secret-456"}).encode()
+        harness.headers = {"Content-Length": str(len(body))}
+        harness.rfile = io.BytesIO(body)
+        harness._handle_credentials(True)
+        status, outcome = harness.result
+        self.assertEqual(status, 200)
+        serialized = json.dumps(outcome)
+        self.assertNotIn("test-new-secret-456", serialized)
+        self.assertNotIn("test-old-secret-123", serialized)
+        self.assertNotIn("secret_ref", serialized)
+
+    def test_hardened_rotation_requires_validation_by_default(self):
+        manager = CredentialManager(MemoryCredentialStore())
+        old = manager.register(
+            "test-provider", "test-account", "test-old-secret-123")
+        harness = self.Harness()
+        harness.credential_manager = manager
+        from types import SimpleNamespace
+        harness.active_config = SimpleNamespace(
+            security_profile="hardened",
+            allow_unverified_credential_rotation=False,
+        )
+        body = json.dumps({"provider": "test-provider",
+                           "account": "test-account",
+                           "secret": "test-new-secret-456"}).encode()
+        harness.headers = {"Content-Length": str(len(body))}
+        harness.rfile = io.BytesIO(body)
+
+        harness._handle_credentials(True)
+
+        status, outcome = harness.result
+        self.assertEqual(status, 400)
+        self.assertFalse(outcome["success"])
+        self.assertEqual(manager.select("test-provider", "test-account").version, 1)
+        self.assertEqual(manager.get_record(old.credential_id, 2).status, "inactive")
+
+    def test_hardened_rotation_can_follow_explicit_unverified_policy(self):
+        manager = CredentialManager(MemoryCredentialStore())
+        manager.register("test-provider", "test-account", "test-old-secret-123")
+        harness = self.Harness()
+        harness.credential_manager = manager
+        from types import SimpleNamespace
+        harness.active_config = SimpleNamespace(
+            security_profile="hardened",
+            allow_unverified_credential_rotation=True,
+        )
+        body = json.dumps({"provider": "test-provider",
+                           "account": "test-account",
+                           "secret": "test-new-secret-456"}).encode()
+        harness.headers = {"Content-Length": str(len(body))}
+        harness.rfile = io.BytesIO(body)
+
+        harness._handle_credentials(True)
+
+        status, outcome = harness.result
+        self.assertEqual(status, 200)
+        self.assertTrue(outcome["success"])
+        self.assertFalse(outcome["validation_performed"])
+
+    def test_recipient_rotation_policy_tracks_active_config_generation(self):
+        from types import SimpleNamespace
+        from gateway.runtime.cli import _credential_rotation_requires_validation
+
+        compatibility = SimpleNamespace(
+            security_profile="compatibility",
+            allow_unverified_credential_rotation=False,
+        )
+        hardened = SimpleNamespace(
+            security_profile="hardened",
+            allow_unverified_credential_rotation=False,
+        )
+        allowed = SimpleNamespace(
+            security_profile="hardened",
+            allow_unverified_credential_rotation=True,
+        )
+        handler = SimpleNamespace(
+            config=compatibility,
+            config_manager=SimpleNamespace(
+                snapshot=SimpleNamespace(config=hardened)),
+        )
+        self.assertTrue(_credential_rotation_requires_validation(handler))
+
+        # A published snapshot change is observed without restarting the
+        # recipient socket or trusting a stale handler.config value.
+        handler.config_manager.snapshot = SimpleNamespace(config=allowed)
+        self.assertFalse(_credential_rotation_requires_validation(handler))
 
 
 if __name__ == "__main__":

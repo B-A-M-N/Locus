@@ -4,19 +4,26 @@ from __future__ import annotations
 import http.server
 import os
 import ssl
+import sys
 import threading
+import time
 import unittest
+import urllib.error
 from unittest.mock import patch
 from types import SimpleNamespace
 
 from gateway.providers.base import (
+    CanonicalRequest,
+    ProviderCredential,
     ProviderRequest,
+    ProviderTarget,
     _DIRECT_CONNECTION_POOL,
     pin_transport_policy,
     snapshot_transport_policy_from_env,
     unpin_transport_policy,
 )
 from gateway.providers.openai_compatible import OpenAICompatibleAdapter
+from gateway.providers.freeinference import FreeInferenceAdapter
 from gateway.providers.transport_policy import pinned_transport_policy
 
 
@@ -26,6 +33,9 @@ class _State:
         self.connection_count = 0
         self.auth_headers = []
         self.redirects = 0
+        self.post_requests = []
+        self.server_errors = []
+        self.request_paths = []
 
     def opened(self):
         with self.lock:
@@ -46,6 +56,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         state = self.server.state
         with state.lock:
             state.auth_headers.append(self.headers.get("Authorization", ""))
+            state.request_paths.append(self.path)
         if self.path == "/redirect":
             with state.lock:
                 state.redirects += 1
@@ -55,12 +66,52 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"nope")
             return
+        if self.path == "/slow-headers":
+            time.sleep(0.15)
         body = b"ok"
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "keep-alive")
         self.end_headers()
         self.wfile.write(body)
+        self.wfile.flush()
+        if self.path == "/close-after-response":
+            # Simulate an upstream that closes an apparently reusable idle
+            # socket after delivering a complete response. The client cannot
+            # know whether a later request reached the provider, so it must
+            # surface the stale-socket failure without replaying that request.
+            self.close_connection = True
+            try:
+                self.connection.shutdown(2)
+            except OSError:
+                pass
+            self.connection.close()
+
+    def do_POST(self):
+        state = self.server.state
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length)
+        with state.lock:
+            state.post_requests.append((self.path, body))
+        if self.path != "/v1/chat/completions":
+            self.send_error(404)
+            return
+        events = (
+            b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            b'data: [DONE]\n\n'
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(events)))
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        self.wfile.write(events[:9])
+        self.wfile.flush()
+        self.wfile.write(events[9:41])
+        self.wfile.flush()
+        self.wfile.write(events[41:])
+        self.wfile.flush()
 
 
 class _Server(http.server.ThreadingHTTPServer):
@@ -71,6 +122,11 @@ class _Server(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.state = _State()
 
+    def handle_error(self, _request, _client_address):
+        error_type, _error, _traceback = sys.exc_info()
+        self.state.server_errors.append(
+            error_type.__name__ if error_type is not None else "unknown")
+
 
 class TestOptInConnectionReuse(unittest.TestCase):
     def setUp(self):
@@ -79,26 +135,13 @@ class TestOptInConnectionReuse(unittest.TestCase):
         self.thread.start()
         self.adapter = OpenAICompatibleAdapter()
         self.url = "http://127.0.0.1:%d/models" % self.server.server_port
-        self._saved_env = {
-            name: os.environ.get(name)
-            for name in (
-                "FI_GW_ALLOW_LOOPBACK_HTTP",
-                "FI_GW_UPSTREAM_CONNECTION_REUSE",
-                "HTTP_PROXY",
-                "http_proxy",
-                "NO_PROXY",
-                "no_proxy",
-            )
-        }
+        self._saved_env = dict(os.environ)
 
     def tearDown(self):
         self.server.shutdown()
         self.server.server_close()
-        for name, value in self._saved_env.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
+        os.environ.clear()
+        os.environ.update(self._saved_env)
 
     def _send(self, url=None, authorization="Bearer test",
               connection_scope=()):
@@ -117,18 +160,76 @@ class TestOptInConnectionReuse(unittest.TestCase):
         return execution.response, body
 
     def _pin(self, *, reuse):
-        os.environ["FI_GW_ALLOW_LOOPBACK_HTTP"] = "1"
-        os.environ["FI_GW_UPSTREAM_CONNECTION_REUSE"] = "1" if reuse else "0"
+        os.environ["LOCUS_ALLOW_LOOPBACK_HTTP"] = "1"
+        os.environ["LOCUS_UPSTREAM_CONNECTION_REUSE"] = "1" if reuse else "0"
         return pin_transport_policy(snapshot_transport_policy_from_env())
+
+    def _send_fi_stream(self):
+        adapter = FreeInferenceAdapter()
+        request = adapter.build_request(
+            CanonicalRequest(
+                endpoint="chat", model="test-model", stream=True,
+                payload={
+                    "model": "test-model",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": True,
+                },
+            ),
+            ProviderTarget(
+                base_url="http://127.0.0.1:%d" % self.server.server_port,
+                provider="freeinference", account="test-account"),
+            ProviderCredential(
+                secret="test-key", provider="freeinference",
+                account="test-account"),
+        )
+        request = ProviderRequest(
+            request.method, request.url, request.headers, request.body,
+            connection_scope=("test-account",),
+        )
+        response = adapter.send(request, timeout=2.0).response
+        data = bytearray()
+        try:
+            while True:
+                chunk = response.stream.read(13)
+                if not chunk:
+                    break
+                data.extend(chunk)
+        finally:
+            response.stream.close()
+        return response, bytes(data)
 
     def test_default_keeps_connection_close_behavior(self):
         token = self._pin(reuse=False)
         try:
-            self.assertEqual(self._send()[1], b"ok")
+            response, body = self._send()
+            self.assertEqual(body, b"ok")
+            timings = response.transport_timings
+            self.assertFalse(timings["connection_reused"])
+            self.assertGreaterEqual(timings["connect_setup_ms"], 0)
+            self.assertGreaterEqual(timings["request_write_ms"], 0)
+            self.assertGreaterEqual(timings["response_headers_wait_ms"], 0)
             self.assertEqual(self._send()[1], b"ok")
         finally:
             unpin_transport_policy(token)
         self.assertEqual(self.server.state.connection_count, 2)
+
+    def test_normal_transport_attributes_response_header_timeout_phase(self):
+        token = self._pin(reuse=False)
+        request = ProviderRequest(
+            method="GET", url=self.url.replace("/models", "/slow-headers"),
+            headers={"Authorization": "Bearer test", "Connection": "close"},
+            body=b"",
+        )
+        try:
+            with self.assertRaises(urllib.error.URLError) as caught:
+                self.adapter.send(request, timeout=0.03)
+        finally:
+            unpin_transport_policy(token)
+        diagnostic = getattr(
+            caught.exception, "_gw_transport_diagnostic", {})
+        self.assertEqual(diagnostic.get("phase"), "response_headers")
+        self.assertEqual(diagnostic.get("category"), "timeout")
+        self.assertFalse(diagnostic.get("reused"))
 
     def test_opt_in_keeps_connections_separate_between_credentials(self):
         token = self._pin(reuse=True)
@@ -143,11 +244,107 @@ class TestOptInConnectionReuse(unittest.TestCase):
     def test_opt_in_reuses_connection_for_same_credential(self):
         token = self._pin(reuse=True)
         try:
-            self.assertEqual(self._send(authorization="Bearer client-a")[1], b"ok")
-            self.assertEqual(self._send(authorization="Bearer client-a")[1], b"ok")
+            first, body = self._send(authorization="Bearer client-a")
+            self.assertEqual(body, b"ok")
+            self.assertFalse(first.transport_timings["connection_reused"])
+            second, body = self._send(authorization="Bearer client-a")
+            self.assertEqual(body, b"ok")
+            self.assertTrue(second.transport_timings["connection_reused"])
+            self.assertNotIn("connect_setup_ms", second.transport_timings)
+            self.assertGreaterEqual(
+                second.transport_timings["response_headers_wait_ms"], 0)
         finally:
             unpin_transport_policy(token)
         self.assertEqual(self.server.state.connection_count, 1)
+
+    def test_freeinference_streaming_post_reuses_after_clean_eof(self):
+        pool_before = _DIRECT_CONNECTION_POOL.stats()
+        os.environ["LOCUS_ALLOW_LOOPBACK_HTTP"] = "1"
+        os.environ["LOCUS_UPSTREAM_CONNECTION_REUSE"] = "0"
+        os.environ["LOCUS_UPSTREAM_CONNECTION_REUSE_PROVIDERS"] = "freeinference"
+        token = pin_transport_policy(snapshot_transport_policy_from_env())
+        try:
+            first, first_body = self._send_fi_stream()
+            second, second_body = self._send_fi_stream()
+        finally:
+            unpin_transport_policy(token)
+        self.assertIn(b"data: [DONE]", first_body)
+        self.assertIn(b"data: [DONE]", second_body)
+        self.assertFalse(first.transport_timings["connection_reused"])
+        self.assertTrue(second.transport_timings["connection_reused"])
+        self.assertEqual(self.server.state.connection_count, 1)
+        self.assertEqual(len(self.server.state.post_requests), 2)
+        pool_after = _DIRECT_CONNECTION_POOL.stats()
+        self.assertEqual(
+            pool_after["connections_created"]
+            - pool_before["connections_created"], 1)
+        self.assertEqual(
+            pool_after["connections_reused"]
+            - pool_before["connections_reused"], 1)
+        for path, request_body in self.server.state.post_requests:
+            self.assertEqual(path, "/v1/chat/completions")
+            self.assertIn(b'"stream":true', request_body)
+
+    def test_provider_scoped_opt_in_does_not_reuse_other_adapters(self):
+        os.environ["LOCUS_ALLOW_LOOPBACK_HTTP"] = "1"
+        os.environ["LOCUS_UPSTREAM_CONNECTION_REUSE"] = "0"
+        os.environ["LOCUS_UPSTREAM_CONNECTION_REUSE_PROVIDERS"] = (
+            "freeinference")
+        token = pin_transport_policy(snapshot_transport_policy_from_env())
+        try:
+            first, first_body = self._send(authorization="Bearer scoped-test")
+            second, second_body = self._send(
+                authorization="Bearer scoped-test")
+        finally:
+            unpin_transport_policy(token)
+
+        self.assertEqual((first_body, second_body), (b"ok", b"ok"))
+        self.assertFalse(first.transport_timings["connection_reused"])
+        self.assertFalse(second.transport_timings["connection_reused"])
+        self.assertEqual(self.server.state.connection_count, 2)
+
+    def test_cancelled_freeinference_streaming_post_is_not_reused(self):
+        pool_before = _DIRECT_CONNECTION_POOL.stats()
+        adapter = FreeInferenceAdapter()
+        request = adapter.build_request(
+            CanonicalRequest(
+                endpoint="chat", model="test-model", stream=True,
+                payload={"model": "test-model", "messages": [],
+                         "stream": True},
+            ),
+            ProviderTarget(
+                base_url="http://127.0.0.1:%d" % self.server.server_port,
+                provider="freeinference", account="test-account"),
+            ProviderCredential(
+                secret="test-key", provider="freeinference",
+                account="test-account"),
+        )
+        request = ProviderRequest(
+            request.method, request.url, request.headers, request.body,
+            connection_scope=("test-account",),
+        )
+        token = self._pin(reuse=True)
+        try:
+            first = adapter.send(request, timeout=2.0).response
+            self.assertTrue(first.stream.read(1))
+            first.stream.close()
+            _second, second_body = self._send_fi_stream()
+        finally:
+            unpin_transport_policy(token)
+        self.assertIn(b"data: [DONE]", second_body)
+        self.assertEqual(self.server.state.connection_count, 2)
+        self.assertTrue(
+            set(self.server.state.server_errors)
+            <= {"ConnectionResetError", "BrokenPipeError"},
+            self.server.state.server_errors,
+        )
+        pool_after = _DIRECT_CONNECTION_POOL.stats()
+        self.assertGreaterEqual(
+            pool_after["connections_discarded"].get(
+                "response_closed_before_eof", 0),
+            pool_before["connections_discarded"].get(
+                "response_closed_before_eof", 0) + 1,
+        )
 
     def test_opt_in_keeps_same_key_accounts_on_separate_connections(self):
         token = self._pin(reuse=True)
@@ -174,6 +371,35 @@ class TestOptInConnectionReuse(unittest.TestCase):
         finally:
             unpin_transport_policy(token)
         self.assertEqual(self.server.state.connection_count, 2)
+
+    def test_stale_idle_socket_is_not_replayed_and_next_request_recovers(self):
+        token = self._pin(reuse=True)
+        stale_url = self.url.rsplit("/", 1)[0] + "/close-after-response"
+        try:
+            response, body = self._send(
+                url=stale_url, authorization="Bearer stale-test")
+            self.assertEqual(response.status, 200)
+            self.assertEqual(body, b"ok")
+
+            with self.assertRaises(urllib.error.URLError):
+                self._send(authorization="Bearer stale-test")
+
+            # A later, separate request receives a new socket and succeeds.
+            response, body = self._send(
+                authorization="Bearer stale-test")
+            self.assertEqual(response.status, 200)
+            self.assertEqual(body, b"ok")
+        finally:
+            unpin_transport_policy(token)
+
+        self.assertEqual(
+            self.server.state.request_paths,
+            ["/close-after-response", "/models"],
+        )
+        self.assertEqual(self.server.state.connection_count, 2)
+        self.assertGreaterEqual(
+            _DIRECT_CONNECTION_POOL.stats()["connections_discarded"].get(
+                "reused_transport_error", 0), 1)
 
     def test_redirect_is_not_followed_or_exposed_and_socket_is_discarded(self):
         token = self._pin(reuse=True)
@@ -282,11 +508,30 @@ class TestHTTPTransportPolicyRequestScope(unittest.TestCase):
         self.assertTrue(observed[2].allow_upstream_connection_reuse)
 
     def test_generation_snapshot_defaults_off_and_reads_explicit_opt_in(self):
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("FI_GW_UPSTREAM_CONNECTION_REUSE", None)
+        with patch.dict(os.environ, {}, clear=True):
             self.assertFalse(snapshot_transport_policy_from_env().allow_upstream_connection_reuse)
-            os.environ["FI_GW_UPSTREAM_CONNECTION_REUSE"] = "1"
+            os.environ["LOCUS_UPSTREAM_CONNECTION_REUSE"] = "1"
             self.assertTrue(snapshot_transport_policy_from_env().allow_upstream_connection_reuse)
+
+    def test_provider_scoped_reuse_is_pinned_and_does_not_enable_other_routes(self):
+        from gateway.providers.base import _connection_reuse_enabled
+
+        with patch.dict(os.environ, {
+                "LOCUS_UPSTREAM_CONNECTION_REUSE": "0",
+                "LOCUS_UPSTREAM_CONNECTION_REUSE_PROVIDERS": "FreeInference",
+        }, clear=True):
+            snapshot = snapshot_transport_policy_from_env()
+            self.assertFalse(snapshot.allow_upstream_connection_reuse)
+            self.assertEqual(
+                snapshot.upstream_connection_reuse_providers,
+                ("freeinference",))
+            token = pin_transport_policy(snapshot)
+            try:
+                self.assertTrue(_connection_reuse_enabled("freeinference"))
+                self.assertFalse(_connection_reuse_enabled("openrouter"))
+                self.assertFalse(_connection_reuse_enabled("meta"))
+            finally:
+                unpin_transport_policy(token)
 
 
 if __name__ == "__main__":

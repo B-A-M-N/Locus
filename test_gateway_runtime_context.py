@@ -26,7 +26,11 @@ def _minimal_config(**overrides):
 
 def test_generations_are_immutable_snapshots():
     config = _minimal_config()
-    gen = RuntimeGeneration(generation=1, config=config)
+    gen = RuntimeGeneration(
+        generation=1, config=config,
+        transport_connection_reuse_providers=(
+            "FreeInference", "freeinference"))
+    assert gen.transport_connection_reuse_providers == ("freeinference",)
     try:
         gen.generation = 2  # type: ignore[misc]
     except Exception:

@@ -15,7 +15,6 @@ from gateway.models.capabilities import (
     FEATURE_STREAMING,
     FEATURE_STRUCTURED_OUTPUT,
     FEATURE_TOOLS,
-    ModelCapabilities,
 )
 from gateway.models.aliases import AliasError, AliasResolutionError, AliasTable
 from gateway.security.authorization import authorize_scope
@@ -68,6 +67,7 @@ class RoutingDecision:
     candidates_considered: Tuple[Rejection, ...] = ()
     fallback: Optional[FallbackDecision] = None
     via_alias: Optional[str] = None
+    context_capacity: str = "unknown"
 
     def rejections(self) -> Tuple[Rejection, ...]:
         return self.candidates_considered
@@ -81,20 +81,11 @@ class RoutingDecision:
             "served_model": self.served_model,
             "reason": self.reason,
             "via_alias": self.via_alias,
+            "context_capacity": self.context_capacity,
             "target": self.target.as_dict(),
             "candidates_considered": [r.as_dict() for r in self.candidates_considered],
             "fallback": self.fallback.as_dict() if self.fallback else None,
         }
-
-
-def _require_capabilities(
-    required_features: Sequence[str],
-    context_tokens: Optional[int],
-) -> ModelCapabilities:
-    return ModelCapabilities(
-        features=frozenset(required_features),
-        context_window=context_tokens,
-    )
 
 
 class Router:
@@ -200,7 +191,6 @@ class Router:
         allow_model_substitution: bool = False,
     ) -> RoutingDecision:
         policy = self._policy
-        need_caps = _require_capabilities(required_features, context_tokens)
 
         # 1. Identify the request: alias or concrete model id.
         via_alias: Optional[str] = None
@@ -230,7 +220,6 @@ class Router:
                 permissions_allow=self._permissions_allow,
                 required_features=required_features,
                 context_tokens=context_tokens,
-                need_caps=need_caps,
                 max_cost=max_cost,
             )
             if rejection is not None:
@@ -243,6 +232,11 @@ class Router:
                 reason="primary_candidate",
                 candidates_considered=tuple(rejections),
                 via_alias=via_alias,
+                context_capacity=(
+                    "not_checked" if context_tokens is None else
+                    ("unknown" if spec.capabilities.context_window is None
+                     else "verified")
+                ),
             )
 
         # Nothing eligible from the primary candidates: distinct typed errors.

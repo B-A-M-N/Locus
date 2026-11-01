@@ -1,16 +1,18 @@
-# Locus — Local FreeInference Account Traffic Governor
+# Locus — Local Provider-Aware Inference Gateway
 
-A localhost HTTP gateway that coordinates all local AI client traffic to
-FreeInference. Every physical FI request from this machine passes through
-one admission point, enabling global rate-limit coordination across Claude
-Code, Codex, OpenCode, and other OpenAI/Anthropic-compatible clients.
+A localhost HTTP gateway that gives compatible clients one coordinated path
+to configured model, provider, account, and credential routes. Locus owns
+admission, request lifecycle, safe retries, and usage evidence; providers own
+inference. FreeInference is the primary deployment target, with other
+OpenAI/Anthropic-compatible providers available through explicit adapters and
+route configuration.
 
 ## Architecture
 
 ```
-Claude Code ──┐
-Codex ────────┤──→ Locus (127.0.0.1:18769) ──→ FreeInference
-OpenCode ─────┘
+Claude Code ──┐                 ┌──→ FreeInference
+Codex ────────┤──→ Locus ──────┼──→ configured provider routes
+OpenCode ─────┘                 └──→ Jev / OpenRouter route
 ```
 
 ## What it does
@@ -23,14 +25,16 @@ OpenCode ─────┘
 - **5xx circuit-breaking** — degrades gracefully on upstream failures
 - **Per-client fairness** — no single client can starve others
 - **Priority queueing** — primary inference > required > optional/background
-- **Gateway-owned retries** — one bounded exponential-backoff retry authority
+- **Gateway-owned retries** — bounded retries only when execution evidence
+  proves the prior attempt was not sent or did not execute
 - **Retry de-prioritization** — retries yield to fresh interactive work
 - **Paced recovery** — additive increase, no thundering herd
 - **Rate-limit diagnostics** — preserve upstream status and safe provider IDs,
   classify cooldown versus capacity, and fail fast when cooldown exceeds budget
 - **Token diagnostics** — separate wire bytes, usage-calibrated input estimates,
   and conservative admission cost; repeated large requests use keyed fingerprints
-- **Full observability** — real-time status endpoint
+- **Operational views** — authenticated status plus opt-in readiness and
+  provider, route, request, and accounting projections
 
 ## Supported API dialects
 
@@ -52,15 +56,28 @@ upstream credential.
 ## Quick start
 
 ```bash
-# Start the gateway
-locus --port 18769 --upstream https://freeinference.org  # or: python3 fi_gateway.py ...
+# Start the gateway in this terminal (Ctrl+C stops it)
+locus start
 
-# Check health
-curl http://127.0.0.1:18769/__fi_gateway_health
+# See whether it is running and what is busy
+locus status
 
-# View status
-curl http://127.0.0.1:18769/__fi_gateway_status | python3 -m json.tool
+# Open the local dashboard
+locus dashboard
+
+# Pause new requests, then allow them again
+locus pause
+locus resume
+
+# Gracefully stop the gateway
+locus stop
 ```
+
+Use `locus start --port 18770` to override the listen port. Existing launch
+flags still work (`locus --port 18770`), and `locus help` lists the everyday
+commands. Route controls are available as `locus route pause jev` and
+`locus route resume jev`. Operator commands use the gateway's existing
+authenticated local control socket; they do not start a second service.
 
 ## Configuration
 
@@ -70,11 +87,13 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 |----------|---------|-------------|
 | `LOCUS_PORT` | 18769 | Listen port |
 | `LOCUS_BIND` | 127.0.0.1 | Bind address (loopback only) |
+| `LOCUS_TRUSTED_PROXY_CIDRS` | (empty) | Optional comma-separated trusted ingress networks for X-Forwarded-For attribution; empty means forwarding headers are ignored. Does not change the local-only bind default. |
 | `LOCUS_UPSTREAM` | https://freeinference.org | FI base URL |
 | `LOCUS_PROVIDER_ID` | freeinference | Non-secret provider identity |
 | `LOCUS_API_KEY` | (unset) | Primary upstream API key; when set, replaces client auth on forwarded requests |
 | `LOCUS_STAGING_API_KEY` | (unset) | Staging upstream API key; when set, replaces client auth on `/staging/...` requests |
 | `LOCUS_CREDENTIAL_MANAGER` | 0 | Enable durable provider/account credential selection and the local SeqPass recipient |
+| `LOCUS_SHARED_CREDENTIAL_POLICY` | (empty) | Exact comma-separated identity pairs allowed to share one key (`identityA+identityB`); otherwise duplicate key values across environment or managed provider/account identities are rejected. Managed identities use `managed:<provider>/<account>`. |
 | `LOCUS_CREDENTIAL_STORE_DIR` | `~/.local/state/locus/credentials` | Private durable credential metadata and encrypted-file store directory |
 | `LOCUS_CREDENTIAL_SECRET_BACKEND` | auto | `auto`, `keyring`, or `encrypted-file`; plaintext and memory backends are refused by the live runtime |
 | `LOCUS_CREDENTIAL_SOCKET` | (unset) | Optional recipient-only Unix socket for SeqPass credential handoffs |
@@ -88,16 +107,33 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_INTERACTIVE_MAX_UNCOMMITTED_SECONDS` | 30 | Interactive no-answer deadline; accepted calibration values are 15, 30, or 45 seconds, independent of the idle timeout |
 | `LOCUS_INTERACTIVE_DEFAULT_MAX_OUTPUT_TOKENS` | 1024 | Interactive-profile output default used only when the client provides no valid output limit; model maximum can lower it |
 | `LOCUS_MAX_USAGE_JSON_BYTES` | 4194304 | Maximum response JSON retained for usage extraction |
+| `LOCUS_INPUT_GUARD_MODE` | `observe` | `observe` records oversized estimates; `enforce` rejects requests above an explicit input-token limit before dispatch |
+| `LOCUS_INPUT_WARN_TOKENS` | 0 (unset) | Global warning threshold for the conservative serialized-body token estimate |
+| `LOCUS_INPUT_HARD_LIMIT_TOKENS` | 0 (unset) | Global per-request input-token ceiling; zero leaves it unset |
+| `LOCUS_REQUEST_COST_WARN_USD` | 0 (unset) | Optional per-request estimated-cost investigation threshold; it reports a signal and never blocks delivery |
 | `LOCUS_CLIENT_IDENTITY_MODE` | cooperative | `cooperative` (self-declared local labels) or `authenticated` (gateway credential required) |
+| `LOCUS_SECURITY_PROFILE` | `compatibility` | `compatibility` preserves existing policy; `hardened` requires authenticated identity on every route and explicit traffic/provider/account/model grants per client |
+| `LOCUS_ALLOW_UNVERIFIED_CREDENTIAL_ROTATION` | 0 | In `hardened` mode, explicitly allow promoting a managed replacement when its provider has no validation API; otherwise rotation is denied |
 | `LOCUS_CLIENT_CREDENTIALS` | (unset) | Comma-separated `name:secret` pairs; REQUIRED when identity mode is `authenticated` |
 | `LOCUS_CLIENT_PERMISSIONS` | (empty) | Per-client permission grants, format `name:perm,perm;other:perm` |
-| `LOCUS_CLIENT_QUOTAS` | (empty) | Per-client quotas, format `name:key=value;other:key=value` |
+| `LOCUS_CLIENT_QUOTAS` | (empty) | Per-client quotas, format `name:key=value;other:key=value`; `max_input_tokens_per_request` overrides the selected model and global hard limit |
 | `LOCUS_PRIORITY_CLIENTS` | (empty) | Authenticated client names allowed to assert request priority |
+| `LOCUS_ACCOUNTING_MODE` | `memory` | `disabled`, `memory`, `durable`, or `sqlite`; durable modes require `LOCUS_LEDGER_PATH` |
+| `LOCUS_BUDGET_MODE` | `observe` | `observe` records usage without denying requests; `enforce` requires durable accounting, a valid price file, and at least one spend limit |
+| `LOCUS_LEDGER_PATH` | (unset) | SQLite WAL spend ledger path for `durable`/`sqlite` accounting and required spend enforcement |
+| `LOCUS_PRICES_PATH` | (unset) | Versioned provider/model price table; required for spend enforcement |
+| `LOCUS_REQUIRE_PRICING` | 0 | Refuse startup if pricing is required but no price table is configured |
+| `LOCUS_GLOBAL_DAILY_SPEND_USD` | (unset) | Optional gateway-wide daily USD limit; applies in `enforce` mode |
+| `LOCUS_PROCESS_COUNT` | 1 | Declared gateway process count; enforced budgets refuse values above one because no shared cross-process reservation authority is implemented |
 | `LOCUS_STATUS_API_KEY` | (unset) | Separate credential required by status endpoint when any environment uses authenticated identity |
 | `LOCUS_CONTROL_SOCKET` | state-directory default | Authenticated Unix socket for operator status, drain, stop, and route enable/disable commands; uses `LOCUS_STATUS_API_KEY` |
+| `LOCUS_OPERATIONAL_VIEWS` | 0 | Enable opt-in operational views and provider readiness; the deprecated gateway aliases remain accepted. |
+| `LOCUS_PROVIDER_PROBE_INTERVAL_SECONDS` | 0 | Opt-in body-free GET model-metadata probes; 60–86400 seconds, requires `LOCUS_OPERATIONAL_VIEWS=1`, max 16 routes per cycle and 2-second request timeout. Evidence is marked stale after two intervals. Probes establish metadata API reachability only, not inference readiness, and may count against provider API rate limits. |
 | `LOCUS_CREDENTIAL_HEALTH_FILE` | (unset) | Persist managed-credential quota/auth exclusions across restarts; unreadable snapshots refuse startup/reload |
 | `LOCUS_ALLOW_INSECURE_UPSTREAM_AUTH` | 0 | Explicitly permit sending an upstream key to a remote HTTP endpoint |
 | `LOCUS_ALLOW_LOOPBACK_HTTP` | 0 | Explicitly permit cleartext HTTP to loopback upstreams through strict HTTPS-only adapters (local test/sidecar fixtures) |
+| `LOCUS_UPSTREAM_CONNECTION_REUSE` | 0 | Opt all eligible provider adapters into bounded HTTP/1.1 keep-alive; disabled by default |
+| `LOCUS_UPSTREAM_CONNECTION_REUSE_PROVIDERS` | (empty) | Comma-separated provider IDs opted into keep-alive while the global setting stays off |
 | `LOCUS_MAX_CONCURRENT` | 256 | Hard gateway-wide concurrent request ceiling |
 | `LOCUS_MAX_PER_CLIENT` | 64 | Max concurrent per client |
 | `LOCUS_MAX_PER_CREDENTIAL` | 64 | Max concurrent requests using one upstream credential |
@@ -117,6 +153,8 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_RETRY_MAX` | 30 | Maximum gateway retry backoff seconds |
 | `LOCUS_RETRY_JITTER` | 0.1 | Retry backoff jitter ratio |
 | `LOCUS_RETRY_TOTAL` | 600 | Absolute logical-request budget in seconds, including admission, provider attempts, backoff, and retry admission; matches the default upstream lifecycle bound |
+| `LOCUS_LIFECYCLE_V2` | bundled launcher sets `1` unless an explicit compatibility override is set | Safe replay policy: ambiguous execution outcomes terminate uncertain instead of being replayed |
+| `LOCUS_LEGACY_UNKNOWN_RETRY` | (unset) | Explicit compatibility override that can replay an unknown outcome; may duplicate a provider operation |
 | `LOCUS_MAX_RETRIES_SMALL` | 4 | Internal retry budget below 16k estimated input tokens |
 | `LOCUS_MAX_RETRIES_MEDIUM` | 3 | Internal retry budget from 16k to 64k estimated input tokens |
 | `LOCUS_MAX_RETRIES_LARGE` | 0 | Internal retry budget from 64k to 128k estimated input tokens |
@@ -124,11 +162,28 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_LOG_FILE` | (auto) | Reuses an existing legacy log path when present; otherwise writes under `~/.local/state/locus/` |
 | `LOCUS_LOG_ENABLED` | 1 | Enable request logging |
 
+Traffic attribution records the accepted TCP peer and a separately classified
+effective source IP. `X-Forwarded-For` is ignored unless the socket peer is
+inside an explicitly configured `LOCUS_TRUSTED_PROXY_CIDRS` network; malformed
+trusted chains fail closed to unknown, and `Forwarded` is not consumed. A
+loopback address identifies the local proxy connection, not the originating
+program or machine. The configured provider hostname is not evidence of the
+resolved upstream peer or public egress address. These request records are
+available only through the authenticated local dashboard. Historical address
+retention currently follows request-log/index retention; deployments need an
+explicit retention policy before long-term IP history is qualified.
+
 Inference `POST` calls are treated as non-idempotent. Locus replays one only
-when transport or provider evidence proves the previous attempt was never sent
-or executed; an upstream 429/5xx is returned with its `Retry-After` metadata
-instead of triggering another potentially billable generation. `LOCUS_RETRY_TOTAL`
-covers admission, the first attempt, backoff, and retry admission.
+when execution evidence proves the previous attempt was not sent or did not
+execute. A generic upstream 429 is not proof of non-execution: an aggregator
+may relay a downstream provider's response, so Locus records the result as
+`UNCERTAIN`, returns `504 UPSTREAM_OUTCOME_UNCERTAIN`, and does not replay it.
+Received 5xx responses are also not automatically replayed for inference POSTs.
+Provider adapters default to no retry support; a provider-specific replay
+contract and request-level idempotency must both be declared before an
+executed failure can be retried. Rate-limit cooldown still applies to later
+requests. `LOCUS_RETRY_TOTAL` covers admission, the first attempt, backoff,
+and retry admission.
 
 The interactive stream profile is opt-in. It fails a response with a typed
 incomplete outcome if no response-qualifying evidence (answer/tool output or a
@@ -163,14 +218,37 @@ Install the package and start the dashboard in another terminal:
 locus-dashboard --gateway http://127.0.0.1:18769 --port 18800
 ```
 
-Open `http://127.0.0.1:18800`. The dashboard polls the gateway status
-endpoint every five seconds and shows request activity, route and model
-capacity, errors, and available cost data. Its Settings page applies the
-supported admission and retry controls through authenticated hot reload;
-the gateway must have `LOCUS_CONFIG_RELOAD` enabled. The launcher stores a
-separate mode-0600 status key; the dashboard discovers that key automatically
-from the gateway state directory. The
-dashboard binds to loopback only and accepts only a loopback gateway URL.
+Open `http://127.0.0.1:18800`. Live gateway capacity and status refresh every
+five seconds; indexed charts and request history refresh every 30 seconds. The
+dashboard shows request activity, route and model capacity, request outcomes,
+and available cost data. Final request outcomes are grouped by attribution
+into verified success, upstream failure, client
+disconnect, uncertain execution, precommit failure, delivery failure,
+admission denial, and other or unknown outcomes. Selecting a category opens
+the matching request records in Traffic. Create the separate local dashboard
+administrator account with `locus admin create`; passwords are entered through
+hidden prompts and stored as scrypt verifiers in a private state directory.
+`locus admin password` changes the password and invalidates existing sessions.
+The dashboard does not use the gateway status key as a user password. It issues
+bounded, expiring server-side sessions in HttpOnly, same-site cookies and
+requires same-origin requests for changes. Login, logout, authorization
+failures, password changes, route changes, policy changes, and key rotations
+are recorded in a private JSONL audit file adjacent to the administrator
+account. Set `LOCUS_DASHBOARD_ADMIN_FILE` to choose the account file and its
+audit file location. Settings covers
+admission/retry and provider limits. Policies also edits client permissions,
+quotas, priority grants, provider/model routing data, and route enablement;
+config changes publish through the authenticated, generation-checked reload
+path, which requires `LOCUS_CONFIG_RELOAD`. Credentials lists safe metadata
+for managed provider keys and can rotate a key when the managed credential
+store is configured. Provider validation and revocation are reported only
+when the provider adapter supports them. Environment-based keys still require
+deployment configuration. The launcher stores the mode-0600 status key; the
+dashboard discovers it from the gateway state directory. The dashboard
+accepts only loopback binds and gateway URLs and uses local HTTP, so it is for
+local operator access rather than exposure through a network proxy. IBM Plex
+Sans and Mono are self-hosted with the dashboard; their OFL license ships in
+the gateway package, so the UI does not load fonts from a third-party host.
 
 For dashboard development, install the checkout in editable mode and launch
 with `--dev`:
@@ -181,7 +259,7 @@ locus-dashboard --dev --gateway http://127.0.0.1:18769 --port 18800
 ```
 
 Edits to `gateway/dashboard.html` reload in the open browser automatically;
-gateway metrics continue refreshing every five seconds.
+live status refreshes every five seconds and historical panels every 30 seconds.
 
 The JSONL writer detects rename-and-create log rotation and reopens the new
 file. Configure retention with the host's log rotation policy. If logging is
@@ -287,10 +365,33 @@ keys (unknown keys and negative values fail at startup): integer keys
 `max_input_tokens_per_day`; float keys `max_daily_spend_usd`,
 `max_monthly_spend_usd`. Zero or an absent key means unlimited.
 
-The only quota enforced today is `max_requests_per_minute`: a per-identity
-60-second sliding window over request timestamps, so a client exceeding its
-limit gets 429 until older requests slide out of the window. Like
-permissions, quotas apply to authenticated clients only.
+Enforcement depends on the quota and active runtime path:
+
+- `max_requests_per_minute` is checked against a 60-second per-identity
+  sliding window and returns 429 when exhausted. With shared admission, the
+  request is counted once across retries.
+- `max_concurrent_requests` tightens the shared per-client admission ceiling
+  when `SharedAdmissionBudget` is active. Multi-route generations use shared
+  admission; single-route deployments must set `LOCUS_SHARED_ADMISSION=1` to
+  use it. Without that budget, the configured global per-client concurrency
+  setting applies.
+- `max_daily_spend_usd` and `max_monthly_spend_usd` are denied only when
+  `LOCUS_BUDGET_MODE=enforce` is active with durable accounting and a valid
+  price table. The default `observe` mode records usage but does not enforce
+  spend limits.
+- `max_input_tokens_per_day` is enforced independently of monetary budget
+  mode when `LOCUS_ACCOUNTING_MODE=durable` and every route uses authenticated
+  client identity. It counts each physical provider attempt using the larger
+  of its request estimate and recorded input usage; an uncertain dispatched
+  attempt retains its estimate. Each attempt is assigned to its UTC calendar
+  day by dispatch time.
+  Missing same-day usage evidence fails closed for that client's quota. This
+  limit requires a single accounting process per domain; configure
+  `LOCUS_PROCESS_COUNT` accurately so multi-process enforcement is rejected.
+
+Stable security guarantees for per-client limits require
+`LOCUS_CLIENT_IDENTITY_MODE=authenticated`. In cooperative mode, client labels
+are caller-selected and can be changed to evade identity-based limits.
 
 #### Enforced scopes and reserved permission names
 
@@ -333,15 +434,11 @@ status credential. The bare `*` wildcard is NOT in that reserved list: as a
 covers every provider, but it does NOT grant `traffic:use`, `account:`, or
 `model:` access by itself.
 
-Of the quota keys, only `max_requests_per_minute` is enforced (the sentence
-above). The remaining keys — `max_concurrent_requests`,
-`max_daily_spend_usd`, `max_monthly_spend_usd`, and
-`max_input_tokens_per_day` — are parsed, validated, and stored on the
-Principal, but the live request path does not read them yet. In particular
-`max_concurrent_requests` is NOT enforced by the admission controller's
-per-client in-flight limit: that limit is a separate global configuration
-knob (`LOCUS_MAX_PER_CLIENT` / `max_concurrent_per_client`), not a per-client
-quota.
+The enforced quota subset is conditional: concurrency depends on shared
+admission, spend depends on explicit durable `enforce` mode, and the daily
+input-token cap requires durable accounting plus authenticated identity on
+every route. Cooperative labels are not stable identities and can evade
+per-client limits by changing the label.
 
 #### Bounded internal state
 
@@ -556,6 +653,15 @@ Guarantees:
 - Revoked, quarantined, or expired versions are never newly selected
   (`gateway/credentials/store.py` status vocabulary: `active`, `inactive`,
   `revoked`, `quarantined`, `expired`; only `active` is assignable).
+- Promotion is monotonic within one credential lineage. If a newer version
+  becomes active while an older candidate is being validated, the stale
+  candidate stays inactive and the rotation reports failure instead of
+  replacing the newer key.
+- A retry after a pre-promotion restart reuses the exact latest inactive
+  candidate for the same provider/account and secret. Retrying an already
+  active value is a no-op. If interruption occurs after a provider revocation
+  may have been sent, Locus does not replay that uncertain side effect; the
+  prior revocation result must be reconciled with the provider.
 - Expiration is detected from the record's expiry time
   (`CredentialRecord.is_expired`); a confirmed upstream auth failure moves the
   version to `quarantined`.
@@ -580,19 +686,27 @@ The SQLite metadata store (`SqliteMetadataStore`, `credentials.sqlite3`)
 holds METADATA ONLY: credential records, versions, statuses, and audit
 events. It never holds plaintext provider keys.
 
-> Integration status: **wired into the live request path, opt-in.** Set
-> `LOCUS_OPERATIONAL_VIEWS=1` in the gateway service environment to create both
-> the operational views and readiness service; restart the service for startup
-> construction to pick them up. The handler
-> attribute `GatewayHandler.credential_manager` is `None` by default, so an
-> unconfigured deployment keeps the environment-variable behaviour byte for
-> byte. When a manager IS configured, the live path selects the ACTIVE
-> credential for the exact `(provider, account)` pair; it never crosses a
-> provider or an account, never selects a revoked, quarantined or expired
-> version, and falls back to the client credential rather than to another
-> identity when the manager holds no record. The selected record is acquired
-> for the logical request and released in a finally path, so an in-flight
-> stream stays pinned to its credential version across a rotation.
+> Integration status: **wired into the live request path, opt-in.**
+> `LOCUS_CREDENTIAL_MANAGER=1` enables managed credential selection;
+> `LOCUS_OPERATIONAL_VIEWS=1` enables operational views and the
+> readiness service. Restart the service after changing either startup
+> setting. With the manager disabled, the existing environment-variable
+> credential path remains active. With the manager enabled, selection is
+> restricted to the exact `(provider, account)` pair and excludes revoked,
+> quarantined, or expired versions. A selected record is held for the logical
+> request and released during settlement, so an in-flight stream stays pinned
+> to its credential version across rotation. The same key value cannot be
+> registered under a different provider/account identity unless that exact
+> pair is explicitly listed in `LOCUS_SHARED_CREDENTIAL_POLICY`; same-identity
+> rotation versions remain allowed.
+
+> **Credential ownership limitation:** if the manager has no active record for
+> the selected provider/account, the current request path falls back to the
+> caller-provided upstream credential. This is compatibility behavior, not
+> fail-closed managed-credential enforcement. It means the manager does not
+> guarantee that a pass-through key belongs to the configured provider
+> account. Operators requiring that guarantee must provision the matching
+> managed record and ensure clients do not supply pass-through credentials.
 
 ### SeqPass recipient
 
@@ -777,6 +891,20 @@ environment (including the primary one) must be mapped, or startup fails —
 a half-mapped deployment would silently bill an environment's requests to
 the primary provider identity.
 
+The bundled launcher assigns the FreeInference staging endpoint its own
+provider identity, `freeinference_staging`, and its own
+`LOCUS_STAGING_API_KEY`. It uses the FreeInference protocol adapter, but keeps
+provider health, limits, routing evidence, and account selection separate
+from production `freeinference`. Requests select staging only through the
+`/staging/v1/...` path; `/v1/...` always selects production. A client label or
+model name does not select staging.
+
+The Jev Decisions route similarly uses the `openrouter_jev` provider identity
+and `LOCUS_JEV_API_KEY`; it shares OpenRouter's protocol implementation while
+keeping provider-scoped policy and health separate from the general
+`openrouter` route. Every route in the bundled launcher has its own provider
+identity, even when two routes use the same adapter implementation.
+
 ## Model registry, aliases and routing
 
 `gateway/models/` (`registry.py::ModelRegistry`, `aliases.py::AliasTable`,
@@ -795,9 +923,13 @@ The hard rule: an explicit model request is NEVER silently substituted.
 `gateway/router/fallback.py::conservative_fallback` only returns a fallback
 to a target the operator explicitly permitted (`permitted_fallbacks`) or to a
 model in the same declared `equivalent_group`; otherwise it refuses
-(`FallbackDeniedError`) rather than substitute. The router
-(`gateway/router/resolver.py::Router.resolve_with_fallback`) records every
-rejection with a reason instead of picking a different model.
+(`FallbackDeniedError`) rather than substitute. The live execution resolver
+calls `Router.resolve_with_fallback`, which records rejection reasons and
+applies only configured equivalent fallback rules. Alias candidates are
+ordered by `preferred_targets`; configured credential health removes
+exhausted or auth-failed targets before admission. Once a request is
+dispatched, its executable target remains pinned across retries so accounting
+and credential ownership cannot drift mid-request.
 
 > Integration status: **wired into the live request path, opt-in.** The handler
 > attribute `GatewayHandler.model_router` is `None` by default, so the live
@@ -805,6 +937,25 @@ rejection with a reason instead of picking a different model.
 > `RouteContext` exactly as before. When a router IS configured it resolves
 > the requested model, and an explicit model that the router does not resolve
 > fails loudly: the gateway never silently substitutes a different model.
+
+The pre-dispatch input guard defaults to `observe`. In `enforce` mode it
+rejects an estimate above the effective hard limit before admission and
+provider dispatch; it never rewrites or truncates the body. The conservative
+serialized-body estimate includes a 2× uncertainty margin, so configure the
+limit for that estimate rather than treating it as tokenizer output. Limit
+precedence is authenticated client quota (`max_input_tokens_per_request`),
+selected model capability metadata (`input_token_hard_limit`), then the global
+`LOCUS_INPUT_HARD_LIMIT_TOKENS`. Model metadata may also declare
+`input_token_warn_limit`. A request that declares `max_tokens`,
+`max_completion_tokens`, or `max_output_tokens` is checked against prompt
+upper bound plus reserved output. Unknown context windows stay eligible for
+compatibility but are explicitly recorded as `unknown` capacity.
+
+Accounting keeps conservative admission weight separate from the calibrated
+input estimate used for provisional cost and provider-reported usage used for
+settlement. Estimated request cost is only available when pricing and bounded
+input/output evidence permit it. Cost thresholds and repeated-context
+signals are investigative; they do not suppress requests.
 
 ## Request lifecycle
 
@@ -832,31 +983,36 @@ changing a pinned selection (`SelectionPinned`).
   `UNCERTAIN` (`ExecutionOutcome.UNKNOWN`, `mark_transport_unknown`), never
   silently treated as success or failure.
 
-> Integration status: **wired into the live request path, opt-in.** With
-> `LOCUS_LIFECYCLE_V2` unset, the existing retry branches are the executed code
-> path and nothing changes. With the switch on, one `LogicalRequest` owns the
-> logical request's transitions and `begin_attempt()` runs per physical
-> attempt; an attempt whose upstream execution outcome is unknown is recorded
-> as `UNCERTAIN` and answered with `504 UPSTREAM_OUTCOME_UNCERTAIN` instead of
-> being replayed, while an attempt that was never sent is still retried.
+> Integration status: **wired into the live request path and enabled by
+> default.** `lifecycle_v2` defaults to true. Setting
+> `LOCUS_LEGACY_UNKNOWN_RETRY=1` or `LOCUS_LIFECYCLE_V2=false` explicitly opts
+> into the compatibility path, which can replay an unknown execution outcome
+> and carries double-execution risk. In the default path, unknown execution is
+> recorded as `UNCERTAIN`; a generic HTTP 429 is included because status alone
+> does not prove non-execution. Positively proven pre-dispatch failures may be
+> retried within the configured attempt and time budgets.
 
 ## Hierarchical admission
 
 `gateway/admission.py::SharedAdmissionBudget` implements hierarchical
-admission: gateway-wide → per-client → per-provider → per-account →
-per-model/route. One `SharedAdmissionBudget` instance is shared across every
-environment's controller, so two environments each configured for eight
-requests can no longer collectively admit more than eight.
+admission: gateway-wide → per-provider → per-client → per-account →
+per-credential → per-model/route. One `SharedAdmissionBudget` instance is
+shared across every environment's controller, so two environments each
+configured for eight requests can no longer collectively admit more than
+eight.
 
 Enforcement per level, as reported truthfully by
 `SharedAdmissionBudget.snapshot()["hierarchy_levels"]`:
 
 - `gateway_wide`: enforced.
+- `provider`: enforced when configured in `LOCUS_PROVIDER_LIMITS`; tracked
+  otherwise.
 - `client`: enforced.
-- `provider`: tracked.
 - `account`: represented; enforced when a `max_concurrent_requests` quota
   names the account in client quotas, tracked (atomically reserved/released,
   not independently limited) otherwise.
+- `credential`: enforced for the selected credential identity; rotated
+  versions share the same concurrency scope.
 - `model_route`: tracked; enforced per-model ceilings remain in
   `AdmissionController`.
 
@@ -897,10 +1053,17 @@ Bounded model-state cardinality AND key length
   (`BudgetPeriod`) and per-client budgets (`BudgetGuard.client_daily` /
   `client_monthly`) against the `SpendLedger` (`ledger.py`).
 
-> Integration status: available as a package with its own tests
-> (`test_gateway_accounting.py`); the live request path estimates tokens for
-> admission but does not yet build `UsageObservation` or enforce
-> `BudgetGuard` limits.
+> Integration status: **wired into the live request path.** Before dispatch,
+> `runtime/http_budget.py` builds an estimated usage observation and reserves
+> bounded spend exposure. In `observe` mode the accounting service records
+> usage without denial. `enforce` mode denies unpriced or unbounded spend and
+> requires a durable ledger, configured spend limit, valid pricing, and one
+> gateway process per accounting domain. Provider-reported and estimated
+> usage remain distinct. The per-client `max_input_tokens_per_day` quota is
+> enforced by the same accounting service independently of monetary budget
+> mode, but requires durable storage and authenticated identity on every
+> route. It counts physical attempts conservatively and retains uncertain
+> dispatch estimates.
 
 ## Configuration file and hot reload
 
@@ -918,6 +1081,9 @@ The config file format supported by `build_config_from_file` is TOML
 - `[[accounts]]` — `name` (unique) and `upstream` (secondary environments);
 - `[[models]]` — `id` (unique) and `provider` (must reference a declared
   provider);
+- `[routing]` — optional `preferred_targets`, `permitted_fallbacks`,
+  `required_features`, `context_tokens`, and `max_cost_budget`; model
+  references must name declared model ids;
 - `[secrets]` — name = reference string.
 
 Unknown tables and unknown keys are rejected loudly. Precedence: a key
@@ -1008,11 +1174,16 @@ provider's route, not the whole gateway.
 >   route, and the gateway becomes unready only when no CORE provider is
 >   usable.
 >
-> The dashboard's **Provider availability** section reads the authenticated
-> status snapshot and labels each configured route `Up`, `Down`, or
-> `Configured · unverified`. Readiness is passive: it is seeded from configured
-> routes and updated by real upstream outcomes; it does not send synthetic
-> probes. **Provider outcomes** and the other operational views summarize
+> The authenticated status API and readiness endpoint expose the same
+> versioned operational-health snapshot. Each configured route includes its
+> evidence source, last observation time, verification state, and reason. The
+> dashboard labels request-outcome evidence separately from independent probe
+> evidence. Readiness is passive by default: it is seeded from configured
+> routes and updated by real upstream outcomes. An explicitly enabled
+> `LOCUS_PROVIDER_PROBE_INTERVAL_SECONDS` sends bounded, body-free metadata
+> GETs; those establish API reachability only and do not change inference
+> readiness.
+> **Provider outcomes** and the other operational views summarize
 > observed request traffic. They do not expose request bodies or provide a raw
 > all-request feed; detailed per-request records remain in the request log.
 >
@@ -1112,6 +1283,11 @@ wait is capped at 25 seconds, leaving five seconds of margin under ActiveTab's
 stream deadlines; active streams retain their configured limits and close the
 upstream response promptly when the downstream client disconnects.
 
+Request telemetry keeps total admission acquisition time separate from queue
+exposure. `entered_queue` records whether a request actually joined the
+waiting queue, `queue_wait_ms` measures that queued interval, and older records
+without queue-entry evidence remain unknown.
+
 ## Health states
 
 | State | Trigger | Behavior |
@@ -1200,7 +1376,11 @@ shared guard disabled.
 - Binds to loopback (`127.0.0.1`) by default
 - Never logs raw prompts or credentials
 - `X-FI-Local-*` headers are stripped before upstream forwarding
-- No credentials stored in the gateway — clients pass through their own auth
+- In pass-through deployments, provider credentials are supplied by clients
+  and are not stored by Locus. Managed-credential deployments can store
+  provider credentials in the configured keyring or encrypted-file backend;
+  see [Credential manager](#credential-manager). SQLite stores credential
+  metadata only.
 
 ## Adaptive model capacity
 
@@ -1237,8 +1417,9 @@ probe before increasing concurrency again.
   fails startup with a message about "name:secret pairs" that does not
   mention the comma.
 - **A missing managed upstream credential falls back to pass-through client
-  authentication rather than failing closed** — deliberate in this phase (an
-  existing regression test asserts it) and scheduled for a later phase.
+  authentication rather than failing closed** — current compatibility
+  behavior; see [Credential manager](#credential-manager). This does not prove
+  the caller's key belongs to the configured provider account.
 - **Cooperative identity mode is reachable only on loopback** — a
   non-loopback bind is refused at startup, so the mode is not exposed to a
   remote network. This is the mitigation that makes the cooperative mode

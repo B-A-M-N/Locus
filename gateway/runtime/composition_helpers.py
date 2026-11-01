@@ -252,6 +252,8 @@ def effective_config_manifest(config: Any,
                 config, "request_header_timeout", None),
             "request_body_timeout": getattr(
                 config, "request_body_timeout", None),
+            "downstream_write_timeout": getattr(
+                config, "downstream_write_timeout", None),
             "max_inbound_connections": getattr(
                 config, "max_inbound_connections", None),
             "max_body_size": getattr(config, "max_body_size", None),

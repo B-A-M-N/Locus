@@ -122,7 +122,7 @@ class ConfigManager:
             return self._snapshot.generation
 
     def reload_from_env(self) -> int:
-        """Reload the configuration from FI_GW_* environment variables."""
+        """Reload configuration from canonical LOCUS_* variables."""
         from gateway.config import GatewayConfig
         return self.install(GatewayConfig.from_env(), source="env")
 

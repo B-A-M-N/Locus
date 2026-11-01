@@ -21,55 +21,126 @@ class AdmissionQueueReleaseMixin:
         """
         released_shared_budget = None
         with self._condition:
+            recovery_probe_route = None
+            recovery_probe_before = None
+            recovery_probe_reason_before = ""
+            recovery_probe_transition_before = 0.0
             if ticket is not None:
                 if getattr(ticket, "_released", False):
                     self._accounting_anomalies += 1
                     return
-                ticket._released = True
                 if getattr(ticket, "_recovery_probe", False):
-                    self._route(model).release_probe(self._clock())
+                    recovery_probe_route = self._route(model)
+                    recovery_probe_before = (
+                        recovery_probe_route.half_open_probes)
+                    recovery_probe_reason_before = (
+                        recovery_probe_route.last_transition_reason)
+                    recovery_probe_transition_before = (
+                        recovery_probe_route.last_transition_at)
+                    recovery_probe_route.release_probe(self._clock())
                     ticket._recovery_probe = False
-                # Release the shared gateway-wide reservation exactly once,
-                # in lockstep with the local accounting: this is the single
-                # place the controller's slot is freed, so the shared slot
-                # cannot outlive or outpace it.
-                shared_reservation = getattr(ticket, "_shared_reservation", None)
-                if shared_reservation is not None and self.shared_budget is not None:
-                    self.shared_budget.release(shared_reservation)
-                    ticket._shared_reservation = None
-                    released_shared_budget = self.shared_budget
-            self._active_count = max(0, self._active_count - 1)
-            self._active_by_priority[priority] = max(0, self._active_by_priority[priority] - 1)
-            # Prune the identity when its last admitted request completes, so the
-            # dictionary cannot grow one entry per client ever seen. Reading a
-            # defaultdict key inserts it, so the lookup above must stay .get().
-            current_inflight = self._client_inflight.get(client, 0)
-            if current_inflight > 1:
-                self._client_inflight[client] = current_inflight - 1
-            elif current_inflight == 1:
-                self._client_inflight.pop(client, None)
-            else:
-                # A release with no matching admission is an accounting error.
-                # Count it rather than silently creating a zero-valued key.
-                self._accounting_anomalies += 1
             canonical = self._model_key(model)
-            # Compute from .get(): reading a defaultdict key would insert a
-            # zero entry, and a model with no live reservations must not keep
-            # state at all -- drop the key at zero.
-            active = self._active_by_model.get(canonical, 0)
-            if active > 1:
-                self._active_by_model[canonical] = active - 1
-            elif active == 1:
-                self._active_by_model.pop(canonical, None)
-            else:
-                self._accounting_anomalies += 1
+            local_tables = (
+                (self._active_by_priority, priority),
+                (self._client_inflight, client),
+                (self._active_by_model, canonical),
+            )
+            local_before = [
+                (table, key, key in table, table.get(key))
+                for table, key in local_tables
+            ]
+            active_count_before = self._active_count
+            anomalies_before = self._accounting_anomalies
+
+            def rollback_local_release() -> None:
+                self._active_count = active_count_before
+                self._accounting_anomalies = anomalies_before
+                if recovery_probe_route is not None:
+                    recovery_probe_route.half_open_probes = (
+                        recovery_probe_before)
+                    recovery_probe_route.last_transition_reason = (
+                        recovery_probe_reason_before)
+                    recovery_probe_route.last_transition_at = (
+                        recovery_probe_transition_before)
+                    ticket._recovery_probe = True
+                for table, key, existed, value in local_before:
+                    if existed:
+                        table[key] = value
+                    else:
+                        table.pop(key, None)
+
+            try:
+                self._active_count = max(0, self._active_count - 1)
+                self._active_by_priority[priority] = max(
+                    0, self._active_by_priority.get(priority, 0) - 1)
+                # Prune the identity when its last admitted request completes.
+                # Use .get(): defaultdict reads must not create zero entries.
+                current_inflight = self._client_inflight.get(client, 0)
+                if current_inflight > 1:
+                    self._client_inflight[client] = current_inflight - 1
+                elif current_inflight == 1:
+                    self._client_inflight.pop(client, None)
+                else:
+                    self._accounting_anomalies += 1
+                # A model with no live reservations must not retain a zero key.
+                active = self._active_by_model.get(canonical, 0)
+                if active > 1:
+                    self._active_by_model[canonical] = active - 1
+                elif active == 1:
+                    self._active_by_model.pop(canonical, None)
+                else:
+                    self._accounting_anomalies += 1
+            except Exception:
+                rollback_local_release()
+                raise
+
+            # The local mutation is now ready to commit. Release shared
+            # capacity while still holding this controller lock, so no local
+            # request can observe half a release. On a pre-commit exception,
+            # restore local state and keep the shared ticket retryable.
+            shared_reservation = (getattr(ticket, "_shared_reservation", None)
+                                  if ticket is not None else None)
+            if shared_reservation is not None and self.shared_budget is not None:
+                try:
+                    self.shared_budget.release(shared_reservation)
+                except Exception:
+                    # A delegated wrapper may raise after the shared budget
+                    # committed. Its marker is set only after the budget's
+                    # own counter transaction completes, so only pre-commit
+                    # failures roll the local counters back.
+                    if not getattr(shared_reservation, "_released", False):
+                        rollback_local_release()
+                        raise
+                ticket._shared_reservation = None
+                released_shared_budget = self.shared_budget
+
+            if ticket is not None:
+                # Publish ownership only after both counter layers commit.
+                ticket._released = True
             if released_shared_budget is None:
-                self._try_admit_next()
+                try:
+                    self._try_admit_next()
+                except Exception:
+                    # Capacity is already released. Do not report a failed
+                    # release after committing ownership; timed waiters can
+                    # retry eligibility, and the notification fault is visible.
+                    self._wakeup_failures += 1
+                    self._condition.notify_all()
         if released_shared_budget is not None:
             # Let other environments compete for the newly freed shared slot
             # before this controller's own queue is reconsidered.
-            released_shared_budget.wake_waiters(exclude=self)
-            self._wake_from_shared_release()
+            try:
+                released_shared_budget.wake_waiters(exclude=self)
+            except Exception:
+                # Handle failures in the notification dispatcher itself (as
+                # opposed to one peer callback, which it isolates internally).
+                released_shared_budget._record_wakeup_failure()
+            try:
+                self._wake_from_shared_release()
+            except Exception:
+                # This reservation is committed. The timed condition wait is
+                # the recovery path if immediate queue selection fails.
+                released_shared_budget._record_wakeup_failure()
 
     def _record_client_total(self, client: str) -> None:
         """Record one historical request for a client, keeping the dict bounded.

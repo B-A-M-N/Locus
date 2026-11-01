@@ -213,6 +213,8 @@ class ProviderResponse:
     headers: Mapping[str, str] = field(default_factory=dict)
     body: bytes = b""
     stream: Optional[Any] = None
+    # Content-free elapsed times captured by the provider transport.
+    transport_timings: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def content_type(self) -> str:

@@ -46,7 +46,7 @@ from gateway.providers.base import (
 from gateway.transport import (
     OutcomeEvidence,
     _iter_bytes,
-    classify_url_error_reason,
+    classify_dispatch_url_error,
     classify_transport_failure,
     transport_diagnostic_suffix,
 )
@@ -80,6 +80,22 @@ DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 MAX_RETAINED_STREAM_BYTES = 64 * 1024
 
 
+def _safe_transport_timings(value: Any) -> dict:
+    """Retain only bounded content-free transport measurement fields."""
+    if not isinstance(value, Mapping):
+        return {}
+    result = {}
+    for key in ("connect_setup_ms", "request_write_ms",
+                "response_headers_wait_ms"):
+        number = value.get(key)
+        if isinstance(number, (int, float)) and not isinstance(number, bool):
+            result[key] = max(0.0, min(float(number), 86_400_000.0))
+    reused = value.get("connection_reused")
+    if isinstance(reused, bool):
+        result["connection_reused"] = reused
+    return result
+
+
 
 
 
@@ -97,11 +113,16 @@ def execute_attempt(
     max_stream_bytes: Optional[int] = None,
     on_headers: Any = None,
     on_stream_chunk: Any = None,
+    on_first_byte: Any = None,
     on_attempt_start: Any = None,
     adapter_terminal_detection: bool = False,
     terminal_classifier: Any = None,
     on_wait_tick: Any = None,
+    on_wait_capability: Any = None,
     on_deadline: Any = None,
+    first_byte_timeout: Optional[float] = None,
+    read_idle_timeout: Optional[float] = None,
+    stream_read_size: Optional[int] = None,
 ) -> AttemptResult:
     """Run one physical attempt through the adapter and normalize it.
 
@@ -133,6 +154,9 @@ def execute_attempt(
       pump reports ``cancelled`` and the result is terminally
       incomplete). Raising also cancels. Either hook being absent
       preserves the exact previous buffered behavior.
+    - ``on_first_byte()`` runs once immediately after the first raw
+      body read, before parsing or relay work. It is observational;
+      callback failures are ignored.
 
     - ``terminal_classifier(event, input_tokens)`` classifies one
       terminal SSE event of a complete buffered 2xx body (see
@@ -169,14 +193,16 @@ def execute_attempt(
         execution = adapter.send(provider_request, timeout=timeout)
     except urllib.error.URLError as exc:
         reason = getattr(exc, "reason", exc)
-        evidence = classify_url_error_reason(reason)
         diagnostic = getattr(exc, "_gw_transport_diagnostic", None)
         if not isinstance(diagnostic, Mapping):
             diagnostic = classify_transport_failure(
                 reason, phase="unknown", reused=False)
         phase = str(diagnostic.get("phase", "unknown"))
-        if phase not in {"connect_tls", "response_headers", "mid_body"}:
+        if phase not in {
+                "connect_tls", "request_write", "response_headers",
+                "mid_body"}:
             phase = "unknown"
+        evidence = classify_dispatch_url_error(reason, phase=phase)
         category = str(diagnostic.get("category", "unknown"))
         if category not in {
                 "dns", "refused", "timeout", "tls", "transport_reset",
@@ -197,6 +223,8 @@ def execute_attempt(
             ),
             evidence=evidence,
             transport_diagnostic=safe_diagnostic,
+            transport_timings=_safe_transport_timings(
+                getattr(exc, "_gw_transport_timings", None)),
         )
     except PreDispatchValidationError as exc:
         # Proven pre-dispatch refusal inside send(): no socket was opened,
@@ -257,7 +285,12 @@ def execute_attempt(
 
     def finish_response(factory):
         try:
-            return factory()
+            result = factory()
+            timings = _safe_transport_timings(
+                getattr(response, "transport_timings", None))
+            if timings:
+                return replace(result, transport_timings=timings)
+            return result
         finally:
             cancel_deadline_timer()
 
@@ -278,6 +311,8 @@ def execute_attempt(
                 ),
                 terminal_incomplete=True,
                 evidence=OutcomeEvidence.UNKNOWN,
+                transport_timings=_safe_transport_timings(
+                    getattr(response, "transport_timings", None)),
             )
 
         def abort_expired_response():
@@ -371,10 +406,15 @@ def execute_attempt(
         adapter, target, provider_request, response, execution,
         max_stream_events, stream_bound,
         on_stream_chunk=on_stream_chunk,
+        on_first_byte=on_first_byte,
         adapter_terminal_detection=adapter_terminal_detection,
         legacy_endpoint=legacy_endpoint,
         expect_terminal=expect_terminal,
         on_wait_tick=on_wait_tick,
+        on_wait_capability=on_wait_capability,
+        first_byte_timeout=first_byte_timeout,
+        read_idle_timeout=read_idle_timeout,
+        stream_read_size=stream_read_size,
     ))
 
 

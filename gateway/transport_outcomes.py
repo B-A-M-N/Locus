@@ -40,6 +40,10 @@ _PRE_DISPATCH_ERRNOS = frozenset({
 def classify_url_error_reason(reason: object) -> OutcomeEvidence:
     """Classify a ``urllib.error.URLError`` reason into outcome evidence.
 
+    This reason-only helper is safe only when the caller already knows the
+    failure occurred before HTTP request bytes could be written. Send-boundary
+    code should use :func:`classify_dispatch_url_error` with its phase.
+
     Only failures that prove the dispatch never happened return
     ``NOT_SENT``: DNS resolution failure and a refused/unreachable network
     path. Timeouts, resets, broken pipes, TLS failures and anything
@@ -57,13 +61,31 @@ def classify_url_error_reason(reason: object) -> OutcomeEvidence:
     return OutcomeEvidence.UNKNOWN
 
 
+def classify_dispatch_url_error(reason: object, *, phase: str) -> OutcomeEvidence:
+    """Classify a URL error using the observed dispatch phase.
+
+    Errno alone is insufficient after an HTTP write has begun: an unreachable
+    network error can arrive while waiting for headers even though the
+    provider received the request. Only DNS failure (which precedes socket
+    dispatch) is safe without a phase. Other pre-dispatch errno classes are
+    accepted only when the transport positively reports connect/TLS setup.
+    """
+    if phase in {"request_write", "response_headers", "mid_body"}:
+        return OutcomeEvidence.UNKNOWN
+    if phase == "connect_tls":
+        return classify_url_error_reason(reason)
+    if isinstance(reason, socket.gaierror):
+        return OutcomeEvidence.NOT_SENT
+    return OutcomeEvidence.UNKNOWN
+
+
 #: Failure phases for bounded upstream-transport diagnostics. The pool
 #: request path reports ``connect_tls`` (fresh socket, handshake never
-#: completed) or ``response_headers`` (established socket, status line /
+#: completed), ``request_write``, or ``response_headers`` (status line /
 #: headers not yet received); pooled body reads report ``mid_body``.
 #: Anything else reports ``unknown`` -- never a guessed phase.
 _TRANSPORT_PHASES = frozenset(
-    {"connect_tls", "response_headers", "mid_body"})
+    {"connect_tls", "request_write", "response_headers", "mid_body"})
 
 #: Lowercase substrings identifying a TLS-layer failure. Matched only;
 #: the exception text itself is never echoed into diagnostics.
@@ -88,7 +110,7 @@ def classify_transport_failure(
     """Bounded, content-free transport-failure diagnostic (no secrets).
 
     Returns ``{"phase", "category", "reused"}`` where phase is one of
-    ``connect_tls`` / ``response_headers`` / ``mid_body`` (else
+    ``connect_tls`` / ``request_write`` / ``response_headers`` / ``mid_body`` (else
     ``unknown``) and category is one of ``dns`` / ``refused`` /
     ``timeout`` / ``tls`` / ``transport_reset`` / ``http_protocol`` /
     ``unknown``. Classification uses only the exception type and a

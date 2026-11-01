@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 from typing import Any, Optional
 
+from gateway.environment import gateway_env
 from gateway.runtime.context import (
     RuntimeGeneration, discard_candidate_handles,
 )
@@ -75,14 +76,12 @@ def build_generation(
     # is the generation default: requests pinned to this generation
     # evaluate retries under the same rule even if the flag flips later.
     # The legacy UNKNOWN-retry contract is available ONLY through the
-    # explicit compatibility switch FI_GW_LEGACY_UNKNOWN_RETRY=1
+        # explicit compatibility switch LOCUS_LEGACY_UNKNOWN_RETRY=1
     # (documented risk: a replayed request may execute twice). An
-    # explicit FI_GW_LIFECYCLE_V2=false value also selects the legacy
+        # explicit LOCUS_LIFECYCLE_V2=false value also selects the legacy
     # policy as a deliberate operator choice; =1 (or unset) keeps v2.
-    _legacy_v2 = os.environ.get(
-        "FI_GW_LIFECYCLE_V2", "").strip().lower()
-    _legacy_replay = os.environ.get(
-        "FI_GW_LEGACY_UNKNOWN_RETRY", "").strip().lower() in (
+    _legacy_v2 = (gateway_env("LIFECYCLE_V2", "") or "").strip().lower()
+    _legacy_replay = (gateway_env("LEGACY_UNKNOWN_RETRY", "") or "").strip().lower() in (
         "1", "true", "yes", "on")
     if _legacy_v2 in ("1", "true", "yes", "on"):
         lifecycle_v2 = True
@@ -117,8 +116,7 @@ def build_generation(
     # installed; activation happens in build_runtime/install_generation.
     # A corrupt/unreadable snapshot in durable mode fails the candidate:
     # starting without required exclusions is silent fail-open.
-    _health_path = os.environ.get(
-        "FI_GW_CREDENTIAL_HEALTH_FILE", "").strip()
+    _health_path = (gateway_env("CREDENTIAL_HEALTH_FILE", "") or "").strip()
     if _health_path:
         from gateway.credentials.health import (
             LOAD_CORRUPT, LOAD_FRESH, CredentialHealthRegistry,
@@ -258,6 +256,8 @@ def build_generation(
         _transport_snapshot, "allow_insecure_upstream_auth", False))
     _allow_reuse = bool(getattr(
         _transport_snapshot, "allow_upstream_connection_reuse", False))
+    _reuse_providers = tuple(getattr(
+        _transport_snapshot, "upstream_connection_reuse_providers", ()) or ())
     return RuntimeGeneration(
         generation=generation_number,
         config=config,
@@ -279,6 +279,7 @@ def build_generation(
         transport_allow_loopback_plaintext=_allow_loop,
         transport_allow_insecure_auth=_allow_insecure,
         transport_allow_connection_reuse=_allow_reuse,
+        transport_connection_reuse_providers=_reuse_providers,
         coordinator_execute=coordinator_execute,
         source=source,
         base_generation=base_generation,

@@ -52,7 +52,6 @@ from fi_gateway import (
     estimate_serialized_input_tokens,
     _provider_usage,
     classify_request_kind,
-    sanitize_unsupported_schema_patterns,
     validate_route_identities,
     validate_gateway_config,
 )
@@ -168,32 +167,48 @@ class SSEMockUpstreamHandler(BaseHTTPRequestHandler):
         pass
 
 
+def _tool_body(pattern, name="search"):
+    tool = {"function": {"name": name, "parameters": {
+        "type": "object",
+        "properties": {"q": {"type": "string", "pattern": pattern}},
+    }}}
+    return json.dumps({"tools": [tool]})
+
+
 class TestSchemaCompatibility(unittest.TestCase):
-    def test_unsupported_unicode_regex_escapes_are_removed_recursively(self):
-        pattern = r'^(?!__.*__$)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}"\\./\]]{1,200}$'
-        body = json.dumps({
-            "tools": [{
-                "input_schema": {
-                    "properties": {"field": {"type": "string", "pattern": pattern}}
-                }
-            }]
-        }).encode("utf-8")
+    """Unicode property escapes are reported, never silently rewritten.
 
-        sanitized, changed = sanitize_unsupported_schema_patterns(body)
-        safe_pattern = json.loads(sanitized)["tools"][0]["input_schema"]["properties"]["field"]["pattern"]
+    Regression for F-01: the gateway must preserve caller validation
+    semantics or explicitly refuse the incompatible request. Detection
+    never mutates the body.
+    """
 
-        self.assertEqual(changed, 1)
-        self.assertNotIn(r"\p{", safe_pattern)
-        self.assertIn('"', safe_pattern)
-        self.assertIn("{1,200}", safe_pattern)
+    def test_unicode_property_pattern_is_reported_with_location(self):
+        from gateway.runtime.schema import find_unsupported_schema_patterns
+        body = _tool_body(r"^\p{L}+$").encode("utf-8")
+        findings = find_unsupported_schema_patterns(body)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("tools", findings[0])
+        # Detection is read-only: the caller body is never rewritten.
+        self.assertIn(r"\p{L}", body.decode("utf-8"))
 
-    def test_compatible_schema_body_is_returned_unchanged(self):
-        body = json.dumps({"tools": [{"input_schema": {"pattern": r"^[a-z]+$"}}]}).encode("utf-8")
+    def test_arbitrary_nonschema_pattern_properties_are_ignored(self):
+        from gateway.runtime.schema import find_unsupported_schema_patterns
+        body = json.dumps({"metadata": {"pattern": r"^\p{L}+$"}}).encode("utf-8")
+        self.assertEqual(find_unsupported_schema_patterns(body), [])
 
-        sanitized, changed = sanitize_unsupported_schema_patterns(body)
+    def test_safeguards_payload_is_exempt(self):
+        from gateway.runtime.schema import find_unsupported_schema_patterns
+        payload = {"safeguards": {"x": 1},
+                   "tools": json.loads(_tool_body(r"\p{L}+"))["tools"]}
+        body = json.dumps(payload).encode("utf-8")
+        self.assertEqual(find_unsupported_schema_patterns(body), [])
 
-        self.assertEqual(changed, 0)
-        self.assertEqual(sanitized, body)
+    def test_clean_and_nonjson_bodies_have_no_findings(self):
+        from gateway.runtime.schema import find_unsupported_schema_patterns
+        clean = _tool_body(r"^[a-z]+$").encode("utf-8")
+        self.assertEqual(find_unsupported_schema_patterns(clean), [])
+        self.assertEqual(find_unsupported_schema_patterns(b"\x00\x01"), [])
 
 
 class TestStreamingIntegrity(unittest.TestCase):
@@ -530,21 +545,40 @@ class TestStreamingIntegrity(unittest.TestCase):
                     "classifier",
                 )
 
-    def test_only_allowlisted_foreground_muse_generation_gets_p0(self):
-        body = json.dumps({"model": "muse-spark-1.3-contributor"}).encode()
+    def test_allowlisted_foreground_priority_is_independent_of_model_brand(self):
+        # Muse may use any authorized provider/model (including MiniMax); the
+        # trusted caller identity and generation endpoint grant foreground
+        # priority, not a model-name prefix.
+        for model in ("muse-spark-1.3-contributor", "MiniMax-M3.1-Flash",
+                      "glm-5.3-flash"):
+            with self.subTest(model=model):
+                body = json.dumps({"model": model}).encode()
+                self.assertEqual(
+                    classify_request_kind(
+                        body, path="/v1/chat/completions", method="POST",
+                        trusted_muse_foreground=True,
+                    ),
+                    "primary",
+                )
         self.assertEqual(
             classify_request_kind(
-                body, path="/v1/chat/completions", method="POST",
-                trusted_muse_foreground=True,
-            ),
-            "primary",
-        )
-        self.assertEqual(
-            classify_request_kind(
-                body, path="/v1/chat/completions", method="POST",
+                json.dumps({"model": "MiniMax-M3.1-Flash"}).encode(),
+                path="/v1/chat/completions", method="POST",
             ),
             "unknown",
         )
+        for path, method in (("/v1/batches", "POST"),
+                             ("/v1/models", "GET"),
+                             ("/v1/chat/completions", "GET")):
+            with self.subTest(path=path, method=method):
+                self.assertNotEqual(
+                    classify_request_kind(
+                        json.dumps({"model": "MiniMax-M3.1-Flash"}).encode(),
+                        path=path, method=method,
+                        trusted_muse_foreground=True,
+                    ),
+                    "primary",
+                )
 
     def test_lowercase_content_type_is_treated_as_sse(self):
         self.assertEqual(rate_limit_scope({"x-ratelimit-scope": "MODEL"}), "model")
@@ -1134,6 +1168,46 @@ class TestRouteIdentity(unittest.TestCase):
         route = {"model": "glm-5.3-flash", "provider": "fi", "endpoint": "https://fi"}
         with self.assertRaises(ValueError):
             validate_route_identities([route, dict(route)])
+
+    def test_circuit_identity_isolated_by_provider_account_and_endpoint(self):
+        base = ("glm-5.3", "freeinference", "https://fi.example")
+        prod = build_circuit_id(*base, "production")
+        stage = build_circuit_id(*base, "staging")
+        other_provider = build_circuit_id("glm-5.3", "other-provider",
+                                          "https://fi.example", "production")
+        other_endpoint = build_circuit_id("glm-5.3", "freeinference",
+                                          "https://other.example", "production")
+        self.assertEqual(len({prod, stage, other_provider, other_endpoint}), 4)
+        self.assertIn('"account":"production"', prod)
+        self.assertNotIn("secret", prod)
+
+    def test_admission_circuit_uses_resolved_provider_and_account(self):
+        config = GatewayConfig(
+            provider_id="freeinference",
+            upstream="https://fi.example",
+            upstreams={"staging": "https://fi.example"},
+            environment_providers={
+                "freeinference": "freeinference",
+                "staging": "freeinference_staging",
+            },
+        )
+        prod = AdmissionController(
+            config,
+            route=RouteContext("freeinference", "https://fi.example", "/"),
+            account="production",
+        )
+        stage = AdmissionController(
+            config,
+            route=RouteContext("staging", "https://fi.example", "/"),
+            account="staging",
+        )
+        prod_circuit = prod._route("glm-5.3")
+        stage_circuit = stage._route("glm-5.3")
+        self.assertEqual(prod_circuit.provider, "freeinference")
+        self.assertEqual(stage_circuit.provider, "freeinference_staging")
+        self.assertEqual(prod_circuit.account, "production")
+        self.assertEqual(stage_circuit.account, "staging")
+        self.assertNotEqual(prod_circuit.circuit_id, stage_circuit.circuit_id)
 
     def test_distinct_endpoints_remain_distinct_and_credentials_are_rejected(self):
         self.assertNotEqual(
@@ -1873,7 +1947,9 @@ class TestServedIdentityPropagation(unittest.TestCase):
                 request = urllib.request.Request(
                     f"http://127.0.0.1:{server.server_port}/v1/responses",
                     data=body, method="POST",
-                    headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
+                    headers={"Content-Type": "application/json",
+                             "X-FI-Local-Client": "test",
+                             "X-Request-ID": "same-client-request"},
                 )
                 with urllib.request.urlopen(request, timeout=2) as response:
                     response.read()
@@ -2094,7 +2170,8 @@ class TestRateLimitCooldownState(unittest.TestCase):
 
 class TestGatewayRateLimitRetryIntegration(unittest.TestCase):
     def _request(self, statuses, upstream_headers, error_body, config_overrides=None,
-                 repeat_out=None):
+                 repeat_out=None, client_resubmissions=0,
+                 request_headers=None):
         MockUpstreamHandler.status_code = 200
         MockUpstreamHandler.delay = 0
         MockUpstreamHandler.rate_limit_headers = dict(upstream_headers)
@@ -2136,7 +2213,9 @@ class TestGatewayRateLimitRetryIntegration(unittest.TestCase):
                     f"http://127.0.0.1:{gateway.server_port}/v1/responses",
                     data=request_body,
                     method="POST",
-                    headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
+                    headers={"Content-Type": "application/json",
+                             "X-FI-Local-Client": "test",
+                             **(request_headers or {})},
                 )
                 try:
                     with urllib.request.urlopen(request, timeout=3) as response:
@@ -2148,20 +2227,31 @@ class TestGatewayRateLimitRetryIntegration(unittest.TestCase):
                     headers = dict(error.headers.items())
                     payload = json.loads(error.read())
                 elapsed = time.monotonic() - started
-                if repeat_out is not None:
+                repeat_count = max(
+                    int(client_resubmissions or 0),
+                    1 if repeat_out is not None else 0,
+                )
+                repeated_responses = []
+                for _ in range(repeat_count):
                     repeat_request = urllib.request.Request(
                         f"http://127.0.0.1:{gateway.server_port}/v1/responses",
                         data=request_body,
                         method="POST",
-                        headers={"Content-Type": "application/json", "X-FI-Local-Client": "test"},
+                        headers={"Content-Type": "application/json",
+                                 "X-FI-Local-Client": "test",
+                                 "X-Request-ID": "same-client-request"},
                     )
                     try:
                         with urllib.request.urlopen(repeat_request, timeout=3) as response:
-                            repeat_out["status"] = response.status
-                            repeat_out["payload"] = json.loads(response.read())
+                            repeated_responses.append((
+                                response.status, json.loads(response.read())))
                     except urllib.error.HTTPError as error:
-                        repeat_out["status"] = error.code
-                        repeat_out["payload"] = json.loads(error.read())
+                        repeated_responses.append((
+                            error.code, json.loads(error.read())))
+                if repeat_out is not None and repeated_responses:
+                    repeat_out["status"], repeat_out["payload"] = (
+                        repeated_responses[-1])
+                    repeat_out["responses"] = repeated_responses
             finally:
                 gateway.shutdown()
                 gateway.server_close()
@@ -2183,7 +2273,7 @@ class TestGatewayRateLimitRetryIntegration(unittest.TestCase):
             )
             return status, headers, payload, elapsed, log_entry, log_text
 
-    def test_long_cooldown_returns_prompt_causal_429_without_second_attempt(self):
+    def test_429_is_uncertain_and_not_replayed_even_with_long_retry_budget(self):
         provider_body = json.dumps({"error": {
             "code": "quota_exceeded",
             "type": "rate_limit_error",
@@ -2193,27 +2283,51 @@ class TestGatewayRateLimitRetryIntegration(unittest.TestCase):
             [429], {"Retry-After": "120"}, provider_body,
             {"retry_total_seconds": 40},
         )
-        self.assertEqual(status, 429)
+        self.assertEqual(status, 504)
         self.assertLess(elapsed, 1.0)
         self.assertEqual(MockUpstreamHandler.request_count, 1)
-        self.assertEqual(payload["error_code"], "GATEWAY_RETRY_BLOCKED_BY_COOLDOWN")
+        self.assertEqual(payload["error_code"], "UPSTREAM_OUTCOME_UNCERTAIN")
         self.assertEqual(payload["upstream_status"], 429)
-        self.assertEqual(payload["downstream_status"], 429)
-        self.assertEqual(payload["rate_limit_scope"], "unknown")
-        self.assertEqual(payload["rate_limit_scope_source"], "unknown")
-        self.assertEqual(payload["provider_error_code"], "quota_exceeded")
-        self.assertEqual(headers["Retry-After"], "120")
+        self.assertEqual(payload["downstream_status"], 504)
         self.assertEqual(entry["upstream_status"], 429)
-        self.assertEqual(entry["downstream_status"], 429)
+        self.assertEqual(entry["downstream_status"], 504)
         self.assertEqual(entry["physical_attempt_count"], 1)
         self.assertEqual(entry["peer_address"], "127.0.0.1")
+        self.assertEqual(entry["source_ip"], "127.0.0.1")
+        self.assertEqual(entry["source_ip_evidence"], "loopback")
+        self.assertEqual(entry["provider_destination_host"], "127.0.0.1")
+        # This legacy-style fixture does not publish a RuntimeGeneration, so
+        # its effective lifecycle flag is explicitly false and generation 0.
+        self.assertIs(entry["lifecycle_v2"], False)
+        self.assertEqual(entry["runtime_generation"], 0)
         self.assertGreaterEqual(entry["peer_port"], 1)
         self.assertLessEqual(entry["peer_port"], 65535)
-        self.assertEqual(entry["physical_attempts"][0]["retry_decision"], "cooldown_exceeds_budget")
         self.assertEqual(entry["physical_attempts"][0]["upstream_request_id"], "test-req-123")
         self.assertNotIn("private provider explanation", log_text)
 
-    def test_429_without_retry_after_uses_unknown_scope_and_blocks_repeat_submission(self):
+    def test_spoofed_forwarded_ip_is_ignored_by_actual_gateway_request_path(self):
+        provider_body = json.dumps({"error": {"code": "test"}}).encode()
+        _status, _headers, _payload, _elapsed, entry, _log_text = self._request(
+            [503], {}, provider_body,
+            request_headers={"X-Forwarded-For": "203.0.113.99",
+                             "Forwarded": "for=203.0.113.99"},
+        )
+        self.assertEqual(entry["peer_address"], "127.0.0.1")
+        self.assertEqual(entry["source_ip"], "127.0.0.1")
+        self.assertEqual(entry["source_ip_evidence"], "loopback")
+
+    def test_configured_trusted_proxy_can_supply_origin_ip(self):
+        provider_body = json.dumps({"error": {"code": "test"}}).encode()
+        _status, _headers, _payload, _elapsed, entry, _log_text = self._request(
+            [503], {}, provider_body,
+            config_overrides={"trusted_proxy_cidrs": ("127.0.0.0/8",)},
+            request_headers={"X-Forwarded-For": "100.78.4.9, 127.0.0.2"},
+        )
+        self.assertEqual(entry["peer_address"], "127.0.0.1")
+        self.assertEqual(entry["source_ip"], "100.78.4.9")
+        self.assertEqual(entry["source_ip_evidence"], "trusted_proxy")
+
+    def test_429_without_retry_after_is_uncertain_and_repeat_is_cooldown_blocked(self):
         provider_body = json.dumps({"error": {
             "code": "rate_limit_unknown",
             "type": "rate_limit_error",
@@ -2228,16 +2342,15 @@ class TestGatewayRateLimitRetryIntegration(unittest.TestCase):
             },
             repeat_out=repeated,
         )
-        self.assertEqual(status, 429)
+        self.assertEqual(status, 504)
         self.assertLess(elapsed, 1.0)
-        self.assertEqual(payload["rate_limit_scope"], "unknown")
-        self.assertEqual(payload["rate_limit_scope_source"], "unknown")
+        self.assertEqual(payload["error_code"], "UPSTREAM_OUTCOME_UNCERTAIN")
         self.assertEqual(entry["physical_attempt_count"], 1)
         self.assertEqual(repeated["status"], 429)
         self.assertEqual(repeated["payload"]["error_code"], "UPSTREAM_RATE_LIMITED_COOLDOWN")
         self.assertEqual(MockUpstreamHandler.request_count, 1)
 
-    def test_short_cooldown_allows_one_retry_after_admission(self):
+    def test_short_cooldown_does_not_authorize_ambiguous_429_replay(self):
         provider_body = json.dumps({"error": {
             "code": "temporary_limit",
             "type": "rate_limit_error",
@@ -2249,14 +2362,45 @@ class TestGatewayRateLimitRetryIntegration(unittest.TestCase):
             provider_body,
             {"retry_total_seconds": 2, "max_queue_wait_seconds": 1},
         )
-        self.assertEqual(status, 200)
+        self.assertEqual(status, 504)
         self.assertLess(elapsed, 1.0)
-        self.assertEqual(MockUpstreamHandler.request_count, 2)
-        self.assertEqual(payload["id"], "msg_test")
-        self.assertEqual(entry["physical_attempt_count"], 2)
+        self.assertEqual(MockUpstreamHandler.request_count, 1)
+        self.assertEqual(payload["error_code"], "UPSTREAM_OUTCOME_UNCERTAIN")
+        self.assertEqual(entry["physical_attempt_count"], 1)
         self.assertEqual(entry["physical_attempts"][0]["upstream_status"], 429)
-        self.assertEqual(entry["physical_attempts"][1]["upstream_status"], 200)
-        self.assertEqual(entry["wire_payload_bytes"], entry["request_body_size"])
-        self.assertEqual(entry["conservative_admission_cost"], entry["estimated_input_tokens"])
-        self.assertEqual(entry["actual_input_tokens"], 100)
-        self.assertEqual(entry["actual_output_tokens"], 10)
+        self.assertEqual(entry["final_gateway_outcome"], "uncertain_outcome")
+
+    def test_503_after_dispatch_is_not_replayed_for_generation_post(self):
+        status, _, _, _, entry, _ = self._request(
+            [503], {}, b"", {"max_retries_small": 4},
+        )
+        self.assertEqual(status, 503)
+        self.assertEqual(MockUpstreamHandler.request_count, 1)
+        self.assertEqual(entry["physical_attempt_count"], 1)
+        self.assertEqual(entry["physical_attempts"][0]["upstream_status"], 503)
+        self.assertNotEqual(entry["final_gateway_outcome"], "success")
+
+    def test_ten_client_resubmissions_remain_distinct_and_count_physical_dispatches(self):
+        repeated = {}
+        _, _, _, _, _, log_text = self._request(
+            [], {}, b"",
+            {
+                "max_retries_small": 4,
+                "retry_total_seconds": 5,
+                "max_queue_wait_seconds": 1,
+            },
+            repeat_out=repeated,
+            client_resubmissions=10,
+        )
+        summaries = [
+            json.loads(line) for line in log_text.splitlines()
+            if line.strip() and "physical_attempt_count" in json.loads(line)
+        ]
+        # The ten client resubmissions are ten separate logical requests,
+        # even when they reuse one untrusted correlation ID.
+        self.assertEqual(MockUpstreamHandler.request_count, 11)
+        self.assertEqual(len(summaries), 11)
+        self.assertEqual(sum(item["physical_attempt_count"] for item in summaries), 11)
+        self.assertTrue(all(item["physical_attempt_count"] == 1
+                            for item in summaries))
+        self.assertEqual(len(repeated["responses"]), 10)

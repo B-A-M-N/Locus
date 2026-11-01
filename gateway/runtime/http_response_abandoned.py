@@ -97,7 +97,7 @@ def finalize_abandoned_response(context: Any, result: Any, status: int) -> bool:
             "retry_after_seconds": retry_after_seconds,
             "model": route_model,
             "physical_attempt_count": (
-                int(outcome.attempts) if outcome is not None else 0
+                len(getattr(log_entry, "physical_attempts", ()) or ())
             ),
         }
     ).encode("utf-8")
@@ -122,9 +122,12 @@ def finalize_abandoned_response(context: Any, result: Any, status: int) -> bool:
     log_entry.failure_category = (
         "rate_limited" if wire_status == 429 else "gateway_capacity"
     )
-    log_entry.physical_attempt_count = (
-        int(outcome.attempts) if outcome is not None else 0
+    log_entry.lifecycle_attempt_count = (
+        int(getattr(outcome, "attempts", 0) or 0)
+        if outcome is not None else 0
     )
+    log_entry.physical_attempt_count = len(
+        getattr(log_entry, "physical_attempts", ()) or ())
     log_entry.final_gateway_outcome = code.lower()
     _record_request_views()
     return True

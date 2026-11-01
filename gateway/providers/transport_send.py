@@ -25,6 +25,7 @@ class ProviderSendMixin:
         )
         policy = self.transport_policy()
         execution = Execution(provider=self.name, request=request)
+        transport_timings = {"connection_reused": False}
         parsed = urllib.request.urlsplit(request.url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise PreDispatchValidationError(
@@ -68,7 +69,7 @@ class ProviderSendMixin:
                         "upstream requires FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH=1"
                     )
         reuse_connections = (
-            _connection_reuse_enabled()
+            _connection_reuse_enabled(self.name)
             and not policy.follow_redirects
             and not policy.use_environment_proxies
         )
@@ -94,12 +95,14 @@ class ProviderSendMixin:
                 request.headers))
             status, headers_map, body, stream, raw_handle = (
                 _DIRECT_CONNECTION_POOL.request(
-                    request, timeout, isolation_scope=scope))
+                    request, timeout, isolation_scope=scope,
+                    transport_timings=transport_timings))
             execution.response = ProviderResponse(
-                status=status, headers=headers_map, body=body, stream=stream)
+                status=status, headers=headers_map, body=body, stream=stream,
+                transport_timings=dict(transport_timings))
             execution.raw_handle = raw_handle
             return execution
-        opener = build_isolated_opener()
+        opener = build_isolated_opener(transport_timings)
         try:
             response = opener.open(http_request, timeout=timeout)
         except urllib.error.HTTPError as exc:
@@ -122,7 +125,8 @@ class ProviderSendMixin:
                 headers_map.pop("transfer-encoding", None)
                 body = b""
             execution.response = ProviderResponse(
-                status=exc.code, headers=headers_map, body=body, stream=None
+                status=exc.code, headers=headers_map, body=body, stream=None,
+                transport_timings=dict(transport_timings),
             )
             exc.close()
             return execution
@@ -131,18 +135,22 @@ class ProviderSendMixin:
             # bounded, content-free transport facts here so the attempt and
             # request logs can distinguish timeout/reset classes without
             # recording exception text, URLs, headers, or credentials.
+            phase = transport_timings.pop("failure_phase", "unknown")
             diagnostic = classify_transport_failure(
-                getattr(exc, "reason", exc), phase="unknown", reused=False)
+                getattr(exc, "reason", exc), phase=phase, reused=False)
             if isinstance(exc, urllib.error.URLError):
                 try:
                     exc._gw_transport_diagnostic = diagnostic
+                    exc._gw_transport_timings = dict(transport_timings)
                 except (AttributeError, TypeError):
                     wrapped = urllib.error.URLError(exc.reason)
                     wrapped._gw_transport_diagnostic = diagnostic
+                    wrapped._gw_transport_timings = dict(transport_timings)
                     raise wrapped from exc
                 raise
             wrapped = urllib.error.URLError(exc)
             wrapped._gw_transport_diagnostic = diagnostic
+            wrapped._gw_transport_timings = dict(transport_timings)
             raise wrapped from exc
         headers_map = {str(k).lower(): str(v) for k, v in response.headers.items()}
         if 300 <= int(getattr(response, "status", 0) or 0) < 400:
@@ -153,7 +161,8 @@ class ProviderSendMixin:
             headers_map.pop("content-length", None)
             headers_map.pop("transfer-encoding", None)
         execution.response = ProviderResponse(
-            status=response.status, headers=headers_map, body=b"", stream=response
+            status=response.status, headers=headers_map, body=b"", stream=response,
+            transport_timings=dict(transport_timings),
         )
         execution.raw_handle = response
         return execution

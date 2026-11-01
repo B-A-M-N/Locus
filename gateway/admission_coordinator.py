@@ -108,7 +108,20 @@ class AdmissionCoordinator:
             credential=credential,
         )
         if ticket is None:
+            if attempt <= 1:
+                reason = (result_diagnostic or {}).get("rejection_reason", "")
+                entry.entered_queue = False
+                entry.queue_wait_ms = 0.0
+                entry.admission_denied = reason != "client_disconnected"
+                entry.queue_rejection_reason = str(reason or "admission_rejected")[:96]
             return None
+        queued = bool(getattr(ticket, "_was_queued", False))
+        if attempt <= 1 or queued:
+            entry.entered_queue = bool(getattr(entry, "entered_queue", False)) or queued
+        if attempt <= 1:
+            if not queued:
+                entry.queue_wait_ms = 0.0
+            entry.admission_denied = False
         if getattr(ticket, "_was_queued", False):
             if attempt <= 1:
                 entry.admission_state = "queued"
@@ -122,9 +135,18 @@ class AdmissionCoordinator:
             result_diagnostic=result_diagnostic,
         )
         entry.admission_wait_ms += max(0.0, time.monotonic() - wait_started) * 1000
+        if queued:
+            queued_at = float(getattr(ticket, "_queued_monotonic", wait_started))
+            queue_wait_ms = max(0.0, controller._clock() - queued_at) * 1000
+            entry.queue_wait_ms = (float(entry.queue_wait_ms or 0.0)
+                                   + queue_wait_ms)
         if not admitted:
+            reason = (result_diagnostic or {}).get(
+                "rejection_reason", getattr(ticket, "_rejection_reason", ""))
             if attempt <= 1:
                 entry.admission_state = ticket._admission_state
+                entry.admission_denied = reason != "client_disconnected"
+                entry.queue_rejection_reason = str(reason or "admission_rejected")[:96]
             if result_diagnostic is not None:
                 entry.retry_admission_reason = result_diagnostic.get(
                     "retry_admission_reason",

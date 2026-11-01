@@ -26,6 +26,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
+from datetime import datetime, time as datetime_time, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from gateway.accounting.budgets import (
@@ -46,6 +47,14 @@ __all__ = [
     "BudgetReservation",
     "UnpricedEstimateDenied",
 ]
+
+
+def _utc_day_bounds(now: datetime) -> tuple[datetime, datetime]:
+    """Calendar-day window used by durable daily quota accounting (UTC)."""
+    current = now.astimezone(timezone.utc)
+    start = datetime.combine(current.date(), datetime_time.min,
+                             tzinfo=timezone.utc)
+    return start, start + timedelta(days=1)
 
 
 class UnpricedEstimateDenied(BudgetExceededError):
@@ -69,6 +78,9 @@ class BudgetReservation:
     account: Optional[str] = None
     route_id: str = ""
     attempt_id: str = ""
+    estimated_input_tokens: Optional[int] = None
+    _release_input_tokens: Any = field(
+        default=None, compare=False, repr=False)
     _hold: Optional[BudgetHold] = field(
         default=None, compare=False, repr=False
     )
@@ -77,6 +89,8 @@ class BudgetReservation:
         """Release the held capacity. Idempotent."""
         if self._hold is not None:
             self._hold.release()
+        if callable(self._release_input_tokens):
+            self._release_input_tokens()
 
     def close(self) -> None:
         """ExitStack-compatible alias for :meth:`release`."""
@@ -139,11 +153,20 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
         price_table: Any,
         *,
         strict_unpriced: bool = True,
+        input_token_limits: Optional[Mapping[str, int]] = None,
     ) -> None:
         self._ledger = ledger
         self._guard = guard
         self._prices = price_table
         self._strict_unpriced = strict_unpriced
+        self._input_token_limits = {
+            str(identity): int(limit)
+            for identity, limit in (input_token_limits or {}).items()
+            if int(limit) > 0
+        }
+        self._input_token_state = {
+            "lock": threading.RLock(), "holds": {},
+        }
         # Fail-closed settlement state: persistence failures are
         # recorded here with their phase/scope and the interrupted
         # (reservation, outcome) pair for retry. While non-empty, new
@@ -205,6 +228,7 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
         model: str = "",
         estimate: Optional[Decimal],
         attempt_id: str = "",
+        estimated_input_tokens: Optional[int] = None,
     ) -> BudgetReservation:
         """Reserve ``estimate`` across every applicable budget scope.
 
@@ -262,6 +286,51 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
                     client_identity=client_identity, provider=provider,
                     account=account, model=model)
                 raise AssertionError("unreachable: degraded refuse raises")
+        token_release = None
+        token_limit = self._input_token_limits.get(
+            str(client_identity or ""))
+        if token_limit is not None:
+            if (estimated_input_tokens is None
+                    or isinstance(estimated_input_tokens, bool)
+                    or int(estimated_input_tokens) < 0):
+                hold.release()
+                raise self._input_quota_error(
+                    client_identity, token_limit, 0, 0,
+                    "input token estimate is unavailable")
+            tokens = int(estimated_input_tokens)
+            state = self._input_token_state
+            with state["lock"]:
+                start, end = _utc_day_bounds(datetime.now(timezone.utc))
+                used, unknown = self._ledger.input_token_usage(
+                    str(client_identity), start=start, end=end)
+                held = sum(
+                    hold["tokens"]
+                    for hold in state["holds"].get(
+                        str(client_identity), {}).values()
+                    if hold["start"] == start
+                )
+                projected = used + held + tokens
+                if unknown or projected > token_limit:
+                    hold.release()
+                    reason = (
+                        "daily input usage contains an unresolved attempt"
+                        if unknown else "daily input token quota exceeded")
+                    raise self._input_quota_error(
+                        client_identity, token_limit, used + held,
+                        projected, reason)
+                state["holds"].setdefault(
+                    str(client_identity), {})[hold.reservation_id] = {
+                        "tokens": tokens, "start": start,
+                    }
+
+            def release_tokens() -> None:
+                with state["lock"]:
+                    current = state["holds"].get(str(client_identity), {})
+                    current.pop(hold.reservation_id, None)
+                    if not current:
+                        state["holds"].pop(str(client_identity), None)
+
+            token_release = release_tokens
         return BudgetReservation(
             reservation_id=hold.reservation_id or uuid.uuid4().hex,
             amount=amount,
@@ -270,8 +339,36 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
             account=account,
             route_id=route_id,
             attempt_id=attempt_id,
+            estimated_input_tokens=(
+                int(estimated_input_tokens)
+                if token_limit is not None else None),
             _hold=hold,
+            _release_input_tokens=token_release,
         )
+
+    @staticmethod
+    def _input_quota_error(
+        client_identity: Optional[str], limit: int, used: int,
+        projected: int, reason: str = "daily input token quota exceeded",
+    ) -> BudgetExceededError:
+        return BudgetExceededError(BudgetDecision(
+            allowed=False,
+            scope=BudgetScope.CLIENT,
+            period=BudgetPeriod.DAILY,
+            limit=Decimal(limit),
+            spend_so_far=Decimal(used),
+            projected_spend=Decimal(projected),
+            client_identity=client_identity,
+            reason=reason,
+        ))
+
+    def share_input_token_state_with(self, previous: Any) -> None:
+        """Retain live token reservations across a same-ledger policy reload."""
+        if (previous is not None
+                and getattr(previous, "ledger", None) is self._ledger):
+            state = getattr(previous, "_input_token_state", None)
+            if state is not None:
+                self._input_token_state = state
 
     def record_attempt(
         self,
@@ -350,6 +447,7 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
         price_version: Optional[str] = None,
         client_identity: Optional[str] = None,
         logical_id: Optional[str] = None,
+        estimated_input_tokens: Optional[int] = None,
     ) -> None:
         """Record an attempt dispatch on the underlying ledger, if supported.
 
@@ -373,6 +471,7 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
                 price_version=price_version,
                 client_identity=client_identity,
                 logical_id=logical_id,
+                estimated_input_tokens=estimated_input_tokens,
             )
 
     def audit(self, action: str, **fields: Any) -> None:

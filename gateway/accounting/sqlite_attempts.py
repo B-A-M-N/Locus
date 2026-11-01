@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from gateway.accounting.ledger_support import *
 from gateway.accounting.ledger_support import (
-    _EXCLUSIVE_HOLDERS, _EXCLUSIVE_HOLDERS_LOCK, _store_ts, _parse_stored_ts
+    _EXCLUSIVE_HOLDERS, _EXCLUSIVE_HOLDERS_LOCK, _store_ts, _parse_stored_ts,
+    _row_to_entry,
 )
 
 class SqliteAttemptsMixin:
@@ -67,6 +68,7 @@ class SqliteAttemptsMixin:
         price_version: Optional[str] = None,
         client_identity: Optional[str] = None,
         logical_id: Optional[str] = None,
+        estimated_input_tokens: Optional[int] = None,
     ) -> None:
         """Record that an attempt was dispatched (durable intent marker).
 
@@ -95,11 +97,11 @@ class SqliteAttemptsMixin:
                 "INSERT OR IGNORE INTO attempt_lifecycle "
                 "(attempt_id, state, updated_at, provider, account, "
                 "model, estimate_usd, price_version, client_identity, "
-                "logical_id, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "logical_id, estimated_input_tokens, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (attempt_id, "dispatched", now, provider, account,
                  model, estimate, price_version, client_identity,
-                 logical_id, now),
+                 logical_id, estimated_input_tokens, now),
             )
             for column, value in (
                 ("provider", provider),
@@ -109,6 +111,7 @@ class SqliteAttemptsMixin:
                 ("price_version", price_version),
                 ("client_identity", client_identity),
                 ("logical_id", logical_id),
+                ("estimated_input_tokens", estimated_input_tokens),
             ):
                 if value is not None:
                     self._conn.execute(
@@ -199,6 +202,9 @@ class SqliteAttemptsMixin:
         self,
         *,
         states: tuple = ("uncertain",),
+        client_identity: Optional[str] = None,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
     ) -> List[Dict[str, Any]]:
         """Unsettled attempts in ``states`` with their retained estimates.
 
@@ -213,18 +219,30 @@ class SqliteAttemptsMixin:
             self._ensure_open()
             assert self._conn is not None
             placeholders = ", ".join("?" for _ in states)
+            where = [f"state IN ({placeholders})"]
+            params: List[Any] = list(states)
+            if client_identity is not None:
+                where.append("client_identity = ?")
+                params.append(client_identity)
+            if start is not None:
+                where.append("(created_at IS NULL OR created_at >= ?)")
+                params.append(_store_ts(start))
+            if end is not None:
+                where.append("(created_at IS NULL OR created_at < ?)")
+                params.append(_store_ts(end))
             rows = self._conn.execute(
                 "SELECT attempt_id, state, provider, account, model, "
                 "estimate_usd, price_version, client_identity, "
-                "logical_id, created_at, updated_at "
-                "FROM attempt_lifecycle WHERE state IN "
-                f"({placeholders}) ORDER BY attempt_id",
-                tuple(states),
+                "logical_id, estimated_input_tokens, created_at, updated_at "
+                "FROM attempt_lifecycle WHERE "
+                + " AND ".join(where) + " ORDER BY attempt_id",
+                tuple(params),
             ).fetchall()
         out = []
         for row in rows:
             (attempt_id, state, provider, account, model, estimate,
              price_version, client_identity, logical_id,
+             estimated_input_tokens,
              created_at, updated_at) = row
             try:
                 amount = Decimal(estimate) if estimate is not None else Decimal("0")
@@ -232,6 +250,12 @@ class SqliteAttemptsMixin:
                 amount = Decimal("0")
                 estimate = None
             unquantified = estimate is None
+            try:
+                estimated_input_tokens = (
+                    None if estimated_input_tokens is None
+                    else int(estimated_input_tokens))
+            except (TypeError, ValueError, OverflowError):
+                estimated_input_tokens = None
             stamp = created_at or updated_at
             try:
                 at = _parse_stored_ts(stamp) if stamp else None
@@ -248,8 +272,95 @@ class SqliteAttemptsMixin:
                 "price_version": price_version,
                 "client_identity": client_identity,
                 "logical_id": logical_id,
+                "estimated_input_tokens": estimated_input_tokens,
                 "created_at": at,
             })
         return out
+
+
+    def input_token_usage(
+        self, client_identity: str, *, start: datetime, end: datetime
+    ) -> tuple[int, bool]:
+        """Return persisted daily input usage and whether any is unknown."""
+        amounts: Dict[str, int] = {}
+        unknown_ids = set()
+        unknown_legacy = False
+        with self._timed("input_token_usage"):
+            self._ensure_open()
+            assert self._conn is not None
+            columns = ", ".join(
+                "spend_entries." + name.strip()
+                for name in self._COLUMNS.split(","))
+            select = (
+                "SELECT %s, attempt_lifecycle.created_at "
+                "FROM spend_entries LEFT JOIN attempt_lifecycle "
+                "ON attempt_lifecycle.attempt_id = spend_entries.attempt_id "
+            ) % columns
+            window = (_store_ts(start), _store_ts(end))
+            rows = self._conn.execute(
+                select + "WHERE spend_entries.client_identity = ? AND "
+                "spend_entries.recorded_at >= ? AND "
+                "spend_entries.recorded_at < ? ORDER BY spend_entries.id",
+                (client_identity, *window),
+            ).fetchall()
+            # An attempt is charged to its dispatch day even if completion
+            # crosses UTC midnight. Fetch just rows dispatched in this day
+            # too; the attempt-id map below deduplicates rows present in both
+            # windows. Both lookups are supported by the per-client indexes.
+            dispatch_rows = self._conn.execute(
+                select + "WHERE spend_entries.client_identity = ? AND "
+                "attempt_lifecycle.created_at >= ? AND "
+                "attempt_lifecycle.created_at < ? ORDER BY spend_entries.id",
+                (client_identity, *window),
+            ).fetchall()
+        combined = {}
+        for raw_row in (*rows, *dispatch_rows):
+            attempt_id = raw_row[0]
+            key = ("attempt", attempt_id) if attempt_id else (
+                "row", raw_row)
+            combined[key] = raw_row
+        for raw_row in combined.values():
+            entry = _row_to_entry(raw_row[:-1])
+            created_at = raw_row[-1]
+            stamp = (
+                _parse_stored_ts(created_at)
+                if created_at else entry.recorded_at)
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if stamp < start or stamp >= end:
+                continue
+            token = getattr(entry.observation, "input_tokens", None)
+            value = int(token.value) if token is not None else None
+            if entry.attempt_id:
+                amounts[entry.attempt_id] = max(
+                    amounts.get(entry.attempt_id, 0), value or 0)
+                if value is None:
+                    unknown_ids.add(entry.attempt_id)
+            elif value is None:
+                unknown_legacy = True
+            else:
+                amounts["entry:" + str(id(entry))] = value
+        for item in self.outstanding_liabilities(
+                states=("completed", "uncertain"),
+                client_identity=client_identity, start=start, end=end):
+            stamp = item.get("created_at")
+            if not isinstance(stamp, datetime):
+                if str(item.get("attempt_id") or "") not in amounts:
+                    unknown_legacy = True
+                continue
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if stamp < start or stamp >= end:
+                continue
+            attempt_id = str(item.get("attempt_id") or "")
+            estimate = item.get("estimated_input_tokens")
+            if estimate is None:
+                if attempt_id not in amounts:
+                    unknown_ids.add(attempt_id)
+            else:
+                unknown_ids.discard(attempt_id)
+                amounts[attempt_id] = max(
+                    amounts.get(attempt_id, 0), int(estimate))
+        return sum(amounts.values()), bool(unknown_ids or unknown_legacy)
 
 

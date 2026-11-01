@@ -28,7 +28,8 @@ reported state).
 from __future__ import annotations
 
 import threading
-from typing import Any, Dict, List, Mapping, Optional
+import time
+from typing import Any, Dict, List, Mapping, Optional, TypedDict
 
 __all__ = [
     "HEALTHY",
@@ -41,7 +42,50 @@ __all__ = [
     "ROLE_OPTIONAL",
     "ProviderHealthInput",
     "HealthService",
+    "OperationalHealthSnapshot",
+    "unmonitored_health_snapshot",
+    "operational_health_snapshot",
 ]
+
+
+class OperationalHealthSnapshot(TypedDict):
+    schema_version: int
+    liveness: Dict[str, Any]
+    readiness: Dict[str, Any]
+
+
+def unmonitored_health_snapshot() -> OperationalHealthSnapshot:
+    """Stable unknown snapshot when optional health monitoring is disabled."""
+    return {
+        "schema_version": 1,
+        "liveness": {"status": "healthy", "process_alive": True},
+        "readiness": {
+            "status": "unknown", "ready": False, "configured": False,
+            "core_usable": [], "degraded_providers": [], "providers": [],
+            "unverified_providers": [],
+            "reason": "Operational health monitoring is disabled.",
+        },
+    }
+
+
+def operational_health_snapshot(health: Any = None) -> OperationalHealthSnapshot:
+    """Adapt a health reporter to the shared typed API payload."""
+    if health is None:
+        return unmonitored_health_snapshot()
+    snapshot = getattr(health, "snapshot", None)
+    if callable(snapshot):
+        return snapshot()
+    # Keep small test/embedding reporters compatible while the production
+    # HealthService supplies one atomic snapshot method.
+    readiness = getattr(health, "readiness", None)
+    liveness = getattr(health, "liveness", None)
+    return {
+        "schema_version": 1,
+        "liveness": liveness() if callable(liveness) else
+            {"status": "healthy", "process_alive": True},
+        "readiness": readiness() if callable(readiness) else
+            unmonitored_health_snapshot()["readiness"],
+    }
 
 
 def credential_health_readiness() -> Dict[str, Any]:
@@ -103,12 +147,15 @@ class HealthService:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._providers: Dict[str, Dict[str, Any]] = {}
+        self._provider_probes: Dict[str, Dict[str, Any]] = {}
         self._process_stopping = False
 
     # -- reporting ---------------------------------------------------------
 
     def report_provider(self, name: str, role: str, usable: bool,
-                        *, verified: bool = True) -> None:
+                        *, verified: bool = True, evidence_source: str = "runtime_report",
+                        reason: Optional[str] = None,
+                        last_observed_at: Optional[float] = None) -> None:
         """Upsert the observed usability of provider `name` (role core/optional).
 
         `verified` marks whether any live upstream outcome has confirmed
@@ -124,6 +171,12 @@ class HealthService:
                 "role": role,
                 "usable": bool(usable),
                 "verified": bool(verified),
+                "evidence_source": str(evidence_source)[:48],
+                "last_observed_at": (float(last_observed_at)
+                                     if last_observed_at is not None else
+                                     (time.time() if verified else None)),
+                "reason": str(reason or ("Provider result observed." if verified
+                                           else "Provider has not been independently verified."))[:160],
             }
 
     def report_process_stopping(self, stopping: bool = True) -> None:
@@ -131,9 +184,47 @@ class HealthService:
         with self._lock:
             self._process_stopping = bool(stopping)
 
+    def report_provider_probe(self, name: str, status: str, *, reason: str,
+                              last_observed_at: Optional[float],
+                              configured: bool = True,
+                              status_code: Optional[int] = None,
+                              stale_after_seconds: Optional[float] = None) -> None:
+        """Record metadata endpoint evidence without changing request health.
+
+        Probe statuses describe the provider API metadata endpoint only. They
+        must never update ``usable`` or ``verified`` request-outcome fields.
+        Reasons are bounded and supplied by the probe owner; response bodies,
+        URLs, and credentials are not retained.
+        """
+        allowed = {
+            "reachable", "credential_rejected", "rate_limited",
+            "provider_error", "endpoint_error", "transport_error",
+            "credential_unavailable", "route_disabled", "unsupported",
+            "capacity_limited", "probe_error",
+        }
+        if status not in allowed:
+            raise ValueError("unsupported provider probe status")
+        with self._lock:
+            if not configured:
+                self._provider_probes.pop(name, None)
+                return
+            self._provider_probes[name] = {
+                "configured": True,
+                "status": status,
+                "source": "provider_metadata_api",
+                "last_observed_at": (float(last_observed_at)
+                                      if last_observed_at is not None else None),
+                "status_code": (int(status_code) if status_code is not None else None),
+                "reason": str(reason or "Provider metadata evidence unavailable.")[:160],
+                "stale_after_seconds": (
+                    max(1.0, float(stale_after_seconds))
+                    if stale_after_seconds is not None else None),
+            }
+
     def reset(self) -> None:
         with self._lock:
             self._providers.clear()
+            self._provider_probes.clear()
             self._process_stopping = False
 
     # -- checks ------------------------------------------------------------
@@ -159,6 +250,17 @@ class HealthService:
             providers = {
                 name: dict(state) for name, state in self._providers.items()
             }
+            probes = {name: dict(state) for name, state in self._provider_probes.items()}
+        now = time.time()
+        for probe in probes.values():
+            observed_at = probe.get("last_observed_at")
+            stale_after = probe.get("stale_after_seconds")
+            if observed_at is None or stale_after is None:
+                probe["stale"] = None
+                probe["freshness_state"] = "unknown"
+            else:
+                probe["stale"] = now - float(observed_at) > float(stale_after)
+                probe["freshness_state"] = "stale" if probe["stale"] else "fresh"
         core_usable: List[str] = []
         degraded: List[str] = []
         for name, state in sorted(providers.items()):
@@ -187,7 +289,13 @@ class HealthService:
             "providers": [
                 {"provider": name, "role": state["role"],
                  "usable": bool(state["usable"]),
-                 "verified": bool(state.get("verified", False))}
+                 "verified": bool(state.get("verified", False)),
+                 "verification_state": "verified" if state.get("verified") else "unverified",
+                 "evidence_source": state.get("evidence_source", "unknown"),
+                 "last_observed_at": state.get("last_observed_at"),
+                 "reason": state.get("reason", "Provider evidence unavailable."),
+                 **({"availability_probe": probes[name]}
+                    if name in probes else {})}
                 for name, state in sorted(providers.items())
             ],
             # Explicit readiness policy: configured-but-unverified
@@ -196,7 +304,14 @@ class HealthService:
             # but they are listed here rather than presented as confirmed
             # healthy. A live report flips its provider to verified.
             "unverified_providers": unverified,
+            "reason": ("One or more configured routes are unverified."
+                       if unverified else "Readiness is based on observed provider outcomes."),
         }
+
+    def snapshot(self) -> OperationalHealthSnapshot:
+        """Return one bounded typed view shared by status and readiness APIs."""
+        return {"schema_version": 1, "liveness": self.liveness(),
+                "readiness": self.readiness()}
 
 # ---------------------------------------------------------------------------
 # Seeding readiness from the environment table
@@ -214,7 +329,9 @@ def seed_provider_health(health_service, environments, core_name) -> None:
     """
     for name in environments:
         role = ROLE_CORE if name == core_name else ROLE_OPTIONAL
-        health_service.report_provider(name, role, True, verified=False)
+        health_service.report_provider(
+            name, role, True, verified=False, evidence_source="configuration",
+            reason="Configured route; no provider outcome or active probe observed.")
 
 class ProviderHealthReporter:
     """Mirrors one upstream attempt outcome into the health service.
@@ -249,13 +366,18 @@ class ProviderHealthReporter:
             return
         if 200 <= resp_status < 300:
             usable = True
+            reason = f"Successful upstream response observed (HTTP {resp_status})."
         elif resp_status <= 0 or resp_status >= 500:
             usable = False
+            reason = ("Transport failure observed." if resp_status <= 0 else
+                      f"Upstream server failure observed (HTTP {resp_status}).")
         else:
             return  # 429 throttle or other 4xx: not a provider-health signal
         role = (ROLE_CORE if provider == self.config.provider_id
                 else ROLE_OPTIONAL)
         try:
-            health.report_provider(provider, role, usable)
+            health.report_provider(
+                provider, role, usable, evidence_source="request_outcome",
+                reason=reason, last_observed_at=time.time())
         except Exception:
             pass  # health reporting must never disturb the data path

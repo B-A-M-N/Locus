@@ -132,6 +132,45 @@ class TestGatewayCacheEvidenceOverHttp(unittest.TestCase):
                          "anthropic_input_plus_cache_read_plus_cache_write")
         self.assertEqual(entry["cache_ratio"], 0.2)
 
+    def test_successful_reported_usage_calibrates_live_estimator(self):
+        _UsageUpstream.usage = {
+            "input_tokens": 5000,
+            "output_tokens": 10,
+            "total_tokens": 5010,
+        }
+        upstream = HTTPServer(("127.0.0.1", 0), _UsageUpstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        with tempfile.NamedTemporaryFile() as log_file:
+            config = GatewayConfig(
+                upstream=f"http://127.0.0.1:{upstream.server_port}",
+                log_file=log_file.name,
+                max_retries_small=0,
+            )
+            controller = AdmissionController(config)
+            GatewayHandler.admission_controller = controller
+            GatewayHandler.config = config
+            GatewayHandler.log_file_handle = open(log_file.name, "a", buffering=1)
+            server = HTTPServer(("127.0.0.1", 0), GatewayHandler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                body = json.dumps({"model": "minimax-m3", "input": "x"}).encode()
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}/v1/responses",
+                    data=body, method="POST",
+                    headers={"Content-Type": "application/json",
+                             "X-FI-Local-Client": "calibration-test"},
+                )
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    response.read()
+                estimate = controller.estimate_actual_tokens("minimax-m3", body)
+                self.assertGreaterEqual(estimate["calibration_samples"], 1)
+                self.assertEqual(estimate["basis"], "provider_usage_calibrated")
+            finally:
+                server.shutdown()
+                controller.close()
+                GatewayHandler.log_file_handle.close()
+            upstream.shutdown()
+
     def test_attempt_identity_uses_pinned_environment_and_bound_target(self):
         from gateway.runtime.http_attempt_record import record_delivery_attempt
 
@@ -139,6 +178,11 @@ class TestGatewayCacheEvidenceOverHttp(unittest.TestCase):
             "attempt_upstream_bytes": 0,
             "upstream_bytes": 0,
             "upstream_is_sse": False,
+            "downstream_write_count": 2,
+            "downstream_write_attempt_bytes": 20,
+            "downstream_first_write_monotonic": 10.0,
+            "downstream_last_write_monotonic": 10.25,
+            "downstream_write_block_ms": 4.0,
         }
         log_entry = SimpleNamespace(
             physical_attempts=[], physical_attempt_count=0,
@@ -157,6 +201,11 @@ class TestGatewayCacheEvidenceOverHttp(unittest.TestCase):
         self.assertEqual(attempt["environment"], "jev")
         self.assertEqual(attempt["provider"], "meta")
         self.assertEqual(attempt["account"], "account-7")
+        self.assertEqual(attempt["downstream_write_count"], 2)
+        self.assertEqual(attempt["downstream_write_attempt_bytes"], 20)
+        self.assertEqual(attempt["downstream_write_bytes_per_attempt"], 10)
+        self.assertEqual(attempt["downstream_write_attempt_span_ms"], 250)
+        self.assertEqual(attempt["downstream_write_attempts_per_second"], 8)
 
 
 if __name__ == "__main__":

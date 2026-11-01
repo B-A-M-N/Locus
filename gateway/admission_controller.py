@@ -161,7 +161,16 @@ class AdmissionController(AdmissionStateMixin, AdmissionQueueMixin, AdmissionOut
         self._degraded_since = 0.0
 
         self._endpoint_id = self.route.endpoint
-        self._provider_id = self.route.environment
+        try:
+            from gateway.config_routes import provider_for_environment
+            self._provider_id = provider_for_environment(
+                config, self.route.environment)
+        except (KeyError, ValueError):
+            # Invalid provider mappings are rejected during config validation;
+            # retain a bounded route label for directly constructed test and
+            # compatibility controllers that bypass that composition step.
+            self._provider_id = self.route.environment
+        self._account_id = self.account or self.route.environment
         self._circuits: Dict[str, RouteCircuit] = {}
         self._last_rejection_reason = ""
 
@@ -219,6 +228,7 @@ class AdmissionController(AdmissionStateMixin, AdmissionQueueMixin, AdmissionOut
         #: release accounting has a caller bug, which must not be hidden by
         #: clamping a counter to zero.
         self._accounting_anomalies: int = 0
+        self._wakeup_failures: int = 0
 
         # Adaptive recovery
         self._last_recovery_attempt = 0.0

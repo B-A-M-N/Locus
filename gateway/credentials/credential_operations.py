@@ -7,6 +7,141 @@ from gateway.credentials.manager_support import (
 from gateway.credentials.lease import CredentialLease
 
 class CredentialOperationsMixin:
+    def _identity_isolation_records_locked(self):
+        """Yield records whose key can still be selected or is leased."""
+        for by_version in self._records.values():
+            latest_version = max(by_version, default=0)
+            for record in by_version.values():
+                in_flight = self._inflight.get(
+                    (record.credential_id, record.version), 0) > 0
+                if (record.status == STATUS_ACTIVE or in_flight
+                        or (record.status == STATUS_INACTIVE
+                            and record.version == latest_version)):
+                    yield record
+
+    def _validate_identity_isolation(
+            self, external_credentials: dict | None = None) -> None:
+        """Revalidate persisted/live managed key identities against policy.
+
+        Generation construction calls this on startup and reload. Keep the
+        same eligibility rules as registration so retired, drained history
+        does not block an otherwise valid candidate.
+        """
+        from gateway.credentials.credential_isolation import (
+            SHARED_CREDENTIAL_POLICY_ENV, managed_credential_identity,
+            parse_shared_credential_policy,
+        )
+        from gateway.environment import gateway_env
+
+        allowed = parse_shared_credential_policy(
+            gateway_env(SHARED_CREDENTIAL_POLICY_ENV, "") or "")
+        external = (self._external_identity_credentials
+                    if external_credentials is None else external_credentials)
+        with self._lock:
+            for record in self._identity_isolation_records_locked():
+                try:
+                    secret = self._store.get_secret(record.secret_ref)
+                except CredentialUnavailable:
+                    # Revoked or emergency-deleted material cannot be used.
+                    continue
+                self._validate_external_identity_secret_locked(
+                    record.provider, record.account, secret, external,
+                    allowed, SHARED_CREDENTIAL_POLICY_ENV,
+                    managed_credential_identity)
+                self._validate_secret_identity_locked(
+                    record.provider, record.account, secret,
+                    check_external=False)
+
+    def _validate_external_identity_secret_locked(
+            self, provider: str, account: str, secret: SecretValue,
+            external_credentials: dict, allowed: frozenset,
+            policy_name: str, identity_builder) -> None:
+        current_identity = identity_builder(provider, account)
+        fingerprint = secret.fingerprint()
+        for external_identity, raw_external_secret in (
+                (external_credentials or {}).items()):
+            external_secret = SecretValue.wrap(raw_external_secret)
+            if (fingerprint != external_secret.fingerprint()
+                    or not secret_equals(secret, external_secret)):
+                continue
+            pair = (current_identity, external_identity)
+            if pair in allowed or pair[::-1] in allowed:
+                continue
+            raise CredentialIdentityCollision(
+                "credential aliasing: managed identity %r and %r resolve "
+                "to the same upstream key; use distinct keys or explicitly "
+                "allow this pair in %s" % (
+                    current_identity, external_identity, policy_name)
+            )
+
+    def _set_external_identity_credentials(self, credentials: dict) -> None:
+        """Install the active generation's environment credential identities."""
+        with self._lock:
+            self._validate_identity_isolation(credentials)
+            self._external_identity_credentials = dict(credentials)
+
+    def _validate_secret_identity_locked(self, provider: str, account: str,
+                                         secret: SecretValue, *,
+                                         check_external: bool = True) -> None:
+        """Reject a secret already assigned to another managed identity.
+
+        Caller holds the manager lock. Same-identity versions are permitted;
+        sharing across provider/account identities requires an exact pair in
+        LOCUS_SHARED_CREDENTIAL_POLICY. Secret values never enter errors or
+        audit records. Active records, staged latest candidates, and any
+        version still held by an in-flight lease remain in scope.
+        """
+        from gateway.credentials.credential_isolation import (
+            SHARED_CREDENTIAL_POLICY_ENV, managed_credential_identity,
+            parse_shared_credential_policy,
+        )
+        from gateway.environment import gateway_env
+
+        candidate_identity = managed_credential_identity(provider, account)
+        allowed = parse_shared_credential_policy(
+            gateway_env(SHARED_CREDENTIAL_POLICY_ENV, "") or "")
+        fingerprint = secret.fingerprint()
+        if check_external:
+            self._validate_external_identity_secret_locked(
+                provider, account, secret,
+                self._external_identity_credentials, allowed,
+                SHARED_CREDENTIAL_POLICY_ENV, managed_credential_identity)
+        for by_version in self._records.values():
+            for record in by_version.values():
+                if (record.provider == provider and record.account == account):
+                    continue
+                in_flight = self._inflight.get(
+                    (record.credential_id, record.version), 0) > 0
+                if (record.status != STATUS_ACTIVE and not in_flight
+                        and not (record.status == STATUS_INACTIVE
+                                 and record.version == max(by_version))):
+                    continue
+                # The stored fingerprint is only a prefilter. Confirm an
+                # actual value match with constant-time comparison before
+                # refusing the candidate.
+                if record.fingerprint != fingerprint:
+                    continue
+                try:
+                    previous = self._store.get_secret(record.secret_ref)
+                except CredentialUnavailable:
+                    # Purged/emergency-deleted values cannot be assigned by
+                    # this manager, so they do not collide with a live key.
+                    continue
+                if not secret_equals(previous, secret):
+                    continue
+                previous_identity = managed_credential_identity(
+                    record.provider, record.account)
+                pair = (previous_identity, candidate_identity)
+                if pair in allowed or pair[::-1] in allowed:
+                    continue
+                raise CredentialIdentityCollision(
+                    "credential aliasing: managed identity %r and %r resolve "
+                    "to the same upstream key; use distinct keys or explicitly "
+                    "allow this pair in %s" % (
+                        previous_identity, candidate_identity,
+                        SHARED_CREDENTIAL_POLICY_ENV)
+                )
+
     def register(
         self,
         provider: str,
@@ -30,6 +165,7 @@ class CredentialOperationsMixin:
             raise ValueError("a credential secret must be non-empty")
         now = self._now()
         with self._lock:
+            self._validate_secret_identity_locked(provider, account, wrapped)
             record = CredentialRecord(
                 credential_id=new_credential_id(),
                 provider=provider,
@@ -198,6 +334,7 @@ class CredentialOperationsMixin:
         secret: SecretValue | str,
         *,
         actor: str = "seqpass-recipient",
+        require_provider_validation: bool = False,
     ) -> Tuple[CredentialRecord | None, bool, bool, bool]:
         """Install or rotate the active key, idempotent on ``operation_id``.
 
@@ -214,7 +351,10 @@ class CredentialOperationsMixin:
         acknowledgement converges on retry: :meth:`install_active` itself
         recovers staged candidates and treats the already-active value as
         a no-op, so the retry applies at most one version and then records
-        the operation.
+        the operation. When ``require_provider_validation`` is true, this
+        non-validating install path permits only an idempotent acknowledgement
+        of the exact active value; validated changes belong to
+        :class:`RotationTransaction`.
         """
         operation_id = self._require_operation_id(operation_id)
         provider = _require_identifier("provider", provider)
@@ -249,9 +389,24 @@ class CredentialOperationsMixin:
                     False,
                     True,
                 )
-            record, changed = self.install_active(
-                provider, account, wrapped, actor=actor
-            )
+            if require_provider_validation:
+                current = self._select_locked(provider, account, self._now())
+                if current is None or not secret_equals(
+                    self.secret_for(current), wrapped
+                ):
+                    # This install path has no provider-validation phase.
+                    # The only safe mutation under a validate-required policy
+                    # is an idempotent acknowledgement of the already-active
+                    # exact value. RotationTransaction owns validated changes.
+                    raise CredentialValidationRequired(
+                        "provider validation is required before changing the "
+                        "active credential"
+                    )
+                record, changed = current, False
+            else:
+                record, changed = self.install_active(
+                    provider, account, wrapped, actor=actor
+                )
             # Record AFTER promotion: a failure here (or a crash before it)
             # leaves no operation row, so the retry re-enters install_active
             # — which no-ops on the already-active value or promotes the

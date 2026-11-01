@@ -365,6 +365,23 @@ class TestStructuredConfigFile(unittest.TestCase):
         with self.assertRaises(ConfigFileError):
             build_config_from_file(path)
 
+    def test_trusted_proxy_cidrs_are_loaded_as_canonical_networks(self) -> None:
+        path = self._write('''
+            [gateway]
+            trusted_proxy_cidrs = "10.4.5.6/8, 2001:db8::/32"
+        ''')
+        config = build_config_from_file(path)
+        self.assertEqual(config.trusted_proxy_cidrs,
+                         ("10.0.0.0/8", "2001:db8::/32"))
+
+    def test_invalid_trusted_proxy_cidr_fails_config_load(self) -> None:
+        path = self._write('''
+            [gateway]
+            trusted_proxy_cidrs = "not-a-network"
+        ''')
+        with self.assertRaises(ConfigFileError):
+            build_config_from_file(path)
+
     def test_duplicate_provider_name_raises(self) -> None:
         path = self._write("""
             [[providers]]

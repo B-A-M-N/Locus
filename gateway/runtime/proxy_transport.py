@@ -172,22 +172,42 @@ class ProxyTransportMixin:
 
     def _client_is_disconnected(self) -> bool:
         """Check for a closed downstream socket without consuming request data."""
+        return self._client_disconnect_kind() != "connected"
+
+    def _client_disconnect_kind(self) -> str:
+        """Classify the settled downstream shutdown without consuming data.
+
+        Returns one of "connected", "orderly_close", "reset_or_error",
+        or "unknown". An orderly FIN after fully-relayed output means the
+        bytes reached the peer (TCP delivers pre-FIN data reliably);
+        a reset may have destroyed them, so it stays a failure signal.
+        "unknown" preserves the legacy fail-closed reading when the
+        socket itself is unusable.
+        """
         connection = getattr(self, "connection", None)
         if connection is None:
-            return True
+            return "unknown"
         try:
             readable, _, _ = select.select([connection], [], [], 0)
             if not readable:
-                return False
+                return "connected"
             try:
-                return connection.recv(1, socket.MSG_PEEK) == b""
+                data = connection.recv(1, socket.MSG_PEEK)
             except (BlockingIOError, InterruptedError):
-                return False
+                return "connected"
             except OSError:
                 # Reset or otherwise failed peer: the client is gone,
                 # not merely busy. (An RST surfaces here as
                 # ConnectionResetError, not as empty bytes.)
-                return True
+                return "reset_or_error"
+            # PEEK data means the peer sent something (still alive);
+            # empty bytes mean an orderly FIN with nothing left to read.
+            return "orderly_close" if data == b"" else "connected"
+        except TypeError:
+            # Some embedded handlers and tests expose a transport sentinel
+            # that is not selectable. Lack of a file descriptor is missing
+            # evidence, not proof that the peer reset the connection.
+            return "unknown"
         except (OSError, ValueError):
-            return True
+            return "reset_or_error"
 

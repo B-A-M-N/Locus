@@ -1,6 +1,7 @@
 """Admission queue facade combining ticket, reservation, and wait policy."""
 from __future__ import annotations
 
+import math
 import threading
 import time
 from typing import Any, Dict, Optional
@@ -124,6 +125,8 @@ class AdmissionQueueWaitMixin(
                                     getattr(entry, "_model", "")),
                             account=getattr(entry, "_budget_account", self.account),
                             credential=getattr(entry, "_budget_credential", ""),
+                            skip_rpm_count=bool(getattr(
+                                entry, "_logical_ticket", None)),
                         )
                         if shared_reason == "credential_capacity":
                             capacity_reason = shared_reason
@@ -132,11 +135,19 @@ class AdmissionQueueWaitMixin(
                                     "provider_credential")
                     if capacity_reason in {
                         "admission_capacity", "model_capacity",
-                        "credential_capacity",
+                        "credential_capacity", "provider_capacity",
+                        "account_capacity",
                     }:
                         if diagnostic is not None:
                             diagnostic.update({
-                                "retry_admission_reason": capacity_reason,
+                                "retry_admission_reason": (
+                                    "admission_capacity"
+                                    if capacity_reason in {
+                                        "provider_capacity",
+                                        "account_capacity",
+                                    }
+                                    else capacity_reason
+                                ),
                                 "retry_after_seconds": max(
                                     1, int(math.ceil(float(getattr(
                                         entry, "_admission_timeout", 0.0

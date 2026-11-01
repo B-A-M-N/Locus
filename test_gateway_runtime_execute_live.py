@@ -10,8 +10,10 @@ fails without retry.
 """
 
 import json
+import errno
 import threading
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
@@ -34,6 +36,11 @@ from gateway.providers.base import (
 from gateway.providers.execution import execute_attempt
 from gateway.runtime.context import RequestPlan, RequestResources
 from gateway.runtime.coordinator import RequestCoordinator
+
+
+def setUpModule():
+    from gateway.credentials import route_state
+    route_state.sync_known_environments(())
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -66,6 +73,13 @@ class Upstream(BaseHTTPRequestHandler):
                 self._json(429, {"error": "slow down"})
             else:
                 self._json(200, {"ok": True})
+        elif mode == "sse-429":
+            body = b'data: {"error":"slow down"}\n\n'
+            self.send_response(429)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif mode == "error":
             self._json(500, {"error": "boom"})
         elif mode == "auth":
@@ -179,14 +193,14 @@ class ExecuteLiveTests(unittest.TestCase):
         port = self.server.server_address[1]
         return "http://127.0.0.1:%d/v1/chat/%s" % (port, mode)
 
-    def _execute(self, mode, request_id, **kwargs):
+    def _execute(self, mode, request_id, *, adapter=None, **kwargs):
         kwargs.setdefault("max_attempts", 3)
         kwargs.setdefault("retry_wait", 0)
         resources = RequestResources()
         with resources:
             return self.coord.execute_logical_request(
                 _plan(request_id), resources,
-                adapter=self.adapter,
+                adapter=adapter or self.adapter,
                 target=ProviderTarget(base_url=self._url(mode)),
                 request=CanonicalRequest(
                     endpoint="chat", model="m", payload={"model": "m"},
@@ -207,17 +221,46 @@ class ExecuteLiveTests(unittest.TestCase):
         self.assertEqual(json.loads(Upstream.last_body.decode()),
                          {"model": "m"})
 
-    def test_flaky_429_retries_once_then_completes(self):
+    def test_ambiguous_429_is_uncertain_without_replay(self):
         outcome = self._execute("flaky", "live-flaky")
-        self.assertEqual(outcome.status, "completed")
-        self.assertEqual(outcome.attempts, 2)
-        self.assertEqual(Upstream.hits.get("flaky"), 2)
+        self.assertEqual(outcome.status, "uncertain")
+        self.assertEqual(outcome.attempts, 1)
+        self.assertEqual(Upstream.hits.get("flaky"), 1)
 
-    def test_persistent_500_exhausts_budget_and_fails(self):
+    def test_unreachable_errno_after_response_headers_is_uncertain(self):
+        class UnreachableAfterHeadersAdapter(LiveAdapter):
+            def send(self, request, *, timeout=60.0):
+                execution = super().send(request, timeout=timeout)
+                response = execution.response
+                if response is not None and response.stream is not None:
+                    response.stream.close()
+                failure = urllib.error.URLError(
+                    OSError(errno.ENETUNREACH, "synthetic unreachable"))
+                failure._gw_transport_diagnostic = {
+                    "phase": "response_headers",
+                    "category": "unknown",
+                    "reused": False,
+                }
+                raise failure
+
+        outcome = self._execute(
+            "ok", "live-unreachable-after-headers",
+            adapter=UnreachableAfterHeadersAdapter())
+        self.assertEqual(outcome.status, "uncertain")
+        self.assertEqual(outcome.attempts, 1)
+        self.assertEqual(Upstream.hits.get("ok"), 1)
+
+    def test_sse_429_is_uncertain_without_replay(self):
+        outcome = self._execute("sse-429", "live-sse-429")
+        self.assertEqual(outcome.status, "uncertain")
+        self.assertEqual(outcome.attempts, 1)
+        self.assertEqual(Upstream.hits.get("sse-429"), 1)
+
+    def test_received_500_is_not_replayed_for_non_idempotent_request(self):
         outcome = self._execute("error", "live-err")
         self.assertEqual(outcome.status, "failed")
-        self.assertEqual(outcome.attempts, 3)
-        self.assertEqual(Upstream.hits.get("error"), 3)
+        self.assertEqual(outcome.attempts, 1)
+        self.assertEqual(Upstream.hits.get("error"), 1)
 
     def test_auth_failure_fails_without_retry(self):
         outcome = self._execute("auth", "live-auth")

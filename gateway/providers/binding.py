@@ -16,6 +16,7 @@ import logging
 import os
 
 from gateway.config import provider_for_environment, resolve_environments
+from gateway.environment import gateway_env
 from gateway.providers.base import UnknownProviderError
 from gateway.providers.registry import get
 
@@ -34,11 +35,12 @@ __all__ = [
 #: rule (with a warning) instead of failing startup. Default (unset/empty):
 #: strict — the missing adapter raises `UnknownProviderError`.
 LEGACY_PASSTHROUGH_ENV_VAR = "FI_GW_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH"
+PASSTHROUGH_ENV_VAR = "LOCUS_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH"
 
 
 def legacy_passthrough_opted_in() -> bool:
     """Whether the operator explicitly opted into legacy passthrough."""
-    return os.environ.get(LEGACY_PASSTHROUGH_ENV_VAR, "").strip().lower() in (
+    return (gateway_env(PASSTHROUGH_ENV_VAR, "") or "").strip().lower() in (
         "1",
         "true",
         "yes",
@@ -82,7 +84,7 @@ def bind_provider_adapters(handler, config=None) -> None:
       logged. With the table unset the map stays EMPTY, so startup is
       byte-for-byte identical to the single-provider gateway.
     """
-    raw = os.environ.get("FI_GW_PROVIDER_ADAPTER", "").strip()
+    raw = (gateway_env("PROVIDER_ADAPTER", "") or "").strip()
     if not raw:
         handler.provider_adapter = None
         handler.adapter_terminal_detection = False

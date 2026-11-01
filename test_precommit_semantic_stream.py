@@ -271,6 +271,14 @@ class StreamEvidenceTests(unittest.TestCase):
         self.assertIs(evidence.classify(), GuardOutcome.LEGITIMATE)
         self.assertIs(evidence.stub_evidence(), StubEvidence.NONE)
 
+    def test_tool_like_text_does_not_count_as_tool_progress(self):
+        evidence = IncrementalStreamEvidence()
+        evidence.feed_event(self._event(
+            "text_delta",
+            text="<minimax><tool_call>write_todos({})</tool_call></minimax>"))
+        self.assertEqual(evidence.tool_calls, 0)
+        self.assertIs(evidence.classify(), GuardOutcome.INCOMPLETE)
+
     def test_terminal_and_error_are_tracked_separately(self):
         evidence = IncrementalStreamEvidence()
         evidence.feed_event(self._event("terminal", terminal_kind="done"))

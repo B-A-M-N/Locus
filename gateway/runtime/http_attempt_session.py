@@ -33,6 +33,7 @@ from gateway.runtime.http_precommit import (
 )
 from gateway.runtime.http_streaming import (
     StreamChunkContext,
+    record_first_upstream_byte,
     relay_stream_chunk,
 )
 from gateway.runtime.http_wire_delivery import (
@@ -83,6 +84,7 @@ class HTTPAttemptSession:
             # headers; buffered delivery fills it when no chunk hook fired.
             "attempt_upstream_bytes": 0,
             "attempt_started_monotonic": 0.0,
+            "proxy_entry_to_first_attempt_start_ms": None,
             "attempt_service_seconds": 0.0,
             "header_latency_ms": 0.0,
             "first_event_latency_ms": 0.0,
@@ -92,8 +94,15 @@ class HTTPAttemptSession:
             "first_downstream_commit_latency_ms": None,
             "precommit_hold_ms": None,
             "first_upstream_byte_monotonic": None,
+            "first_upstream_chunk_monotonic": None,
+            "last_stream_chunk_monotonic": None,
+            "max_upstream_chunk_gap_ms": None,
             "gateway_parse_cpu_ms": 0.0,
             "downstream_write_block_ms": 0.0,
+            "downstream_write_count": 0,
+            "downstream_write_attempt_bytes": 0,
+            "downstream_first_write_monotonic": None,
+            "downstream_last_write_monotonic": None,
             "retry_delay_ms": 0.0,
             "stream_chunk_count": 0,
             "stream_view_id": "",
@@ -123,6 +132,11 @@ class HTTPAttemptSession:
             "bytes_committed": 0,
             "write_failed": False,
             "downstream_disconnected": False,
+            "upstream_wait_poll_mode": "unknown",
+            "upstream_wait_poll_count": 0,
+            "downstream_disconnect_detected_by_wait_poll": False,
+            "downstream_disconnect_detected_monotonic": None,
+            "downstream_disconnect_probe_failed": False,
         }
         state = self.state
         views = self.views
@@ -221,8 +235,16 @@ class HTTPAttemptSession:
             on_attempt_start=observer.attempt_start,
             on_headers=self.report_headers,
             on_stream_chunk=self.on_chunk,
+            on_first_byte=self.on_first_byte,
             on_wait_tick=precommit.pump_wait_tick,
+            on_wait_capability=self.record_wait_poll_capability,
             max_body_bytes=handler.config.max_body_size,
+            first_byte_timeout=getattr(
+                handler.config, "first_byte_timeout", None),
+            read_idle_timeout=getattr(
+                handler.config, "read_idle_timeout", None),
+            stream_read_size=getattr(
+                handler.config, "sse_read_size", None),
             # Buffered 2xx SSE bodies use the same precommit verdict as streams.
             terminal_classifier=precommit.classify_terminal_event,
             on_deadline=self.request_deadline_expired,
@@ -234,6 +256,15 @@ class HTTPAttemptSession:
 
     def on_chunk(self, chunk: bytes) -> Any:
         return relay_stream_chunk(self.stream_context, chunk)
+
+    def on_first_byte(self) -> None:
+        record_first_upstream_byte(self.state)
+
+    def record_wait_poll_capability(self, mode: str) -> None:
+        if mode in {
+                "disabled", "socket_unavailable", "selectable",
+                "select_failed"}:
+            self.state["upstream_wait_poll_mode"] = mode
 
     def deliver(self, *, attempt_id: str, attempt_number: int,
                 result: Any) -> Any:

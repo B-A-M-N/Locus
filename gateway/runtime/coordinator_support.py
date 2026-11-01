@@ -131,6 +131,16 @@ def map_admission_rejection(diagnostic: Any,
     diagnostic = dict(diagnostic or {})
     controller_status = dict(controller_status or {})
     reason = diagnostic.get("rejection_reason", "")
+    retry_reason = diagnostic.get("retry_admission_reason", "")
+    # ``admission_diagnostic()`` uses "ready" for a live snapshot with no
+    # active blocker. A request can nevertheless be rejected after its queue
+    # deadline when the shared provider/account capacity remains occupied. Do
+    # not let that snapshot default escape as request outcome telemetry.
+    if retry_reason in ("", "ready") and reason in {
+        "admission_timeout", "admission_capacity", "provider_capacity",
+        "account_capacity",
+    }:
+        diagnostic["retry_admission_reason"] = "admission_capacity"
     rate_limited = reason == "rate_limit_backoff"
     circuit_open = reason == "provider_circuit_open"
     model_paused = reason == "model_paused"

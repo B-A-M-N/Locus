@@ -29,6 +29,14 @@ class ParseClientPermissionsTests(unittest.TestCase):
             {"alice": ("traffic:use",), "bob": ("diagnostics:read",)},
         )
 
+
+class ParseClientQuotasTests(unittest.TestCase):
+    def test_per_request_input_limit_parses_as_integer_quota(self):
+        self.assertEqual(
+            parse_client_quotas("alice:max_input_tokens_per_request=128"),
+            {"alice": {"max_input_tokens_per_request": 128}},
+        )
+
     def test_scoped_tokens(self):
         result = parse_client_permissions(
             "a:provider:staging,account:prod,model:code-fast"
@@ -157,12 +165,100 @@ class ValidateGatewayConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_gateway_config(config)
 
-    def test_cooperative_unknown_client_allowed(self):
+    def test_cooperative_client_grants_require_authenticated_identity(self):
+        # Contract change (B3): cooperative labels always receive the
+        # default grants, so per-client grants under cooperative identity
+        # claim unenforceable limits. The old allowance for naming
+        # unknown clients cooperatively is withdrawn for grant-bearing
+        # configs; grant-free cooperative operation still validates.
         config = self._config(
             client_permissions={"ghost": ("traffic:use",)},
             client_quotas={"ghost": {"max_concurrent_requests": 1}},
         )
+        with self.assertRaisesRegex(ValueError, "authenticated client identity"):
+            validate_gateway_config(config)
+
+    def test_cooperative_grant_free_config_still_validates(self):
+        validate_gateway_config(self._config())
+
+    def test_per_request_token_quota_requires_authenticated_identity(self):
+        config = self._config(
+            client_identity_mode="cooperative",
+            client_quotas={"alice": {"max_input_tokens_per_request": 128}},
+        )
+        with self.assertRaisesRegex(ValueError, "authenticated client identity"):
+            validate_gateway_config(config)
+
+    def test_per_client_quotas_require_authenticated_identity(self):
+        config = self._config(
+            client_identity_mode="cooperative",
+            client_quotas={"alice": {"max_requests_per_minute": 1}},
+        )
+        with self.assertRaisesRegex(ValueError, "authenticated client identity"):
+            validate_gateway_config(config)
+
+    def test_per_client_permissions_require_authenticated_identity(self):
+        config = self._config(
+            client_identity_mode="cooperative",
+            client_permissions={"alice": ("traffic:use",)},
+        )
+        with self.assertRaisesRegex(ValueError, "authenticated client identity"):
+            validate_gateway_config(config)
+
+    def test_authenticated_client_grants_validate(self):
+        config = self._config(
+            client_identity_mode="authenticated",
+            client_credentials=(ClientCredential("alice", "secret-one"),),
+            client_permissions={"alice": ("traffic:use",)},
+            client_quotas={"alice": {"max_requests_per_minute": 1}},
+        )
         validate_gateway_config(config)
+
+    def test_hardened_security_profile_requires_explicit_scoped_grants(self):
+        config = self._config(
+            security_profile="hardened",
+            client_identity_mode="authenticated",
+            client_credentials=(ClientCredential("alice", "test-secret-alice"),),
+            client_permissions={"alice": (
+                "traffic:use", "provider:freeinference",
+                "account:primary", "model:code-model")},
+        )
+        validate_gateway_config(config)
+
+    def test_hardened_security_profile_rejects_cooperative_identity(self):
+        config = self._config(security_profile="hardened")
+        with self.assertRaisesRegex(ValueError, "authenticated"):
+            validate_gateway_config(config)
+
+    def test_hardened_security_profile_rejects_missing_client_credentials(self):
+        config = self._config(
+            security_profile="hardened", client_identity_mode="authenticated")
+        with self.assertRaisesRegex(ValueError, "CLIENT_CREDENTIALS"):
+            validate_gateway_config(config)
+
+    def test_hardened_security_profile_rejects_broad_scopes(self):
+        config = self._config(
+            security_profile="hardened",
+            client_identity_mode="authenticated",
+            client_credentials=(ClientCredential("alice", "test-secret-alice"),),
+            client_permissions={"alice": (
+                "traffic:use", "provider:*", "account:primary", "model:code-model")},
+        )
+        with self.assertRaisesRegex(ValueError, "explicit traffic"):
+            validate_gateway_config(config)
+
+    def test_hardened_security_profile_rejects_legacy_credential_passthrough(self):
+        config = self._config(
+            security_profile="hardened",
+            client_identity_mode="authenticated",
+            client_credentials=(ClientCredential("alice", "test-secret-alice"),),
+            client_permissions={"alice": (
+                "traffic:use", "provider:freeinference",
+                "account:primary", "model:code-model")},
+            allow_legacy_credential_passthrough=True,
+        )
+        with self.assertRaisesRegex(ValueError, "forbids legacy"):
+            validate_gateway_config(config)
 
 
 class FailClosedCredentialIdentityTests(unittest.TestCase):

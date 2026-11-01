@@ -8,9 +8,11 @@ Requires Google Chrome and the already-installed websocket-client package.
 from __future__ import annotations
 
 import json
+import base64
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -20,19 +22,58 @@ from urllib.request import urlopen
 
 import gateway
 from gateway.dashboard import make_handler
+from gateway.dashboard_auth import AdminAccountStore
 from gateway.dashboard_data import DashboardData
 from gateway.dashboard_index import SQLiteTelemetryIndex
 
 
+def _readiness_payload(*, probe_enabled=False):
+    if not probe_enabled:
+        return {
+            "status": "unknown", "ready": False, "configured": False,
+            "core_usable": [], "degraded_providers": [], "providers": [],
+        }
+    return {
+        "status": "ready", "ready": True, "configured": True,
+        "core_usable": ["staging"], "degraded_providers": [],
+        "unverified_providers": ["staging"],
+        "providers": [{
+            "provider": "staging", "role": "core", "usable": True,
+            "verified": False, "verification_state": "unverified",
+            "evidence_source": "configuration",
+            "last_observed_at": None,
+            "reason": "Configured route; no inference outcome observed.",
+            "availability_probe": {
+                "configured": True, "status": "reachable",
+                "source": "provider_metadata_api", "status_code": 200,
+                "last_observed_at": time.time() - 7200,
+                "stale": True, "freshness_state": "stale",
+                "reason": "Metadata API responded; inference not tested.",
+            },
+        }],
+    }
+
+
 class StubGateway(BaseHTTPRequestHandler):
+    readiness_payload = _readiness_payload()
+
     def do_GET(self):
         if self.path == "/__fi_gateway_liveness":
             body, content_type, status = b"healthy", "text/plain", 200
         elif self.path == "/__fi_gateway_readiness":
+            payload = self.readiness_payload
+            status = 200 if payload.get("configured") else 503
+            body, content_type = json.dumps(payload).encode(), "application/json"
+        elif self.path == "/__fi_gateway_credentials":
             body, content_type, status = json.dumps({
-                "status": "ready", "ready": True,
-                "core_usable": ["meta"], "degraded_providers": [],
-                "providers": [{"provider": "meta", "usable": True, "verified": True}],
+                "available": True, "credentials": [{
+                    "provider": "meta", "account": "smoke-account",
+                    "version": 2, "status": "active",
+                    "fingerprint": "sha256:smoke-only", "inflight": 0,
+                }], "provider_capabilities": {"meta": {
+                    "validation_supported": False,
+                    "revocation_supported": False,
+                }},
             }).encode(), "application/json", 200
         else:
             body, content_type, status = json.dumps({
@@ -40,10 +81,26 @@ class StubGateway(BaseHTTPRequestHandler):
                 "provider_id": "meta", "provider_ids": ["meta"],
                 "settings": {"max_concurrent_global": 24,
                              "max_concurrent_per_client": 4,
-                             "provider_limits": {"meta": 16}},
+                             "provider_limits": {"meta": 16},
+                             "client_permissions": {"smoke": ["traffic:use"]},
+                             "client_quotas": {}, "priority_clients": [],
+                             "environment_providers": {"staging": "meta"},
+                             "routing_policy": {}, "declared_models": [],
+                             "declared_providers": [], "declared_accounts": []},
+                "route_environments": ["staging"], "disabled_routes": {},
+                "route_policies": {"staging": {
+                    "environment": "staging", "runtime_disabled": False,
+                    "static_disabled": False, "effective_enabled": True,
+                    "reason": "", "version": 0,
+                }},
                 "deployment": {"commit": "wheel-smoke", "code_identity": "installed-wheel"},
                 "gateway_active": 1, "queued": 0, "max_concurrent_global": 24,
                 "environments": {"staging": {"provider_id": "meta",
+                                                "health_state": "healthy",
+                                                "availability_state": "CLOSED",
+                                                "cooldown": "no", "draining": False,
+                                                "account_rate_limit": {"active": False},
+                                                "model_rate_limits": {},
                                                 "model_capacity": {"same-model": {"concurrency_limit": 8}}}},
             }).encode(), "application/json", 200
         self.send_response(status)
@@ -67,6 +124,13 @@ def _cdp(ws, method, params=None, command_id=1):
             return message.get("result", {})
 
 
+def _capture_png(ws, path: Path, command_id: int) -> None:
+    result = _cdp(ws, "Page.captureScreenshot", {
+        "format": "png", "captureBeyondViewport": False,
+    }, command_id)
+    path.write_bytes(base64.b64decode(result["data"]))
+
+
 def main():
     chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
     if not chrome:
@@ -79,28 +143,144 @@ def main():
     with tempfile.TemporaryDirectory(prefix="locus-dashboard-browser-") as temp:
         temp = Path(temp)
         log = temp / "requests.jsonl"
-        log.write_text(json.dumps({
-            "logical_request_id": "browser-smoke-request",
-            "timestamp_started": time.time() - 0.2,
-            "timestamp_completed": time.time(),
-            "environment": "staging", "served_provider": "meta",
-            "served_model": "same-model", "final_gateway_outcome": "success",
-            "duration_ms": 31, "upstream_service_ms": 22,
-            "physical_attempt_count": 1, "physical_attempts": [{
-                "request_id": "browser-smoke-attempt", "environment": "staging",
-                "served_provider": "meta", "served_model": "same-model",
-                "upstream_status": 200, "downstream_status": 200,
-            }],
-        }) + "\n", encoding="utf-8")
+        now = time.time() - 30
+        samples = (
+            ("success", "success", "", False),
+            ("upstream", "upstream_error", "provider_5xx", False),
+            ("disconnect", "client_disconnected", "delivery", False),
+            ("uncertain", "uncertain_outcome", "transport", False),
+            ("precommit", "precommit_failed", "gateway_precommit", False),
+            ("delivery", "delivery_failed", "delivery", False),
+            ("denied", "capacity_rejected", "gateway_capacity", True),
+        )
+        with log.open("w", encoding="utf-8") as stream:
+            for offset, (suffix, outcome, failure, denied) in enumerate(samples):
+                item = {
+                    "logical_request_id": "browser-smoke-" + suffix,
+                    "timestamp_started": now + offset - 0.2,
+                    "timestamp_completed": now + offset,
+                    "environment": "staging", "served_provider": "meta",
+                    "served_model": "same-model", "final_gateway_outcome": outcome,
+                    "failure_category": failure, "admission_denied": denied,
+                    "duration_ms": 31, "upstream_service_ms": 22,
+                    "physical_attempt_count": 1 if suffix == "success" else 0,
+                    "physical_attempts": ([{
+                        "request_id": f"browser-smoke-{suffix}-attempt",
+                        "environment": "staging", "served_provider": "meta",
+                        "served_model": "same-model", "upstream_status": 200,
+                        "downstream_status": 200,
+                        "upstream_service_ms": 22,
+                        "transport_connect_setup_ms": 3,
+                        "transport_request_write_ms": 2,
+                        "transport_response_headers_wait_ms": 4,
+                        "header_latency_ms": 9,
+                        "first_upstream_byte_latency_ms": 11,
+                        "first_answer_or_tool_latency_ms": 15,
+                        "precommit_hold_ms": 1,
+                        "upstream_body_stream_ms": 5,
+                        "downstream_write_block_ms": 0,
+                    }] if suffix == "success" else []),
+                }
+                stream.write(json.dumps(item) + "\n")
+            long_at = now - 3
+            stream.write(json.dumps({
+                "logical_request_id": "browser-smoke-long",
+                "timestamp_started": long_at - 57.7,
+                "timestamp_completed": long_at,
+                "environment": "staging", "served_provider": "meta",
+                "served_model": "same-model", "final_gateway_outcome": "success",
+                "duration_ms": 57_700, "upstream_service_ms": 57_600,
+                "physical_attempt_count": 1,
+                "physical_attempts": [{
+                    "request_id": "browser-smoke-long-attempt",
+                    "environment": "staging", "served_provider": "meta",
+                    "served_model": "same-model", "upstream_status": 200,
+                    "downstream_status": 200, "upstream_service_ms": 57_600,
+                    "transport_connect_setup_ms": 80,
+                    "transport_request_write_ms": 20,
+                    "transport_response_headers_wait_ms": 1_000,
+                    "header_latency_ms": 1_100,
+                    "first_upstream_byte_latency_ms": 1_200,
+                    "first_answer_or_tool_latency_ms": 5_000,
+                    "precommit_hold_ms": 1,
+                    "upstream_body_stream_ms": 56_400,
+                    "downstream_write_block_ms": 0,
+                }],
+            }) + "\n")
+            for suffix, observed_at, input_tokens, cached_tokens, output_tokens in (
+                    ("small", now - 8, 3_100, 2_800, 373),
+                    ("large", now - 7, 186_800, 182_000, 167)):
+                stream.write(json.dumps({
+                    "logical_request_id": "browser-token-" + suffix,
+                    "timestamp_started": observed_at - 0.2,
+                    "timestamp_completed": observed_at,
+                    "environment": "staging", "served_provider": "meta",
+                    "served_model": "same-model",
+                    "final_gateway_outcome": "success",
+                    "client": "browser-smoke-client",
+                    "client_identity_mode": "authenticated",
+                    "credential_id": "browser-smoke-credential",
+                    "muse_instance_id": "browser-instance",
+                    "muse_session_id": "browser-session",
+                    "request_fingerprint": "d" * 64,
+                    "actual_input_tokens": input_tokens,
+                    "estimated_actual_input_tokens": input_tokens + 10,
+                    "cache_read_tokens": cached_tokens,
+                    "raw_cache_read_tokens": cached_tokens,
+                    "cache_read_provenance": "reported",
+                    "cache_eligible_input_tokens": input_tokens,
+                    "cache_eligible_input_provenance": "reported",
+                    "cache_observation_state": "HIT",
+                    "input_policy_mode": "observe",
+                    "input_policy_state": "exceeded_observed" if suffix == "large" else "within_limit",
+                    "input_policy_limit": 128_000,
+                    "input_policy_limit_source": "global",
+                    "input_policy_estimate_basis": "serialized_json_bytes_conservative_2x_estimate",
+                    "request_cost_warning": suffix == "large",
+                    "estimated_request_cost_usd": 0.01,
+                    "request_cost_provenance": "estimated",
+                    "physical_attempt_count": 1,
+                    "body_finished": True,
+                    "terminal_event_present": True,
+                    "physical_attempts": [{
+                        "request_id": "browser-token-" + suffix + "-attempt",
+                        "environment": "staging", "served_provider": "meta",
+                        "served_model": "same-model", "upstream_status": 200,
+                        "downstream_status": 200, "upstream_service_ms": 22,
+                        "output_tokens": output_tokens,
+                        "output_tokens_provenance": "reported",
+                    }],
+                }) + "\n")
+            # This route has ample successful request evidence but no
+            # independent metadata probe. It must not inherit the other
+            # route's active probe or appear unavailable while idle.
+            for number in range(419):
+                observed_at = now - 180 - number * 0.01
+                item = {
+                    "logical_request_id": f"browser-smoke-observed-{number:03d}",
+                    "timestamp_started": observed_at - 0.05,
+                    "timestamp_completed": observed_at,
+                    "environment": "observed-only", "served_provider": "meta",
+                    "served_model": "same-model",
+                    "final_gateway_outcome": "success",
+                    "duration_ms": 4900, "upstream_service_ms": 4900,
+                    "physical_attempt_count": 0, "physical_attempts": [],
+                }
+                stream.write(json.dumps(item) + "\n")
+            stream.write("not-json\n")
         index = SQLiteTelemetryIndex(str(log), str(temp / "index.sqlite"))
+        while index.ingest_once()["backlog"]:
+            pass
         telemetry = DashboardData(index)
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), StubGateway)
         threading.Thread(target=upstream.serve_forever, daemon=True).start()
         assets = Path(gateway.__file__).resolve().parent
         page = (assets / "dashboard.html").read_bytes()
+        admin_store = AdminAccountStore(str(temp / "dashboard-admin.json"))
+        admin_store.create("dashboard-smoke", "Dashboard-Smoke-Account-2026!")
         dashboard = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(
-            f"http://127.0.0.1:{upstream.server_address[1]}", "", page,
-            telemetry=telemetry, asset_dir=str(assets)))
+            f"http://127.0.0.1:{upstream.server_address[1]}", "dashboard-smoke-test-key", page,
+            telemetry=telemetry, asset_dir=str(assets), admin_store=admin_store))
         threading.Thread(target=dashboard.serve_forever, daemon=True).start()
         browser = None
         try:
@@ -109,7 +289,8 @@ def main():
                 "--disable-dev-shm-usage", "--remote-allow-origins=*",
                 "--remote-debugging-port=0", "--user-data-dir=" + str(temp / "profile"),
                 "about:blank",
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+               start_new_session=True)
             active_file = temp / "profile" / "DevToolsActivePort"
             deadline = time.time() + 15
             while time.time() < deadline and not active_file.exists():
@@ -124,11 +305,30 @@ def main():
             with urlopen(request, timeout=5) as response:
                 target = json.loads(response.read())
             ws = websocket.create_connection(target["webSocketDebuggerUrl"],
-                                             timeout=10, suppress_origin=True)
+                                             timeout=20, suppress_origin=True)
             try:
                 _cdp(ws, "Page.enable")
                 _cdp(ws, "Runtime.enable")
+                _cdp(ws, "Accessibility.enable")
+                _cdp(ws, "Emulation.setDeviceMetricsOverride", {
+                    "width": 1440, "height": 1000, "deviceScaleFactor": 1,
+                    "mobile": False,
+                }, 8)
                 _cdp(ws, "Page.navigate", {"url": f"http://127.0.0.1:{dashboard.server_address[1]}/"})
+                login = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const start = Date.now(); const poll = () => { const form = document.getElementById('login-form'); const gate = document.getElementById('login-gate'); if (form && gate && !gate.hidden) { document.getElementById('login-username').value = 'dashboard-smoke'; document.getElementById('login-password').value = 'Dashboard-Smoke-Account-2026!'; form.requestSubmit(); const check = () => { if (gate.hidden) resolve(true); else if (Date.now() - start > 5000) resolve(false); else setTimeout(check, 50); }; check(); } else if (Date.now() - start > 5000) resolve(false); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 15)["result"].get("value")
+                if not login:
+                    raise RuntimeError("dashboard operator sign-in did not complete")
+                _cdp(ws, "Runtime.evaluate", {
+                    "expression": "document.fonts.ready.then(() => true)",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 18)
+                font_loads = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "Promise.all([document.fonts.load('400 15px \\\"IBM Plex Sans\\\"', 'Locus operations'), document.fonts.load('400 15px \\\"IBM Plex Mono\\\"', '0123456789')]).then(items => items.map(faces => faces.length > 0))",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 18)["result"].get("value")
                 expression = """new Promise(resolve => {
                   const started = Date.now();
                   const poll = () => {
@@ -139,6 +339,14 @@ def main():
                         connected,
                         source: document.getElementById('source-label')?.textContent,
                         cachePage: !!document.querySelector('[data-view-panel="cache"]'),
+                        outcomeButtons: [...document.querySelectorAll('#outcome-breakdown button')].map(button => button.getAttribute('aria-label')),
+                        nonSuccess: document.getElementById('kpi-errors')?.textContent,
+                        evidenceNotice: document.getElementById('evidence-notice')?.textContent,
+                        readiness: document.getElementById('readiness-value')?.textContent,
+                        liveness: document.getElementById('liveness-value')?.textContent,
+                        providerEvidence: document.getElementById('overview-providers')?.textContent,
+                        fonts: {sans: document.fonts.check('400 15px "IBM Plex Sans"', 'Locus operations'),
+                          mono: document.fonts.check('400 15px "IBM Plex Mono"', '0123456789')},
                         css: [...document.styleSheets].some(s => s.href?.includes('dashboard.css'))});
                     } else setTimeout(poll, 100);
                   }; poll();
@@ -150,38 +358,224 @@ def main():
                 state = result["result"].get("value")
                 if not state or state.get("title") != "Locus · Operations":
                     raise RuntimeError(f"dashboard did not render: {state!r}")
-                if (state.get("value") != "1" or not state.get("cachePage") or
+                ax_nodes = _cdp(ws, "Accessibility.getFullAXTree").get("nodes", [])
+                accessible_names = [
+                    (node.get("role", {}).get("value", ""),
+                     node.get("name", {}).get("value", ""))
+                    for node in ax_nodes
+                ]
+                if (not any(role in ("img", "image") and "Requests and failures" in name
+                             for role, name in accessible_names) or
+                        not any(role == "button" and name.startswith("Verified success:")
+                                for role, name in accessible_names)):
+                    raise RuntimeError(
+                        "dashboard chart/outcome controls lack accessible names: "
+                        f"{[(role, name) for role, name in accessible_names if role != 'none' and (role in {'button', 'img', 'canvas', 'table'} or any(word in name.lower() for word in ('request', 'success', 'outcome')))]!r}")
+                if (state.get("value") != "10" or not state.get("cachePage") or
                         not state.get("css") or state.get("connected") != "Dashboard connected" or
-                        "wheel-smoke" not in (state.get("source") or "")):
-                    raise RuntimeError(f"dashboard telemetry/assets failed: {state!r}")
+                        "wheel-smoke" not in (state.get("source") or "") or
+                        len(state.get("outcomeButtons", [])) != 7 or
+                        state.get("nonSuccess") != "6" or
+                        state.get("readiness") != "Not monitored" or
+                        state.get("liveness") != "Alive" or
+                        "historical record" not in (state.get("evidenceNotice") or "") or
+                        font_loads != [True, True] or
+                        not state.get("fonts", {}).get("sans") or
+                        not state.get("fonts", {}).get("mono") or
+                        "419 observed requests" not in (state.get("providerEvidence") or "") or
+                        "metadata probing disabled" not in (state.get("providerEvidence") or "") or
+                        "metadata API reachable" in (state.get("providerEvidence") or "") or
+                        "request reliability unverified" not in (state.get("providerEvidence") or "")):
+                    raise RuntimeError(f"unmonitored gateway state failed: {state!r}")
+                source_warning = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { window.__originalFetch = window.fetch.bind(window); window.fetch = (input, ...args) => window.__originalFetch(input, ...args).then(async response => { if (!String(input).startsWith('/api/')) return response; const payload = await response.clone().json().catch(() => null); if (!payload?.completeness) return response; payload.completeness.gateway_source_match = false; const headers = new Headers(response.headers); headers.delete('content-length'); return new Response(JSON.stringify(payload), {status: response.status, statusText: response.statusText, headers}); }); document.getElementById('refresh').click(); const start = Date.now(); const poll = () => { const notice = document.getElementById('evidence-notice')?.textContent || ''; if (notice.includes('not reading the active gateway request log') && notice.includes('historical record')) resolve({notice, connected: document.getElementById('connection-label')?.textContent}); else if (Date.now() - start > 7000) resolve({notice, connected: document.getElementById('connection-label')?.textContent}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 9)["result"]["value"]
+                if (not source_warning or
+                        "not reading the active gateway request log" not in source_warning["notice"] or
+                        "historical record" not in source_warning["notice"] or
+                        source_warning["connected"] != "Dashboard connected"):
+                    raise RuntimeError(f"independent source and history warnings were not preserved: {source_warning!r}")
+                _cdp(ws, "Runtime.evaluate", {
+                    "expression": "window.fetch = window.__originalFetch",
+                    "returnByValue": True,
+                }, 3)
+                # Health activation is an operator-controlled startup change;
+                # the dashboard reflects it only after the status source does.
+                StubGateway.readiness_payload = _readiness_payload(probe_enabled=True)
+                active_state = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const start = Date.now(); const poll = () => { const readiness = document.getElementById('readiness-value')?.textContent; const evidence = document.getElementById('overview-providers')?.textContent || ''; if (readiness?.includes('provider unverified') && evidence.includes('stale · last known metadata API reachable') || Date.now() - start > 7000) resolve({readiness, evidence}); else setTimeout(poll, 100); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 8)["result"]["value"]
+                if (not active_state or
+                        active_state["readiness"] != "Dispatchable · provider unverified" or
+                        "stale · last known metadata API reachable" not in active_state["evidence"] or
+                        "request reliability unverified" not in active_state["evidence"]):
+                    raise RuntimeError(f"independent provider evidence state failed: {active_state!r}")
+                state["readiness"] = active_state["readiness"]
+                state["providerEvidence"] = active_state["evidence"]
+                controls = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=policies]').click(); setTimeout(() => { const policy = {generation: document.getElementById('policy-generation').textContent, route: document.getElementById('route-controls').textContent, permissions: document.querySelector('[name=client_permissions]').value}; document.querySelector('[data-view=credentials]').click(); setTimeout(() => resolve({...policy, credentials: document.getElementById('credential-rows').textContent, credentialStatus: document.getElementById('credentials-status').textContent}), 300); }, 300); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 17)["result"].get("value")
+                if (not controls or controls["generation"] != "Generation 7" or
+                        "staging" not in controls["route"] or "traffic:use" not in controls["permissions"] or
+                        "smoke-account" not in controls["credentials"] or
+                        "available" not in controls["credentialStatus"]):
+                    raise RuntimeError(f"operator policy/credential views failed: {controls!r}")
+                route_view = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=providers]').click(); const start = Date.now(); const poll = () => { const row = [...document.querySelectorAll('#provider-rows tr')].find(item => item.textContent.includes('staging')); if (row && row.children.length === 17) resolve({cells: row.children.length, state: row.children[5].textContent}); else if (Date.now() - start > 5000) resolve({cells: row?.children.length || 0, state: row?.children[5]?.textContent || ''}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 19)["result"].get("value")
+                if (not route_view or route_view["cells"] != 17 or
+                        "route-level eligible" not in route_view["state"]):
+                    raise RuntimeError(f"provider route state view failed: {route_view!r}")
+                token_view = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=traffic]').click(); const start = Date.now(); const poll = () => { const row = [...document.querySelectorAll('#token-investigation-rows tr')].find(item => item.textContent.includes('browser-smoke-client')); if (row || Date.now() - start > 7000) resolve({text: row?.textContent || '', cells: row?.children.length || 0, title: document.querySelector('#view-traffic h2')?.textContent || ''}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 20)["result"].get("value")
+                if (not token_view or token_view["cells"] != 10 or
+                        "3,100" not in token_view["text"] or
+                        "186,800" not in token_view["text"] or
+                        "97.4%" not in token_view["text"] or
+                        "small-output signal" not in token_view["text"]):
+                    raise RuntimeError(f"token consumption investigation did not render evidence: {token_view!r}")
+                token_detail = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const row = [...document.querySelectorAll('#token-investigation-rows tr')].find(item => item.textContent.includes('browser-smoke-client')); row?.querySelector('button')?.click(); const start = Date.now(); const poll = () => { const dialog = document.getElementById('request-dialog'); const text = dialog.textContent; if ((dialog.open && !text.includes('Loading request evidence')) || Date.now() - start > 5000) resolve({open: dialog.open, text}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 21)["result"].get("value")
+                if (not token_detail or not token_detail["open"] or
+                        "browser-token-large" not in token_detail["text"] or
+                        "Uncached input tokens" not in token_detail["text"] or
+                        "Caller identity" not in token_detail["text"] or
+                        "Context capacity" not in token_detail["text"]):
+                    raise RuntimeError(f"token request drilldown omitted attribution or provenance: {token_detail!r}")
+                _cdp(ws, "Runtime.evaluate", {
+                    "expression": "document.getElementById('close-request').click()",
+                    "returnByValue": True,
+                }, 22)
+                _cdp(ws, "Runtime.evaluate", {
+                    "expression": "document.querySelector('[data-view=overview]').click()",
+                    "returnByValue": True,
+                }, 18)
+                desktop_screenshot = Path("/tmp/locus-dashboard-smoke-desktop.png")
+                _capture_png(ws, desktop_screenshot, 9)
+                integrity = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const link = document.getElementById('ingestion-diagnostics-link'); if (!link) return resolve(null); link.click(); const start = Date.now(); const poll = () => { const active = document.querySelector('[data-view-panel=diagnostics]').classList.contains('active'); const text = document.getElementById('ingestion-issue-rows').textContent; if (active && text.includes('Invalid JSON') || Date.now() - start > 5000) resolve({active, text, summary: document.getElementById('ingestion-issue-summary').textContent}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 13)["result"]["value"]
+                if (not integrity or not integrity["active"] or
+                        "Invalid JSON" not in integrity["text"] or
+                        "1 indexed issue" not in integrity["summary"]):
+                    raise RuntimeError(f"ingestion diagnostics drilldown failed: {integrity!r}")
+                _cdp(ws, "Runtime.evaluate", {
+                    "expression": "document.querySelector('[data-view=overview]').click()",
+                    "returnByValue": True,
+                }, 14)
+                time.sleep(0.3)
+                filtered = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const button = [...document.querySelectorAll('#outcome-breakdown button')].find(x => x.getAttribute('aria-label')?.startsWith('Admission denial: 1')); if (!button) return resolve(null); button.click(); const start = Date.now(); const poll = () => { const row = [...document.querySelectorAll('#request-rows tr')].find(x => x.dataset.requestId === 'browser-smoke-denied'); if (row || Date.now() - start > 12000) resolve({view: document.querySelector('[data-view-panel=traffic]').classList.contains('active'), row: !!row, filter: document.getElementById('outcome-filter').value}); else setTimeout(poll, 100); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 3)["result"]["value"]
+                if (not filtered or not filtered["view"] or not filtered["row"] or
+                        filtered["filter"] != "admission_denial"):
+                    raise RuntimeError(f"outcome drilldown failed: {filtered!r}")
+                denied_detail = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const row = [...document.querySelectorAll('#request-rows tr')].find(x => x.dataset.requestId === 'browser-smoke-denied'); row.click(); const start = Date.now(); const poll = () => { const dialog = document.getElementById('request-dialog'); const text = dialog.textContent; if (dialog.open || Date.now() - start > 5000) resolve({open: dialog.open, text}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 11)["result"]["value"]
+                if (not denied_detail or not denied_detail["open"] or
+                        "browser-smoke-denied-attempt" in denied_detail["text"] or
+                        "Measured attempt phases" in denied_detail["text"]):
+                    raise RuntimeError(f"admission denial included provider timing evidence: {denied_detail!r}")
+                _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { document.getElementById('close-request').click(); document.querySelector('[data-view=overview]').click(); setTimeout(() => resolve(true), 700); })",
+                    "awaitPromise": True,
+                    "returnByValue": True,
+                }, 12)
+                long_row = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const start = Date.now(); const poll = () => { const button = [...document.querySelectorAll('#outcome-breakdown button')].find(x => x.getAttribute('aria-label')?.startsWith('Verified success:')); if (button) { button.click(); const find = () => { const rows = [...document.querySelectorAll('#request-rows tr')]; const row = rows.find(x => x.dataset.requestId === 'browser-smoke-long'); if (row || Date.now() - start > 10000) resolve({found: !!row, ids: rows.slice(0, 12).map(x => x.dataset.requestId), view: document.querySelector('[data-view-panel=traffic]').classList.contains('active'), filter: document.getElementById('outcome-filter').value}); else setTimeout(find, 50); }; find(); } else if (Date.now() - start > 5000) resolve(null); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 12)["result"]["value"]
+                if not long_row or not long_row["found"]:
+                    raise RuntimeError(f"long request did not appear after clearing the outcome filter: {long_row!r}")
+                _cdp(ws, "Runtime.evaluate", {
+                    "expression": "[...document.querySelectorAll('#request-rows tr')].find(x => x.dataset.requestId === 'browser-smoke-long')?.click()",
+                    "returnByValue": True,
+                }, 6)
+                waterfall = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const start = Date.now(); const poll = () => { const dialog = document.getElementById('request-dialog'); const text = dialog.textContent; if (dialog.open && text.includes('Measured attempt phases') || Date.now() - start > 5000) resolve({open: dialog.open, phases: text.includes('Response headers'), connect: text.includes('80 ms'), timing: text.includes('57.6 s')}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 7)["result"]["value"]
+                if (not waterfall or not waterfall["open"] or not waterfall["phases"] or
+                        not waterfall["connect"] or not waterfall["timing"]):
+                    raise RuntimeError(f"long-request latency waterfall failed: {waterfall!r}")
+                _cdp(ws, "Runtime.evaluate", {
+                    "expression": "document.getElementById('close-request').click()",
+                    "returnByValue": True,
+                }, 8)
+                failure_isolated = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=overview]').click(); setTimeout(() => { const originalFetch = window.fetch.bind(window); window.__seriesFailures = 0; window.fetch = (input, ...args) => { if (String(input).startsWith('/api/timeseries')) { window.__seriesFailures += 1; return Promise.reject(new Error('injected chart failure')); } return originalFetch(input, ...args); }; const range = document.getElementById('time-range'); range.value = '1h'; range.dispatchEvent(new Event('change')); const start = Date.now(); const poll = () => { const status = document.getElementById('overview-chart-status'); const connected = document.getElementById('connection-label').textContent; if (window.__seriesFailures && !status.hidden) { window.fetch = originalFetch; resolve({status: status.textContent, hidden: status.hidden, connected, injected: window.__seriesFailures}); } else if (Date.now() - start > 5000) { window.fetch = originalFetch; resolve({status: status.textContent, hidden: status.hidden, connected, injected: window.__seriesFailures}); } else setTimeout(poll, 50); }; poll(); }, 500); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 10)["result"]["value"]
+                if (not failure_isolated or failure_isolated["hidden"] or
+                        "injected chart failure" not in failure_isolated["status"] or
+                        failure_isolated["connected"] != "Dashboard connected"):
+                    raise RuntimeError(f"chart failure affected gateway status: {failure_isolated!r}")
                 _cdp(ws, "Emulation.setDeviceMetricsOverride", {
                     "width": 390, "height": 844, "deviceScaleFactor": 1,
                     "mobile": True,
-                }, 3)
+                }, 4)
                 mobile = _cdp(ws, "Runtime.evaluate", {
                     "expression": "({navVisible: getComputedStyle(document.getElementById('nav-toggle')).display !== 'none', width: innerWidth})",
                     "returnByValue": True,
-                }, 4)["result"]["value"]
+                }, 5)["result"]["value"]
                 if not mobile["navVisible"] or mobile["width"] != 390:
                     raise RuntimeError(f"mobile navigation failed: {mobile!r}")
+                mobile_overview = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=overview]').click(); setTimeout(() => resolve({title: document.getElementById('page-title').textContent, navOpen: document.body.classList.contains('nav-open'), viewport: innerWidth, documentWidth: document.documentElement.scrollWidth, outcomePanelWidth: Math.round(document.getElementById('outcome-breakdown').getBoundingClientRect().width)}), 300); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 6)["result"]["value"]
+                if (mobile_overview["title"] != "Overview" or
+                        mobile_overview["navOpen"] or
+                        mobile_overview["outcomePanelWidth"] <= 0):
+                    raise RuntimeError(f"mobile overview layout failed: {mobile_overview!r}")
+                mobile_screenshot = Path("/tmp/locus-dashboard-smoke-mobile.png")
+                _capture_png(ws, mobile_screenshot, 7)
                 navigation = _cdp(ws, "Runtime.evaluate", {
                     "expression": "document.getElementById('nav-toggle').click(); document.querySelector('[data-view=cache]').click(); document.getElementById('page-title').textContent",
                     "returnByValue": True,
-                }, 5)["result"]["value"]
+                }, 8)["result"]["value"]
                 if navigation != "Cache":
                     raise RuntimeError(f"mobile view navigation failed: {navigation!r}")
+                time.sleep(0.25)
                 print(json.dumps({"result": "PASS", "browser": "Chrome headless",
                                   "dashboard": state, "mobile": mobile,
-                                  "mobile_navigation": navigation}, sort_keys=True))
+                                  "mobile_overview": mobile_overview,
+                                  "failure_isolated": failure_isolated,
+                                  "integrity": integrity,
+                                  "mobile_navigation": navigation,
+                                  "screenshots": [str(desktop_screenshot),
+                                                  str(mobile_screenshot)]}, sort_keys=True))
             finally:
                 ws.close()
         finally:
             if browser is not None:
-                browser.terminate()
+                # Chrome launches renderer and utility children. Terminating
+                # only the browser parent can leave profile writers running
+                # while TemporaryDirectory removes the profile tree.
+                try:
+                    os.killpg(browser.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
                 try:
                     browser.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    browser.kill()
+                    try:
+                        os.killpg(browser.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    browser.wait(timeout=5)
             dashboard.shutdown()
             dashboard.server_close()
             upstream.shutdown()

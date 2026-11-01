@@ -5,14 +5,15 @@ import ipaddress
 import math
 import os
 import re
-from dataclasses import fields
+from dataclasses import fields, replace
 from collections.abc import Mapping
 from typing import Any, Dict, List
 from urllib.parse import urlsplit
 
 from gateway.routing import endpoint_id_from_url, validate_route_identities
+from gateway.environment import gateway_env
 from gateway.config_clients import (
-    ClientCredential, KNOWN_QUOTA_KEYS, _is_known_permission,
+    ClientCredential, INTEGER_QUOTA_KEYS, KNOWN_QUOTA_KEYS, _is_known_permission,
     _permission_token_error, _valid_client_name,
 )
 
@@ -28,15 +29,58 @@ def validate_gateway_config(config: GatewayConfig) -> str:
     if config.bind not in {"127.0.0.1", "::1", "localhost"}:
         raise ValueError("non-loopback gateway binding requires an explicitly authenticated deployment")
     if not config.provider_id.strip():
-        raise ValueError("FI_GW_PROVIDER_ID must be nonempty")
+        raise ValueError("LOCUS_PROVIDER_ID must be nonempty")
     if config.client_identity_mode not in {"cooperative", "authenticated"}:
         raise ValueError(
-            "FI_GW_CLIENT_IDENTITY_MODE must be 'cooperative' or 'authenticated'"
+            "LOCUS_CLIENT_IDENTITY_MODE must be 'cooperative' or 'authenticated'"
         )
+    if config.security_profile not in {"compatibility", "hardened"}:
+        raise ValueError(
+            "LOCUS_SECURITY_PROFILE must be 'compatibility' or 'hardened'")
     if config.client_identity_mode == "authenticated" and not config.client_credentials:
         raise ValueError(
-            "authenticated identity mode requires FI_GW_CLIENT_CREDENTIALS"
+            "authenticated identity mode requires LOCUS_CLIENT_CREDENTIALS"
         )
+    if config.security_profile == "hardened":
+        from gateway.config_routes import (
+            environment_overrides, resolve_environments,
+        )
+
+        if config.client_identity_mode != "authenticated":
+            raise ValueError(
+                "hardened security profile requires "
+                "LOCUS_CLIENT_IDENTITY_MODE=authenticated")
+        if not config.client_credentials:
+            raise ValueError(
+                "hardened security profile requires configured client credentials")
+        unauthenticated = sorted(
+            name for name in resolve_environments(config)
+            if getattr(replace(config, **environment_overrides(name, config)),
+                       "client_identity_mode", "cooperative") != "authenticated")
+        if unauthenticated:
+            raise ValueError(
+                "hardened security profile requires authenticated client "
+                "identity on every route (" + ", ".join(unauthenticated) + ")")
+        if config.allow_legacy_credential_passthrough:
+            raise ValueError(
+                "hardened security profile forbids legacy client-credential passthrough")
+        for credential in config.client_credentials:
+            grants = set(config.client_permissions.get(credential.name, ()))
+            missing = []
+            if "traffic:use" not in grants and "*" not in grants:
+                missing.append("traffic:use")
+            for prefix in ("provider:", "account:", "model:"):
+                scoped = {item for item in grants if item.startswith(prefix)}
+                if not scoped or prefix + "*" in scoped:
+                    missing.append(prefix[:-1])
+            if "*" in grants:
+                missing.append("no wildcard grant")
+            if missing:
+                raise ValueError(
+                    "hardened security profile requires explicit traffic and "
+                    "provider/account/model grants for client "
+                    f"{credential.name!r}; missing or broad: "
+                    + ", ".join(missing))
     # Every credential must carry a valid client name, and no two credentials
     # may claim the same name: the name IS the identity the credential
     # resolves to, so a duplicate makes one identity unreachable and
@@ -81,10 +125,10 @@ def validate_gateway_config(config: GatewayConfig) -> str:
             )
         secret_owners[credential.secret] = credential.name
     if any(name not in credential_names for name in config.priority_clients):
-        raise ValueError("FI_GW_PRIORITY_CLIENTS must name configured client credentials")
+        raise ValueError("LOCUS_PRIORITY_CLIENTS must name configured client credentials")
     if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}", name)
            for name in config.priority_clients):
-        raise ValueError("FI_GW_PRIORITY_CLIENTS contains an invalid client name")
+        raise ValueError("LOCUS_PRIORITY_CLIENTS contains an invalid client name")
     for grant_name in config.client_permissions:
         if not grant_name or not _valid_client_name(grant_name):
             raise ValueError(f"invalid client name {grant_name!r}")
@@ -108,20 +152,45 @@ def validate_gateway_config(config: GatewayConfig) -> str:
                 quota_value, (int, float)
             ):
                 raise ValueError(f"quota {quota_key!r} value must be a number")
+            if quota_key in INTEGER_QUOTA_KEYS and (
+                    not isinstance(quota_value, int)):
+                raise ValueError(f"quota {quota_key!r} value must be an integer")
             if not math.isfinite(float(quota_value)):
                 raise ValueError(f"quota {quota_key!r} value must be finite")
             if quota_value < 0:
                 raise ValueError(f"quota {quota_key!r} must not be negative")
+        if (float(grant.get("max_input_tokens_per_request", 0) or 0) > 0
+                and config.client_identity_mode != "authenticated"):
+            raise ValueError(
+                "max_input_tokens_per_request requires authenticated client identity")
+    if config.client_quotas or config.client_permissions:
+        # Per-client grants are enforced only for authenticated principals:
+        # cooperative labels always receive the default grants, so a grant
+        # under cooperative identity claims a limit that label rotation
+        # evades. Mirror the max_input_tokens_per_day rule: every
+        # effective route must select authenticated identity.
+        from gateway.config_routes import (
+            environment_overrides, resolve_environments,
+        )
+        insecure = sorted(
+            name for name in resolve_environments(config)
+            if getattr(replace(config, **environment_overrides(name, config)),
+                       "client_identity_mode", "cooperative") != "authenticated")
+        if insecure:
+            raise ValueError(
+                "per-client permissions/quotas require authenticated client "
+                "identity on every route; cooperative identity receives "
+                "only the default grants (" + ", ".join(insecure) + ")")
     if config.client_identity_mode == "authenticated":
         for grant_name in config.client_permissions:
             if grant_name not in credential_names:
                 raise ValueError(
-                    f"FI_GW_CLIENT_PERMISSIONS names unknown client {grant_name!r}"
+                    f"LOCUS_CLIENT_PERMISSIONS names unknown client {grant_name!r}"
                 )
         for quota_name in config.client_quotas:
             if quota_name not in credential_names:
                 raise ValueError(
-                    f"FI_GW_CLIENT_QUOTAS names unknown client {quota_name!r}"
+                    f"LOCUS_CLIENT_QUOTAS names unknown client {quota_name!r}"
                 )
     for provider_name, provider_limit in (
             config.provider_limits or {}).items():
@@ -145,6 +214,14 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         raise ValueError("maximum queue size must not be negative")
     if config.max_body_size <= 0:
         raise ValueError("maximum request body size must be positive")
+    if config.input_guard_mode not in {"observe", "enforce"}:
+        raise ValueError("LOCUS_INPUT_GUARD_MODE must be 'observe' or 'enforce'")
+    for field_name in ("input_warn_tokens", "input_hard_limit_tokens"):
+        value = getattr(config, field_name)
+        if isinstance(value, bool) or value < 0:
+            raise ValueError(f"{field_name} must not be negative")
+    if config.request_cost_warn_usd < 0:
+        raise ValueError("LOCUS_REQUEST_COST_WARN_USD must not be negative")
     if config.default_max_output_tokens < 0:
         raise ValueError(
             "default maximum output tokens must not be negative")
@@ -228,6 +305,14 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         raise ValueError("request body timeout must be positive")
     if config.request_header_timeout <= 0:
         raise ValueError("request header timeout must be positive")
+    try:
+        from gateway.security.source_attribution import parse_trusted_proxy_cidrs
+        canonical_proxies = parse_trusted_proxy_cidrs(
+            ",".join(config.trusted_proxy_cidrs))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("LOCUS_TRUSTED_PROXY_CIDRS is invalid") from exc
+    if canonical_proxies != tuple(config.trusted_proxy_cidrs):
+        raise ValueError("LOCUS_TRUSTED_PROXY_CIDRS must contain canonical networks")
     if config.max_inbound_connections <= 0:
         raise ValueError("maximum inbound connections must be positive")
     endpoint = endpoint_id_from_url(config.upstream)
@@ -243,7 +328,7 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         for name in envs:
             if name not in config.environment_providers:
                 raise ValueError(
-                    f"FI_GW_ENVIRONMENT_PROVIDERS omits configured environment "
+                    f"LOCUS_ENVIRONMENT_PROVIDERS omits configured environment "
                     f"{name!r}; every environment must be mapped when the "
                     "binding table is non-empty"
                 )
@@ -258,16 +343,15 @@ def validate_gateway_config(config: GatewayConfig) -> str:
                 resolve_name(provider)
             except UnknownProviderError as exc:
                 raise ValueError(
-                    f"FI_GW_ENVIRONMENT_PROVIDERS maps {environment!r} to "
+                    f"LOCUS_ENVIRONMENT_PROVIDERS maps {environment!r} to "
                     f"unknown provider {provider!r}"
                 ) from exc
     for name, upstream in envs.items():
         parsed = urlsplit(upstream)
-        scoped_key = os.environ.get(
-            f"FI_GW_{name.upper().replace('-', '_')}_API_KEY", ""
-        )
+        scoped_key = gateway_env(
+            f"LOCUS_{name.upper().replace('-', '_')}_API_KEY", "") or ""
         if name == config.provider_id:
-            scoped_key = scoped_key or os.environ.get("FI_GW_API_KEY", "")
+            scoped_key = scoped_key or gateway_env("API_KEY", "") or ""
         host = (parsed.hostname or "").lower()
         loopback = host == "localhost"
         try:
@@ -278,7 +362,7 @@ def validate_gateway_config(config: GatewayConfig) -> str:
                 and not config.allow_insecure_upstream_auth):
             raise ValueError(
                 f"environment={name} sends an upstream API key over cleartext HTTP; "
-                "set FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH=1 only if explicitly intended"
+                "set LOCUS_ALLOW_INSECURE_UPSTREAM_AUTH=1 only if explicitly intended"
             )
     validate_route_identities([
         {"model": "__catalog__", "provider": name, "endpoint": endpoint_id_from_url(url)}

@@ -13,6 +13,7 @@ Rules:
 from __future__ import annotations
 
 from typing import Callable, Dict, List, Mapping, Optional
+from gateway.environment import gateway_env
 
 from gateway.providers.anthropic import AnthropicAdapter
 from gateway.providers.base import (
@@ -24,7 +25,10 @@ from gateway.providers.base import (
     ProviderTarget,
     UnknownProviderError,
 )
-from gateway.providers.freeinference import FreeInferenceAdapter
+from gateway.providers.freeinference import (
+    FreeInferenceAdapter,
+    FreeInferenceStagingAdapter,
+)
 from gateway.providers.llama_cpp import LlamaCppAdapter
 from gateway.providers.meta import MetaAdapter
 from gateway.providers.meta_model_api import MetaModelApiAdapter
@@ -32,7 +36,11 @@ from gateway.providers.nvidia_nim import NvidiaNimAdapter
 from gateway.providers.ollama import OllamaAdapter
 from gateway.providers.openai import OpenAIAdapter
 from gateway.providers.openai_compatible import OpenAICompatibleAdapter
-from gateway.providers.openrouter import OpenRouterAdapter, OpenRouterConfig
+from gateway.providers.openrouter import (
+    OpenRouterAdapter,
+    OpenRouterConfig,
+    OpenRouterJevAdapter,
+)
 from gateway.providers.typesafe import TypeSafeAdapter
 
 #: Deterministic default provider (the incumbent). Selection must be explicit.
@@ -42,28 +50,36 @@ DEFAULT_PROVIDER = "freeinference"
 def _stripped_env(name: str) -> str:
     """Read an env var, trimmed; empty means unset (the registry is the
     composition root: the provider package itself never imports os.environ)."""
-    import os
-
-    return (os.environ.get(name) or "").strip()
+    return (gateway_env(name, "") or "").strip()
 
 
 def _create_openrouter() -> OpenRouterAdapter:
     """Build the OpenRouter adapter, reading optional leaderboard-attribution
     configuration from the environment (stripped; empty means unset)."""
     return OpenRouterAdapter(OpenRouterConfig(
-        http_referer=_stripped_env("FI_GW_OPENROUTER_HTTP_REFERER"),
-        title=_stripped_env("FI_GW_OPENROUTER_TITLE"),
+        http_referer=_stripped_env("LOCUS_OPENROUTER_HTTP_REFERER"),
+        title=_stripped_env("LOCUS_OPENROUTER_TITLE"),
+    ))
+
+
+def _create_openrouter_jev() -> OpenRouterJevAdapter:
+    """Create Jev's isolated OpenRouter adapter identity with same headers."""
+    return OpenRouterJevAdapter(OpenRouterConfig(
+        http_referer=_stripped_env("LOCUS_OPENROUTER_HTTP_REFERER"),
+        title=_stripped_env("LOCUS_OPENROUTER_TITLE"),
     ))
 
 #: Factory signatures so registry-built adapters take no constructor state.
 _ADAPTER_FACTORIES: Dict[str, Callable[[], ProviderAdapter]] = {
     "freeinference": FreeInferenceAdapter,
+    "freeinference_staging": FreeInferenceStagingAdapter,
     "openai": OpenAIAdapter,
     "openai_compatible": OpenAICompatibleAdapter,
     "anthropic": AnthropicAdapter,
     "ollama": OllamaAdapter,
     "llama_cpp": LlamaCppAdapter,
     "openrouter": _create_openrouter,
+    "openrouter_jev": _create_openrouter_jev,
     "typesafe": TypeSafeAdapter,
     "nvidia_nim": NvidiaNimAdapter,
     "meta": MetaAdapter,
@@ -74,6 +90,7 @@ _ADAPTER_FACTORIES: Dict[str, Callable[[], ProviderAdapter]] = {
 _ALIASES: Mapping[str, str] = {
     "fi": "freeinference",
     "freeinference": "freeinference",
+    "freeinference_staging": "freeinference_staging",
     "openai": "openai",
     "openai_compatible": "openai_compatible",
     "anthropic": "anthropic",
@@ -83,6 +100,7 @@ _ALIASES: Mapping[str, str] = {
     "llamacpp": "llama_cpp",
     "llama-cpp": "llama_cpp",
     "openrouter": "openrouter",
+    "openrouter_jev": "openrouter_jev",
     "typesafe": "typesafe",
     "open_router": "openrouter",
     "nvidia_nim": "nvidia_nim",

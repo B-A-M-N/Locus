@@ -15,6 +15,7 @@ identifier, while two distinct long identifiers still stay distinguishable.
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -22,6 +23,7 @@ __all__ = [
     "MAX_LOG_FIELD_LENGTH",
     "RequestLogEntry",
     "bounded_log_field",
+    "opaque_credential_reference",
     "counting_body_iter",
 ]
 
@@ -37,6 +39,8 @@ __all__ = [
 #: ORIGINAL value -- this bound applies to the log record only.
 MAX_LOG_FIELD_LENGTH = 128
 _LOG_FIELD_PREFIX_LENGTH = 64
+MAX_CORRELATION_ID_LENGTH = 96
+_CORRELATION_ID = re.compile(r"^[A-Za-z0-9_.:#-]{1,96}$")
 
 
 def bounded_log_field(value: str) -> str:
@@ -52,6 +56,54 @@ def bounded_log_field(value: str) -> str:
         return value
     digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
     return value[:_LOG_FIELD_PREFIX_LENGTH] + "#" + digest
+
+
+def opaque_credential_reference(identity: str, version: str = "") -> str:
+    """Fingerprint an upstream credential identity/version, never its secret."""
+    identity = str(identity or "")
+    if not identity:
+        return ""
+    material = identity + ("\0" + str(version) if version else "")
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
+def client_correlation_id(value: Any) -> str:
+    """Accept a bounded client-asserted correlation token, never authority.
+
+    Invalid or oversized values are dropped instead of truncated so two
+    different session identities cannot collapse onto the same log key.
+    Callers must keep these values separate from authenticated identity.
+    """
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    return value if _CORRELATION_ID.fullmatch(value) else ""
+
+
+def delivery_evidence(entry: Any) -> str:
+    """Describe observed stream/delivery facts without claiming client receipt."""
+    if not bool(getattr(entry, "stream_requested", False)):
+        return "non_stream_delivery_unmeasured"
+    terminal = getattr(entry, "terminal_event_present", None)
+    downstream = str(getattr(entry, "downstream_outcome", "") or "")
+    outcome = str(getattr(entry, "final_gateway_outcome", "") or "")
+    if terminal is True and downstream == "disconnected":
+        return "upstream_terminal_seen_downstream_disconnected"
+    if terminal is True and (downstream == "delivery_failed"
+                             or outcome == "delivery_failed"):
+        return "upstream_terminal_seen_delivery_failed"
+    if terminal is True and outcome == "success":
+        return "upstream_terminal_and_gateway_write_complete"
+    if terminal is False and (downstream == "delivery_failed"
+                              or outcome == "delivery_failed"):
+        return "delivery_failed_before_upstream_terminal"
+    if terminal is False and downstream == "disconnected":
+        return "downstream_disconnected_before_upstream_terminal"
+    if terminal is False:
+        return "upstream_terminal_missing"
+    if outcome in {"uncertain_outcome", "client_disconnected"}:
+        return "stream_outcome_uncertain"
+    return "stream_delivery_unverified"
 
 
 def counting_body_iter(body_iter, counter):
@@ -80,8 +132,19 @@ class RequestLogEntry:
     timestamp_started: float = 0.0
     timestamp_completed: float = 0.0
     duration_ms: float = 0.0
+    #: Time from proxy-handler entry to the first provider-send boundary.
+    #: Admission wait is also recorded separately for attribution.
+    proxy_entry_to_first_attempt_start_ms: Optional[float] = None
+    proxy_entry_to_admission_ms: Optional[float] = None
+    admission_return_to_first_attempt_start_ms: Optional[float] = None
     admission_state: str = ""
     admission_wait_ms: float = 0.0
+    # Queue-entry evidence is tri-state on disk: None means an older record
+    # did not capture it, while new admission decisions set True/False.
+    entered_queue: Optional[bool] = None
+    queue_wait_ms: Optional[float] = None
+    admission_denied: Optional[bool] = None
+    queue_rejection_reason: str = ""
     #: Upstream service time for the final physical attempt, measured from the
     #: monotonic per-attempt start. Deliberately separate from ``duration_ms``
     #: (whole logical request) and ``admission_wait_ms`` (queue) so a slow
@@ -89,19 +152,49 @@ class RequestLogEntry:
     upstream_service_ms: float = 0.0
     stream_requested: bool = False
     client: str = ""
-    #: Loopback TCP peer tuple for joining a request to OS-level socket
-    #: provenance. Empty for non-loopback peers; never an identity signal.
+    #: Accepted TCP peer and effective source evidence. These are provenance
+    #: only: IP addresses never authenticate a caller or identify a machine.
     peer_address: str = ""
     peer_port: int = 0
-    #: Non-reversible fingerprint of the credential that authenticated this
-    #: request (empty for cooperative identities). Proves which credential
-    #: generation served the attempt without ever recording the secret.
+    source_ip: str = ""
+    source_ip_evidence: str = "unknown"
+    client_machine_label: str = ""
+    client_machine_evidence: str = "unknown"
+    #: Hostname selected by the configured bound route. This is the intended
+    #: destination, not proof of DNS resolution, remote peer, or public egress.
+    provider_destination_host: str = ""
+    upstream_peer_address: str = ""
+    outbound_local_address: str = ""
+    public_egress_address: str = ""
+    outbound_address_evidence: str = "unknown"
+    #: Non-reversible fingerprint of the inbound caller credential, when the
+    #: client used authenticated identity mode. This is not the upstream
+    #: provider credential selected by routing.
     credential_id: str = ""
+    #: Outbound provider credential identity is recorded separately from the
+    #: inbound caller identity. References are hashes of routing identity and
+    #: version; the key fingerprint hashes the selected secret without storing
+    #: it. Empty fingerprint means the outbound credential was not known.
+    upstream_credential_mode: str = ""
+    upstream_credential_reference: str = ""
+    upstream_credential_version_reference: str = ""
+    upstream_credential_fingerprint: str = ""
     #: Which identity policy produced this principal: "cooperative" or
     #: "authenticated".
     client_identity_mode: str = ""
+    # Client-asserted Muse correlation only. These values are untrusted
+    # grouping metadata and must never influence authorization or scheduling.
+    muse_instance_id: str = ""
+    muse_session_id: str = ""
+    muse_thread_id: str = ""
+    muse_turn_id: str = ""
+    muse_request_kind: str = ""
     session_id: str = ""
     runtime_generation: int = 0
+    # Effective unknown-execution replay policy pinned to this request's
+    # runtime generation. Optional to preserve the distinction between
+    # legacy records that never captured the policy and current records.
+    lifecycle_v2: Optional[bool] = None
     build_commit: str = ""
     code_identity: str = ""
     endpoint: str = ""
@@ -127,6 +220,9 @@ class RequestLogEntry:
     retry_admission_reason: str = ""
     remaining_retry_budget_ms: int = 0
     physical_attempt_count: int = 0
+    # Coordinator lifecycle slots can include a pre-dispatch refusal. Keep
+    # them separate from provider-adapter attempt results above.
+    lifecycle_attempt_count: int = 0
     estimated_tokens_basis: str = "serialized_json_bytes_conservative_estimate"
     provider_error_code: str = ""
     provider_error_type: str = ""
@@ -144,6 +240,19 @@ class RequestLogEntry:
     actual_output_tokens: int = -1
     token_estimator_calibration_samples: int = 0
     actual_token_estimate_basis: str = "serialized_bytes_fallback"
+    input_policy_mode: str = "observe"
+    input_policy_state: str = "not_evaluated"
+    input_policy_limit: int = 0
+    input_policy_limit_source: str = "unset"
+    input_policy_estimate_basis: str = ""
+    context_capacity: str = "not_checked"
+    context_prompt_estimate: int = -1
+    context_prompt_upper_bound: int = -1
+    context_reserved_output_tokens: int = -1
+    context_estimation_basis: str = ""
+    estimated_request_cost_usd: float | None = None
+    request_cost_provenance: str = "unavailable"
+    request_cost_warning: bool = False
     request_kind: str = ""
     request_priority: int = 1
     request_size_bucket: str = ""
@@ -169,6 +278,7 @@ class RequestLogEntry:
     cancellation_cause: str = ""
     upstream_outcome: str = ""
     downstream_outcome: str = ""
+    delivery_evidence: str = ""
     retry_budget_exhausted: bool = False
     upstream_request_id: str = ""
     timeout_phase: str = ""

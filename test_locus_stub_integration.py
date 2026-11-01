@@ -315,7 +315,7 @@ def test_stub_reported_as_success_is_the_bug_we_are_fixing():
 
 
 def test_repeated_stub_exhausts_bound_and_never_succeeds():
-    """Bound must be small: 2 retries, then a loud 503. Not an unbounded storm."""
+    """Repeated warmup output must stay within two physical dispatches."""
     log = "/tmp/fi_it_exhaust.jsonl"
     if os.path.exists(log):
         os.remove(log)
@@ -326,8 +326,9 @@ def test_repeated_stub_exhausts_bound_and_never_succeeds():
     assert b"GATEWAY_PROVIDER_STUB" in body
     assert REAL_WARMUP_TEXT.encode() not in body, \
         "stub text leaked to the client as if it were an answer"
-    # The bound is what keeps this cheap.
-    assert upstream_calls <= 4, f"too many upstream attempts: {upstream_calls}"
+    # One initial request plus at most one bounded retry. A completed
+    # non-idempotent inference is normally stopped after its first stub.
+    assert upstream_calls <= 2, f"too many upstream attempts: {upstream_calls}"
     entries = read_log(log)
     assert any(e.get("stub_reason") for e in entries)
     serialized = json.dumps(entries)

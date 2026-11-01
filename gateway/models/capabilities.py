@@ -44,14 +44,22 @@ class ModelCapabilities:
     """Frozen capability record for one model on one target.
 
     ``features`` is the set of supported feature names; ``context_window`` is
-    the maximum prompt+completion token budget (``None`` means unbounded/unknown
-    and is treated as unlimited for routing purposes). ``metadata`` carries any
+    the maximum prompt+completion token budget (``None`` means unknown and is
+    allowed as an unverified capability for compatibility). ``metadata`` carries any
     per-model extras (price tier, deprecation notes, ...).
     """
 
     features: FrozenSet[str] = frozenset()
     context_window: int | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for key in ("input_token_hard_limit", "input_token_warn_limit"):
+            if key not in self.metadata:
+                continue
+            value = self.metadata[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"model capability {key!r} must be a non-negative integer")
 
     def has_feature(self, feature: str) -> bool:
         return feature in self.features

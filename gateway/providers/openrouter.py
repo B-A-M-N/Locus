@@ -445,3 +445,9 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
         )
 
     # -- usage (inherited; the OpenAI usage block is OpenRouter's too) -----------------
+
+
+class OpenRouterJevAdapter(OpenRouterAdapter):
+    """Jev's dedicated OpenRouter account as a distinct provider identity."""
+
+    name = "openrouter_jev"

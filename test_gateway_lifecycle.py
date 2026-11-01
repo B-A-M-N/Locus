@@ -448,9 +448,18 @@ class TestRetrySafetyPolicy(unittest.TestCase):
         req = self._dispatched()
         attempt = req.begin_attempt()
         req.complete_attempt(attempt, status=503, outcome_category="upstream_5xx")
-        decision = req.evaluate_retry(attempt)
+        decision = req.evaluate_retry(
+            attempt, idempotent=True, provider_supports_retry=True)
         self.assertEqual(decision.action, RetryDecision.RETRY_ALLOWED)
         self.assertTrue(decision.reason)
+
+    def test_executed_failure_needs_explicit_request_and_provider_retry_support(self):
+        req = self._dispatched()
+        attempt = req.begin_attempt()
+        req.complete_attempt(attempt, status=503, outcome_category="upstream_5xx")
+        decision = req.evaluate_retry(attempt, idempotent=True)
+        self.assertEqual(decision.action, RetryDecision.RETRY_REFUSED)
+        self.assertIn("does not declare retry support", decision.reason)
 
     def test_non_idempotent_operation_never_auto_retried(self):
         req = self._dispatched()
@@ -504,7 +513,8 @@ class TestRetrySafetyPolicy(unittest.TestCase):
         req = self._dispatched()
         attempt = req.begin_attempt()
         req.complete_attempt(attempt, status=400, outcome_category="bad_request")
-        decision = req.evaluate_retry(attempt)
+        decision = req.evaluate_retry(
+            attempt, idempotent=True, provider_supports_retry=True)
         self.assertEqual(decision.action, RetryDecision.RETRY_REFUSED)
 
     def test_edge_rejection_refused_via_existing_policy(self):
@@ -537,7 +547,8 @@ class TestRetrySafetyPolicy(unittest.TestCase):
         req = self._dispatched()
         attempt = req.begin_attempt()
         req.complete_attempt(attempt, status=503, outcome_category="upstream_5xx")
-        decision = req.evaluate_retry(attempt)
+        decision = req.evaluate_retry(
+            attempt, idempotent=True, provider_supports_retry=True)
         with self.assertRaises(TypeError):
             bool(decision)
         self.assertTrue(decision.allowed)
@@ -594,6 +605,43 @@ class TestExistingHelperRegressions(unittest.TestCase):
         self.assertEqual(kind_to_priority("primary"), 0)
         self.assertEqual(kind_to_priority("classifier"), 2)
         self.assertEqual(kind_to_priority("mystery"), 1)
+
+    def test_muse_foreground_priority_uses_trusted_identity_not_model_name(self):
+        import json
+        from gateway.retries import classify_request_kind
+
+        body = json.dumps({
+            "model": "MiniMax-M3.1-Flash",
+            "messages": [{"role": "user", "content": "inspect"}],
+        }).encode()
+        path = "/v1/chat/completions"
+
+        self.assertEqual(classify_request_kind(
+            body, path=path, method="POST",
+            trusted_muse_foreground=True), "primary")
+        self.assertEqual(classify_request_kind(
+            body, path=path, method="POST",
+            trusted_muse_foreground=False), "unknown")
+
+        muse_named = json.dumps({
+            "model": "muse-spark-1.3-contributor",
+            "messages": [{"role": "user", "content": "inspect"}],
+        }).encode()
+        self.assertEqual(classify_request_kind(
+            muse_named, path=path, method="POST",
+            trusted_muse_foreground=False), "unknown")
+
+    def test_allowlisted_foreground_does_not_prioritize_ancillary_routes(self):
+        import json
+        from gateway.retries import classify_request_kind
+
+        body = json.dumps({"model": "MiniMax-M3.1-Flash"}).encode()
+        self.assertEqual(classify_request_kind(
+            body, "foreground", path="/v1/batches", method="POST",
+            trusted_muse_foreground=True), "classifier")
+        self.assertEqual(classify_request_kind(
+            body, "foreground", path="/v1/models", method="GET",
+            trusted_muse_foreground=True), "classifier")
 
     def test_large_retry_budgets_are_configurable_from_environment(self):
         with patch.dict("os.environ", {

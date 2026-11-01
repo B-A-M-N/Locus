@@ -39,6 +39,16 @@ def _base_config(**overrides) -> GatewayConfig:
 
 
 class TestParseEnvironmentProviders(unittest.TestCase):
+    def test_unverified_rotation_policy_uses_locus_setting(self) -> None:
+        with mock.patch.dict(os.environ, {
+            "LOCUS_ALLOW_UNVERIFIED_CREDENTIAL_ROTATION": "1",
+        }, clear=True):
+            self.assertTrue(
+                GatewayConfig.from_env().allow_unverified_credential_rotation)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(
+                GatewayConfig.from_env().allow_unverified_credential_rotation)
+
     def test_stream_profile_honors_locus_precedence_and_legacy_alias(self) -> None:
         with mock.patch.dict(os.environ, {
             "LOCUS_STREAM_RESPONSE_PROFILE": "interactive",
@@ -129,6 +139,64 @@ class TestParseEnvironmentProviders(unittest.TestCase):
 
 
 class TestProviderForEnvironment(unittest.TestCase):
+    def test_bundled_launcher_defaults_to_safe_retry_lifecycle(self) -> None:
+        from ops.launch_locus import configure_retry_safety_default
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            configure_retry_safety_default()
+            self.assertEqual(os.environ.get("LOCUS_LIFECYCLE_V2"), "1")
+
+    def test_bundled_launcher_preserves_explicit_retry_compatibility_choice(self) -> None:
+        from ops.launch_locus import configure_retry_safety_default
+
+        with mock.patch.dict(os.environ, {
+                "LOCUS_LIFECYCLE_V2": "false"}, clear=True):
+            configure_retry_safety_default()
+            self.assertEqual(os.environ.get("LOCUS_LIFECYCLE_V2"), "false")
+        with mock.patch.dict(os.environ, {
+                "LOCUS_LEGACY_UNKNOWN_RETRY": "1"}, clear=True):
+            configure_retry_safety_default()
+            self.assertNotIn("LOCUS_LIFECYCLE_V2", os.environ)
+
+    def test_bundled_routes_have_distinct_provider_identities(self) -> None:
+        from ops.launch_locus import PROVIDERS, UPSTREAMS
+        from gateway.config_routes import parse_upstream_spec
+
+        bindings = parse_environment_providers(PROVIDERS)
+        self.assertEqual(len(bindings), len(set(bindings.values())))
+        self.assertEqual(bindings["staging"], "freeinference_staging")
+        self.assertEqual(bindings["jev"], "openrouter_jev")
+        config = _base_config(
+            upstreams=parse_upstream_spec(UPSTREAMS),
+            environment_providers=bindings,
+        )
+        validate_gateway_config(config)
+
+    def test_freeinference_staging_is_a_distinct_provider(self) -> None:
+        config = _base_config(
+            upstreams={"staging": "https://staging.freeinference.org"},
+            environment_providers={
+                "freeinference": "freeinference",
+                "staging": "freeinference_staging",
+            },
+        )
+        validate_gateway_config(config)
+        self.assertEqual(
+            provider_for_environment(config, "freeinference"), "freeinference")
+        self.assertEqual(
+            provider_for_environment(config, "staging"), "freeinference_staging")
+
+    def test_jev_uses_its_dedicated_openrouter_provider_identity(self) -> None:
+        config = _base_config(
+            upstreams={"jev": "https://openrouter.ai/api/v1"},
+            environment_providers={
+                "freeinference": "freeinference",
+                "jev": "openrouter_jev",
+            },
+        )
+        validate_gateway_config(config)
+        self.assertEqual(provider_for_environment(config, "jev"), "openrouter_jev")
+
     def test_mapped_environment_returns_bound_provider(self) -> None:
         config = _base_config(
             environment_providers={

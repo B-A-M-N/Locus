@@ -50,6 +50,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         # backlog of five caused connection resets before gateway admission
         # could apply its own queue and deadline policy.
         worker_limit = max(1, int(max_workers))
+        self._worker_limit = worker_limit
         self.request_queue_size = max(128, min(2048, worker_limit * 2))
         self._worker_slots = threading.BoundedSemaphore(
             worker_limit)
@@ -57,6 +58,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._stopping = threading.Event()
         self._active_lock = threading.Lock()
         self._active_requests = 0
+        self._waiting_for_worker = 0
         super().__init__(server_address, handler_class)
 
     @property
@@ -65,16 +67,40 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         with self._active_lock:
             return self._active_requests
 
+    @property
+    def worker_pool_snapshot(self) -> dict:
+        """Bounded, content-free snapshot of accepted HTTP worker use."""
+        with self._active_lock:
+            active = self._active_requests
+            waiting = self._waiting_for_worker
+        return {
+            "available": True,
+            "limit": self._worker_limit,
+            "active": active,
+            "waiting_for_worker": waiting,
+            "saturated": active >= self._worker_limit,
+        }
+
     def process_request(self, request, client_address):
         # Do not create unbounded request threads or immediately reset a
         # burst of otherwise healthy clients. The serve loop waits in short,
         # interruptible slices for a worker; excess sockets stay in the
         # kernel's bounded listen backlog until capacity opens.
         acquired = False
-        while not self._stopping.is_set():
-            if self._worker_slots.acquire(timeout=0.1):
-                acquired = True
-                break
+        waiting = False
+        try:
+            while not self._stopping.is_set():
+                if self._worker_slots.acquire(timeout=0.1):
+                    acquired = True
+                    break
+                if not waiting:
+                    with self._active_lock:
+                        self._waiting_for_worker += 1
+                    waiting = True
+        finally:
+            if waiting:
+                with self._active_lock:
+                    self._waiting_for_worker -= 1
         if not acquired:
             request.close()
             return
@@ -88,7 +114,6 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 self._active_requests -= 1
             self._worker_slots.release()
             raise
-
     def shutdown(self):
         # Wake a serve loop waiting for a worker slot before asking the
         # stdlib loop to stop. Active workers remain daemonized and are
@@ -103,6 +128,77 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             with self._active_lock:
                 self._active_requests -= 1
             self._worker_slots.release()
+
+
+def runtime_capacity_snapshot(server: Any, controllers: Any) -> dict:
+    """Join bounded HTTP worker occupancy with admission-owned counters.
+
+    The server owns worker counts; admission controllers own queued and
+    admitted upstream work. This function only projects those existing
+    authorities and does not make an admission or scheduling decision.
+    """
+    worker_snapshot = getattr(server, "worker_pool_snapshot", None)
+    if callable(worker_snapshot):
+        try:
+            workers = dict(worker_snapshot())
+        except Exception:
+            workers = {"available": False}
+    elif isinstance(worker_snapshot, dict):
+        workers = dict(worker_snapshot)
+    else:
+        workers = {"available": False}
+
+    if isinstance(controllers, dict):
+        entries = controllers.items()
+    else:
+        entries = enumerate(controllers or ())
+    active = 0
+    queued = 0
+    rejection_by_route = {}
+    limits_by_route = {}
+    for name, controller in entries:
+        try:
+            snapshot = controller.get_status()
+        except Exception:
+            continue
+        active += max(0, int(snapshot.get("active_upstream", 0) or 0))
+        queued += max(0, int(snapshot.get("queued", 0) or 0))
+        reason = str(snapshot.get("last_rejection_reason", "") or "")
+        if reason:
+            rejection_by_route[str(name)] = reason[:96]
+        config = getattr(controller, "config", None)
+        budget = getattr(controller, "shared_budget", None)
+        budget_config = getattr(budget, "config", None)
+        if config is not None:
+            limits_by_route[str(name)] = {
+                "route_global": getattr(config, "max_concurrent_global", None),
+                "route_client": getattr(config, "max_concurrent_per_client", None),
+                "route_credential": getattr(
+                    config, "max_concurrent_per_credential", None),
+                "route_model": getattr(config, "max_concurrent_per_model", None),
+                "model_ceiling": getattr(config, "model_max_concurrent", None),
+                "provider_limits": dict(
+                    getattr(config, "provider_limits", {}) or {}),
+                "queue_size": getattr(config, "max_queue_size", None),
+                "queued_per_client": getattr(
+                    config, "max_queued_per_client", None),
+                "queue_wait_seconds": getattr(
+                    config, "max_queue_wait_seconds", None),
+                "shared_global": getattr(
+                    budget_config, "max_concurrent_global", None),
+                "shared_client": getattr(
+                    budget_config, "max_concurrent_per_client", None),
+                "shared_credential": getattr(
+                    budget_config, "max_concurrent_per_credential", None),
+            }
+    return {
+        "worker_pool": workers,
+        "admitted_inflight_streams": active,
+        "workers_waiting_for_admission": queued,
+        "admission_queue_depth": queued,
+        "last_rejection_by_route": rejection_by_route,
+        "admission_limits_by_route": limits_by_route,
+    }
 
 
 def _iter_controllers(controllers: Any) -> list:
@@ -211,6 +307,7 @@ def shutdown_runtime(
     cancel_event: Any = None,
     accounting_service: Any = None,
     runtime: Any = None,
+    health_service: Any = None,
 ) -> bool:
     """Stop accepting, bounded-drain active requests, settle accounting.
 
@@ -258,6 +355,16 @@ def shutdown_runtime(
                 generation, "accounting_service", None)
         if ledger is None and accounting_service is not None:
             ledger = getattr(accounting_service, "ledger", None)
+        if health_service is None and generation is not None:
+            health_service = getattr(generation, "health_service", None)
+    # Fail liveness before closing admission so orchestrators stop routing
+    # in while the bounded drain runs. Best-effort: never fail shutdown.
+    try:
+        marker = getattr(health_service, "report_process_stopping", None)
+        if callable(marker):
+            marker()
+    except Exception:
+        pass
     _close_admission_first(controllers)
     _request_cancellation(cancel_event)
     deadline = time.monotonic() + max(0.0, float(timeout))

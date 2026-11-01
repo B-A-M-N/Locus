@@ -74,18 +74,6 @@ ROUTE_EXHAUSTED_MARKERS: Tuple[str, ...] = (
     "keypoolexhausted",
 )
 
-#: FI warmup-stub phrases (observational signals only; same list as the
-#: gateway's stub detector, kept local so this adapter has no scheduling
-#: dependency).
-STUB_WARMUP_PHRASES: Tuple[str, ...] = (
-    "the model is starting up",
-    "model is starting up",
-    "model is warming up",
-    "warming up the model",
-    "model is loading, please wait",
-    "loading the model, please wait",
-)
-
 OPENAI_FAMILY_ENDPOINTS = {
     "chat": CHAT_COMPLETIONS_PATH,
     "completion": CHAT_COMPLETIONS_PATH,
@@ -96,6 +84,31 @@ ANTHROPIC_FAMILY_ENDPOINTS = {
     "messages": ANTHROPIC_MESSAGES_PATH,
     "models": MODELS_PATH,
 }
+
+
+def schema_incompatibility_reason(body: bytes) -> Optional[str]:
+    """Return a refusal reason when the body uses regex constructs the
+    FreeInference validator rejects, else ``None``.
+
+    The FI validator rejects Unicode property escapes (``\\p{...}`` /
+    ``\\P{...}``) in tool-schema ``pattern`` values, and no equivalent
+    translation preserves the caller's validation semantics — rewriting
+    ``\\p{L}+`` to ``+`` changes what the pattern accepts. The adapter
+    therefore owns this incompatibility explicitly: callers get a typed
+    refusal naming the offending schema locations instead of a silently
+    weakened request.
+    """
+    from gateway.runtime.schema import find_unsupported_schema_patterns
+    locations = find_unsupported_schema_patterns(body)
+    if not locations:
+        return None
+    shown = ", ".join(locations[:3])
+    extra = "" if len(locations) <= 3 else f" (+{len(locations) - 3} more)"
+    return (
+        "tool schema `pattern` uses Unicode property escapes unsupported "
+        f"by the FreeInference validator at {shown}{extra}; "
+        "no semantics-preserving translation exists"
+    )
 
 
 @dataclass
@@ -134,6 +147,9 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
     interpretation."""
 
     name = "freeinference"
+    # FI inference requests are not declared replay-safe. The lifecycle may
+    # retry only when transport evidence proves that dispatch did not happen.
+    supports_retry = False
 
     def __init__(self, config: Optional[FIConfig] = None) -> None:
         self.config = config or FIConfig()
@@ -166,9 +182,13 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
             translation_mode=TranslationMode.NATIVE_PASSTHROUGH,
             auth_scheme=AuthScheme.BEARER,
             features=frozenset(features),
-            # Terminal rule is family-selected: OpenAI [DONE] or Anthropic
-            # message_stop; the frame carries which one applied.
-            stream_terminal_kinds=(DONE_SENTINEL, ANTHROPIC_TERMINAL),
+            # Terminal rule is family-selected: OpenAI [DONE]/Responses
+            # terminal events or Anthropic message_stop.
+            stream_terminal_kinds=(
+                DONE_SENTINEL, ANTHROPIC_TERMINAL,
+                "response.completed", "response.incomplete",
+                "response.failed",
+            ),
             extras={
                 "families": ("openai-compatible", "anthropic-compatible"),
                 "adaptive_signals": sorted(vars(FIAdaptiveSignals())),
@@ -416,3 +436,15 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
 
 
     # -- FI-specific adaptive-concurrency surface --------------------------------
+
+
+class FreeInferenceStagingAdapter(FreeInferenceAdapter):
+    """FreeInference staging as a distinct provider/accounting identity.
+
+    The transport and protocol are identical to FreeInference production,
+    while the provider identity is intentionally separate so policy,
+    health,
+    admission limits, and route evidence cannot collapse the two deployments.
+    """
+
+    name = "freeinference_staging"

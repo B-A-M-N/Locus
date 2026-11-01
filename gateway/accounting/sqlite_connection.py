@@ -81,6 +81,9 @@ class SqliteConnectionMixin:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute(self._SCHEMA)
             conn.execute(self._LIFECYCLE_SCHEMA)
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS spend_client_recorded "
+                "ON spend_entries(client_identity, recorded_at)")
             # Migrate pre-usage-detail databases: old rows keep working
             # (NULL detail reads back as identity-only observations).
             columns = {
@@ -100,6 +103,12 @@ class SqliteConnectionMixin:
                     conn.execute(
                         "ALTER TABLE attempt_lifecycle "
                         f"ADD COLUMN {meta_col} TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS lifecycle_client_state_created "
+                "ON attempt_lifecycle(client_identity, state, created_at)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS lifecycle_client_created "
+                "ON attempt_lifecycle(client_identity, created_at)")
             conn.commit()
             if exclusive and name != ":memory:":
                 self._claim_exclusive_locked(name)

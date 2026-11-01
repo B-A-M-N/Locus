@@ -46,6 +46,9 @@ class CoordinatorPreparationMixin:
                 if _binding_name == "admission_controller":
                     continue
                 try:
+                    if _binding_name == "admission_controllers":
+                        setattr(self.handler, _binding_name, controllers)
+                        continue
                     setattr(self.handler, _binding_name,
                             getattr(generation, _binding_name))
                 except AttributeError:
@@ -160,6 +163,7 @@ class CoordinatorPreparationMixin:
             target_provider=getattr(target, "provider", "") or "",
             target_model=getattr(decision, "served_model", "") or "",
             upstream_model_id=getattr(target, "model_id", "") or "",
+            context_capacity=getattr(decision, "context_capacity", "unknown"),
         )
 
 

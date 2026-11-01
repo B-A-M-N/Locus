@@ -125,6 +125,35 @@ def test_seqpass_apply_rotate_retry_and_readonly_reconcile(tmp_path):
         receiver.close()
 
 
+def test_seqpass_hardened_policy_blocks_unverified_credential_change(tmp_path):
+    manager = CredentialManager(MemoryCredentialStore())
+    path = str(tmp_path / "recipient.sock")
+    receiver = CredentialRecipient(
+        manager, path, {os.geteuid()},
+        require_provider_validation=lambda: True,
+    )
+    try:
+        blocked = _request(path, {
+            "op": "apply", "operation_id": "hardened-apply-1",
+            "provider": "openrouter", "account": "primary",
+            "credential": "synthetic-hardened-key",
+        })
+        assert blocked == {"ok": False,
+                           "error": "provider_validation_required"}
+        assert manager.select("openrouter", "primary") is None
+
+        # Reconciliation is read-only and remains available.
+        reconcile = _request(path, {
+            "op": "reconcile", "operation_id": "hardened-apply-1",
+            "provider": "openrouter", "account": "primary",
+            "credential": "synthetic-hardened-key",
+        })
+        assert reconcile["ok"] is True
+        assert reconcile["applied"] is False
+    finally:
+        receiver.close()
+
+
 def test_seqpass_replay_reports_replayed_flag(tmp_path):
     manager = CredentialManager(MemoryCredentialStore())
     path = str(tmp_path / "recipient.sock")

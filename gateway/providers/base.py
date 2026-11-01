@@ -171,6 +171,10 @@ class ProviderAdapter(ProviderSendMixin, ABC):
     """
 
     name: str = ""
+    # Retry support is opt-in. A provider's ordinary HTTP error response does
+    # not itself prove that replay is safe; adapters may opt in only where
+    # their protocol provides a request-level replay guarantee.
+    supports_retry: bool = False
 
     @abstractmethod
     def capabilities(self) -> "ProviderCapabilities":

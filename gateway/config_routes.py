@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from gateway.routing import endpoint_id_from_url
 from gateway.config import GatewayConfig
+from gateway.environment import gateway_env
 
 @dataclass(frozen=True)
 class RouteContext:
@@ -196,7 +197,7 @@ def resolve_environments(config: GatewayConfig) -> Dict[str, str]:
     return envs
 
 
-#: Per-environment limit overrides. Each entry maps an ``FI_GW_<NAME>_<SUFFIX>``
+#: Per-environment limit overrides map ``LOCUS_<NAME>_<SUFFIX>``
 #: variable to the GatewayConfig field it overrides. Environments otherwise share
 #: one GatewayConfig object (see the controller loop in ``main``), so a slower
 #: upstream gets exactly the same slots as a fast one -- two endpoints with one
@@ -221,7 +222,7 @@ ENVIRONMENT_SETTING_SUFFIXES: Dict[str, str] = {
 
 
 def environment_overrides(name: str, config: GatewayConfig) -> Dict[str, Any]:
-    """Overrides for one environment, read from ``FI_GW_<NAME>_<SETTING>``.
+    """Overrides for one environment, read from ``LOCUS_<NAME>_<SETTING>``.
 
     ``<NAME>`` is the environment name uppercased with hyphens replaced by
     underscores (environment names may contain hyphens, env var names cannot).
@@ -230,10 +231,10 @@ def environment_overrides(name: str, config: GatewayConfig) -> Dict[str, Any]:
     existing field value, so an unparseable value is dropped rather than
     crashing startup.
     """
-    prefix = f"FI_GW_{name.upper().replace('-', '_')}_"
+    prefix = f"LOCUS_{name.upper().replace('-', '_')}_"
     overrides: Dict[str, Any] = {}
     for suffix, field_name in ENVIRONMENT_SETTING_SUFFIXES.items():
-        raw = os.environ.get(prefix + suffix)
+        raw = gateway_env(prefix + suffix)
         if raw is None or raw == "":
             continue
         current = getattr(config, field_name)
@@ -296,7 +297,7 @@ def _validate_environment_config(config: GatewayConfig, environment: str) -> Non
     ):
         raise ValueError(
             f"environment={environment} client_identity_mode='authenticated' "
-            "requires FI_GW_CLIENT_CREDENTIALS"
+            "requires LOCUS_CLIENT_CREDENTIALS"
         )
 
 

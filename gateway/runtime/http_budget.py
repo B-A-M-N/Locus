@@ -8,6 +8,7 @@ from typing import Any
 from gateway.accounting import BudgetExceededError
 from gateway.accounting.usage import UsageObservation
 from gateway.providers import TokenCount, UsageProvenance
+from gateway.runtime.coordinator_support import physical_attempt_id
 
 
 def _output_cap_with_provenance(
@@ -131,6 +132,7 @@ class HTTPBudgetContext:
     reservation: Any
     budget_ownership: Any
     denial: Any = None
+    estimated_cost: Any = None
 
 
 def prepare_http_budget(
@@ -148,6 +150,7 @@ def prepare_http_budget(
     spend_credential_id: str,
     credential_version: str,
     est_tokens: int,
+    predicted_input_tokens: int | None = None,
     coordinator: Any,
     plan: Any,
     request_id: str,
@@ -157,6 +160,7 @@ def prepare_http_budget(
     """Price bounded output exposure and acquire its hold before dispatch."""
     service = getattr(generation, "accounting_service", None)
     reservation = None
+    estimated_cost = None
     if service is not None:
         model_max = _model_output_limit(adapter)
         output_cap, cap_source = _output_cap_with_provenance(
@@ -179,20 +183,28 @@ def prepare_http_budget(
             wasted=False,
             timestamp=datetime.datetime.now(datetime.timezone.utc),
             input_tokens=TokenCount(
-                value=est_tokens, provenance=UsageProvenance.ESTIMATED),
+                value=(int(predicted_input_tokens)
+                       if isinstance(predicted_input_tokens, int)
+                       and not isinstance(predicted_input_tokens, bool)
+                       and predicted_input_tokens >= 0 else est_tokens),
+                provenance=UsageProvenance.ESTIMATED),
             output_tokens=(TokenCount(
                 value=output_cap, provenance=UsageProvenance.ESTIMATED)
                 if output_cap is not None else None),
         ))
+        estimated_cost = estimate
         try:
             _checked, reservation = coordinator.check_budget(
-                plan, estimate, attempt_id=request_id)
+                plan, estimate,
+                attempt_id=physical_attempt_id(request_id, 1),
+                estimated_input_tokens=est_tokens)
         except BudgetExceededError as exc:
             return HTTPBudgetContext(
                 service=service,
                 reservation=None,
                 budget_ownership=None,
                 denial=exc,
+                estimated_cost=estimated_cost,
             )
 
     budget_ownership = None
@@ -203,4 +215,5 @@ def prepare_http_budget(
         service=service,
         reservation=reservation,
         budget_ownership=budget_ownership,
+        estimated_cost=estimated_cost,
     )

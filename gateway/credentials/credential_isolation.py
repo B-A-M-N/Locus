@@ -2,15 +2,23 @@
 from __future__ import annotations
 
 import os
+from urllib.parse import quote
 
 from gateway.credentials.credential_environment import (
     MANAGED_ONLY_ENVIRONMENTS, credential_identity_for,
     resolve_upstream_credential,
 )
 from gateway.credentials.resolution_types import ManagedCredentialUnavailable
+from gateway.environment import gateway_env
 
 
-SHARED_CREDENTIAL_POLICY_ENV = "FI_GW_SHARED_CREDENTIAL_POLICY"
+SHARED_CREDENTIAL_POLICY_ENV = "LOCUS_SHARED_CREDENTIAL_POLICY"
+
+
+def managed_credential_identity(provider: str, account: str) -> str:
+    """Opaque, delimiter-safe name for one managed key identity."""
+    return "managed:%s/%s" % (
+        quote(str(provider), safe=""), quote(str(account), safe=""))
 
 
 def validate_credential_isolation(credentials: dict,
@@ -107,7 +115,8 @@ def validate_candidate_credential_isolation(
     1. No two environment identities may resolve to the same upstream
        secret (e.g. a launcher copying ``FI_GW_OPENROUTER_API_KEY``
        into ``FI_GW_JEV_API_KEY``) unless the pair is explicitly
-       allowed by ``FI_GW_SHARED_CREDENTIAL_POLICY``.
+       allowed by ``LOCUS_SHARED_CREDENTIAL_POLICY`` (legacy prefixes are
+       still accepted by the environment alias resolver).
     2. A declared managed-only environment (Jev) with no usable
        credential and no credential manager fails here instead of
        failing every future dispatch at request time. When a manager
@@ -118,10 +127,22 @@ def validate_candidate_credential_isolation(
     """
     if allow_shared is None:
         allow_shared = parse_shared_credential_policy(
-            os.environ.get(SHARED_CREDENTIAL_POLICY_ENV, ""))
+            gateway_env(SHARED_CREDENTIAL_POLICY_ENV, "") or "")
     identities = effective_env_credentials(environments, provider_id)
     validate_credential_isolation(identities,
                                   allow_shared=allow_shared)
+    validate_managed = getattr(manager, "_validate_identity_isolation", None)
+    if manager is not None and callable(validate_managed):
+        try:
+            validate_managed(identities)
+        except Exception as exc:
+            # The manager's store-level collision error is intentionally
+            # independent of runtime resolution. Present it through this
+            # module's candidate-validation contract.
+            from gateway.credentials.store import CredentialIdentityCollision
+            if not isinstance(exc, CredentialIdentityCollision):
+                raise
+            raise ManagedCredentialUnavailable(str(exc)) from exc
     for env in MANAGED_ONLY_ENVIRONMENTS:
         if env not in (environments or ()):
             continue

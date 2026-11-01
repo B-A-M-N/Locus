@@ -6,7 +6,7 @@ import time
 from dataclasses import asdict
 from typing import Any
 
-from gateway.observability.logentry import RequestLogEntry
+from gateway.observability.logentry import RequestLogEntry, delivery_evidence
 
 class GatewayLoggingMixin:
     def _complete_request_log(self, entry: RequestLogEntry):
@@ -31,6 +31,7 @@ class GatewayLoggingMixin:
         entry.duration_ms = max(
             0.0, (entry.monotonic_completed - entry.monotonic_started) * 1000
         )
+        entry.delivery_evidence = delivery_evidence(entry)
         self._log_request(entry)
 
 

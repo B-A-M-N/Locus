@@ -14,6 +14,7 @@ import tempfile
 import threading
 import os
 import unittest
+from unittest.mock import patch
 
 from gateway.observability import (
     DEGRADED,
@@ -72,12 +73,50 @@ class TestLivenessReadiness(unittest.TestCase):
         health.report_provider("core-a", ROLE_CORE, usable=True,
                                verified=False)
         health.report_provider("opt-b", ROLE_OPTIONAL, usable=False)
-        self.assertEqual(health.readiness()["providers"], [
-            {"provider": "core-a", "role": ROLE_CORE,
-             "usable": True, "verified": False},
-            {"provider": "opt-b", "role": ROLE_OPTIONAL,
-             "usable": False, "verified": True},
+        providers = health.readiness()["providers"]
+        self.assertEqual([(item["provider"], item["role"], item["usable"],
+                           item["verified"]) for item in providers], [
+            ("core-a", ROLE_CORE, True, False),
+            ("opt-b", ROLE_OPTIONAL, False, True),
         ])
+        self.assertEqual(providers[0]["verification_state"], "unverified")
+        self.assertIsNone(providers[0]["last_observed_at"])
+        self.assertEqual(providers[1]["verification_state"], "verified")
+        self.assertIsInstance(providers[1]["last_observed_at"], float)
+
+    def test_provider_metadata_probe_freshness_expires_without_changing_health(self):
+        health = HealthService()
+        health.report_provider("core-a", ROLE_CORE, usable=True,
+                               verified=False)
+        health.report_provider_probe(
+            "core-a", "reachable", reason="metadata endpoint responded",
+            last_observed_at=1_000, status_code=200,
+            stale_after_seconds=120,
+        )
+        with patch("gateway.observability.health.time.time", return_value=1_119):
+            fresh = health.readiness()["providers"][0]
+        self.assertFalse(fresh["availability_probe"]["stale"])
+        self.assertEqual(fresh["availability_probe"]["freshness_state"], "fresh")
+        with patch("gateway.observability.health.time.time", return_value=1_121):
+            stale = health.readiness()["providers"][0]
+        self.assertTrue(stale["availability_probe"]["stale"])
+        self.assertEqual(stale["availability_probe"]["freshness_state"], "stale")
+        self.assertTrue(stale["usable"])
+        self.assertFalse(stale["verified"])
+
+    def test_operational_snapshot_explains_unverified_configured_routes(self):
+        from gateway.observability.health import seed_provider_health
+        health = HealthService()
+        seed_provider_health(health, {"meta": object()}, "meta")
+        snapshot = health.snapshot()
+        route = snapshot["readiness"]["providers"][0]
+        self.assertEqual(snapshot["schema_version"], 1)
+        self.assertEqual(snapshot["liveness"]["status"], HEALTHY)
+        self.assertTrue(snapshot["readiness"]["ready"])
+        self.assertEqual(route["verification_state"], "unverified")
+        self.assertEqual(route["evidence_source"], "configuration")
+        self.assertIsNone(route["last_observed_at"])
+        self.assertIn("no provider outcome", route["reason"])
 
     def test_one_optional_provider_down_does_not_degrade_other_routes(self) -> None:
         health = HealthService()
@@ -305,6 +344,21 @@ class TestDurableAudit(TempFileMixin):
 
 
 class TestRedactionHelper(unittest.TestCase):
+    def test_input_policy_diagnostics_are_content_free_and_preserved(self) -> None:
+        scrubbed = scrub_structure({
+            "input_policy_limit": 128_000,
+            "input_policy_limit_source": "global",
+            "input_policy_estimate_basis": "serialized_json_bytes_conservative_2x_estimate",
+            "messages": [{"role": "user", "content": "private prompt"}],
+        })
+        self.assertEqual(scrubbed["input_policy_limit"], 128_000)
+        self.assertEqual(scrubbed["input_policy_limit_source"], "global")
+        self.assertEqual(
+            scrubbed["input_policy_estimate_basis"],
+            "serialized_json_bytes_conservative_2x_estimate",
+        )
+        self.assertNotIn("messages", scrubbed)
+
     def test_removes_api_key_and_authorization_but_keeps_benign(self) -> None:
         api_key = "sk-gateway-test-key-7c3f9a2b"
         secret = "Bearer sk-gateway-test-key-7c3f9a2b"

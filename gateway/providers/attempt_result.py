@@ -42,3 +42,5 @@ class AttemptResult:
     # Content-free failure facts from the adapter's transport boundary.
     # Values are allowlisted by phase/category/reused; never exception text.
     transport_diagnostic: Mapping[str, Any] = field(default_factory=dict)
+    # Content-free connect/write/response-header intervals from the adapter.
+    transport_timings: Mapping[str, Any] = field(default_factory=dict)

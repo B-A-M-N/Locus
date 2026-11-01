@@ -339,8 +339,70 @@ class TestReloadSourceProvenance:
         assert candidate.upstream == "http://env-only:9"
 
 
+class TestOperationalViewsResolution:
+    """B2: LOCUS_OPERATIONAL_VIEWS is canonical; FI_GW_* stays an alias.
+
+    Startup order is env pinned -> normalize_gateway_environment() ->
+    resolve, mirroring the launcher path (env set before gateway import)
+    and the installed CLI path (user env normalized at gateway import).
+    """
+
+    def _resolve(self, monkeypatch, **env):
+        from gateway.environment import normalize_gateway_environment
+        from gateway.runtime.generation_components import (
+            _operational_views_requested,
+        )
+
+        for key in ("LOCUS_OPERATIONAL_VIEWS", "FI_GW_OPERATIONAL_VIEWS"):
+            monkeypatch.delenv(key, raising=False)
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        normalize_gateway_environment()
+        return _operational_views_requested()
+
+    def test_canonical_setting_enables_views(self, monkeypatch):
+        assert self._resolve(
+            monkeypatch, LOCUS_OPERATIONAL_VIEWS="1") is True
+
+    def test_legacy_alias_still_enables_views(self, monkeypatch):
+        assert self._resolve(
+            monkeypatch, FI_GW_OPERATIONAL_VIEWS="1") is True
+
+    def test_absent_setting_disables_views(self, monkeypatch):
+        assert self._resolve(monkeypatch) is False
+
+    def test_truthy_canonical_with_falsy_legacy_is_an_error(
+            self, monkeypatch):
+        monkeypatch.setenv("LOCUS_OPERATIONAL_VIEWS", "1")
+        monkeypatch.setenv("FI_GW_OPERATIONAL_VIEWS", "")
+        from gateway.environment import normalize_gateway_environment
+        from gateway.runtime.generation_components import (
+            _operational_views_requested,
+        )
+        normalize_gateway_environment()
+        with pytest.raises(RuntimeError, match="OPERATIONAL_VIEWS"):
+            _operational_views_requested()
+
+    def test_falsy_canonical_with_truthy_legacy_is_an_error(
+            self, monkeypatch):
+        monkeypatch.setenv("LOCUS_OPERATIONAL_VIEWS", "")
+        monkeypatch.setenv("FI_GW_OPERATIONAL_VIEWS", "1")
+        from gateway.environment import normalize_gateway_environment
+        from gateway.runtime.generation_components import (
+            _operational_views_requested,
+        )
+        normalize_gateway_environment()
+        with pytest.raises(RuntimeError, match="OPERATIONAL_VIEWS"):
+            _operational_views_requested()
+
+    def test_same_meaning_values_do_not_conflict(self, monkeypatch):
+        assert self._resolve(
+            monkeypatch, LOCUS_OPERATIONAL_VIEWS="1",
+            FI_GW_OPERATIONAL_VIEWS="true") is True
+
+
 class TestDefaultRequestLogPath:
-    def test_default_log_uses_locus_state_and_preserves_existing_legacy_files(self, tmp_path):
+    def test_default_log_prefers_operator_state_over_stale_checkout_log(self, tmp_path):
         from gateway.runtime.entrypoint import default_request_log_path
 
         home = tmp_path / "home"
@@ -356,4 +418,7 @@ class TestDefaultRequestLogPath:
         old_repo_log = repo / "fi-gateway-log.jsonl"
         old_repo_log.parent.mkdir(parents=True)
         old_repo_log.write_text("older legacy\n", encoding="utf-8")
-        assert default_request_log_path(str(home), str(repo)) == str(old_repo_log)
+        assert default_request_log_path(str(home), str(repo)) == str(old_path)
+
+        old_path.unlink()
+        assert default_request_log_path(str(home), str(repo)) == str(new_path)

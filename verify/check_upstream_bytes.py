@@ -6,16 +6,16 @@ upstream byte counter is independent of the downstream byte counter, and
 ``log_entry.upstream_bytes`` is assigned from that upstream counter
 (never aliased to ``downstream_bytes``).
 
-Scenario A (429-then-200 retry): the upstream answers 429 with a 500-byte
-body, then 200 with a different body. Asserts:
+Scenario A (non-idempotent POST receives 429): the upstream answers once with
+a 500-byte body. The gateway must not replay this inference request based on
+status alone. Asserts:
 
-- the log entry's ``upstream_bytes`` accounts for BOTH physical upstream
-  responses (>= len(B429) + len(B200));
+- the gateway reports the retry refusal as an uncertain upstream outcome;
+- exactly one physical dispatch reaches the mock provider;
+- the log entry accounts for the response body from that dispatch;
 - ``upstream_bytes`` is NOT equal to ``downstream_bytes`` (they measure
-  different directions and different attempts);
-- the per-attempt diagnostic ``physical_attempts[0]["upstream_bytes"]``
-  reflects the first (429) attempt's body alone (>= 500);
-- the attempt log records the 429 as one of the physical attempts.
+  different directions);
+- the per-attempt diagnostic records the 429 response and its body bytes.
 
 Scenario B (mid-stream client disconnect): the upstream streams two chunks;
 the client disconnects after the first. Asserts:
@@ -50,7 +50,6 @@ from gateway.config import ClientCredential, GatewayConfig  # noqa: E402
 CLIENT_SECRET = "ci-secret-upstream-bytes-01"
 REQUEST_BODY = b'{"model":"code-fast","messages":[]}'
 B429 = b"r" * 500
-B200 = b'{"ok":true,"after":"retry"}'
 CHUNK1 = b'{"delta":"first"}'
 CHUNK2 = b'{"delta":"second"}'
 
@@ -60,12 +59,9 @@ def _config(upstream_url):
         upstream=upstream_url,
         client_identity_mode="authenticated",
         client_credentials=(ClientCredential("ci", CLIENT_SECRET),),
-        # Fast, deterministic retry: exactly one 429-triggered retry.
+        # The inference adapter declares replay unsupported; a 429 response
+        # does not prove that the provider did not execute the POST.
         max_retries_small=2,
-        retry_base_seconds=0.05,
-        retry_max_seconds=1.0,
-        retry_jitter=0,
-        retry_total_seconds=30,
         cooldown_base_seconds=0.2,
         cooldown_jitter=0.0,
     )
@@ -95,10 +91,8 @@ def _find_entry(harness):
 
 
 def _retry_responder(hit, handler):
-    """429 (500-byte body) on the first hit, 200 on the second."""
-    if hit["index"] == 0:
-        return (429, {"Content-Type": "application/json", "Retry-After": "0"}, B429)
-    return (200, {"Content-Type": "application/json"}, B200)
+    """One 429 response with a body, so retries would be visible as hits."""
+    return (429, {"Content-Type": "application/json", "Retry-After": "0"}, B429)
 
 
 def _slow_chunked_responder(hit, handler):
@@ -121,18 +115,18 @@ def _slow_chunked_responder(hit, handler):
 
 
 def scenario_a():
-    """429-then-200: upstream_bytes must cover both upstream responses."""
+    """A 429 does not authorize replay of a billable inference POST."""
     with running_upstream(_retry_responder) as upstream:
         with running_gateway(_config(upstream.url)) as gateway:
             status, _headers, body = _client_post(gateway)
             check(
-                status == 200,
-                f"the retried request must ultimately succeed with 200, got "
+                status == 504,
+                f"the uncertain 429 request must fail closed with 504, got "
                 f"{status} body {body[:160]!r}",
             )
             check(
-                upstream.hit_count() == 2,
-                f"expected exactly 2 physical upstream attempts (429 then 200), "
+                upstream.hit_count() == 1,
+                f"expected exactly 1 physical upstream attempt for non-idempotent POST, "
                 f"got {upstream.hit_count()}",
             )
             entry = _find_entry(gateway)
@@ -144,22 +138,25 @@ def scenario_a():
                 return
         upstream_bytes = entry.get("upstream_bytes")
         downstream_bytes = entry.get("downstream_bytes")
-        check(
-            isinstance(upstream_bytes, int) and upstream_bytes >= len(B429) + len(B200),
-            f"upstream_bytes must account for BOTH upstream response bodies "
-            f"(>= {len(B429) + len(B200)}), got {upstream_bytes!r}",
-        )
+        check(isinstance(upstream_bytes, int) and upstream_bytes >= len(B429),
+              f"upstream_bytes must include the 429 body (>= {len(B429)}), "
+              f"got {upstream_bytes!r}")
         check(
             upstream_bytes != downstream_bytes,
             f"upstream_bytes ({upstream_bytes!r}) must differ from "
             f"downstream_bytes ({downstream_bytes!r}): the two directions saw "
-            f"different payloads (500-byte 429 + 200 vs the final body only)",
+            f"different payloads (the 429 body is not delivered as a success)",
         )
         attempts = entry.get("physical_attempts") or []
+        check(entry.get("physical_attempt_count") == 1,
+              "the completed request must report exactly one physical attempt")
+        check(entry.get("upstream_status") == 429,
+              f"the final upstream response status must be 429, got "
+              f"{entry.get('upstream_status')!r}")
         check(
             bool(attempts) and attempts[0].get("upstream_bytes", 0) >= len(B429),
-            f"physical_attempts[0]['upstream_bytes'] must reflect the first "
-            f"(429) attempt's body (>= {len(B429)}), got "
+            f"physical_attempts[0]['upstream_bytes'] must reflect the "
+            f"429 body (>= {len(B429)}), got "
             f"{attempts[0].get('upstream_bytes')!r}" if attempts else
             "physical_attempts must be present in the log entry",
         )

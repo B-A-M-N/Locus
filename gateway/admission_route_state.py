@@ -40,7 +40,7 @@ def _bounded_model_state_key(canonical_model: str) -> str:
 
 
 class RouteCircuit:
-    """State for one model/provider/endpoint route.
+    """State for one model/provider/account/endpoint route.
 
     The admission controller owns the lock around this object. 429 and
     authentication failures are deliberately not passed here; they have
@@ -48,12 +48,13 @@ class RouteCircuit:
     """
 
     def __init__(self, config: "GatewayConfig", circuit_id: str, model: str,
-                 provider: str, endpoint: str, clock=None):
+                 provider: str, endpoint: str, account: str = "", clock=None):
         self.config = config
         self.circuit_id = circuit_id
         self.model = model
         self.provider = provider
         self.endpoint = endpoint
+        self.account = account
         self._clock = clock or time.monotonic
         self.state = "CLOSED"
         self.failures: deque = deque()

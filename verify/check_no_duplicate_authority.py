@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Fail when a former launcher definition is copied into multiple modules."""
+"""Check that named gateway policies have one source owner.
+
+This inventory is deliberately maintained in Locus source and does not read
+the archived monolith. The archive is historical material, not a policy
+oracle for the decomposed runtime.
+"""
 from __future__ import annotations
 
 import ast
@@ -8,16 +13,16 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ARCHIVE = os.path.join(ROOT, "ARCHIVE", "fi_gateway.py")
 PACKAGE = os.path.join(ROOT, "gateway")
 
-# These are separate executable entrypoints with distinct argv/contracts,
-# not duplicate implementations of the old gateway entrypoint.
-INTENTIONAL_DISTINCT_ENTRYPOINTS = {"main": {
-    "gateway/dashboard.py",
-    "gateway/runtime/entrypoint.py",
-}}
-
+AUTHORITATIVE_SYMBOLS = {
+    "normalize_gateway_environment": "gateway/environment.py",
+    "evaluate_retry_policy": "gateway/lifecycle_retry_policy.py",
+    "validate_gateway_config": "gateway/config_validation.py",
+    "resolve_route": "gateway/config_routes.py",
+    "resolve_upstream_credential": "gateway/credentials/credential_environment.py",
+    "validate_credential_isolation": "gateway/credentials/credential_isolation.py",
+}
 
 def _top_level_definitions(path: str) -> set[str]:
     with open(path, "r", encoding="utf-8") as source:
@@ -30,12 +35,6 @@ def _top_level_definitions(path: str) -> set[str]:
 
 
 def main() -> int:
-    try:
-        legacy_names = _top_level_definitions(ARCHIVE)
-    except (OSError, SyntaxError) as exc:
-        print("CHECK duplicate-authority: FAIL (cannot read archive: %s)" % exc)
-        return 2
-
     definitions: dict[str, list[str]] = collections.defaultdict(list)
     parse_errors = []
     for base, _dirs, files in os.walk(PACKAGE):
@@ -49,17 +48,13 @@ def main() -> int:
             except (OSError, SyntaxError) as exc:
                 parse_errors.append("%s: %s" % (relative, exc))
                 continue
-            for name in names & legacy_names:
+            for name in names & AUTHORITATIVE_SYMBOLS.keys():
                 definitions[name].append(relative)
 
-    missing = sorted(name for name in legacy_names if not definitions[name])
-    duplicates = []
-    for name, paths in sorted(definitions.items()):
-        if len(paths) <= 1:
-            continue
-        if set(paths) == INTENTIONAL_DISTINCT_ENTRYPOINTS.get(name):
-            continue
-        duplicates.append((name, sorted(paths)))
+    missing = sorted(name for name in AUTHORITATIVE_SYMBOLS
+                     if AUTHORITATIVE_SYMBOLS[name] not in definitions[name])
+    duplicates = [(name, sorted(paths)) for name, paths in sorted(definitions.items())
+                  if len(paths) > 1]
 
     if parse_errors or missing or duplicates:
         print("CHECK duplicate-authority: FAIL")
@@ -71,8 +66,8 @@ def main() -> int:
             print("  duplicate %s: %s" % (name, ", ".join(paths)))
         return 1
 
-    print("CHECK duplicate-authority: PASS (%d former definitions, no copies)"
-          % len(legacy_names))
+    print("CHECK duplicate-authority: PASS (%d named policy owners, no copies)"
+          % len(AUTHORITATIVE_SYMBOLS))
     return 0
 
 

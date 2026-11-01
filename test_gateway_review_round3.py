@@ -118,6 +118,11 @@ class StatusGateFollowsActiveGenerationTestCase(unittest.TestCase):
         request_status, payload = self._status_with_key(gateway, STATUS_KEY)
         self.assertEqual(request_status, 200)
         self.assertIn("environments", payload)
+        pool = payload["upstream_connection_pool"]
+        self.assertGreaterEqual(pool["connections_created"], 0)
+        self.assertGreaterEqual(pool["connections_reused"], 0)
+        self.assertGreaterEqual(pool["idle_connections"], 0)
+        self.assertIsInstance(pool["connections_discarded"], dict)
         # The admin promotes the ACTIVE generation to authenticated.
         self.assertEqual(self._reload_to_authenticated(gateway), 200)
         self.assertEqual(
@@ -139,6 +144,25 @@ class StatusGateFollowsActiveGenerationTestCase(unittest.TestCase):
         request_status, payload = self._status_with_key(gateway, STATUS_KEY)
         self.assertEqual(request_status, 200)
         self.assertIn("environments", payload)
+
+    def test_status_reports_generation_pinned_connection_reuse_policy(self):
+        gateway, _manager = self._gateway()
+        # Status must show the policy captured by the published generation,
+        # including provider-scoped opt-in while global reuse stays disabled.
+        generation = types.SimpleNamespace(
+            transport_allow_connection_reuse=False,
+            transport_connection_reuse_providers=("freeinference",),
+        )
+        gateway.server.application = types.SimpleNamespace(
+            runtime=types.SimpleNamespace(generation=generation))
+
+        status, payload = self._status_with_key(gateway, STATUS_KEY)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["upstream_transport_policy"], {
+            "connection_reuse_enabled_globally": False,
+            "connection_reuse_providers": ["freeinference"],
+        })
 
 
 class AdapterFailClosedExceptionHygieneTestCase(unittest.TestCase):

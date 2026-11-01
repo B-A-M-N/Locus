@@ -4,8 +4,14 @@
   const $ = (id) => document.getElementById(id);
   const state = {
     view: "overview", window: "15m", overview: null, generation: null,
-    settings: {}, dirty: new Set(), requestCursor: null, requestMore: false, series: [],
-    provider: "", model: "", outcome: "", busy: false, latest: null,
+    settings: {}, dirty: new Set(), requestCursor: null, requestMore: false,
+    seriesByView: {},
+    provider: "", model: "", outcome: "", sourceIp: "", caller: "",
+    busy: false, latest: null,
+    panelLoadedAt: {}, gatewayStatusConnected: null, resourceSucceeded: false,
+    refreshSuccesses: 0,
+    evidenceNotices: {},
+    authenticated: false, policyGeneration: null,
   };
   const settingFields = [
     "max_concurrent_per_client", "max_concurrent_per_credential",
@@ -21,7 +27,20 @@
     cache: ["Cache", "Provider-reported reuse and write evidence with honest coverage."],
     diagnostics: ["Diagnostics", "Understand denials, retries, uncertainty, and telemetry gaps."],
     settings: ["Settings", "Review active policy and explicitly apply supported changes."],
+    policies: ["Policies", "Manage route availability, client access, quotas, and routing rules."],
+    credentials: ["Credentials", "Rotate managed provider keys and inspect safe credential status."],
   };
+  const outcomeSeries = [
+    ["verified_success", "Verified success", "#55bca9"],
+    ["upstream_failure", "Upstream failure", "#ef8585"],
+    ["client_disconnect", "Client disconnect", "#e0b866"],
+    ["uncertain_outcome", "Uncertain", "#d28bd8"],
+    ["precommit_failure", "Precommit failure", "#f09b62"],
+    ["delivery_failure", "Delivery failure", "#f27777"],
+    ["admission_denial", "Admission denial", "#8f9db0"],
+    ["other_failure", "Other failure", "#718096"],
+    ["unknown", "Unknown", "#4e5d70"],
+  ];
   const numberFmt = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
   const integerFmt = new Intl.NumberFormat();
   const dateFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -39,13 +58,25 @@
     if (!Number.isFinite(n) || n < 0) return "—";
     return n < 1000 ? `${numberFmt.format(n)} ms` : `${numberFmt.format(n / 1000)} s`;
   }
+  function durationBetween(start, end) {
+    if (start == null || end == null) return "—";
+    const first = Number(start);
+    const last = Number(end);
+    return Number.isFinite(first) && Number.isFinite(last) && last >= first
+      ? duration(last - first) : "—";
+  }
+  function tokenRate(value) {
+    if (value == null || value === "") return "—";
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? `${numberFmt.format(n)} tok/s` : "—";
+  }
   function percent(value) {
     const n = Number(value);
     return Number.isFinite(n) && n >= 0 ? `${numberFmt.format(n * 100)}%` : "—";
   }
   function time(value) {
     if (!value) return "—";
-    const d = new Date(value);
+    const d = new Date(typeof value === "number" ? value * 1000 : value);
     return Number.isNaN(d.valueOf()) ? "—" : dateFmt.format(d);
   }
   function cell(row, value, className = "") {
@@ -74,6 +105,27 @@
     if (["unready", "down", "error", "failed", "incomplete", "denied"].some((x) => s.includes(x))) return "bad";
     return "muted";
   }
+
+  function metadataProbeText(probe) {
+    if (!probe || probe.configured !== true) return "metadata probing disabled";
+    const labels = {
+      reachable: "metadata API reachable · inference unverified",
+      credential_rejected: "metadata API reachable · credential rejected",
+      rate_limited: "metadata API reachable · probe rate limited",
+      provider_error: "metadata API returned a provider error",
+      endpoint_error: "metadata endpoint returned an error",
+      transport_error: "metadata API unreachable",
+      credential_unavailable: "no gateway credential for metadata probe",
+      route_disabled: "probe skipped · route disabled",
+      unsupported: "metadata probing unsupported for this adapter",
+      capacity_limited: "probe skipped · route cap reached",
+      probe_error: "metadata probe failed",
+    };
+    const label = labels[probe.status] || "metadata probe state unknown";
+    const freshness = probe.stale === true || probe.freshness_state === "stale"
+      ? `stale · last known ${label}` : label;
+    return `${freshness}${probe.last_observed_at ? ` · ${time(probe.last_observed_at)}` : ""}`;
+  }
   function setSignal(valueId, detailId, value, detail, tone = "muted") {
     const valueNode = $(valueId);
     valueNode.textContent = text(value);
@@ -85,6 +137,63 @@
     node.textContent = message || "";
     node.hidden = !message;
   }
+  function setPanelStatus(id, message, isError = false) {
+    const node = $(id);
+    if (!node) return;
+    node.textContent = message || "";
+    node.hidden = !message;
+    node.classList.toggle("is-error", Boolean(message && isError));
+  }
+  async function loadPanel(id, label, work) {
+    try {
+      await work();
+      state.panelLoadedAt[id] = Date.now();
+      state.resourceSucceeded = true;
+      state.refreshSuccesses += 1;
+      setPanelStatus(id, "");
+      return true;
+    } catch (error) {
+      setPanelStatus(id, `${label} unavailable: ${error.message}`, true);
+      return false;
+    }
+  }
+  function panelStale(id) {
+    return !state.panelLoadedAt[id] || Date.now() - state.panelLoadedAt[id] >= 30000;
+  }
+  function updateConnectionLabel() {
+    const connected = state.gatewayStatusConnected;
+    const signal = $("connection-signal");
+    const label = $("connection-label");
+    if (connected === false) {
+      signal.className = "signal warn";
+      label.textContent = state.refreshSuccesses
+        ? "Gateway status unavailable · history available" : "Gateway status unavailable";
+    } else if (connected === true) {
+      signal.className = "signal good";
+      label.textContent = "Dashboard connected";
+    } else if (state.refreshSuccesses) {
+      signal.className = "signal warn";
+      label.textContent = "Dashboard connected · gateway status unknown";
+    } else {
+      signal.className = "signal bad";
+      label.textContent = "Dashboard data unavailable";
+    }
+  }
+  function updateConnectionLabel() {
+    const signal = $("connection-signal");
+    if (state.gatewayStatusConnected === false) {
+      signal.className = "signal warn";
+      $("connection-label").textContent = state.resourceSucceeded
+        ? "Gateway status unavailable · history available"
+        : "Gateway status unavailable";
+    } else if (state.resourceSucceeded) {
+      signal.className = "signal good";
+      $("connection-label").textContent = "Dashboard connected";
+    } else {
+      signal.className = "signal unknown";
+      $("connection-label").textContent = "Waiting for dashboard data";
+    }
+  }
   function query(values) {
     const params = new URLSearchParams();
     Object.entries(values).forEach(([k, v]) => {
@@ -93,7 +202,13 @@
     return params.toString();
   }
   async function api(path, options = {}) {
-    const response = await fetch(path, { cache: "no-store", ...options });
+    let response;
+    try {
+      response = await fetch(path, { cache: "no-store", ...options });
+    } catch (error) {
+      const reason = error instanceof Error && error.message ? `: ${error.message}` : "";
+      throw new Error(`Dashboard fetch failed for ${String(path).split("?", 1)[0]}${reason}`);
+    }
     let payload;
     try { payload = await response.json(); }
     catch (_) { throw new Error(`Dashboard API returned invalid JSON (${response.status}).`); }
@@ -101,7 +216,8 @@
       const error = payload && payload.error;
       throw new Error(typeof error === "object" ? text(error.message, `Request failed (${response.status})`) : text(error, `Request failed (${response.status})`));
     }
-    if (!payload || payload.schema_version !== 1) throw new Error("Unsupported telemetry response schema.");
+    const controlResponse = ["/api/settings", "/api/policies", "/api/routes", "/api/credentials/rotate"].includes(String(path).split("?", 1)[0]);
+    if (!payload || (!controlResponse && payload.schema_version !== 1)) throw new Error("Unsupported telemetry response schema.");
     return payload;
   }
   function commonFilters() {
@@ -110,33 +226,53 @@
   function freshness(meta) {
     if (!meta) return;
     const partial = Boolean(meta.partial);
+    const sourceMismatch = meta.gateway_source_match === false;
+    const integrityIssues = Number(meta.historical_integrity_issues || 0);
+    const caughtUpWithGaps = integrityIssues > 0 && !meta.backlog;
     const lag = Number(meta.lag_seconds);
     const sourceTime = meta.last_ingested_at ? `through ${time(meta.last_ingested_at)}` : "No finalized records indexed";
     const detail = `${sourceTime}${Number.isFinite(lag) ? ` · ${count(lag)} sec lag` : ""}`;
-    $("coverage-value").textContent = partial ? "Partial" : (meta.last_ingested_at ? "Current" : "No data");
-    $("coverage-value").className = `signal-value tone-${partial || !meta.last_ingested_at ? "warn" : "good"}`;
-    $("coverage-detail").textContent = `${detail}${meta.malformed_records || meta.dropped_records ? ` · ${count(meta.malformed_records || 0)} malformed, ${count(meta.dropped_records || 0)} dropped` : ""}`;
-    $("coverage-label").textContent = partial ? "History is partial" : (meta.last_ingested_at ? "History index caught up" : "No telemetry indexed");
-    if (partial) setNotice(meta.message || "Indexed history is incomplete; do not treat current results as a complete window.", true);
-    else setNotice("", true);
+    $("coverage-value").textContent = sourceMismatch ? "Source mismatch" : caughtUpWithGaps ? "Caught up · gaps" : partial ? "Partial" : (meta.last_ingested_at ? "Current" : "No data");
+    $("coverage-value").className = `signal-value tone-${sourceMismatch || partial || !meta.last_ingested_at ? "warn" : "good"}`;
+    $("coverage-detail").textContent = `${detail}${sourceMismatch ? " · indexed log differs from active gateway" : ""}${meta.malformed_records || meta.dropped_records ? ` · ${count(meta.malformed_records || 0)} malformed, ${count(meta.dropped_records || 0)} dropped` : ""}`;
+    $("coverage-label").textContent = sourceMismatch ? "Gateway log source mismatch" : caughtUpWithGaps ? "Indexer caught up · current-window completeness unknown" : partial ? "History is partial" : (meta.last_ingested_at ? "History index caught up" : "No telemetry indexed");
+    state.evidenceNotices.sourceMismatch = sourceMismatch
+      ? "Dashboard telemetry is not reading the active gateway request log." : "";
+    state.evidenceNotices.partial = partial
+      ? (meta.message || "Indexed history is incomplete; do not treat current results as a complete window.") : "";
+    const messages = Object.values(state.evidenceNotices).filter(Boolean);
+    setNotice(messages.join(" "), true);
+    if (integrityIssues > 0 || meta.unclassified_legacy_issues > 0 || meta.partial_line) {
+      const link = document.createElement("button");
+      link.id = "ingestion-diagnostics-link";
+      link.type = "button";
+      link.className = "notice-link";
+      link.textContent = "Open ingestion diagnostics";
+      link.addEventListener("click", () => changeView("diagnostics"));
+      $("evidence-notice").append(document.createTextNode(" "), link);
+    }
   }
   function renderReadiness(gateway) {
     const live = gateway?.liveness || {};
     const readiness = gateway?.readiness || {};
     const connection = gateway?.data_source || {};
+    if (typeof connection.connected === "boolean") {
+      state.gatewayStatusConnected = connection.connected;
+    }
     const liveLabel = live.process_alive === true ? "Alive" : live.process_alive === false ? "Not alive" : "Unknown";
     setSignal("liveness-value", "liveness-detail", liveLabel, live.status ? `Process probe · ${live.status}` : "Process liveness unavailable", live.process_alive === true ? "good" : live.process_alive === false ? "bad" : "muted");
     let readinessLabel = "Readiness unknown";
     let readinessTone = "muted";
     let readinessDetail = "No readiness evidence";
     if (readiness.configured === false || readiness.status === "unknown") {
-      readinessLabel = "Not configured";
-      readinessDetail = "HealthService is not configured; provider health is unknown.";
-      readinessTone = "warn";
+      readinessLabel = "Not monitored";
+      readinessDetail = "Provider health checks are off; availability is unknown. Request outcomes are shown separately.";
+      readinessTone = "muted";
     } else if (readiness.ready === true) {
-      readinessLabel = readiness.status === "degraded" ? "Degraded · serving" : "Ready";
-      readinessDetail = `${(readiness.core_usable || []).length} usable core route(s)${(readiness.degraded_providers || []).length ? ` · ${readiness.degraded_providers.length} degraded` : ""}`;
-      readinessTone = readiness.status === "degraded" ? "warn" : "good";
+      const unverified = (readiness.unverified_providers || []).length;
+      readinessLabel = unverified ? "Dispatchable · provider unverified" : readiness.status === "degraded" ? "Degraded · serving" : "Ready";
+      readinessDetail = `${(readiness.core_usable || []).length} usable core route(s)${(readiness.degraded_providers || []).length ? ` · ${readiness.degraded_providers.length} degraded` : ""}${unverified ? ` · ${unverified} provider(s) have no confirming outcome` : ""}`;
+      readinessTone = unverified ? "warn" : readiness.status === "degraded" ? "warn" : "good";
     } else if (readiness.ready === false) {
       readinessLabel = "Not serving";
       readinessDetail = `${(readiness.degraded_providers || []).length} route(s) reported unavailable`;
@@ -166,7 +302,14 @@
       target.append(empty);
       return;
     }
-    items.forEach((item) => {
+    const ranked = items.slice();
+    if (compact) ranked.sort((a, b) => {
+      const score = (item) => Number(item.errors || 0) * 5 +
+        Number(item.incomplete_requests || 0) * 5 + Number(item.uncertain_outcomes || 0) * 4 +
+        Number(item.delivery_failures || 0) * 3 + Number(item.downstream_disconnects || 0) * 2;
+      return score(b) - score(a) || Number(b.provider_time_avg_ms || 0) - Number(a.provider_time_avg_ms || 0) || Number(b.requests || 0) - Number(a.requests || 0);
+    });
+    ranked.forEach((item) => {
       const line = document.createElement("div");
       line.className = compact ? "provider-line" : "provider-line provider-line-table";
       const main = document.createElement("div");
@@ -175,12 +318,82 @@
       name.textContent = [item.environment, item.route, item.provider, item.account, item.model].filter(Boolean).join(" / ") || "Provider identity unavailable";
       main.append(name);
       const sub = document.createElement("small");
-      sub.textContent = `${count(item.requests)} requests · ${count(item.errors)} errors · ${duration(item.provider_time_avg_ms)} avg provider time`;
+      const percentiles = item.latency_percentiles_ms || {};
+      const upstream = percentiles.upstream_service_ms || {};
+      const total = percentiles.request_total_ms || {};
+      const availability = item.availability || {};
+      const availabilityText = availability.verified === true
+        ? `last request ${availability.usable ? "succeeded" : "failed"}`
+        : "request reliability unverified";
+      const probeText = metadataProbeText(availability.probe);
+      const latestFailure = item.last_failure_at ? ` · last non-success ${time(item.last_failure_at)}` : "";
+      const routeState = routeRuntimeText(item.route_runtime);
+      sub.textContent = `${count(item.requests)} observed requests · ${count(item.successes)} successful · upstream p50/p95 ${duration(upstream.p50)} / ${duration(upstream.p95)} · total p95 ${duration(total.p95)} · ${availabilityText} · ${probeText} · ${routeState}${latestFailure}`;
       main.append(sub);
       line.append(main);
-      const stateBadge = badge(item.availability?.state || item.outcome_state || "Unknown", toneFor(item.availability?.state || item.outcome_state));
+      const availabilityState = item.availability?.state || item.outcome_state || "Unknown";
+      const stateLabel = availabilityState === "not monitored" ? "Not monitored"
+        : availabilityState === "request_ok" ? "Recent request OK"
+          : availabilityState === "request_failed" ? "Recent request failed" : availabilityState;
+      const stateBadge = badge(stateLabel, toneFor(availabilityState));
       line.append(stateBadge);
       target.append(line);
+    });
+  }
+  function routeRuntimeText(route) {
+    if (!route || typeof route !== "object") return "route runtime unknown";
+    const states = [];
+    states.push(route.configured === true ? "configured" : route.configured === false ? "not configured" : "configuration unknown");
+    if (route.static_disabled) states.push("startup-disabled");
+    else if (route.runtime_disabled || route.disabled) states.push("operator-disabled");
+    if (route.cooling_down) states.push("cooling down");
+    if (route.throttled) states.push("throttled");
+    if (route.degraded) states.push("degraded");
+    if (route.draining) states.push("draining");
+    if (route.circuit_state && route.circuit_state !== "closed" && route.circuit_state !== "unknown") states.push(`circuit ${route.circuit_state}`);
+    if (route.active_model_throttle_count) states.push(`${count(route.active_model_throttle_count)} model throttle(s)`);
+    if (route.route_eligible === true) states.push("route-level eligible");
+    if (route.route_eligible === false) states.push("route-level blocked");
+    if (route.route_eligible == null) states.push("route eligibility unknown");
+    return `${states.join(" · ")} (caller/model checks are request-specific)`;
+  }
+  function renderOutcomeBreakdown(breakdown = {}) {
+    const target = $("outcome-breakdown");
+    const counts = breakdown.counts || {};
+    const entries = outcomeSeries.filter(([key]) => Number(counts[key] || 0) > 0);
+    target.replaceChildren();
+    const nonSuccess = Number(breakdown.non_success_count || 0);
+    const total = Number(breakdown.request_count || 0);
+    $("outcome-summary").textContent = total
+      ? `${count(nonSuccess)} non-success · ${percent(breakdown.non_success_rate)} of ${count(total)}`
+      : "No requests in window";
+    if (!entries.length) {
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+      empty.textContent = total ? "No outcome counts were classified." : "No finalized requests in this window.";
+      target.append(empty);
+      return;
+    }
+    entries.forEach(([key, label, color]) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "outcome-item";
+      button.setAttribute("aria-label", `${label}: ${count(counts[key])} requests. Open filtered traffic.`);
+      const marker = document.createElement("span");
+      marker.className = "outcome-marker";
+      marker.style.backgroundColor = color;
+      const name = document.createElement("span");
+      name.className = "outcome-name";
+      name.textContent = label;
+      const value = document.createElement("strong");
+      value.textContent = count(counts[key]);
+      button.append(marker, name, value);
+      button.addEventListener("click", () => {
+        state.outcome = key;
+        $("outcome-filter").value = key;
+        changeView("traffic");
+      });
+      target.append(button);
     });
   }
   function renderOverview(data) {
@@ -190,16 +403,23 @@
     renderSource(data.source_identity);
     freshness(data.completeness);
     const k = data.kpis || {};
+    const capacity = data.runtime?.runtime_capacity || {};
+    const workers = capacity.worker_pool || {};
     $("kpi-rpm").textContent = k.requests_per_minute == null ? "—" : count(k.requests_per_minute);
     $("kpi-rpm-note").textContent = text(k.requests_per_minute == null ? "No measured requests in this window" : k.rate_basis, "Server-indexed requests / minute");
     $("kpi-active").textContent = k.active == null && k.queued == null ? "—" : `${count(k.active)} / ${count(k.queued)}`;
-    $("kpi-active-note").textContent = k.capacity == null ? "Active / queued · capacity unavailable" : `Active / queued · ${count(k.capacity)} capacity`;
+    const capacityNote = k.capacity == null ? "Admission capacity unavailable" : `${count(k.capacity)} admission capacity`;
+    const workerNote = workers.available === true
+      ? ` · HTTP workers ${count(workers.active)} / ${count(workers.limit)} · ${count(capacity.workers_waiting_for_admission)} waiting admission`
+      : " · HTTP worker status unavailable";
+    $("kpi-active-note").textContent = `${capacityNote}${workerNote}`;
     $("kpi-cache").textContent = k.cache_reuse_rate == null ? "—" : percent(k.cache_reuse_rate);
     $("kpi-cache-note").textContent = k.cache_evidence_coverage == null ? "No valid cache denominator" : `${percent(k.cache_evidence_coverage)} requests have valid cache evidence`;
-    $("kpi-errors").textContent = k.provider_errors == null ? "—" : count(k.provider_errors);
-    $("kpi-errors-note").textContent = text(k.provider_errors == null ? "No measured window" : "Provider-reported failures in selected window");
+    $("kpi-errors").textContent = k.non_success_requests == null ? "—" : count(k.non_success_requests);
+    $("kpi-errors-note").textContent = k.non_success_rate == null
+      ? "No measured window" : `${percent(k.non_success_rate)} of requests · all attributed outcomes`;
     renderProviders(data.providers || [], $("overview-providers"), true);
-    if (data.completeness?.partial) setNotice(data.completeness.message || "Indexed history is incomplete.", true);
+    renderOutcomeBreakdown(data.outcome_breakdown || {});
     $("last-updated").textContent = `Updated ${time(data.generated_at)}`;
     renderRuntime(data.runtime || {});
   }
@@ -291,83 +511,369 @@
   }
   function requestRow(item, full = false) {
     const row = document.createElement("tr");
-    row.dataset.requestId = text(item.logical_request_id || item.request_id, "");
-    cell(row, time(item.timestamp_completed));
-    cell(row, [item.environment, item.route, item.provider].filter(Boolean).join(" / "));
-    if (full) cell(row, item.account);
+    row.dataset.requestId = text(item.request_id || item.logical_request_id, "");
+    cell(row, time(item.timestamp ?? item.timestamp_completed));
+    if (full) cell(row, `${text(item.caller_identity, "unknown")} · ${text(item.caller_identity_mode, "unknown")}`);
+    if (full) {
+      const ip = item.source_ip
+        ? `${item.source_ip} · ${text(item.source_ip_evidence, "unknown")}`
+        : `unknown · ${text(item.source_ip_evidence, "unknown")}`;
+      const host = item.client_machine_label
+        ? `${item.client_machine_label} · ${text(item.client_machine_evidence, "unknown")}`
+        : "original machine unknown";
+      cell(row, `${ip}; ${host}`);
+    }
+    cell(row, item.provider);
     cell(row, item.model);
-    const outcomeCell = document.createElement("td"); outcomeCell.append(badge(item.final_gateway_outcome, toneFor(item.final_gateway_outcome))); row.append(outcomeCell);
+    const outcome = item.outcome || item.final_gateway_outcome;
+    if (full) {
+      const input = item.input_tokens == null
+        ? `est ${item.estimated_input_tokens == null ? "unknown" : count(item.estimated_input_tokens)}`
+        : `reported ${count(item.input_tokens)} · est ${item.estimated_input_tokens == null ? "unknown" : count(item.estimated_input_tokens)} · uncached ${item.uncached_input_tokens == null ? "unknown" : count(item.uncached_input_tokens)}`;
+      cell(row, input);
+      cell(row, item.cached_input_tokens == null
+        ? `unknown · ${text(item.cache_read_provenance, "absent")}`
+        : `${count(item.cached_input_tokens)} · ${text(item.cache_read_provenance, "unknown")}`);
+    }
+    const outcomeCell = document.createElement("td"); outcomeCell.append(badge(outcome, toneFor(outcome))); row.append(outcomeCell);
+    cell(row, duration(item.duration_ms));
     if (full) {
       cell(row, duration(item.admission_wait_ms));
       cell(row, duration(item.upstream_service_ms));
-      cell(row, text(item.downstream_outcome || item.downstream_status));
-    } else cell(row, duration(item.duration_ms));
-    cell(row, item.physical_attempt_count);
+      cell(row, text(item.delivery_outcome || item.downstream_outcome || item.downstream_status));
+    }
+    cell(row, item.latency_classification || "UNKNOWN");
+    cell(row, item.attempt_count ?? item.physical_attempt_count);
     row.addEventListener("click", () => showRequest(row.dataset.requestId));
     return row;
   }
   async function loadSeries(canvasId, metaId) {
     const params = query({ ...commonFilters() });
     const result = await api(`/api/timeseries?${params}`);
-    state.series = result.buckets || [];
-    drawSeries($(canvasId), state.series);
+    const buckets = result.buckets || [];
+    state.seriesByView[canvasId] = buckets;
+    drawSeries($(canvasId), buckets, $(canvasId + "-tooltip"));
+    renderOutcomeTable(canvasId + "-data", buckets);
+    if (canvasId === "traffic-chart") {
+      drawQueueSeries($("traffic-latency-chart"), buckets, $("traffic-latency-tooltip"));
+      renderLatencyTable("traffic-latency-data", buckets);
+    }
     const win = result.measurement_window || {};
     $(metaId).textContent = `${result.bucket_seconds ? `${count(result.bucket_seconds)} sec buckets` : "Aligned buckets"} · ${time(win.start)} – ${time(win.end)}`;
     freshness(result.completeness);
   }
-  function drawSeries(canvas, buckets) {
+  function drawSeries(canvas, buckets, tooltip) {
     const rect = canvas.getBoundingClientRect();
     const ratio = window.devicePixelRatio || 1;
     canvas.width = Math.max(1, Math.floor(rect.width * ratio));
     canvas.height = Math.max(1, Math.floor(rect.height * ratio));
     const ctx = canvas.getContext("2d");
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    const w = rect.width, h = rect.height, pad = { l: 31, r: 8, t: 11, b: 23 };
+    const w = rect.width, h = rect.height, pad = { l: 42, r: 8, t: 12, b: 28 };
     ctx.clearRect(0, 0, w, h);
-    ctx.font = "10px system-ui"; ctx.lineWidth = 1; ctx.strokeStyle = "#2b3b30"; ctx.fillStyle = "#8b9a8f";
-    for (let i = 0; i < 4; i++) {
-      const y = pad.t + (h - pad.t - pad.b) * i / 3;
+    ctx.font = "10px system-ui"; ctx.lineWidth = 1;
+    const max = Math.max(1, ...buckets.map((b) => outcomeSeries.reduce(
+      (sum, [key]) => sum + Number((b.outcomes || {})[key] || 0), 0)));
+    const tickStep = max <= 4 ? 1 : Math.ceil(max / 4);
+    const tickMax = Math.ceil(max / tickStep) * tickStep;
+    for (let value = 0; value <= tickMax; value += tickStep) {
+      const y = pad.t + (h - pad.t - pad.b) * (1 - value / tickMax);
+      ctx.strokeStyle = "#344154";
       ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+      ctx.fillStyle = "#a8b2c2"; ctx.textAlign = "right";
+      ctx.fillText(String(value), pad.l - 7, y + 3);
     }
     if (!buckets.length) {
       ctx.textAlign = "center"; ctx.fillStyle = "#829286"; ctx.fillText("No indexed measurements in this window", w / 2, h / 2); return;
     }
-    const max = Math.max(1, ...buckets.map((b) => Number(b.requests || 0)));
     const usableW = w - pad.l - pad.r, usableH = h - pad.t - pad.b;
-    const slot = usableW / buckets.length, bw = Math.max(2, Math.min(14, slot * .62));
-    const colors = [["requests", "#8fc6d2"], ["successes", "#82c89d"], ["failures", "#e58579"]];
+    const slot = usableW / buckets.length, bw = Math.max(2, Math.min(16, slot * .56));
     buckets.forEach((bucket, i) => {
-      const x = pad.l + slot * i + (slot - bw) / 2;
-      colors.forEach(([field, color], j) => {
-        const value = Math.max(0, Number(bucket[field] || 0));
-        const barH = usableH * value / max / 1.2;
-        ctx.fillStyle = color; ctx.globalAlpha = j === 0 ? .42 : .92;
-        ctx.fillRect(x + j * bw / 3, pad.t + usableH - barH, Math.max(1, bw / 3 - 1), barH);
+      const x0 = pad.l + slot * i + (slot - bw) / 2;
+      let yBottom = pad.t + usableH;
+      outcomeSeries.forEach(([field, _label, color]) => {
+        const value = Math.max(0, Number((bucket.outcomes || {})[field] || 0));
+        const barH = usableH * value / tickMax;
+        if (barH > 0) {
+          ctx.fillStyle = color; ctx.globalAlpha = .94;
+          ctx.fillRect(x0, yBottom - barH, Math.max(1, bw - 1), barH);
+          yBottom -= barH;
+        }
       });
     });
     ctx.globalAlpha = 1; ctx.textAlign = "left";
     const first = time(buckets[0].timestamp); const last = time(buckets[buckets.length - 1].timestamp);
-    ctx.fillStyle = "#8b9a8f"; ctx.fillText(first, pad.l, h - 4); ctx.textAlign = "right"; ctx.fillText(last, w - pad.r, h - 4);
+    ctx.fillStyle = "#a8b2c2"; ctx.fillText(first, pad.l, h - 5); ctx.textAlign = "right"; ctx.fillText(last, w - pad.r, h - 5);
+    canvas.onpointermove = (event) => {
+      if (!tooltip || !buckets.length) return;
+      const bounds = canvas.getBoundingClientRect();
+      const x = event.clientX - bounds.left - pad.l;
+      const index = Math.max(0, Math.min(buckets.length - 1,
+        Math.floor(x / Math.max(1, usableW) * buckets.length)));
+      const bucket = buckets[index];
+      const breakdown = outcomeSeries.map(([key, label]) => `${label} ${count((bucket.outcomes || {})[key])}`).join(" · ");
+      tooltip.textContent = `${time(bucket.timestamp)} · ${breakdown} · ${count(bucket.unknown_queue_requests)} queue status unknown`;
+    };
+    canvas.onpointerleave = () => {
+      if (tooltip) tooltip.textContent = "Hover over a time bucket to inspect its measured values.";
+    };
   }
-  async function loadOverview() {
+  function drawQueueSeries(canvas, buckets, tooltip) {
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.floor(rect.width * ratio));
+    canvas.height = Math.max(1, Math.floor(rect.height * ratio));
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    const w = rect.width, h = rect.height, pad = { l: 48, r: 10, t: 12, b: 28 };
+    ctx.clearRect(0, 0, w, h);
+    ctx.font = "10px system-ui";
+    const maximum = Math.max(1, ...buckets.flatMap((bucket) => [
+      Number(bucket.avg_queue_wait_ms || 0), Number(bucket.avg_provider_ms || 0),
+    ]));
+    for (let step = 0; step <= 4; step += 1) {
+      const y = pad.t + (h - pad.t - pad.b) * (1 - step / 4);
+      ctx.strokeStyle = "#344154"; ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+      ctx.fillStyle = "#a8b2c2"; ctx.textAlign = "right";
+      ctx.fillText(duration(maximum * step / 4), pad.l - 6, y + 3);
+    }
+    const usableW = w - pad.l - pad.r, usableH = h - pad.t - pad.b;
+    const slot = usableW / Math.max(1, buckets.length);
+    [["avg_queue_wait_ms", "#33c3f0"], ["avg_provider_ms", "#55bca9"]].forEach(([field, color]) => {
+      ctx.strokeStyle = color; ctx.lineWidth = 1.7; ctx.beginPath();
+      let started = false;
+      buckets.forEach((bucket, index) => {
+        const value = bucket[field] == null ? null : Number(bucket[field]);
+        if (value == null || !Number.isFinite(value)) { started = false; return; }
+        const x = pad.l + slot * (index + .5);
+        const y = pad.t + usableH * (1 - value / maximum);
+        if (!started) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        started = true;
+      });
+      ctx.stroke();
+    });
+    canvas.onpointermove = (event) => {
+      if (!tooltip || !buckets.length) return;
+      const bounds = canvas.getBoundingClientRect();
+      const x = event.clientX - bounds.left - pad.l;
+      const index = Math.max(0, Math.min(buckets.length - 1,
+        Math.floor(x / Math.max(1, usableW) * buckets.length)));
+      const bucket = buckets[index];
+      tooltip.textContent = `${time(bucket.timestamp)} · queue wait ${duration(bucket.avg_queue_wait_ms)} · admission acquisition ${duration(bucket.avg_admission_wait_ms)} · upstream service ${duration(bucket.avg_provider_ms)}`;
+    };
+    canvas.onpointerleave = () => {
+      if (tooltip) tooltip.textContent = "Hover over a time bucket to inspect measured durations.";
+    };
+  }
+  function renderOutcomeTable(targetId, buckets) {
+    const target = $(targetId);
+    if (!target) return;
+    const wrap = document.createElement("div"); wrap.className = "table-scroll chart-table-scroll";
+    const table = document.createElement("table");
+    table.setAttribute("aria-label", "Request outcome counts and queue exposure by time interval");
+    const head = document.createElement("tr");
+    ["Interval", ...outcomeSeries.map(([, label]) => label), "Queued", "Queue status unknown", "Denied"].forEach((label) => {
+      const th = document.createElement("th"); th.scope = "col"; th.textContent = label; head.append(th);
+    });
+    const thead = document.createElement("thead"); thead.append(head); table.append(thead);
+    const body = document.createElement("tbody");
+    buckets.forEach((bucket) => {
+      const row = document.createElement("tr");
+      cell(row, time(bucket.timestamp));
+      outcomeSeries.forEach(([key]) => cell(row, count((bucket.outcomes || {})[key]), "numeric"));
+      cell(row, count(bucket.queued_requests), "numeric");
+      cell(row, count(bucket.unknown_queue_requests), "numeric");
+      cell(row, count(bucket.admission_denials), "numeric");
+      body.append(row);
+    });
+    if (!buckets.length) emptyRow(body, outcomeSeries.length + 4, "No measured intervals.");
+    table.append(body); wrap.append(table); target.replaceChildren(wrap);
+  }
+  function renderLatencyTable(targetId, buckets) {
+    const target = $(targetId);
+    if (!target) return;
+    const wrap = document.createElement("div"); wrap.className = "table-scroll chart-table-scroll";
+    const table = document.createElement("table");
+    table.setAttribute("aria-label", "Average queue and provider duration by time interval");
+    const head = document.createElement("tr");
+    ["Interval", "Average queue wait · queued", "Average admission acquisition", "Average upstream service"].forEach((label) => {
+      const th = document.createElement("th"); th.scope = "col"; th.textContent = label; head.append(th);
+    });
+    const thead = document.createElement("thead"); thead.append(head); table.append(thead);
+    const body = document.createElement("tbody");
+    buckets.forEach((bucket) => {
+      const row = document.createElement("tr");
+      cell(row, time(bucket.timestamp));
+      cell(row, duration(bucket.avg_queue_wait_ms), "numeric");
+      cell(row, duration(bucket.avg_admission_wait_ms), "numeric");
+      cell(row, duration(bucket.avg_provider_ms), "numeric");
+      body.append(row);
+    });
+    if (!buckets.length) emptyRow(body, 4, "No measured intervals.");
+    table.append(body); wrap.append(table); target.replaceChildren(wrap);
+  }
+  async function loadOverview(poll = false) {
+    const tasks = [loadPanel("overview-summary-status", "Overview summary", async () => {
+      const result = await api(`/api/overview?${query({ window: state.window })}`);
+      renderOverview(result);
+    })];
+    if (!poll || panelStale("overview-chart-status")) {
+      tasks.push(loadPanel("overview-chart-status", "Request activity", () => loadSeries("overview-chart", "overview-series-meta")));
+    }
+    if (!poll || panelStale("overview-history-status")) {
+      tasks.push(loadPanel("overview-history-status", "Recent requests", () => loadRequests(true, true)));
+    }
+    await Promise.all(tasks);
+  }
+  async function loadTraffic(reset = false, poll = false) {
+    const tasks = [loadPanel("traffic-live-status", "Live gateway status", async () => {
+      const live = await api(`/api/overview?${query({ window: state.window })}`);
+      renderReadiness(live.gateway || {});
+      renderLiveActivity(live.runtime || {}, live.generated_at);
+      freshness(live.completeness);
+    })];
+    if (!poll || panelStale("traffic-chart-status")) {
+      tasks.push(loadPanel("traffic-chart-status", "Traffic chart", () => loadSeries("traffic-chart", "traffic-series-meta")));
+    }
+    if (!poll || panelStale("traffic-muse-status")) {
+      tasks.push(loadPanel("traffic-muse-status", "Muse attribution", () => loadMuseActivity()));
+    }
+    if (!poll || panelStale("traffic-caller-status")) {
+      tasks.push(loadPanel("traffic-caller-status", "Traffic by caller", () => loadCallers()));
+    }
+    if (reset || !poll || panelStale("traffic-history-status")) {
+      tasks.push(loadPanel("traffic-history-status", "Request history", () => loadRequests(true, false)));
+    }
+    await Promise.all(tasks);
+  }
+  function renderLiveActivity(runtime, generatedAt) {
+    const capacity = runtime.runtime_capacity || {};
+    const workers = capacity.worker_pool || {};
+    const target = $("traffic-live");
+    if (!target) return;
+    if (workers.available !== true) {
+      target.textContent = "Live gateway capacity unavailable · waiting for authenticated status";
+      target.dataset.state = "unknown";
+      return;
+    }
+    target.dataset.state = workers.saturated ? "busy" : "live";
+    target.textContent = `Live gateway · HTTP workers ${count(workers.active)} / ${count(workers.limit)} · admitted streams ${count(capacity.admitted_inflight_streams)} · waiting for admission ${count(capacity.workers_waiting_for_admission)} · waiting for worker ${count(workers.waiting_for_worker)} · refreshed ${time(generatedAt)}`;
+  }
+  async function loadCallers() {
     const result = await api(`/api/overview?${query({ window: state.window })}`);
-    renderOverview(result);
-    await Promise.all([loadSeries("overview-chart", "overview-series-meta"), loadRequests(true, true)]);
+    renderCallers(result.caller_attribution || {});
+    renderSourceIps(result.source_ip_attribution || {});
   }
-  async function loadTraffic(reset = false) {
-    await loadSeries("traffic-chart", "traffic-series-meta");
-    await loadRequests(reset, false);
+  function renderCallers(attribution) {
+    const tbody = $("caller-rows");
+    const rows = (attribution && attribution.callers) || [];
+    if (!rows.length) {
+      emptyRow(tbody, 8, "No attributed requests in this window.");
+    } else {
+      tbody.replaceChildren();
+      rows.forEach((item) => {
+        const row = document.createElement("tr");
+        cell(row, text(item.caller_identity, "unattributed"));
+        cell(row, text(item.caller_identity_mode, "unknown"));
+        cell(row, count(item.requests), "numeric");
+        cell(row, count(item.verified_success), "numeric");
+        cell(row, count(item.upstream_failures), "numeric");
+        cell(row, count(item.downstream_disconnects), "numeric");
+        cell(row, count(item.closed_after_delivery), "numeric");
+        cell(row, count(item.uncertain_outcomes), "numeric");
+        tbody.append(row);
+      });
+    }
+    const meta = $("caller-meta");
+    if (meta) meta.textContent = `${count(rows.length)} calling clients${attribution.truncated ? " · list capped" : ""}`;
+  }
+  function renderSourceIps(attribution) {
+    const tbody = $("source-ip-rows");
+    const rows = (attribution && attribution.sources) || [];
+    if (!rows.length) {
+      emptyRow(tbody, 7, "No source attribution in this window.");
+      return;
+    }
+    tbody.replaceChildren();
+    rows.forEach((item) => {
+      const row = document.createElement("tr");
+      cell(row, item.source_ip || "unknown");
+      cell(row, item.source_ip_evidence || "unknown");
+      cell(row, count(item.requests), "numeric");
+      cell(row, count(item.caller_identities), "numeric");
+      cell(row, count(item.authenticated_callers), "numeric");
+      cell(row, count(item.physical_attempts), "numeric");
+      cell(row, count(item.retries), "numeric");
+      tbody.append(row);
+    });
+  }
+  async function loadMuseActivity() {
+    const result = await api(`/api/muse-activity?${query({ window: state.window })}`);
+    const tbody = $("muse-activity-rows");
+    const rows = result.activity || [];
+    if (!rows.length) {
+      emptyRow(tbody, 9, "No completed requests in this window.");
+    } else {
+      tbody.replaceChildren();
+      rows.forEach((item) => {
+        const row = document.createElement("tr");
+        const identity = [item.instance_id, item.session_id, item.thread_id]
+          .filter(Boolean).join(" / ") || "Unattributed";
+        cell(row, identity);
+        cell(row, item.client_credential_reference || "—");
+        cell(row, item.request_count);
+        cell(row, `${count(item.reported_input_tokens)} (${count(item.reported_input_token_requests)} reported)`);
+        cell(row, `${count(item.estimated_input_tokens)} (${count(item.estimated_input_token_requests)} estimated)`);
+        cell(row, `${count(item.reported_output_tokens)} (${count(item.reported_output_token_requests)} reported)`);
+        cell(row, `${count(item.cache_read_tokens)} (${count(item.cache_read_token_requests)} observed)`);
+        cell(row, item.last_outcome);
+        cell(row, item.last_delivery_evidence);
+        tbody.append(row);
+      });
+    }
+    const meta = $("muse-activity-meta");
+    if (meta) meta.textContent = `${count(result.sampled_requests)} sampled requests${result.truncated ? " · sample capped" : ""}`;
+    const note = $("muse-activity-note");
+    if (note) note.textContent = `${text(result.active_state_note)} Correlation labels are client asserted; authentication remains the separate caller reference.`;
+    const investigation = $("token-investigation-rows");
+    if (investigation) {
+      if (!rows.length) emptyRow(investigation, 10, "No token evidence in this window.");
+      else {
+        investigation.replaceChildren();
+        rows.forEach((item) => {
+          const row = document.createElement("tr");
+          cell(row, `${text(item.caller_identity, "unknown")} · ${text(item.caller_identity_mode, "unknown")}`);
+          cell(row, [item.instance_id, item.session_id].filter(Boolean).join(" / ") || "unattributed");
+          cell(row, item.observed_input_min == null ? "unknown" : `${count(item.observed_input_min)} → ${count(item.observed_input_max)} tokens`);
+          cell(row, item.consecutive_growth_events == null ? "unknown" : count(item.consecutive_growth_events));
+          cell(row, item.repeated_fingerprint_requests == null ? "unknown" : count(item.repeated_fingerprint_requests));
+          cell(row, `${count(item.max_input_tokens)} · ${item.large_input_small_output_signal ? "small-output signal" : ""}`);
+          cell(row, item.max_input_cache_reuse == null ? "unknown" : `${percent(item.max_input_cache_reuse)} · ${item.max_input_cache_provenance}`);
+          cell(row, `${count(item.input_limit_exceedances)} input limits · ${count(item.request_cost_warnings)} cost warnings`);
+          cell(row, `${count(item.max_input_attempts)} max-request attempts · ${count(item.request_attempt_replays)} retries in group · body ${item.max_input_body_finished == null ? "unknown" : (item.max_input_body_finished ? "finished" : "incomplete")} · terminal ${item.max_input_terminal_event_present == null ? "unknown" : (item.max_input_terminal_event_present ? "seen" : "missing")}`);
+          const action = document.createElement("button"); action.type = "button"; action.className = "text-button"; action.textContent = item.max_input_request_id ? "Open largest request" : "unavailable"; action.disabled = !item.max_input_request_id;
+          action.addEventListener("click", () => showRequest(item.max_input_request_id));
+          const actionCell = document.createElement("td"); actionCell.append(action); row.append(actionCell);
+          investigation.append(row);
+        });
+      }
+    }
+    const tokenMeta = $("token-investigation-meta");
+    if (tokenMeta) tokenMeta.textContent = `${count(result.sampled_requests)} settled requests sampled${result.truncated ? " · sample capped" : ""}`;
+    const tokenSummary = $("token-investigation-summary");
+    if (tokenSummary) tokenSummary.textContent = "Context growth is counted in timestamp order within client-asserted Muse instance/session groups. It signals investigation only; it does not suppress dispatch. Cache reuse is shown only when the provider reported a valid cache counter.";
   }
   async function loadRequests(reset, compact) {
     if (reset) { state.requestCursor = null; state.requestMore = false; }
-    const filters = { ...commonFilters(), limit: compact ? 5 : 50, cursor: reset ? "" : state.requestCursor, outcome: compact ? "" : state.outcome };
+    const filters = { ...commonFilters(), limit: compact ? 5 : 50, cursor: reset ? "" : state.requestCursor, outcome: compact ? "" : state.outcome, source_ip: compact ? "" : state.sourceIp, caller: compact ? "" : state.caller };
     const result = await api(`/api/requests?${query(filters)}`);
     const tbody = $(compact ? "overview-requests" : "request-rows");
-    if (compact) applyRows(result.requests, tbody, 6, (x) => requestRow(x, false));
+    if (compact) applyRows(result.requests, tbody, 7, (x) => requestRow(x, false));
     else {
       const rows = result.requests || [];
       if (reset) tbody.replaceChildren();
-      if (!rows.length && reset) emptyRow(tbody, 9, "No records match this window and filter.");
+      if (!rows.length && reset) emptyRow(tbody, 14, "No records match this window and filter.");
       else rows.forEach((item) => tbody.append(requestRow(item, true)));
       state.requestCursor = result.next_cursor || null;
       state.requestMore = Boolean(state.requestCursor);
@@ -379,16 +885,54 @@
   }
   async function loadProviders() {
     const result = await api(`/api/providers?${query(commonFilters())}`);
-    applyRows(result.providers, $("provider-rows"), 9, (item) => {
+    applyRows(result.providers, $("provider-rows"), 17, (item) => {
       const row = document.createElement("tr");
       cell(row, [item.environment, item.route].filter(Boolean).join(" / ")); cell(row, item.provider); cell(row, item.account); cell(row, item.model); cell(row, item.credential_reference);
+      cell(row, routeRuntimeText(item.route_runtime));
       const stateCell = document.createElement("td");
       const availability = item.availability || {};
-      const label = availability.configured === false ? "Not configured" : availability.verified === false ? "Configured · unverified" : availability.usable === true ? "Up" : availability.usable === false ? "Down" : "Unknown";
-      stateCell.append(badge(label, toneFor(label))); row.append(stateCell);
-      cell(row, item.requests); cell(row, item.errors); cell(row, duration(item.provider_time_avg_ms)); return row;
+      const probeLabels = {
+        reachable: "API reachable", credential_rejected: "Credential rejected",
+        rate_limited: "Probe rate limited", provider_error: "API error",
+        endpoint_error: "Endpoint error", transport_error: "API unreachable",
+        credential_unavailable: "Probe credential unavailable",
+        route_disabled: "Probe skipped", unsupported: "Probe unsupported",
+        capacity_limited: "Probe cap reached", probe_error: "Probe error",
+      };
+      const label = availability.probe?.configured === true
+        ? probeLabels[availability.probe.status] || "Probe state unknown"
+        : availability.verified === true
+          ? availability.usable === true ? "Recent request OK" : "Recent request failed"
+          : availability.configured === false ? "Not monitored" : "Configured · unverified";
+      stateCell.append(badge(label, toneFor(label)));
+      const evidence = document.createElement("small"); evidence.className = "availability-evidence";
+      const requestEvidence = availability.verified === true
+        ? `${availability.evidence_source} · ${availability.last_observed_at ? time(availability.last_observed_at) : "no observation time"} · ${text(availability.reason, "Reason unavailable")}`
+        : "request reliability unverified";
+      evidence.textContent = `${metadataProbeText(availability.probe)} · ${requestEvidence}`;
+      stateCell.append(evidence); row.append(stateCell);
+      cell(row, item.requests); cell(row, item.errors);
+      cell(row, item.downstream_disconnects);
+      cell(row, item.uncertain_outcomes);
+      cell(row, item.delivery_failures);
+      const rate = item.completed_requests_per_second;
+      cell(row, rate == null ? "—" : `${Number(rate).toFixed(3)} / s`);
+      const percentiles = item.latency_percentiles_ms || {};
+      const formatPercentiles = (phase) => {
+        const values = percentiles[phase] || {};
+        return [values.p50, values.p95, values.p99].map(duration).join(" / ");
+      };
+      cell(row, formatPercentiles("request_total_ms"));
+      cell(row, formatPercentiles("admission_wait_ms"));
+      cell(row, formatPercentiles("upstream_service_ms"));
+      cell(row, duration(item.provider_time_avg_ms));
+      return row;
     });
-    $("provider-coverage").textContent = text(result.coverage?.message, `${count(result.coverage?.measured_requests)} measured requests · availability evidence follows real upstream outcomes.`);
+    const coverage = text(result.coverage?.message, "");
+    const sampleCapped = (result.providers || []).some(
+      (item) => item.latency_sample_complete === false);
+    $("provider-coverage").textContent = coverage +
+      (sampleCapped ? " Latency percentiles use the capped recent sample." : "");
     renderOptions($("provider-filter"), result.filters?.providers || [], "All providers");
     renderOptions($("model-filter"), result.filters?.models || [], "All models");
     $("provider-filter").value = state.provider;
@@ -431,11 +975,34 @@
       const strong = document.createElement("strong"); strong.textContent = value == null ? "—" : count(value);
       card.append(small, strong); root.append(card);
     });
+    const completeness = result.completeness || {};
+    const issueRows = completeness.recent_ingestion_issues || [];
+    const issueCounts = completeness.ingestion_issue_counts || {};
+    const totalIssues = Number(completeness.historical_integrity_issues || 0);
+    const unknownIssues = Number(completeness.unclassified_legacy_issues || 0);
+    const issueKinds = Object.entries(issueCounts).map(([reason, value]) => `${reason.replaceAll("_", " ")} ${count(value)}`).join(" · ");
+    $("ingestion-issue-summary").textContent = `${count(totalIssues)} indexed issue(s)${issueKinds ? ` · ${issueKinds}` : ""} · ${count(unknownIssues)} legacy reason(s) unavailable${completeness.backlog ? " · indexing backlog present" : " · no indexing backlog"}`;
+    const issueBody = $("ingestion-issue-rows");
+    const diagnosticIssues = issueRows.slice();
+    if (unknownIssues) diagnosticIssues.push({ reason: "unclassified_legacy", encountered_at: null, record_timestamp: null, time_range_known: false, count: unknownIssues });
+    if (!diagnosticIssues.length) emptyRow(issueBody, 4, "No ingestion diagnostics.");
+    else {
+      issueBody.replaceChildren();
+      diagnosticIssues.forEach((issue) => {
+        const row = document.createElement("tr");
+        cell(row, issue.encountered_at ? time(issue.encountered_at) : "Not retained");
+        const labels = { invalid_json: "Invalid JSON", invalid_schema: "Invalid request schema", oversized_record: "Oversized record", incomplete_line: "Incomplete or truncated line", unclassified_legacy: "Legacy issue; reason unavailable" };
+        cell(row, `${labels[issue.reason] || "Other ingestion issue"}${issue.count ? ` · ${count(issue.count)}` : ""}`);
+        cell(row, issue.record_timestamp ? time(issue.record_timestamp) : "Unknown");
+        cell(row, issue.time_range_known ? "Record time known" : "Could affect current window");
+        issueBody.append(row);
+      });
+    }
     applyRows(result.diagnostics, $("diagnostic-rows"), 6, (item) => {
       const row = document.createElement("tr");
       cell(row, time(item.timestamp_completed)); cell(row, item.environment); cell(row, item.provider);
-      cell(row, item.failure_category || item.gateway_error_code || item.final_gateway_outcome);
-      cell(row, item.retry_decision || (item.physical_attempt_count > 1 ? "retried" : "not retried"));
+      cell(row, item.diagnostic_category || item.gateway_error_code || item.final_gateway_outcome);
+      cell(row, item.retry_count ? `${count(item.retry_count)} retry${item.retry_count === 1 ? "" : "ies"}` : "not retried");
       cell(row, item.settlement_state || "Unavailable"); return row;
     });
     freshness(result.completeness);
@@ -450,12 +1017,67 @@
       const request = result.request || {};
       $("request-dialog-title").textContent = `${text(request.provider)} · ${text(request.model)}`;
       const grid = document.createElement("div"); grid.className = "detail-grid";
+      const requestAttempts = request.attempts || [];
+      const lastAttempt = requestAttempts[requestAttempts.length - 1] || {};
+      const latencyAttempt = requestAttempts.find(
+        (item) => item.attempt === request.dominant_latency_attempt) || lastAttempt;
+      const uncachedInput = request.input_tokens != null
+        && request.cache_read_tokens != null
+        && request.cache_read_provenance === "reported"
+        ? Math.max(0, Number(request.input_tokens) - Number(request.cache_read_tokens))
+        : null;
       const fields = [
         ["Logical request", request.logical_request_id], ["Started", time(request.timestamp_started)], ["Completed", time(request.timestamp_completed)],
+        ["Provider request ID", request.upstream_request_id],
         ["Environment", request.environment], ["Route", request.route], ["Provider", request.provider], ["Account", request.account],
         ["Model", request.model], ["Outcome", request.final_gateway_outcome],
+        ["Input tokens reported / estimated", `${tokenValue({ value: request.input_tokens, provenance: request.input_tokens == null ? "absent" : "reported" })} / ${tokenValue({ value: request.estimated_input_tokens, provenance: request.estimated_input_tokens == null ? "absent" : "estimated" })}`],
+        ["Uncached input tokens", tokenValue({ value: uncachedInput, provenance: uncachedInput == null ? "unknown" : "derived from reported usage" })],
+        ["Admission token weight", tokenValue({ value: request.admission_token_weight, provenance: "conservative estimate" })],
+        ["Cached input / provenance", `${tokenValue({ value: request.cache_read_tokens, provenance: request.cache_read_provenance })} / ${request.cache_read_provenance || "absent"}`],
+        ["Input policy", `${request.input_policy_mode || "observe"} · ${request.input_policy_state || "not evaluated"} · limit ${request.input_policy_limit == null ? "unset" : count(request.input_policy_limit)} (${request.input_policy_limit_source || "unset"})`],
+        ["Context capacity", request.context_capacity || "unknown"],
+        ["Context requirement · prompt estimate / upper bound / reserved output", `${tokenValue(request.context_prompt_estimate)} / ${tokenValue(request.context_prompt_upper_bound)} / ${tokenValue(request.context_reserved_output_tokens)}`],
+        ["Context estimate basis", request.context_estimation_basis || "unknown"],
+        ["Request fingerprint", request.request_fingerprint || "unavailable"],
+        ["Cost provenance", request.request_cost_provenance || request.cost_provenance || "unavailable"],
+        ["Estimated request cost", request.estimated_request_cost_usd == null ? "unknown" : `$${Number(request.estimated_request_cost_usd).toFixed(6)} · ${request.request_cost_provenance || "estimated"}`],
+        ["Configured cost warning", request.request_cost_warning ? "threshold exceeded" : "no warning observed"],
+        ["Client authentication ref", request.client_credential_reference],
+        ["Caller identity", `${request.caller_identity || "unknown"} · ${request.caller_identity_mode || "unknown"}`],
+        ["Client source IP", `${request.source_ip || "unknown"} · ${request.source_ip_evidence || "unknown"}`],
+        ["Accepted TCP peer", `${request.peer_address || "unknown"}${request.peer_port ? `:${request.peer_port}` : ""}`],
+        ["Client machine", request.client_machine_label || "unknown · IP does not identify a physical machine"],
+        ["Configured provider destination host", request.provider_destination_host || "unknown"],
+        ["Observed upstream peer / local outbound IP", `${request.upstream_peer_address || "not observed"} / ${request.outbound_local_address || "not observed"}`],
+        ["Public egress IP", `${request.public_egress_address || "not observed"} · ${request.outbound_address_evidence || "unknown"}`],
+        ["Upstream credential mode", request.upstream_credential_mode],
+        ["Upstream credential ref", request.upstream_credential_reference],
+        ["Upstream credential version ref", request.upstream_credential_version_reference],
+        ["Upstream key fingerprint", request.upstream_credential_fingerprint],
+        ["Provider-reported route", [request.served_provider, request.served_endpoint_id].filter(Boolean).join(" / ") || "unreported"],
+        ["Provider-reported model", request.served_model || "unreported"],
+        ["Latency diagnosis", `${request.latency_classification || "UNKNOWN"} · attempt ${text(request.dominant_latency_attempt, "—")}`],
+        ["Send to headers / headers to first byte", `${duration(latencyAttempt.header_latency_ms)} / ${durationBetween(latencyAttempt.header_latency_ms, latencyAttempt.first_upstream_byte_latency_ms)}`],
+        ["Connect setup / response headers", `${duration(latencyAttempt.transport_connect_setup_ms)} / ${duration(latencyAttempt.transport_response_headers_wait_ms)}`],
+        ["Transport failure phase", latencyAttempt.transport_failure_phase || "—"],
+        ["Request write / reused connection", `${duration(latencyAttempt.transport_request_write_ms)} / ${latencyAttempt.transport_connection_reused == null ? "unknown" : (latencyAttempt.transport_connection_reused ? "yes" : "no")}`],
+        ["First byte to answer/tool", durationBetween(latencyAttempt.first_upstream_byte_latency_ms, latencyAttempt.first_answer_or_tool_latency_ms)],
+        ["Reasoning / answer or tool", `${duration(latencyAttempt.first_reasoning_latency_ms)} / ${duration(latencyAttempt.first_answer_or_tool_latency_ms)}`],
+        ["Reasoning to answer/tool", duration(latencyAttempt.reasoning_to_answer_or_tool_ms)],
+        ["Precommit hold / response-header commit", `${duration(latencyAttempt.precommit_hold_ms)} / ${duration(latencyAttempt.first_downstream_commit_latency_ms)}`],
+        ["Answer/tool to downstream commit", duration(latencyAttempt.semantic_output_to_commit_ms)],
+        ["Upstream body duration / max chunk gap", `${duration(latencyAttempt.upstream_body_stream_ms)} / ${duration(latencyAttempt.max_upstream_chunk_gap_ms)}`],
+        ["Reported output tokens / observed rate", `${tokenValue({ value: latencyAttempt.output_tokens, provenance: latencyAttempt.output_tokens_provenance })} / ${tokenRate(latencyAttempt.reported_output_tokens_per_stream_second)}`],
+        ["Proxy entry to pre-send boundary", duration(request.proxy_entry_to_first_attempt_start_ms)],
+        ["Proxy setup / post-admission setup", `${duration(request.proxy_entry_to_admission_ms)} / ${duration(request.admission_return_to_first_attempt_start_ms)}`],
         ["Admission wait", duration(request.admission_wait_ms)], ["Provider time", duration(request.upstream_service_ms)],
-        ["Delivery", request.downstream_outcome || request.downstream_status], ["Attempts", request.physical_attempt_count],
+        ["Delivery", request.downstream_outcome || request.downstream_status], ["Physical attempts", request.physical_attempt_count], ["Lifecycle attempts", request.lifecycle_attempt_count],
+        ["Delivery evidence", request.delivery_evidence],
+        ["Muse instance (client asserted)", request.muse_instance_id],
+        ["Muse session / thread / turn (client asserted)", [request.muse_session_id, request.muse_thread_id, request.muse_turn_id].filter(Boolean).join(" / ")],
+        ["Muse request kind (client asserted)", request.muse_request_kind],
+        ["Caller authentication reference", request.client_credential_reference],
         ["Settlement", request.settlement_state ? `${request.settlement_state} · ${text(request.settlement_reason, "")}` : "Unavailable"],
       ];
       fields.forEach(([label, value]) => {
@@ -465,9 +1087,9 @@
         field.append(caption, strong); grid.append(field);
       });
       $("request-detail").replaceChildren(grid);
-      addDetailTable("Physical attempts", request.attempts || [], ["Attempt", "Provider", "Account", "Credential ref", "Status", "Provider time", "First byte", "Reasoning", "Answer/tool", "Precommit hold", "First downstream", "Parse CPU", "Write block", "Latency evidence", "Downstream", "Retry", "Raw cache read", "Normalized read", "Raw cache write", "Normalized write"], (item) => [item.attempt, item.provider, item.account, item.credential_reference, item.upstream_status, duration(item.upstream_service_ms), duration(item.first_upstream_byte_latency_ms), duration(item.first_reasoning_latency_ms), duration(item.first_answer_or_tool_latency_ms), duration(item.precommit_hold_ms), duration(item.first_downstream_commit_latency_ms), duration(item.gateway_parse_cpu_ms), duration(item.downstream_write_block_ms), item.latency_classification || "UNKNOWN", item.downstream_status, item.retry_decision, tokenValue(item.raw_cache_read_tokens), tokenValue({ value: item.cache_read_tokens, provenance: item.cache_read_provenance }), tokenValue(item.raw_cache_write_tokens), tokenValue({ value: item.cache_write_tokens, provenance: item.cache_write_provenance })]);
+      addLatencyWaterfall(latencyAttempt);
+      addDetailTable("Physical attempts", request.attempts || [], ["Attempt", "Execution evidence", "Provider request ID", "Route provider", "Account", "Bound model", "Served provider", "Served model", "Client auth ref", "Upstream credential ref", "Upstream key fingerprint", "Status", "Provider time", "Headers", "Connect setup", "Header wait", "Transport failure phase", "First body byte", "Body stream", "Max chunk gap", "Reasoning", "Answer/tool", "Precommit hold", "Response-header commit", "Output to commit", "Parse CPU", "Write block", "Write count", "Attempt bytes", "Bytes/write", "Writes/s", "Wait polling", "Poll ticks", "Disconnect detected", "Disconnect to attempt result", "Latency evidence", "Downstream", "Retry", "Raw cache read", "Normalized read", "Raw cache write", "Normalized write"], (item) => [item.attempt, item.execution_outcome || "unknown", item.upstream_request_id, item.provider, item.account, item.resolved_model || item.model, item.served_provider || "—", item.served_model || "—", item.client_credential_reference, item.upstream_credential_reference, item.upstream_credential_fingerprint, item.upstream_status, duration(item.upstream_service_ms), duration(item.header_latency_ms), duration(item.transport_connect_setup_ms), duration(item.transport_response_headers_wait_ms), item.transport_failure_phase || "—", duration(item.first_upstream_byte_latency_ms), duration(item.upstream_body_stream_ms), duration(item.max_upstream_chunk_gap_ms), duration(item.first_reasoning_latency_ms), duration(item.first_answer_or_tool_latency_ms), duration(item.precommit_hold_ms), duration(item.first_downstream_commit_latency_ms), duration(item.semantic_output_to_commit_ms), duration(item.gateway_parse_cpu_ms), duration(item.downstream_write_block_ms), item.downstream_write_count ?? "—", item.downstream_write_attempt_bytes ?? "—", item.downstream_write_bytes_per_attempt == null ? "—" : Number(item.downstream_write_bytes_per_attempt).toFixed(1), item.downstream_write_attempts_per_second == null ? "—" : Number(item.downstream_write_attempts_per_second).toFixed(1), item.upstream_wait_poll_mode || "unknown", item.upstream_wait_poll_count ?? "—", item.downstream_disconnect_detected_by_wait_poll == null ? "unknown" : (item.downstream_disconnect_detected_by_wait_poll ? "yes" : "no"), duration(item.disconnect_to_attempt_result_ms), item.latency_classification || "UNKNOWN", item.downstream_status, item.retry_decision, tokenValue(item.raw_cache_read_tokens), tokenValue({ value: item.cache_read_tokens, provenance: item.cache_read_provenance }), tokenValue(item.raw_cache_write_tokens), tokenValue({ value: item.cache_write_tokens, provenance: item.cache_write_provenance })]);
       addDetailCache(request.cache || {});
-      if (result.completeness?.partial) setNotice("Request history is partial; details shown are the indexed evidence only.", true);
     } catch (error) {
       const node = document.createElement("div"); node.className = "empty-state"; node.textContent = error.message;
       $("request-detail").replaceChildren(node);
@@ -489,6 +1111,57 @@
     if (!items.length) emptyRow(body, headers.length, "No physical attempt detail recorded.");
     table.append(body); wrap.append(table); section.append(wrap); $("request-detail").append(section);
   }
+  function addLatencyWaterfall(attempt) {
+    const section = document.createElement("section"); section.className = "detail-section latency-waterfall";
+    const heading = document.createElement("h3"); heading.textContent = "Measured attempt phases"; section.append(heading);
+    const note = document.createElement("p"); note.className = "waterfall-note";
+    note.textContent = "Only phases backed by recorded durations or timestamps are drawn. Parse time, precommit hold, and downstream blocking can overlap and are listed separately.";
+    section.append(note);
+    const header = Number(attempt.header_latency_ms);
+    const firstByte = Number(attempt.first_upstream_byte_latency_ms);
+    const semantic = Number(attempt.first_answer_or_tool_latency_ms);
+    const total = Number(attempt.upstream_service_ms);
+    const difference = (end, start) => Number.isFinite(end) && Number.isFinite(start) && end >= start ? end - start : null;
+    const phases = [
+      ["Connect setup", attempt.transport_connect_setup_ms],
+      ["Request write", attempt.transport_request_write_ms],
+      ["Response headers", attempt.transport_response_headers_wait_ms],
+      ["Headers to first byte", difference(firstByte, header)],
+      ["First byte to answer/tool", difference(semantic, firstByte)],
+      ["Semantic output to attempt finish", difference(total, semantic)],
+    ].filter(([, value]) => Number.isFinite(Number(value)) && Number(value) >= 0);
+    const observations = [
+      ["Precommit hold", attempt.precommit_hold_ms],
+      ["Upstream body stream", attempt.upstream_body_stream_ms],
+      ["Downstream write blocking", attempt.downstream_write_block_ms],
+      ["Gateway parse CPU", attempt.gateway_parse_cpu_ms],
+    ].filter(([, value]) => Number.isFinite(Number(value)) && Number(value) >= 0);
+    if (!phases.length && !observations.length) {
+      const empty = document.createElement("div"); empty.className = "empty-state";
+      empty.textContent = "No measured phase timings are available for this attempt."; section.append(empty);
+      $("request-detail").append(section); return;
+    }
+    const scale = Math.max(1, ...phases.map(([, value]) => Number(value)));
+    const list = document.createElement("div"); list.className = "waterfall-list";
+    phases.forEach(([label, value]) => {
+      const row = document.createElement("div"); row.className = "waterfall-row";
+      const name = document.createElement("span"); name.textContent = label;
+      const measured = document.createElement("strong"); measured.textContent = duration(value);
+      const track = document.createElement("span"); track.className = "waterfall-track"; track.setAttribute("aria-hidden", "true");
+      const bar = document.createElement("span"); bar.style.width = `${Math.max(1, Math.min(100, Number(value) / scale * 100))}%`; track.append(bar);
+      row.append(name, measured, track); list.append(row);
+    });
+    if (observations.length) {
+      const title = document.createElement("h4"); title.textContent = "Measured overlapping observations"; list.append(title);
+      observations.forEach(([label, value]) => {
+        const row = document.createElement("div"); row.className = "waterfall-observation";
+        const name = document.createElement("span"); name.textContent = label;
+        const measured = document.createElement("strong"); measured.textContent = duration(value);
+        row.append(name, measured); list.append(row);
+      });
+    }
+    section.append(list); $("request-detail").append(section);
+  }
   function addDetailCache(cache) {
     const section = document.createElement("section"); section.className = "detail-section";
     const heading = document.createElement("h3"); heading.textContent = "Cache evidence"; section.append(heading);
@@ -501,34 +1174,48 @@
     });
     section.append(grid); $("request-detail").append(section);
   }
-  async function loadCurrentView() {
-    if (state.view === "overview") return loadOverview();
-    if (state.view === "traffic") return loadTraffic(true);
-    if (state.view === "providers") return loadProviders();
-    if (state.view === "cache") return loadCache();
-    if (state.view === "diagnostics") return loadDiagnostics();
-    if (state.view === "settings") {
-      const result = await api(`/api/overview?${query({ window: state.window })}`);
-      renderOverview(result); return;
+  async function loadCurrentView(poll = false) {
+    if (state.view === "overview") return loadOverview(poll);
+    if (state.view === "traffic") {
+      const reset = !poll || !state.trafficLoaded;
+      state.trafficLoaded = true;
+      return loadTraffic(reset, poll);
     }
+    if (state.view === "providers") return loadPanel("providers-status", "Provider data", () => loadProviders());
+    if (state.view === "cache") return loadPanel("cache-status", "Cache data", () => loadCache());
+    if (state.view === "diagnostics") return loadPanel("diagnostics-status", "Diagnostics", () => loadDiagnostics());
+    if (state.view === "settings") {
+      return loadPanel("overview-summary-status", "Settings overview", async () => {
+        const result = await api(`/api/overview?${query({ window: state.window })}`);
+        renderOverview(result);
+      });
+    }
+    if (state.view === "policies") return loadPolicies();
+    if (state.view === "credentials") return loadCredentials();
   }
-  async function refresh() {
+  async function refresh(poll = false) {
+    if (!state.authenticated) return;
+    if (state.refreshing) return;
+    state.refreshing = true;
+    state.refreshSuccesses = 0;
+    state.resourceSucceeded = false;
     setNotice("");
     try {
-      await loadCurrentView();
-      $("connection-signal").className = "signal good";
-      $("connection-label").textContent = "Dashboard connected";
-      $("last-updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+      await loadCurrentView(poll);
+      updateConnectionLabel();
+      if (state.refreshSuccesses) $("last-updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
     } catch (error) {
-      $("connection-signal").className = "signal bad";
-      $("connection-label").textContent = "Dashboard data unavailable";
-      $("last-updated").textContent = "Refresh failed";
+      updateConnectionLabel();
+      if (!state.refreshSuccesses) $("last-updated").textContent = "Refresh failed";
       setNotice(error.message);
+    } finally {
+      state.refreshing = false;
     }
   }
   function changeView(name) {
     if (!pageCopy[name]) return;
     state.view = name;
+    if ($("outcome-filter")) $("outcome-filter").value = state.outcome;
     document.querySelectorAll("[data-view-panel]").forEach((panel) => panel.classList.toggle("active", panel.dataset.viewPanel === name));
     document.querySelectorAll(".nav-item").forEach((button) => button.classList.toggle("active", button.dataset.view === name));
     $("page-title").textContent = pageCopy[name][0];
@@ -576,7 +1263,9 @@
       document.body.classList.toggle("nav-open", open); $("nav-toggle").setAttribute("aria-expanded", String(open));
     });
     $("apply-filters").addEventListener("click", () => {
-      state.provider = $("provider-filter").value; state.model = $("model-filter").value; state.outcome = $("outcome-filter").value; refresh();
+      state.provider = $("provider-filter").value; state.model = $("model-filter").value; state.outcome = $("outcome-filter").value;
+      state.sourceIp = $("source-ip-filter").value.trim();
+      state.caller = $("caller-filter").value.trim(); refresh();
     });
     $("load-more").addEventListener("click", async () => {
       if (!state.requestMore) return;
@@ -588,11 +1277,145 @@
       if (event.target.name) markDirty(event.target.name, event.target.value);
     });
     $("settings-form").addEventListener("submit", submitSettings);
+    $("login-form").addEventListener("submit", submitLogin);
+    $("logout-button").addEventListener("click", logout);
+    $("policy-reload").addEventListener("click", loadPolicies);
+    $("policy-form").addEventListener("submit", submitPolicies);
+    $("credentials-refresh").addEventListener("click", loadCredentials);
+    $("rotation-form").addEventListener("submit", submitRotation);
     window.addEventListener("resize", () => {
-      if (state.series) drawSeries($("overview-chart"), state.series);
+      const overviewSeries = state.seriesByView["overview-chart"];
+      const trafficSeries = state.seriesByView["traffic-chart"];
+      if (overviewSeries) drawSeries($("overview-chart"), overviewSeries, $("overview-chart-tooltip"));
+      if (trafficSeries) {
+        drawSeries($("traffic-chart"), trafficSeries, $("traffic-chart-tooltip"));
+        drawQueueSeries($("traffic-latency-chart"), trafficSeries, $("traffic-latency-tooltip"));
+      }
     });
   }
+  const policyFields = [
+    ["client_permissions", "Client permissions", "object"],
+    ["client_quotas", "Client quotas", "object"],
+    ["priority_clients", "Priority clients", "array"],
+    ["environment_providers", "Environment to provider", "object"],
+    ["routing_policy", "Provider/model routing policy", "object"],
+    ["declared_models", "Declared models", "array"],
+    ["declared_providers", "Declared providers", "array"],
+    ["declared_accounts", "Declared accounts", "array"],
+  ];
+  function buildPolicyFields() {
+    const host = $("policy-fields"); host.replaceChildren();
+    policyFields.forEach(([name, label, type]) => {
+      const wrapper = document.createElement("label"); wrapper.className = "policy-field";
+      wrapper.append(document.createTextNode(label));
+      const area = document.createElement("textarea"); area.name = name; area.rows = 5;
+      area.spellcheck = false; area.setAttribute("aria-label", label);
+      area.dataset.expectedType = type; wrapper.append(area); host.append(wrapper);
+    });
+  }
+  async function loadPolicies() {
+    const result = await api("/api/policies");
+    state.policyGeneration = result.generation;
+    $("policy-generation").textContent = `Generation ${text(result.generation)}`;
+    policyFields.forEach(([name]) => {
+      const area = $("policy-form").elements.namedItem(name);
+      if (area) area.value = JSON.stringify(result.settings?.[name] ?? (area.dataset.expectedType === "array" ? [] : {}), null, 2);
+    });
+    const host = $("route-controls"); host.replaceChildren();
+    if (!result.routes?.length) host.textContent = "No configured environment routes were reported.";
+    (result.routes || []).forEach((environment) => {
+      const policy = result.route_policies?.[environment] || {};
+      const disabled = policy.effective_enabled === false || Object.hasOwn(result.disabled_routes || {}, environment);
+      const row = document.createElement("div"); row.className = "route-row";
+      const label = document.createElement("strong"); label.textContent = environment;
+      const stateLabel = document.createElement("span");
+      stateLabel.textContent = policy.static_disabled ? "Disabled by startup configuration" : policy.runtime_disabled ? "Disabled by operator" : disabled ? "Disabled" : "Enabled";
+      const button = document.createElement("button"); button.type = "button"; button.className = "button secondary";
+      button.textContent = disabled ? "Enable route" : "Disable route";
+      if (policy.static_disabled) {
+        button.disabled = true;
+        button.title = "Change the startup route policy and restart the gateway to enable this route.";
+      }
+      button.addEventListener("click", () => changeRoute(environment, disabled));
+      row.append(label, stateLabel, button); host.append(row);
+    });
+  }
+  async function changeRoute(environment, disabled) {
+    const action = disabled ? "enable" : "disable";
+    if (!window.confirm(`${action === "disable" ? "Disable" : "Enable"} route “${environment}”?`)) return;
+    try {
+      await api("/api/routes", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, environment }) });
+      $("route-message").textContent = `Route ${environment} ${action === "enable" ? "enabled" : "disabled"}.`; await loadPolicies();
+    } catch (error) { $("route-message").textContent = error.message; }
+  }
+  async function submitPolicies(event) {
+    event.preventDefault();
+    const config = {};
+    try {
+      policyFields.forEach(([name]) => {
+        const area = $("policy-form").elements.namedItem(name);
+        const value = JSON.parse(area.value);
+        if ((area.dataset.expectedType === "array" && !Array.isArray(value)) ||
+            (area.dataset.expectedType === "object" && (!value || Array.isArray(value) || typeof value !== "object"))) throw new Error(`${name} must be a JSON ${area.dataset.expectedType}.`);
+        config[name] = value;
+      });
+    } catch (error) { $("policy-message").textContent = error.message; return; }
+    if (!window.confirm(`Validate and publish these policy changes against generation ${state.policyGeneration}?`)) return;
+    $("policy-message").textContent = "Applying policy…";
+    try {
+      const result = await api("/api/policies", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ config, expected_generation: state.policyGeneration }) });
+      $("policy-message").textContent = `Applied as generation ${result.generation}.`;
+      await loadPolicies();
+    } catch (error) { $("policy-message").textContent = error.message; }
+  }
+  async function loadCredentials() {
+    try {
+      const result = await api("/api/credentials");
+      $("credentials-status").textContent = result.available ? "Managed credential store is available." : "Managed credential store is not configured.";
+      const body = $("credential-rows"); body.replaceChildren();
+      (result.credentials || []).forEach((credential) => {
+        const row = document.createElement("tr");
+        [credential.provider, credential.account, credential.version, credential.status, credential.fingerprint, credential.inflight].forEach((value) => cell(row, value)); body.append(row);
+      });
+      if (!body.children.length) emptyRow(body, 6, result.available ? "No managed provider keys." : "Credential manager unavailable.");
+    } catch (error) { $("credentials-status").textContent = error.message; emptyRow($("credential-rows"), 6, "Credential status unavailable."); }
+  }
+  async function submitRotation(event) {
+    event.preventDefault();
+    const form = $("rotation-form"); const data = Object.fromEntries(new FormData(form).entries());
+    if (!window.confirm(`Rotate the managed key for ${data.provider} / ${data.account}? The gateway may validate the new key using provider support; provider-side revocation may be unavailable.`)) return;
+    $("rotation-message").textContent = "Rotating key…";
+    try {
+      const result = await api("/api/credentials/rotate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+      form.elements.namedItem("secret").value = "";
+      $("rotation-message").textContent = result.success ? `Rotation complete. Validation: ${result.validation_performed ? "performed" : "not supported"}; provider revocation: ${result.provider_revocation_performed ? "performed" : "not performed"}.` : `Rotation rejected: ${text(result.failure_reason)}`;
+      await loadCredentials();
+    } catch (error) { form.elements.namedItem("secret").value = ""; $("rotation-message").textContent = error.message; }
+  }
+  async function submitLogin(event) {
+    event.preventDefault(); const username = $("login-username").value; const password = $("login-password").value;
+    const message = $("login-message"); message.textContent = "Signing in…";
+    try {
+      const response = await fetch("/api/login", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }) });
+      const result = await response.json(); $("login-password").value = "";
+      if (!response.ok) throw new Error(result.error?.message || "Sign-in failed.");
+      state.authenticated = true; $("login-gate").hidden = true; await refresh();
+    } catch (error) { $("login-password").value = ""; message.textContent = error.message; }
+  }
+  async function logout() {
+    try { await fetch("/api/logout", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch (_) {}
+    state.authenticated = false; $("login-gate").hidden = false; $("login-password").focus();
+  }
+  async function initializeAuth() {
+    buildPolicyFields();
+    try { const response = await fetch("/api/auth", { cache: "no-store" }); const result = await response.json(); state.authenticated = Boolean(result.authenticated); }
+    catch (_) { state.authenticated = false; }
+    $("login-gate").hidden = state.authenticated;
+    if (state.authenticated) refresh(); else $("login-username").focus();
+  }
   bind();
-  refresh();
-  window.setInterval(refresh, 10000);
+  initializeAuth();
+  window.setInterval(() => {
+    if (document.visibilityState === "visible" && ["overview", "traffic"].includes(state.view)) refresh(true);
+  }, 5000);
 })();

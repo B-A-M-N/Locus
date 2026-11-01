@@ -9,14 +9,14 @@ Existing ~/.fi-gateway state is reused in place; new installs use
 import os
 import secrets
 import sys
+import hashlib
 
 KEYS_FILE = "/home/bamn/upgrade.txt"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 LABEL_MAP = [
-    ("openrouter1", "LOCUS_JEV_API_KEY"),
-    ("Jev", "LOCUS_JEV_API_KEY"),
-    ("openrouter2", "LOCUS_OPENROUTER_API_KEY"),
+    ("JevSlot", "LOCUS_JEV_API_KEY"),
+    ("openrouter1", "LOCUS_OPENROUTER_API_KEY"),
     ("-FI PROD", "LOCUS_API_KEY"),
     ("-FI STAGE", "LOCUS_STAGING_API_KEY"),
     ("Nvidia NIM2", "LOCUS_NVIDIA_NIM_API_KEY"),
@@ -34,31 +34,79 @@ UPSTREAMS = (
 )
 PROVIDERS = (
     "freeinference=freeinference,"
-    "staging=freeinference,"
+    "staging=freeinference_staging,"
     "openrouter=openrouter,"
-    "jev=openrouter,"
+    "jev=openrouter_jev,"
     "nvidia-nim=nvidia_nim,"
     "freetheai=openai_compatible,"
     "meta=meta_model_api"
 )
 DEFAULT_PROVIDER_LIMITS = (
-    "freeinference=96,meta_model_api=96,openrouter=64"
+    "freeinference=96,freeinference_staging=96,meta_model_api=96,openrouter=64,openrouter_jev=64"
 )
+
+
+def _gateway_env(name, default=None):
+    # Import after main() has placed the repository on sys.path. This launcher
+    # is also invoked directly by absolute path from outside the checkout.
+    from gateway.environment import gateway_env
+    return gateway_env(name, default)
+
+
+def _credential_fingerprint(value):
+    """Stable, secret-free identity for startup provenance."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+
+
+def _jev_slot_key(lines):
+    """Find the exact JevSlot entry and reject ambiguous source files."""
+    keys = []
+    label = "JevSlot".casefold()
+    for line in lines:
+        fields = line.strip().split()
+        if len(fields) > 1 and fields[-1].casefold() == label:
+            keys.append(fields[0])
+    if not keys:
+        return None
+    fingerprints = {_credential_fingerprint(key) for key in keys}
+    if len(fingerprints) != 1:
+        raise RuntimeError(
+            "upgrade.txt contains conflicting JevSlot entries; refusing startup")
+    return keys[0]
 
 
 def load_keys():
     loaded = []
     with open(KEYS_FILE, encoding="utf-8") as fh:
         lines = fh.read().splitlines()
+    jev_source_key = _jev_slot_key(lines)
+    jev_environment_key = os.environ.get("LOCUS_JEV_API_KEY", "").strip()
+    if (jev_source_key and jev_environment_key
+            and _credential_fingerprint(jev_source_key)
+            != _credential_fingerprint(jev_environment_key)):
+        raise RuntimeError(
+            "LOCUS_JEV_API_KEY conflicts with the JevSlot entry in "
+            "upgrade.txt; refusing startup")
     for line in lines:
         line = line.strip()
         if not line:
             continue
+        fields = line.split()
+        normalized_fields = [field.casefold() for field in fields]
         for needle, env in LABEL_MAP:
-            if needle in line and not os.environ.get(env):
-                os.environ[env] = line.split()[0]
+            label_fields = needle.casefold().split()
+            if (len(fields) > len(label_fields)
+                    and normalized_fields[-len(label_fields):] == label_fields
+                    and not os.environ.get(env)):
+                os.environ[env] = fields[0]
                 loaded.append(env)
                 break
+    selected_jev_key = os.environ.get("LOCUS_JEV_API_KEY", "").strip()
+    if selected_jev_key:
+        os.environ["LOCUS_JEV_CREDENTIAL_SOURCE_LABEL"] = (
+            "JevSlot" if jev_source_key else "environment")
+        os.environ["LOCUS_JEV_CREDENTIAL_FINGERPRINT"] = (
+            _credential_fingerprint(selected_jev_key))
     return loaded
 
 
@@ -81,10 +129,21 @@ def configure_provider_limit_defaults():
     Preserve both canonical and legacy explicit values. The total gateway
     ceiling remains the final aggregate bound.
     """
-    if (os.environ.get("LOCUS_PROVIDER_LIMITS") is None
-            and os.environ.get("FI_GW_PROVIDER_LIMITS") is None
-            and os.environ.get("FI_GATEWAY_PROVIDER_LIMITS") is None):
+    if _gateway_env("PROVIDER_LIMITS") is None:
         os.environ["LOCUS_PROVIDER_LIMITS"] = DEFAULT_PROVIDER_LIMITS
+
+
+def configure_retry_safety_default():
+    """Select the non-replay policy unless an operator explicitly chose one.
+
+    A received generic 429 is ambiguous execution evidence; allowing the
+    compatibility retry contract by accident can turn one inference into a
+    second billable provider dispatch. Preserve explicit canonical or legacy
+    overrides, but make the bundled production launcher choose v2 by default.
+    """
+    if (_gateway_env("LIFECYCLE_V2") is None
+            and _gateway_env("LEGACY_UNKNOWN_RETRY") is None):
+        os.environ["LOCUS_LIFECYCLE_V2"] = "1"
 
 
 def state_directory():
@@ -99,8 +158,7 @@ def state_directory():
 
 def load_or_create_status_secret(state):
     """Provide a separate, stable status API credential for the dashboard."""
-    configured = (os.environ.get("LOCUS_STATUS_API_KEY")
-                 or os.environ.get("FI_GW_STATUS_API_KEY", ""))
+    configured = _gateway_env("STATUS_API_KEY", "") or ""
     if configured:
         os.environ["LOCUS_STATUS_API_KEY"] = configured
         return configured
@@ -127,6 +185,7 @@ def main():
     loaded = load_keys()
     require_dedicated_jev_credential()
     configure_provider_limit_defaults()
+    configure_retry_safety_default()
     optional = {"LOCUS_STAGING_API_KEY"}
     missing = [env for _, env in LABEL_MAP
                if env not in optional and not os.environ.get(env)]

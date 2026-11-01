@@ -29,6 +29,51 @@ def config(**overrides):
 
 
 class AdmissionDeadlineTests(unittest.TestCase):
+    def test_logical_admission_skips_its_already_consumed_rpm_unit(self):
+        cfg = config(client_quotas={
+            "alice": {"max_requests_per_minute": 1},
+        })
+        budget = SharedAdmissionBudget.from_config(cfg)
+        controller = AdmissionController(cfg, shared_budget=budget)
+        logical = budget.begin_logical_request(
+            "alice", "freeinference", "model")
+        self.assertIsNotNone(logical)
+
+        ticket = controller.request_admission(
+            "alice", model="model", timeout=0, logical=logical)
+
+        self.assertIsNotNone(ticket)
+        self.assertTrue(controller.wait_for_admission(ticket, timeout=0))
+        controller.release("alice", model="model", ticket=ticket)
+        budget.complete_logical_request(logical)
+
+    def test_queued_logical_timeout_reports_capacity_not_rpm(self):
+        cfg = config(
+            max_concurrent_global=1,
+            client_quotas={"alice": {"max_requests_per_minute": 1}},
+        )
+        budget = SharedAdmissionBudget.from_config(cfg)
+        controller = AdmissionController(cfg, shared_budget=budget)
+        occupied = controller.acquire("occupant", model="held", timeout=0)
+        self.assertIsNotNone(occupied)
+        logical = budget.begin_logical_request(
+            "alice", "freeinference", "model")
+        self.assertIsNotNone(logical)
+        diagnostic = {}
+
+        queued = controller.request_admission(
+            "alice", model="model", timeout=1, logical=logical,
+            result_diagnostic=diagnostic)
+        self.assertIsNotNone(queued)
+        self.assertFalse(controller.wait_for_admission(
+            queued, timeout=0, result_diagnostic=diagnostic))
+
+        self.assertEqual(diagnostic["rejection_reason"], "admission_timeout")
+        self.assertEqual(
+            diagnostic["retry_admission_reason"], "admission_capacity")
+        controller.release("occupant", model="held", ticket=occupied)
+        budget.complete_logical_request(logical)
+
     def test_shared_policy_scopes_provider_caps_by_provider_not_route_alias(self):
         cfg = config(
             max_concurrent_global=8,
@@ -63,6 +108,25 @@ class AdmissionDeadlineTests(unittest.TestCase):
         self.assertEqual(policy.provider_limits["freeinference"], 6)
         self.assertEqual(policy.provider_limits["meta"], 6)
         self.assertEqual(policy.provider_limits["anthropic"], 6)
+
+    def test_freeinference_staging_gets_its_own_provider_capacity(self):
+        cfg = config(
+            max_concurrent_global=8,
+            upstreams={"staging": "https://staging.freeinference.org"},
+            environment_providers={
+                "freeinference": "freeinference",
+                "staging": "freeinference_staging",
+            },
+        )
+        policy = shared_admission_policy_config(cfg)
+        controllers = build_controllers_for_config(cfg)
+        self.assertEqual(
+            controllers["freeinference"].shared_provider_id, "freeinference")
+        self.assertEqual(
+            controllers["staging"].shared_provider_id,
+            "freeinference_staging")
+        self.assertEqual(policy.provider_limits["freeinference"], 7)
+        self.assertEqual(policy.provider_limits["freeinference_staging"], 7)
 
     def test_saturated_provider_leaves_a_slot_for_another_provider(self):
         cfg = config(
@@ -284,6 +348,42 @@ class AdmissionDeadlineTests(unittest.TestCase):
         self.assertEqual(waiter._active_count, 0)
         self.assertEqual(budget.gateway_active, 0)
         self.assertEqual(waiter._accounting_anomalies, 0)
+
+    def test_controller_close_rejects_waiters_without_releasing_active_work(self):
+        cfg = config(max_concurrent_global=1)
+        budget = SharedAdmissionBudget.from_config(cfg)
+        controller = AdmissionController(cfg, shared_budget=budget)
+        active = controller.acquire("active", model="m", timeout=0)
+        queued = controller.request_admission(
+            "queued", model="m", timeout=5)
+        self.assertIsNotNone(active)
+        self.assertIsNotNone(queued)
+
+        result = []
+        waiter = threading.Thread(target=lambda: result.append(
+            controller.wait_for_admission(queued, timeout=5)))
+        waiter.start()
+        deadline = time.monotonic() + 1
+        while queued._admission_state != "queued" and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertEqual(queued._admission_state, "queued")
+
+        controller.close()
+        waiter.join(timeout=1)
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(result, [False])
+        self.assertFalse(queued.is_set())
+        self.assertEqual(queued._admission_state, "controller_shutdown")
+        self.assertFalse(controller._queue)
+        self.assertNotIn("queued", controller._client_queued)
+        # Shutdown rejects queued work but does not revoke an in-flight ticket.
+        self.assertEqual(controller._active_count, 1)
+        self.assertEqual(budget.gateway_active, 1)
+
+        controller.release("active", model="m", ticket=active)
+        self.assertEqual(controller._active_count, 0)
+        self.assertEqual(budget.gateway_active, 0)
+        self.assertEqual(controller._accounting_anomalies, 0)
 
     def test_shared_release_gives_peer_controller_first_claim(self):
         cfg = config(max_concurrent_global=1)

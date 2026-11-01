@@ -6,6 +6,11 @@ from gateway.credentials.manager_support import (
 )
 from gateway.credentials.lease import CredentialLease
 
+
+class StaleCredentialCandidate(ValueError):
+    """An older staged version cannot replace a newer active version."""
+
+
 class CredentialLifecycleMixin:
     def stage_candidate(
         self,
@@ -54,6 +59,7 @@ class CredentialLifecycleMixin:
                 credential_id = new_credential_id()
                 version = 1
                 parent_version = None
+            self._validate_secret_identity_locked(provider, account, wrapped)
             record = CredentialRecord(
                 credential_id=credential_id,
                 provider=provider,
@@ -111,9 +117,23 @@ class CredentialLifecycleMixin:
                     f"version {version}"
                 )
             candidate = by_version[version]
+            if candidate.status == STATUS_ACTIVE:
+                return candidate, None
+            if candidate.status != STATUS_INACTIVE:
+                raise ValueError(
+                    "only an inactive credential candidate can be promoted"
+                )
+            candidate_secret = self._store.get_secret(candidate.secret_ref)
+            self._validate_secret_identity_locked(
+                candidate.provider, candidate.account, candidate_secret)
             retired: Optional[CredentialRecord] = None
             for record in by_version.values():
                 if record.version != version and record.status == STATUS_ACTIVE:
+                    if record.version > version:
+                        raise StaleCredentialCandidate(
+                            "stale credential candidate cannot replace a newer "
+                            "active version"
+                        )
                     retired = record
                     break
             now = self._now()
@@ -132,6 +152,31 @@ class CredentialLifecycleMixin:
                     audit_action=ACTION_DISABLED,
                 )
             return promoted, retired
+
+
+    def _activate_rotation_candidate(
+        self, credential_id: str, version: int, *, actor: str = ""
+    ) -> Tuple[CredentialRecord, Optional[CredentialRecord], bool]:
+        """Promote once and distinguish a concurrent idempotent replay.
+
+        Rotation validation deliberately runs outside the manager lock. Two
+        transactions may therefore validate the same resumed candidate. This
+        helper makes the final check and promotion atomic so the losing
+        transaction avoids duplicate drain, provider revocation, and audit.
+        """
+        with self._lock:
+            by_version = self._records.get(credential_id)
+            if not by_version or version not in by_version:
+                raise CredentialNotFound(
+                    f"cannot promote unknown credential {credential_id!r} "
+                    f"version {version}"
+                )
+            candidate = by_version[version]
+            if candidate.status == STATUS_ACTIVE:
+                return candidate, None, False
+            promoted, retired = self.activate(
+                credential_id, version, actor=actor)
+            return promoted, retired, True
 
 
     def revoke(
@@ -317,6 +362,7 @@ class CredentialLifecycleMixin:
         new_secret: SecretValue | str,
         *,
         actor: str = "",
+        require_provider_validation: bool = False,
     ) -> "RotationOutcome":
         """Rotate the credential for (provider, account) via the rotation
         transaction in `gateway.credentials.rotation`.
@@ -328,7 +374,8 @@ class CredentialLifecycleMixin:
         from gateway.credentials.rotation import RotationTransaction
 
         return RotationTransaction(
-            self, provider, account, new_secret, actor=actor
+            self, provider, account, new_secret, actor=actor,
+            require_provider_validation=require_provider_validation,
         ).run()
 
 

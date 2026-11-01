@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import http.client
+from functools import partial
+import inspect
 import ipaddress
 import os
 import socket
@@ -14,10 +16,12 @@ from dataclasses import dataclass
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from gateway.environment import gateway_env
 from gateway.providers.connection_pool import (
     _DIRECT_CONNECTION_POOL,
     _DirectHTTPConnectionPool,
     _PooledHTTPResponse,
+    _TransportTimingMixin,
     _ReusableHTTPConnection,
     _ReusableHTTPSConnection,
     _enable_low_latency_tcp,
@@ -50,11 +54,54 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def build_isolated_opener() -> urllib.request.OpenerDirector:
-    """Build a fresh opener with no inherited proxies and no redirects."""
+class _TimedHTTPConnection(_TransportTimingMixin,
+                           http.client.HTTPConnection):
+    """HTTPConnection with timings only; keeps urllib socket defaults."""
+
+
+class _TimedHTTPSConnection(_TransportTimingMixin,
+                            http.client.HTTPSConnection):
+    """HTTPSConnection with timings only; keeps urllib TLS defaults."""
+
+
+#: Connection-constructor parameters on this interpreter. Python 3.12+
+#: removed the explicit ``check_hostname`` knob (policy lives on the SSL
+#: context); older interpreters still accept it.
+_HTTPS_CONNECTION_PARAMS = frozenset(
+    inspect.signature(http.client.HTTPSConnection.__init__).parameters)
+
+
+def build_isolated_opener(transport_timings=None) -> urllib.request.OpenerDirector:
+    """Build a proxy-free, no-redirect opener with optional phase timings."""
+    if transport_timings is None:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), NoRedirectHandler())
+
+    class TimedHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, request):
+            return self.do_open(partial(
+                _TimedHTTPConnection,
+                transport_timings=transport_timings), request)
+
+    class TimedHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, request):
+            extra = {"context": self._context}
+            # Python 3.12+ removed HTTPSHandler._check_hostname and the
+            # HTTPSConnection check_hostname parameter; hostname policy
+            # comes from the SSL context there. Pass the legacy flag
+            # only where the connection constructor still accepts it.
+            if "check_hostname" in _HTTPS_CONNECTION_PARAMS:
+                legacy_flag = getattr(self, "_check_hostname", None)
+                if legacy_flag is not None:
+                    extra["check_hostname"] = legacy_flag
+            return self.do_open(
+                partial(_TimedHTTPSConnection,
+                        transport_timings=transport_timings),
+                request, **extra)
+
     return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}), NoRedirectHandler()
-    )
+        urllib.request.ProxyHandler({}), NoRedirectHandler(),
+        TimedHTTPHandler(), TimedHTTPSHandler())
 
 
 @dataclass(frozen=True)
@@ -71,27 +118,42 @@ class TransportPolicySnapshot:
     allow_loopback_plaintext: bool = False
     allow_insecure_upstream_auth: bool = False
     allow_upstream_connection_reuse: bool = False
+    upstream_connection_reuse_providers: tuple[str, ...] = ()
 
 
 def snapshot_transport_policy_from_env() -> "TransportPolicySnapshot":
     """Freeze the effective transport policy from the environment."""
     try:
-        loop = os.environ.get("FI_GW_ALLOW_LOOPBACK_HTTP", "0") == "1"
+        from gateway.environment import normalize_gateway_environment
+        normalize_gateway_environment()
+    except Exception:
+        pass
+    try:
+        loop = gateway_env("ALLOW_LOOPBACK_HTTP", "0") == "1"
     except Exception:
         loop = False
     try:
-        insecure = os.environ.get(
-            "FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH", "0") == "1"
+        insecure = gateway_env("ALLOW_INSECURE_UPSTREAM_AUTH", "0") == "1"
     except Exception:
         insecure = False
     try:
-        reuse = os.environ.get("FI_GW_UPSTREAM_CONNECTION_REUSE", "0") == "1"
+        reuse = os.environ.get("LOCUS_UPSTREAM_CONNECTION_REUSE", "0") == "1"
     except Exception:
         reuse = False
+    try:
+        reuse_providers = tuple(sorted({
+            part.strip().casefold()
+            for part in os.environ.get(
+                "LOCUS_UPSTREAM_CONNECTION_REUSE_PROVIDERS", "").split(",")
+            if part.strip()
+        }))
+    except Exception:
+        reuse_providers = ()
     return TransportPolicySnapshot(
         allow_loopback_plaintext=bool(loop),
         allow_insecure_upstream_auth=bool(insecure),
-        allow_upstream_connection_reuse=bool(reuse))
+        allow_upstream_connection_reuse=bool(reuse),
+        upstream_connection_reuse_providers=reuse_providers)
 
 
 import contextvars as _ctxvars
@@ -141,11 +203,30 @@ def pinned_transport_policy() -> Any:
 
 
 
-def _connection_reuse_enabled():
+def _connection_reuse_enabled(provider: str = ""):
     snapshot = pinned_transport_policy()
     if snapshot is not None:
-        return bool(getattr(snapshot, "allow_upstream_connection_reuse", False))
-    return os.environ.get("FI_GW_UPSTREAM_CONNECTION_REUSE", "0") == "1"
+        if bool(getattr(snapshot, "allow_upstream_connection_reuse", False)):
+            return True
+        providers = getattr(
+            snapshot, "upstream_connection_reuse_providers", ()) or ()
+        return str(provider or "").strip().casefold() in {
+            str(item).strip().casefold() for item in providers
+        }
+    try:
+        from gateway.environment import normalize_gateway_environment
+        normalize_gateway_environment()
+    except Exception:
+        pass
+    if os.environ.get("LOCUS_UPSTREAM_CONNECTION_REUSE", "0") == "1":
+        return True
+    providers = {
+        part.strip().casefold()
+        for part in os.environ.get(
+            "LOCUS_UPSTREAM_CONNECTION_REUSE_PROVIDERS", "").split(",")
+        if part.strip()
+    }
+    return str(provider or "").strip().casefold() in providers
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -224,7 +305,7 @@ def _loopback_plaintext_permitted(
         if not allowed:
             return False
     else:
-        if os.environ.get("FI_GW_ALLOW_LOOPBACK_HTTP", "0") != "1":
+        if gateway_env("ALLOW_LOOPBACK_HTTP", "0") != "1":
             return False
     return _is_loopback_host(host or "")
 
@@ -239,7 +320,6 @@ def _insecure_upstream_auth_permitted(*, pinned: Any = None) -> bool:
         except Exception:
             return False
     try:
-        return os.environ.get(
-            "FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH", "0") == "1"
+        return gateway_env("ALLOW_INSECURE_UPSTREAM_AUTH", "0") == "1"
     except Exception:
         return False

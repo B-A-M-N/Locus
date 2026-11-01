@@ -80,6 +80,7 @@ class SqliteSpendLedger(SqliteConnectionMixin, SqliteAttemptsMixin, SqliteRecord
         "price_version TEXT, "
         "client_identity TEXT, "
         "logical_id TEXT, "
+        "estimated_input_tokens INTEGER, "
         "created_at TEXT"
         ")"
     )
@@ -92,6 +93,7 @@ class SqliteSpendLedger(SqliteConnectionMixin, SqliteAttemptsMixin, SqliteRecord
         "price_version",
         "client_identity",
         "logical_id",
+        "estimated_input_tokens",
         "created_at",
     )
 

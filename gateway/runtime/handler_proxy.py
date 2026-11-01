@@ -1,13 +1,18 @@
 """Provider forwarding and request transport methods for the HTTP handler."""
 from __future__ import annotations
 
-import ipaddress
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+from urllib.parse import urlsplit
 
 from gateway.lifecycle import retry_delay, retryable_failure
-from gateway.observability.logentry import RequestLogEntry, bounded_log_field as _bounded_log_field
+from gateway.input_policy import evaluate_input_policy
+from gateway.observability.logentry import (
+    RequestLogEntry,
+    bounded_log_field as _bounded_log_field,
+    client_correlation_id,
+)
 from gateway.routing import _safe_provider_identifier
 from gateway.retries import classify_request_size
 from gateway.runtime.proxy_request import (
@@ -57,6 +62,12 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
 
 
     def _proxy(self, method: str):
+        # Start the request-path diagnostic before routing, authorization,
+        # body preparation, and admission. HTTPAttemptObserver records the
+        # elapsed time at the first provider-send boundary.
+        self._proxy_entry_monotonic = time.monotonic()
+        self._proxy_entry_to_admission_ms = None
+        self._proxy_admission_return_monotonic = 0.0
         # Stages 1-2 run through the request coordinator: pin one runtime
         # generation at acceptance, then resolve the inbound route and
         # authenticate/authorize before any body bytes are read. The stage
@@ -100,7 +111,6 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
         _plan = prepared.plan
         body = prepared.body
         request_has_safeguards = prepared.request_has_safeguards
-        sanitized_patterns = prepared.sanitized_patterns
         session_id = prepared.session_id
         raw_model = prepared.raw_model
         route_model = prepared.route_model
@@ -112,6 +122,24 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
 
         # Estimate tokens and classify
         est_tokens = estimate_tokens(body, self.config.chars_per_token)
+        model_metadata = {}
+        model_router = getattr(self, "model_router", None)
+        target_model = getattr(
+            getattr(_plan, "target", None), "registry_model", "") or ""
+        if model_router is not None and target_model:
+            for spec in model_router.catalog():
+                if getattr(spec, "model_id", "") == target_model:
+                    metadata = getattr(
+                        getattr(spec, "capabilities", None), "metadata", {})
+                    if isinstance(metadata, Mapping):
+                        model_metadata = metadata
+                    break
+        input_policy = evaluate_input_policy(
+            config=self.config,
+            principal=principal,
+            model_metadata=model_metadata,
+            estimated_tokens=est_tokens,
+        )
         actual_token_estimate = self._ctl().estimate_actual_tokens(
             route_model, body, self.config.chars_per_token
         )
@@ -130,17 +158,25 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
             client=client,
         )
         size_bucket = classify_request_size(est_tokens, self.config)
-        peer_address = ""
-        peer_port = 0
+        from gateway.security.source_attribution import source_attribution
         try:
             raw_peer = self.client_address
-            parsed_peer = ipaddress.ip_address(str(raw_peer[0]).split("%", 1)[0])
-            parsed_port = int(raw_peer[1])
-            if parsed_peer.is_loopback and 1 <= parsed_port <= 65535:
-                peer_address = parsed_peer.compressed
-                peer_port = parsed_port
+            forwarded_values = self.headers.get_all("X-Forwarded-For", []) or []
+            forwarded_for = (forwarded_values[0] if len(forwarded_values) == 1
+                             else "\n".join(forwarded_values))
+            attribution = source_attribution(
+                raw_peer[0], raw_peer[1],
+                forwarded_for=forwarded_for,
+                trusted_proxy_cidrs=getattr(
+                    self.config, "trusted_proxy_cidrs", ()),
+            )
         except (AttributeError, IndexError, TypeError, ValueError):
-            pass
+            attribution = source_attribution(None, None)
+        try:
+            selected_route = getattr(self, "active_route", None) or self.route
+            destination_host = urlsplit(selected_route.upstream_root).hostname or ""
+        except (AttributeError, TypeError, ValueError):
+            destination_host = ""
         priority = self._request_priority(body, client)
         request_kind = {0: "primary", 1: "unknown", 2: "classifier"}.get(
             priority, "unknown"
@@ -162,13 +198,30 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
             monotonic_started=logical_monotonic_started,
             timestamp_started=time.time(),
             client=client,
-            peer_address=peer_address,
-            peer_port=peer_port,
+            **attribution,
+            provider_destination_host=destination_host[:253],
             credential_id=principal.credential_id,
             client_identity_mode=principal.identity_mode,
+            # These headers are optional client-asserted observability labels.
+            # They are deliberately not passed into identity, routing,
+            # admission, or authorization decisions.
+            muse_instance_id=client_correlation_id(
+                self.headers.get("X-Muse-Instance-ID", "")),
+            muse_session_id=client_correlation_id(
+                self.headers.get("X-Muse-Session-ID", "")),
+            muse_thread_id=client_correlation_id(
+                self.headers.get("X-Muse-Thread-ID", "")),
+            muse_turn_id=client_correlation_id(
+                self.headers.get("X-Muse-Turn-ID", "")),
+            muse_request_kind=(
+                self.headers.get("X-Muse-Request-Kind", "").strip().lower()
+                if self.headers.get("X-Muse-Request-Kind", "").strip().lower()
+                in {"user_turn", "continuation", "tool_recovery", "subagent"}
+                else ""),
             session_id=session_id,
             runtime_generation=int(
                 getattr(_plan.generation, "generation", 0) or 0),
+            lifecycle_v2=bool(getattr(_plan.generation, "lifecycle_v2", False)),
             build_commit=str(getattr(self, "build_commit", "") or ""),
             code_identity=str(getattr(self, "code_identity", "") or ""),
             endpoint=_bounded_log_field(self.path.split("?", 1)[0]),
@@ -184,6 +237,28 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
             conservative_admission_cost=est_tokens,
             token_estimator_calibration_samples=actual_token_estimate["calibration_samples"],
             actual_token_estimate_basis=actual_token_estimate["basis"],
+            input_policy_mode=input_policy.mode,
+            input_policy_state=(
+                "exceeded_enforced" if input_policy.reject else
+                "exceeded_observed" if input_policy.hard_limit_exceeded else
+                ("warning" if input_policy.warning_exceeded else "within_limit")
+            ),
+            input_policy_limit=input_policy.hard_limit,
+            input_policy_limit_source=input_policy.limit_source,
+            input_policy_estimate_basis=input_policy.estimate_basis,
+            context_capacity=getattr(_plan, "context_capacity", "unknown"),
+            context_prompt_estimate=getattr(
+                getattr(_plan, "context_requirement", None),
+                "estimated_input_tokens", -1),
+            context_prompt_upper_bound=getattr(
+                getattr(_plan, "context_requirement", None),
+                "estimated_input_upper_bound", -1),
+            context_reserved_output_tokens=getattr(
+                getattr(_plan, "context_requirement", None),
+                "reserved_output_tokens", -1),
+            context_estimation_basis=getattr(
+                getattr(_plan, "context_requirement", None),
+                "estimation_basis", ""),
             estimated_tokens_basis="serialized_json_bytes_conservative_estimate",
             request_fingerprint=large_request_diagnostic.get("fingerprint", ""),
             repeated_submission_count=large_request_diagnostic.get("repeat_count", 0),
@@ -197,6 +272,28 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
             active_upstream_count=self._ctl().get_status()["active_upstream"],
             queue_depth=self._ctl().get_status()["queued"],
         )
+        if input_policy.reject:
+            log_entry.http_status = 413
+            log_entry.downstream_status = 413
+            log_entry.gateway_error_code = "input_token_policy_exceeded"
+            log_entry.failure_category = "gateway_input_policy"
+            log_entry.final_gateway_outcome = "input_token_policy_exceeded"
+            log_entry.error = (
+                f"estimate={input_policy.estimate_tokens};"
+                f"limit={input_policy.hard_limit};"
+                f"basis={input_policy.estimate_basis};"
+                f"source={input_policy.limit_source}")
+            self._complete_request_log(log_entry)
+            self._send_client_error(
+                413,
+                "input_token_policy_exceeded",
+                "request input estimate of "
+                f"{input_policy.estimate_tokens} tokens "
+                f"({input_policy.estimate_basis}) exceeds effective limit "
+                f"{input_policy.hard_limit} tokens "
+                f"({input_policy.limit_source})",
+            )
+            return
         route = self._ctl()._route(route_model)
         log_entry.circuit_id = route.circuit_id
         log_entry.circuit_state = route.state
@@ -221,6 +318,9 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
         admission_budget = self._effective_queue_wait_seconds()
         _credential_identity, _credential_selection = (
             _coordinator.select_credential_for_admission(_plan))
+        admission_started = time.monotonic()
+        self._proxy_entry_to_admission_ms = max(
+            0.0, admission_started - self._proxy_entry_monotonic) * 1000.0
         _admission = _coordinator.acquire_admission(
             _plan,
             client=client,
@@ -231,6 +331,7 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
             result_diagnostic=admission_result,
             credential_identity=_credential_identity,
         )
+        self._proxy_admission_return_monotonic = time.monotonic()
         if _admission[0] != "admitted":
             _rejection = _admission[1]
             if _admission[0] == "disconnected":

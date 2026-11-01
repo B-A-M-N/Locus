@@ -62,25 +62,32 @@ class CoordinatorCredentialsMixin(CoordinatorCredentialBindingMixin):
         )
         from gateway.router.execution import (
             apply_target_model,
+            check_provider_schema_compatibility,
+            context_requirement,
             request_requirements,
         )
-        from gateway.usage import estimate_tokens
 
         req_features, _ = request_requirements(body)
+        context = context_requirement(body, handler.config.chars_per_token)
         routed = self.resolve_execution(
             router=router,
             requested_model=route_model,
             permissions=permissions,
             inbound_environment=getattr(plan.route, "environment", ""),
             required_features=req_features,
-            context_tokens=estimate_tokens(
-                body, handler.config.chars_per_token),
+            context_tokens=(context.total_upper_bound if context is not None else None),
         )
         if routed[0] != "ok":
             _, status, code, message = routed
             return ("error", status, code, message)
         decision = routed[1]
+        schema_refusal = check_provider_schema_compatibility(
+            body, getattr(decision.target, "provider", "") or "")
+        if schema_refusal is not None:
+            status, code, message = schema_refusal
+            return ("error", status, code, message)
         bound = self.bind_executable_target(plan, decision)
+        bound = replace(bound, context_requirement=context)
         target_model_id = getattr(decision.target, "model_id", "") or ""
         if target_model_id:
             body, _ = apply_target_model(body, target_model_id)
@@ -368,8 +375,8 @@ class CoordinatorCredentialsMixin(CoordinatorCredentialBindingMixin):
 
 
     def decide_after_failure(self, logical: Any, attempt: Any, *,
-                             idempotent: bool = True,
-                             provider_supports_retry: bool = True,
+                             idempotent: bool = False,
+                             provider_supports_retry: bool = False,
                              policy: str = "default",
                              max_attempts: int = 3,
                              lifecycle_v2: bool = True) -> Any:

@@ -211,7 +211,9 @@ class Runtime:
         """Resolve required effect owners and candidate route identities."""
         from gateway.credentials.health import activate_credential_health
         from gateway.credentials import route_state
-        from gateway.credentials.resolution import MANAGED_ONLY_ENVIRONMENTS
+        from gateway.credentials.resolution import (
+            MANAGED_ONLY_ENVIRONMENTS, effective_env_credentials,
+        )
 
         controllers = getattr(prepared, "controllers", None) or {}
         known_routes = set(controllers.keys()) | set(
@@ -221,10 +223,13 @@ class Runtime:
         ).strip()
         if provider_primary:
             known_routes.add(provider_primary)
+        external_credentials = effective_env_credentials(
+            getattr(prepared, "environments", {}) or {}, provider_primary)
         return {
             "activate_health": activate_credential_health,
             "route_state": route_state,
             "known_routes": frozenset(known_routes),
+            "external_credentials": external_credentials,
         }
 
     def _publish_generation_effects(
@@ -232,6 +237,16 @@ class Runtime:
     ) -> None:
         """Apply required registry effects and latch failures fail-closed."""
         failures = []
+        manager = getattr(published, "credential_manager", None)
+        if manager is not None:
+            install_external = getattr(
+                manager, "_set_external_identity_credentials", None)
+            try:
+                if not callable(install_external):
+                    raise RuntimeError("credential identity validator unavailable")
+                install_external(effect_plan["external_credentials"])
+            except Exception:
+                failures.append("credential_identity_policy_activation")
         # The candidate passed validation (health snapshot included):
         # now adopt its durable exclusions into the live registry.
         # Post-publication by design -- a rejected candidate never
@@ -389,7 +404,8 @@ def build_runtime(config: Any, source: str = "startup") -> Runtime:
     from gateway.config import ConfigManager
 
     manager: Any = None
-    if os.environ.get("FI_GW_CONFIG_RELOAD", "").strip().lower() in (
+    from gateway.environment import gateway_env
+    if gateway_env("CONFIG_RELOAD", "").strip().lower() in (
         "1", "true", "yes", "on",
     ):
         manager = ConfigManager(config, source=source)
@@ -399,6 +415,21 @@ def build_runtime(config: Any, source: str = "startup") -> Runtime:
     generation = build_generation(
         config, generation_number=generation_number, source=source
     )
+    # Seed the managed credential writer's cross-source isolation policy
+    # before startup returns a runtime that can serve requests or accept
+    # recipient writes. Reload publishes this same snapshot under its normal
+    # dispatch barrier.
+    credential_manager = getattr(generation, "credential_manager", None)
+    if credential_manager is not None:
+        from gateway.credentials.resolution import effective_env_credentials
+        install_external = getattr(
+            credential_manager, "_set_external_identity_credentials", None)
+        if not callable(install_external):
+            raise RuntimeError(
+                "credential manager cannot enforce environment identity isolation")
+        install_external(effective_env_credentials(
+            generation.environments,
+            getattr(generation.config, "provider_id", "")))
     # Startup adopts the validated durable exclusions into the live
     # registry before the gateway accepts requests. A snapshot that
     # became unreadable after candidate validation fails startup

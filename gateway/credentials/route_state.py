@@ -262,6 +262,8 @@ def route_disabled(environment: str) -> Tuple[bool, str, int]:
     env = _normalize(environment)
     if not env:
         return False, "", 0
+
+
     try:
         with _lock:
             record = _disabled.get(env)
@@ -271,6 +273,32 @@ def route_disabled(environment: str) -> Tuple[bool, str, int]:
                 int(record.get("version", 0) or 0))
     except Exception:
         return False, "", 0
+
+
+def route_status(environment: str) -> dict:
+    """Read-only combined startup and runtime enablement for operator views."""
+    import os as _os
+    env = _normalize(environment)
+    if not env:
+        return {"environment": "", "runtime_disabled": False,
+                "static_disabled": False, "effective_enabled": False,
+                "reason": "empty route identity"}
+    runtime_disabled, reason, version = route_disabled(env)
+    try:
+        from gateway.credentials.resolution import route_enabled_flag
+        flag = route_enabled_flag(env)
+        static_disabled = bool(flag and _os.environ.get(flag, "").strip().lower()
+                               in ("0", "false", "no", "off", "disabled"))
+    except Exception:
+        static_disabled = False
+    return {
+        "environment": env,
+        "runtime_disabled": runtime_disabled,
+        "static_disabled": static_disabled,
+        "effective_enabled": not runtime_disabled and not static_disabled,
+        "reason": reason,
+        "version": version,
+    }
 
 
 def require_route_enabled(environment: str) -> int:

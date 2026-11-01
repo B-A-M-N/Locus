@@ -12,6 +12,49 @@ from gateway.dashboard import (
 
 
 class DashboardBoundaryTests(unittest.TestCase):
+    def test_dashboard_time_formats_unix_seconds_and_iso_strings(self):
+        import subprocess
+
+        script = r"""
+const fs = require('fs');
+const assert = require('assert');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const start = source.indexOf('  function time(value) {');
+const end = source.indexOf('\n  function cell(', start);
+assert(start >= 0 && end > start, 'time formatter source found');
+const formatter = new Function('dateFmt', `${source.slice(start, end)}; return time;`)(
+  { format: value => value.toISOString() });
+const expected = '2026-10-31T12:00:00.000Z';
+assert.strictEqual(formatter(Date.UTC(2026, 9, 31, 12, 0, 0) / 1000), expected);
+assert.strictEqual(formatter(expected), expected);
+"""
+        js_path = Path(__file__).parent / "gateway" / "dashboard.js"
+        subprocess.run(["node", "-e", script, str(js_path)], check=True,
+                       capture_output=True, text=True, timeout=5)
+
+    def test_dashboard_fetch_failure_identifies_endpoint_without_query(self):
+        import subprocess
+
+        script = r"""
+const fs = require('fs');
+const assert = require('assert');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const start = source.indexOf('  async function api(path, options = {}) {');
+const end = source.indexOf('\n  function commonFilters()', start);
+assert(start >= 0 && end > start, 'dashboard API wrapper found');
+const api = new Function('fetch', `${source.slice(start, end)}; return api;`)(
+  async () => { throw new TypeError('NetworkError when attempting to fetch resource.'); });
+api('/api/timeseries?window=15m&provider=secret-filter').then(() => {
+  throw new Error('fetch should fail');
+}, error => {
+  assert.strictEqual(error.message,
+    'Dashboard fetch failed for /api/timeseries: NetworkError when attempting to fetch resource.');
+});
+"""
+        js_path = Path(__file__).parent / "gateway" / "dashboard.js"
+        subprocess.run(["node", "-e", script, str(js_path)], check=True,
+                       capture_output=True, text=True, timeout=5)
+
     def test_dashboard_reads_private_launcher_status_secret(self):
         import os
         import stat
@@ -59,6 +102,9 @@ class DashboardBoundaryTests(unittest.TestCase):
             "max_queue_wait_seconds", "circuit_breaker_threshold",
             "max_retries_small", "max_retries_medium",
             "max_retries_large", "max_retries_very_large", "provider_limits",
+            "client_permissions", "client_quotas", "priority_clients",
+            "environment_providers", "routing_policy", "declared_models",
+            "declared_providers", "declared_accounts",
         })
 
     def test_provider_limit_overrides_are_bounded_typed_and_provider_named(self):
@@ -79,13 +125,23 @@ class DashboardBoundaryTests(unittest.TestCase):
         self.assertIn("Locus · Operations", html.read_text(encoding="utf-8"))
         self.assertTrue((html.parent / "dashboard.css").is_file())
         self.assertTrue((html.parent / "dashboard.js").is_file())
+        font_dir = html.parent / "dashboard_fonts"
+        self.assertTrue((font_dir / "IBMPlexSans-Regular.woff2").is_file())
+        self.assertTrue((font_dir / "IBMPlexMono-Regular.woff2").is_file())
+        self.assertIn("SIL OPEN FONT LICENSE Version 1.1",
+                      (font_dir / "LICENSE.txt").read_text(encoding="utf-8"))
 
 
 class DashboardProxyTests(unittest.TestCase):
+    _admin_username = "operator"
+    _admin_password = "Cedar7!bridge-lantern-Quartz"
+
     def _start_proxy(self, state, *, telemetry=None, asset_dir=None):
+        import tempfile
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         from gateway.dashboard import make_handler
+        from gateway.dashboard_auth import AdminAccountStore
 
         class Upstream(BaseHTTPRequestHandler):
             def _reply(self, status, body):
@@ -100,6 +156,7 @@ class DashboardProxyTests(unittest.TestCase):
 
             def do_POST(self):
                 state["post_calls"] = state.get("post_calls", 0) + 1
+                state["post_path"] = self.path
                 state["post_key"] = self.headers.get(
                     "X-FI-Gateway-Status-Key")
                 state["post_content_type"] = self.headers.get("Content-Type")
@@ -115,11 +172,17 @@ class DashboardProxyTests(unittest.TestCase):
         threading.Thread(target=upstream.serve_forever, daemon=True).start()
         self.addCleanup(upstream.server_close)
         self.addCleanup(upstream.shutdown)
+        admin_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(admin_dir.cleanup)
+        admin_store = AdminAccountStore(str(Path(admin_dir.name) / "admin.json"))
+        admin_store.create(self._admin_username, self._admin_password)
+        state["_admin_store"] = admin_store
         dashboard = ThreadingHTTPServer(
             ("127.0.0.1", 0),
             make_handler("http://127.0.0.1:%d" % upstream.server_address[1],
                          "operator-secret", b"<html>locus</html>",
-                         telemetry=telemetry, asset_dir=asset_dir),
+                         telemetry=telemetry, asset_dir=asset_dir,
+                         admin_store=admin_store),
         )
         threading.Thread(target=dashboard.serve_forever, daemon=True).start()
         self.addCleanup(dashboard.server_close)
@@ -127,9 +190,25 @@ class DashboardProxyTests(unittest.TestCase):
         return "http://127.0.0.1:%d" % dashboard.server_address[1]
 
     @staticmethod
-    def _read_response(request):
+    def _read_response(request, *, auth=True):
         import urllib.error
-        from urllib.request import urlopen
+        from urllib.request import Request, urlopen
+        if auth:
+            from urllib.parse import urlsplit
+            parsed = urlsplit(request.full_url)
+            root = "%s://%s" % (parsed.scheme, parsed.netloc)
+            import json
+            login = Request(root + "/api/login", data=json.dumps({
+                "username": DashboardProxyTests._admin_username,
+                "password": DashboardProxyTests._admin_password,
+            }).encode(),
+                method="POST", headers={"Content-Type": "application/json", "Origin": root})
+            with urlopen(login, timeout=3) as response:
+                cookie = response.headers.get("Set-Cookie", "").split(";", 1)[0]
+            headers = dict(request.header_items())
+            headers["Cookie"] = cookie
+            request = Request(request.full_url, data=request.data,
+                headers=headers, method=request.get_method())
         try:
             with urlopen(request, timeout=3) as response:
                 return response.status, response.read()
@@ -149,6 +228,68 @@ class DashboardProxyTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(response), _MAX_BODY)
         self.assertEqual(json.loads(response), {"ok": True})
+
+    def test_dashboard_api_requires_session(self):
+        import json
+        from urllib.request import Request
+        state = {}
+        root = self._start_proxy(state)
+        status, body = self._read_response(Request(root + "/api/status"), auth=False)
+        self.assertEqual(status, 401)
+        self.assertEqual(json.loads(body)["error"]["code"], "dashboard_auth_required")
+
+    def test_gateway_status_key_is_not_a_dashboard_password_and_login_is_throttled(self):
+        import json
+        from urllib.request import Request
+
+        state = {}
+        root = self._start_proxy(state)
+        wrong_password = Request(
+            root + "/api/login",
+            data=json.dumps({"username": self._admin_username,
+                             "password": "operator-secret"}).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json", "Origin": root},
+        )
+        status, body = self._read_response(wrong_password, auth=False)
+        self.assertEqual(status, 401)
+        self.assertEqual(json.loads(body)["error"]["code"], "invalid_login")
+        for _ in range(4):
+            status, _ = self._read_response(wrong_password, auth=False)
+            self.assertEqual(status, 401)
+        status, body = self._read_response(wrong_password, auth=False)
+        self.assertEqual(status, 429)
+        self.assertEqual(json.loads(body)["error"]["code"], "invalid_login")
+        audit_path = Path(str(state["_admin_store"].path) + ".audit.jsonl")
+        events = [json.loads(line) for line in audit_path.read_text().splitlines()]
+        self.assertEqual(sum(event["action"] == "login_failure"
+                             for event in events), 6)
+        self.assertNotIn(self._admin_password, audit_path.read_text())
+
+    def test_policy_and_route_controls_forward_to_gateway_owners(self):
+        import json
+        from urllib.request import Request
+        state = {}
+        root = self._start_proxy(state)
+        policy = {"config": {
+            "client_permissions": {"muse": ["traffic:use"]},
+            "client_quotas": {"muse": {"max_requests_per_minute": 20}},
+            "environment_providers": {"staging": "meta"},
+            "routing_policy": {"models": {"small": "meta/model"}},
+        }, "expected_generation": 4}
+        status, body = self._read_response(Request(
+            root + "/api/policies", data=json.dumps(policy).encode(), method="POST",
+            headers={"Content-Type": "application/json", "Origin": root}))
+        self.assertEqual(status, 200)
+        self.assertEqual(state["post_path"], "/__fi_gateway_reload")
+        self.assertEqual(json.loads(state["post_body"]), policy)
+        route = {"action": "disable", "environment": "staging"}
+        status, body = self._read_response(Request(
+            root + "/api/routes", data=json.dumps(route).encode(), method="POST",
+            headers={"Content-Type": "application/json", "Origin": root}))
+        self.assertEqual(status, 200)
+        self.assertEqual(state["post_path"], "/__fi_gateway_route")
+        self.assertEqual(json.loads(state["post_body"]), route)
 
     def test_status_proxy_returns_typed_error_for_oversized_json(self):
         import json
@@ -306,7 +447,7 @@ class DashboardProxyTests(unittest.TestCase):
         import tempfile
         import threading
         from http.server import ThreadingHTTPServer
-        from urllib.request import urlopen
+        from urllib.request import Request, urlopen
         from gateway.dashboard import make_handler
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -352,6 +493,8 @@ class DashboardProxyTests(unittest.TestCase):
                 "timestamp_completed": time.time(),
                 "environment": "staging", "served_provider": "meta",
                 "served_model": "same-name", "final_gateway_outcome": "success",
+                "peer_address": "::1", "peer_port": 43210,
+                "source_ip": "::1", "source_ip_evidence": "loopback",
                 "physical_attempt_count": 0, "physical_attempts": [],
                 "prompt": "never exposed", "response": "never exposed",
                 "api_key": "never exposed",
@@ -364,9 +507,60 @@ class DashboardProxyTests(unittest.TestCase):
             payload = json.loads(body)
             self.assertEqual(status, 200)
             self.assertEqual(payload["schema_version"], 1)
-            self.assertEqual(payload["requests"][0]["logical_request_id"], "dashboard-api-1")
+            summary = payload["requests"][0]
+            self.assertEqual(summary["request_id"], "dashboard-api-1")
+            self.assertEqual(set(summary), {
+                "request_id", "timestamp", "provider", "model", "outcome",
+                "duration_ms", "admission_wait_ms", "upstream_service_ms",
+                "delivery_outcome", "attempt_count", "input_tokens",
+                "estimated_input_tokens", "admission_token_weight",
+                "cached_input_tokens", "cache_read_provenance",
+                "output_tokens", "output_tokens_provenance",
+                "cache_write_tokens", "cache_write_provenance",
+                "cache_eligible_input_tokens",
+                "cache_eligible_input_provenance", "cache_anomaly",
+                "context_prompt_estimate", "context_prompt_upper_bound",
+                "context_reserved_output_tokens",
+                "context_estimation_basis", "context_capacity",
+                "input_policy_limit", "input_policy_limit_source",
+                "uncached_input_tokens", "caller_identity",
+                "caller_identity_mode", "peer_address", "peer_port",
+                "source_ip", "source_ip_evidence", "client_machine_label",
+                "client_machine_evidence", "provider_destination_host",
+                "upstream_peer_address", "outbound_local_address",
+                "public_egress_address", "outbound_address_evidence",
+                "muse_instance_id", "muse_session_id",
+                "resolved_model", "request_fingerprint", "input_policy_state",
+                "estimated_request_cost_usd", "request_cost_provenance",
+                "request_cost_warning", "latency_classification",
+            })
             self.assertNotIn("never exposed", body.decode())
             self.assertNotIn("api_key", body.decode())
+            status, filtered_body = self._read_response(Request(
+                root + "/api/requests?window=5m&source_ip=%3A%3A1"))
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(filtered_body)["total_in_window"], 1)
+            status, invalid_ip_body = self._read_response(Request(
+                root + "/api/requests?source_ip=not-an-ip"))
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(invalid_ip_body)["error"]["code"],
+                             "invalid_query")
+            status, detail_body = self._read_response(
+                Request(root + "/api/requests/dashboard-api-1"))
+            detail = json.loads(detail_body)
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                detail["request"]["logical_request_id"], "dashboard-api-1")
+            self.assertEqual(detail["request"]["source_ip_evidence"], "loopback")
+            self.assertNotIn("never exposed", detail_body.decode())
+            status, activity_body = self._read_response(
+                Request(root + "/api/muse-activity?window=5m"))
+            activity = json.loads(activity_body)
+            self.assertEqual(status, 200)
+            self.assertEqual(activity["activity"][0]["active_state"], "unknown")
+            self.assertEqual(
+                activity["active_state_note"],
+                "Current per-session activity is unavailable from settled request logs.")
             status, body = self._read_response(Request(root + "/api/requests?window=999d"))
             self.assertEqual(status, 400)
             self.assertEqual(json.loads(body)["error"]["code"], "invalid_query")
@@ -376,13 +570,49 @@ class DashboardProxyTests(unittest.TestCase):
             status, js = self._read_response(Request(root + "/static/dashboard.js"))
             self.assertEqual(status, 200)
             self.assertIn(b"/api/overview", js)
+            status, font = self._read_response(
+                Request(root + "/static/fonts/IBMPlexSans-Regular.woff2"))
+            self.assertEqual(status, 200)
+            self.assertEqual(font[:4], b"wOF2")
+            status, _ = self._read_response(
+                Request(root + "/static/fonts/not-a-font.woff2"))
+            self.assertEqual(status, 404)
+
+    def test_overview_keeps_old_gateway_log_provenance_unknown(self):
+        import json
+        import tempfile
+        import time
+        from urllib.request import Request
+        from gateway.dashboard_data import DashboardData
+        from gateway.dashboard_index import SQLiteTelemetryIndex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "active-requests.jsonl"
+            log.write_text(json.dumps({
+                "logical_request_id": "old-gateway-source-1",
+                "timestamp_started": time.time() - 0.05,
+                "timestamp_completed": time.time(),
+                "served_provider": "meta", "served_model": "spark",
+                "final_gateway_outcome": "success",
+                "physical_attempt_count": 0, "physical_attempts": [],
+            }) + "\n", encoding="utf-8")
+            telemetry = DashboardData(SQLiteTelemetryIndex(
+                str(log), str(Path(tmp) / "index.sqlite")))
+            root = self._start_proxy({}, telemetry=telemetry)
+            status, body = self._read_response(Request(root + "/api/overview"))
+            self.assertEqual(status, 200)
+            payload = json.loads(body)
+            self.assertEqual(payload["completeness"]["indexed_requests"], 1)
+            self.assertIsNone(payload["completeness"]["gateway_source_match"])
 
     def test_status_proxy_keeps_operator_credential_server_side(self):
         import json
+        import tempfile
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        from urllib.request import urlopen
+        from urllib.request import Request, urlopen
         from gateway.dashboard import make_handler
+        from gateway.dashboard_auth import AdminAccountStore
 
         observed = {}
 
@@ -401,15 +631,32 @@ class DashboardProxyTests(unittest.TestCase):
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
         upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
         upstream_thread.start()
+        admin_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(admin_dir.cleanup)
+        admin_store = AdminAccountStore(str(Path(admin_dir.name) / "admin.json"))
+        admin_store.create(self._admin_username, self._admin_password)
         dashboard = ThreadingHTTPServer(
             ("127.0.0.1", 0),
             make_handler("http://127.0.0.1:%d" % upstream.server_address[1],
-                         "operator-secret", b"<html>locus</html>"),
+                         "operator-secret", b"<html>locus</html>",
+                         admin_store=admin_store),
         )
         dashboard_thread = threading.Thread(target=dashboard.serve_forever, daemon=True)
         dashboard_thread.start()
         try:
-            with urlopen("http://127.0.0.1:%d/api/status" % dashboard.server_address[1]) as response:
+            root = "http://127.0.0.1:%d" % dashboard.server_address[1]
+            login = Request(root + "/api/login", data=json.dumps({
+                "username": self._admin_username,
+                "password": self._admin_password,
+            }).encode(),
+                method="POST", headers={"Content-Type": "application/json", "Origin": root})
+            with urlopen(login) as response:
+                cookie_header = response.headers["Set-Cookie"]
+                self.assertIn("HttpOnly", cookie_header)
+                self.assertIn("SameSite=Strict", cookie_header)
+                cookie = cookie_header.split(";", 1)[0]
+            request = Request(root + "/api/status", headers={"Cookie": cookie})
+            with urlopen(request) as response:
                 self.assertEqual(json.loads(response.read())["health_state"], "healthy")
             self.assertEqual(observed["key"], "operator-secret")
         finally:

@@ -123,6 +123,10 @@ class RouteStateTests(unittest.TestCase):
                 self.assertFalse(status["changed"])
                 self.assertTrue(status["static_disabled"])
                 self.assertFalse(status["effective_enabled"])
+                readback = route_state.route_status("ctl-static-env")
+                self.assertTrue(readback["static_disabled"])
+                self.assertFalse(readback["runtime_disabled"])
+                self.assertFalse(readback["effective_enabled"])
         finally:
             route_state.register_known_environments(previous)
 

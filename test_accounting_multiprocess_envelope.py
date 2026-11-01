@@ -114,9 +114,9 @@ class MultiprocessEnvelopeTests(unittest.TestCase):
                 with pytest.raises(RuntimeError) as excinfo:
                     self._build()
                 message = str(excinfo.value)
-                self.assertIn("FI_GW_PROCESS_COUNT=4", message)
+                self.assertIn("LOCUS_PROCESS_COUNT=4", message)
                 self.assertIn("in memory", message)
-                self.assertIn("FI_GW_RESERVATION_AUTHORITY", message)
+                self.assertIn("LOCUS_RESERVATION_AUTHORITY", message)
             finally:
                 _restore_env(saved)
 

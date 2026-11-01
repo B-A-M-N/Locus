@@ -33,6 +33,11 @@ SECRET_A = "managed-secret-alpha-001"
 SECRET_B = "managed-secret-beta-002"
 
 
+def setUpModule():
+    from gateway.credentials import route_state
+    route_state.sync_known_environments(())
+
+
 class LeaseForTargetTests(unittest.TestCase):
     def setUp(self):
         self.manager = CredentialManager()

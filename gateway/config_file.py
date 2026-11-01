@@ -109,6 +109,16 @@ def _coerce_config_value(field_name: str, value: Any) -> Any:
         if not isinstance(value, (int, float)):
             raise ConfigFileError(f"config key {field_name!r} must be a number")
         return float(value)
+    if isinstance(default, tuple):
+        if field_name == "trusted_proxy_cidrs" and isinstance(value, str):
+            from gateway.security.source_attribution import parse_trusted_proxy_cidrs
+            try:
+                return parse_trusted_proxy_cidrs(value)
+            except ValueError as exc:
+                raise ConfigFileError(
+                    "config key 'trusted_proxy_cidrs' must contain valid networks"
+                ) from exc
+        raise ConfigFileError(f"config key {field_name!r} has an unsupported type")
     if isinstance(default, str):
         if not isinstance(value, str):
             raise ConfigFileError(f"config key {field_name!r} must be a string")
@@ -192,7 +202,7 @@ def build_config_from_file(path: str) -> GatewayConfig:
         )
 
     known_tables = {"gateway", "policies", "secrets", "providers",
-                    "accounts", "models"}
+                    "accounts", "models", "routing"}
     for key in document:
         if key not in known_tables:
             raise ConfigFileError(f"unknown configuration table {key!r}")
@@ -214,6 +224,41 @@ def build_config_from_file(path: str) -> GatewayConfig:
                 f"key {key!r} defined in both [gateway] and [policies]"
             )
         file_overrides[key] = _coerce_config_value(key, value)
+
+    routing_table = document.get("routing", {})
+    if not isinstance(routing_table, dict):
+        raise ConfigFileError("[routing] must be a table")
+    allowed_routing_keys = {
+        "preferred_targets", "permitted_fallbacks", "required_features",
+        "context_tokens", "max_cost_budget",
+    }
+    unknown_routing_keys = set(routing_table) - allowed_routing_keys
+    if unknown_routing_keys:
+        raise ConfigFileError(
+            "unknown [routing] keys: " + ", ".join(sorted(unknown_routing_keys)))
+    for key in ("preferred_targets", "required_features"):
+        value = routing_table.get(key, [])
+        if not isinstance(value, list) or any(
+                not isinstance(item, str) or not item for item in value):
+            raise ConfigFileError(
+                f"[routing].{key} must be an array of nonempty strings")
+    fallbacks = routing_table.get("permitted_fallbacks", {})
+    if not isinstance(fallbacks, dict) or any(
+            not isinstance(key, str) or not key or not isinstance(values, list)
+            or any(not isinstance(item, str) or not item for item in values)
+            for key, values in fallbacks.items()):
+        raise ConfigFileError(
+            "[routing].permitted_fallbacks must map model ids to arrays of strings")
+    context_tokens = routing_table.get("context_tokens")
+    if context_tokens is not None and (
+            isinstance(context_tokens, bool) or not isinstance(context_tokens, int)
+            or context_tokens < 0):
+        raise ConfigFileError("[routing].context_tokens must be a nonnegative integer")
+    max_cost = routing_table.get("max_cost_budget")
+    if max_cost is not None and (
+            isinstance(max_cost, bool) or not isinstance(max_cost, (int, float))
+            or max_cost < 0):
+        raise ConfigFileError("[routing].max_cost_budget must be nonnegative")
 
     providers = document.get("providers", [])
     accounts = document.get("accounts", [])
@@ -294,6 +339,19 @@ def build_config_from_file(path: str) -> GatewayConfig:
                     f"{provider!r}"
                 )
 
+    for model_id in routing_table.get("preferred_targets", ()):
+        if model_id not in model_ids:
+            raise ConfigFileError(
+                f"[routing].preferred_targets references unknown model {model_id!r}")
+    for model_id, targets in fallbacks.items():
+        if model_id not in model_ids:
+            raise ConfigFileError(
+                f"[routing].permitted_fallbacks references unknown model {model_id!r}")
+        for target in targets:
+            if target not in model_ids:
+                raise ConfigFileError(
+                    f"fallback for model {model_id!r} references unknown model {target!r}")
+
     # --- Secrets: references only, never literal values ---
     secrets_table = document.get("secrets", {})
     if not isinstance(secrets_table, dict):
@@ -310,6 +368,7 @@ def build_config_from_file(path: str) -> GatewayConfig:
     candidate.declared_providers = tuple(dict(p) for p in providers)
     candidate.declared_accounts = tuple(dict(a) for a in accounts)
     candidate.declared_models = tuple(dict(m) for m in models)
+    candidate.routing_policy = dict(routing_table)
     for key, value in file_overrides.items():
         setattr(candidate, key, value)
     # File-declared accounts win over same-name env routes, matching the

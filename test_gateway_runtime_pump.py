@@ -8,6 +8,8 @@ cancellation -- with the terminal outcome as data, never an escape.
 
 import threading
 import unittest
+import socket
+from types import SimpleNamespace
 
 from types import SimpleNamespace
 
@@ -53,6 +55,56 @@ class ScriptRaw:
 
 
 class PumpTests(unittest.TestCase):
+    def test_wait_poll_reports_selectable_and_stops_on_wait_tick(self):
+        upstream, peer = socket.socketpair()
+
+        class SocketRaw:
+            def __init__(self, sock):
+                self.fp = SimpleNamespace(
+                    raw=SimpleNamespace(_sock=sock))
+                self.sock = sock
+
+            def read1(self, size):
+                return self.sock.recv(size)
+
+            def close(self):
+                self.sock.close()
+
+        modes = []
+        ticks = []
+        raw = SocketRaw(upstream)
+        try:
+            result = pump_stream(
+                raw, on_chunk=lambda _chunk: True, max_bytes=1024,
+                on_wait_tick=lambda: ticks.append(1) or False,
+                on_wait_capability=modes.append)
+            self.assertEqual(result.outcome, "cancelled")
+            self.assertEqual(modes, ["selectable"])
+            self.assertGreaterEqual(len(ticks), 1)
+            self.assertLess(upstream.fileno(), 0)
+        finally:
+            peer.close()
+            if upstream.fileno() >= 0:
+                upstream.close()
+
+    def test_wait_poll_reports_blocking_fallback_and_callback_is_isolated(self):
+        modes = []
+        raw = ScriptRaw([b"payload", b""])
+        result = pump_stream(
+            raw, on_chunk=lambda _chunk: True, max_bytes=1024,
+            on_wait_tick=lambda: True,
+            on_wait_capability=modes.append)
+        self.assertEqual(result.outcome, "completed")
+        self.assertTrue(modes)
+        self.assertTrue(all(mode == "socket_unavailable" for mode in modes))
+
+        raw = ScriptRaw([b"payload", b""])
+        result = pump_stream(
+            raw, on_chunk=lambda _chunk: True, max_bytes=1024,
+            on_wait_capability=lambda _mode: (_ for _ in ()).throw(
+                RuntimeError("diagnostic callback failed")))
+        self.assertEqual(result.outcome, "completed")
+
     def test_completed_delivers_in_order_and_closes(self):
         raw = ScriptRaw([b"a", b"bb", b"ccc", b""])
         seen = []

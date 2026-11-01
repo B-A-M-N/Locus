@@ -46,12 +46,14 @@ KNOWN_QUOTA_KEYS: Tuple[str, ...] = (
     "max_daily_spend_usd",
     "max_monthly_spend_usd",
     "max_input_tokens_per_day",
+    "max_input_tokens_per_request",
 )
 #: Quota keys that must be whole numbers.
 INTEGER_QUOTA_KEYS: Tuple[str, ...] = (
     "max_concurrent_requests",
     "max_requests_per_minute",
     "max_input_tokens_per_day",
+    "max_input_tokens_per_request",
 )
 
 #: Shared client-name pattern for grants and credentials.

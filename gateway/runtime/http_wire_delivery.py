@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import time
+import socket
 from dataclasses import dataclass
 from typing import Any
 
 from gateway.security.secrets import redact_bytes, redact_header_values
 from gateway.transport import _iter_bytes
+from gateway.streaming_sse import _find_sse_boundary
 
 
 UPSTREAM_STREAM_INTERRUPTED_EVENT = (
@@ -83,6 +85,47 @@ class HTTPWireWriter:
                 context.views.record_stream_opened, state["stream_view_id"],
                 context.client, context.environment)
 
+    def _write_with_timeout(self, raw: bytes) -> None:
+        """Write and flush one chunk under a bounded socket timeout."""
+        handler = self.handler
+        state = self.context.state
+        started_at = time.perf_counter()
+        state["downstream_write_count"] = int(
+            state.get("downstream_write_count", 0) or 0) + 1
+        state["downstream_write_attempt_bytes"] = int(
+            state.get("downstream_write_attempt_bytes", 0) or 0) + len(raw)
+        if state.get("downstream_first_write_monotonic") is None:
+            state["downstream_first_write_monotonic"] = started_at
+        connection = getattr(handler, "connection", None)
+        gettimeout = getattr(connection, "gettimeout", None)
+        settimeout = getattr(connection, "settimeout", None)
+        previous = None
+        bounded = callable(gettimeout) and callable(settimeout)
+        if bounded:
+            previous = gettimeout()
+            config = getattr(handler, "config", None)
+            timeout = max(0.01, float(getattr(
+                config, "downstream_write_timeout", 30.0) or 30.0))
+            settimeout(timeout)
+        try:
+            handler.wfile.write(raw)
+            flush = getattr(handler.wfile, "flush", None)
+            if callable(flush):
+                flush()
+        finally:
+            ended_at = time.perf_counter()
+            state["downstream_last_write_monotonic"] = ended_at
+            state["downstream_write_block_ms"] = float(
+                state.get("downstream_write_block_ms", 0.0) or 0.0) + max(
+                    0.0, ended_at - started_at) * 1000
+            if bounded:
+                try:
+                    settimeout(previous)
+                except Exception:
+                    # The response path is already settling. A failed
+                    # timeout restore must not mask a write outcome.
+                    pass
+
     def write_stream_bytes(self, raw: bytes) -> bool:
         """Write already-redacted streaming bytes and account wire truth."""
         if not raw:
@@ -90,17 +133,54 @@ class HTTPWireWriter:
         context = self.context
         handler = context.handler
         state = context.state
-        write_started = time.perf_counter()
+        if state.get("upstream_is_sse"):
+            # Preserve SSE event boundaries across transport read chunks.
+            # If the upstream resets halfway through a frame, that
+            # incomplete tail must not be written directly before the
+            # gateway's terminal interruption event.
+            pending = state.get("sse_wire_pending")
+            if not isinstance(pending, bytearray):
+                pending = bytearray(pending or b"")
+                state["sse_wire_pending"] = pending
+            pending.extend(raw)
+            complete = bytearray()
+            try:
+                scan_from = max(0, min(
+                    int(state.get("sse_wire_scan_from", 0) or 0),
+                    len(pending)))
+            except (TypeError, ValueError):
+                scan_from = 0
+            consumed = 0
+            while scan_from < len(pending):
+                found = _find_sse_boundary(pending, scan_from)
+                if found is None:
+                    # A blank-line delimiter is at most four bytes. Keep
+                    # that overlap so CR/LF/CRLF separators split across
+                    # calls are found without rescanning the whole frame.
+                    state["sse_wire_scan_from"] = max(
+                        consumed, len(pending) - 4)
+                    break
+                boundary, separator_size = found
+                end = boundary + separator_size
+                complete.extend(memoryview(pending)[consumed:end])
+                consumed = end
+                scan_from = end
+            if consumed:
+                del pending[:consumed]
+                state["sse_wire_scan_from"] = max(0, len(pending) - 4)
+            elif not pending:
+                state["sse_wire_scan_from"] = 0
+            if not complete:
+                return True
+            raw = bytes(complete)
         try:
-            handler.wfile.write(raw)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self._write_with_timeout(raw)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
+                socket.timeout, TimeoutError) as exc:
             state["write_failed"] = True
-            state["downstream_disconnected"] = True
+            state["downstream_disconnected"] = not isinstance(
+                exc, (socket.timeout, TimeoutError))
             return False
-        finally:
-            state["downstream_write_block_ms"] = float(
-                state.get("downstream_write_block_ms", 0.0) or 0.0) + max(
-                    0.0, time.perf_counter() - write_started) * 1000
         size = len(raw)
         state["bytes_relayed"] += size
         state["bytes_committed"] += size
@@ -110,7 +190,10 @@ class HTTPWireWriter:
                 state["downstream_disconnected"] = True
                 return False
         except Exception:
-            pass
+            # Match ProxyTransportMixin's fail-closed probe contract: a
+            # broken disconnect probe means the downstream is unusable.
+            state["downstream_disconnected"] = True
+            return False
         return True
 
     def write_interruption_marker(self) -> bool:
@@ -118,12 +201,16 @@ class HTTPWireWriter:
         context = self.context
         handler = context.handler
         state = context.state
+        pending = state.get("sse_wire_pending")
+        if isinstance(pending, bytearray):
+            pending.clear()
         try:
-            handler.wfile.write(UPSTREAM_STREAM_INTERRUPTED_EVENT)
-            handler.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self._write_with_timeout(UPSTREAM_STREAM_INTERRUPTED_EVENT)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
+                socket.timeout, TimeoutError) as exc:
             state["write_failed"] = True
-            state["downstream_disconnected"] = True
+            state["downstream_disconnected"] = not isinstance(
+                exc, (socket.timeout, TimeoutError))
             return False
         size = len(UPSTREAM_STREAM_INTERRUPTED_EVENT)
         state["bytes_relayed"] += size

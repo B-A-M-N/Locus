@@ -35,7 +35,9 @@ from gateway.lifecycle import (
     TerminalAlreadyRecorded,
 )
 from gateway.runtime.coordinator import RequestCoordinator
-from gateway.transport import OutcomeEvidence, classify_url_error_reason
+from gateway.transport import (
+    OutcomeEvidence, classify_dispatch_url_error, classify_url_error_reason,
+)
 
 
 SECRET = "managed-secret-r6-001"
@@ -88,6 +90,26 @@ class ClassifyUrlErrorTests(unittest.TestCase):
                 self.assertIs(
                     classify_url_error_reason(reason),
                     OutcomeEvidence.UNKNOWN)
+
+    def test_dispatch_phase_overrides_pre_dispatch_errno(self):
+        unreachable = OSError(errno.ENETUNREACH, "network unreachable")
+        for phase in ("request_write", "response_headers", "mid_body"):
+            with self.subTest(phase=phase):
+                self.assertIs(
+                    classify_dispatch_url_error(unreachable, phase=phase),
+                    OutcomeEvidence.UNKNOWN)
+        self.assertIs(
+            classify_dispatch_url_error(unreachable, phase="connect_tls"),
+            OutcomeEvidence.NOT_SENT)
+        self.assertIs(
+            classify_dispatch_url_error(unreachable, phase="unknown"),
+            OutcomeEvidence.UNKNOWN)
+        # DNS lookup is known to precede any socket write even when a
+        # transport cannot supply the finer-grained phase.
+        self.assertIs(
+            classify_dispatch_url_error(
+                socket.gaierror("nodename nor servname"), phase="unknown"),
+            OutcomeEvidence.NOT_SENT)
 
     def test_lifecycle_shares_the_transport_vocabulary(self):
         self.assertIs(ExecutionOutcome, OutcomeEvidence)

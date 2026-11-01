@@ -17,9 +17,12 @@ from gateway.providers.base import (
     _PooledHTTPResponse,
 )
 from gateway.transport import (
+    OutcomeEvidence,
     classify_transport_failure,
+    classify_url_error_reason,
     transport_diagnostic_suffix,
 )
+from gateway.providers.transport_policy import _TimedHTTPConnection
 
 
 def _ssl_error(message: str) -> ssl.SSLError:
@@ -72,6 +75,32 @@ class ClassifyTests(unittest.TestCase):
     def test_suffix_empty_without_diagnostic(self):
         self.assertEqual(transport_diagnostic_suffix(ValueError("x")), "")
 
+    def test_request_write_reset_is_marked_and_stays_unknown(self):
+        class ResetSocket:
+            def sendall(self, _data):
+                raise ConnectionResetError("reset during request write")
+
+            def close(self):
+                pass
+
+        timings = {}
+        connection = _TimedHTTPConnection(
+            "upstream.invalid", transport_timings=timings)
+        connection.sock = ResetSocket()
+        with self.assertRaises(ConnectionResetError) as caught:
+            connection.send(b"partial HTTP request")
+
+        self.assertEqual(timings.get("failure_phase"), "request_write")
+        self.assertIs(classify_url_error_reason(caught.exception),
+                      OutcomeEvidence.UNKNOWN)
+        diagnostic = classify_transport_failure(
+            caught.exception, phase=timings["failure_phase"], reused=False)
+        self.assertEqual(diagnostic, {
+            "phase": "request_write",
+            "category": "transport_reset",
+            "reused": False,
+        })
+
 
 class FakeConn:
     def __init__(self, sock, *, fail=None):
@@ -104,7 +133,7 @@ class PoolPhaseTests(unittest.TestCase):
         pool.acquire = lambda key, timeout: conn  # type: ignore[method-assign]
         return pool
 
-    def test_fresh_socket_failure_is_handshake_phase(self):
+    def test_uninstrumented_fresh_socket_failure_has_unknown_phase(self):
         conn = FakeConn(None, fail=_ssl_error("SSLV3_ALERT_BAD_RECORD_MAC"))
         pool = self._pool_with(conn)
         with self.assertRaises(urllib.error.URLError) as caught:
@@ -112,11 +141,11 @@ class PoolPhaseTests(unittest.TestCase):
         diagnostic = getattr(
             caught.exception, "_gw_transport_diagnostic", None)
         self.assertIsNotNone(diagnostic)
-        self.assertEqual(diagnostic["phase"], "connect_tls")
+        self.assertEqual(diagnostic["phase"], "unknown")
         self.assertEqual(diagnostic["category"], "tls")
         self.assertFalse(diagnostic["reused"])
 
-    def test_reused_socket_failure_is_header_phase(self):
+    def test_uninstrumented_reused_socket_failure_has_unknown_phase(self):
         conn = FakeConn(object(), fail=_ssl_error("unexpected EOF"))
         pool = self._pool_with(conn)
         with self.assertRaises(urllib.error.URLError) as caught:
@@ -124,7 +153,7 @@ class PoolPhaseTests(unittest.TestCase):
         diagnostic = getattr(
             caught.exception, "_gw_transport_diagnostic", None)
         self.assertIsNotNone(diagnostic)
-        self.assertEqual(diagnostic["phase"], "response_headers")
+        self.assertEqual(diagnostic["phase"], "unknown")
         self.assertEqual(diagnostic["category"], "tls")
         self.assertTrue(diagnostic["reused"])
 

@@ -68,6 +68,22 @@ def deliver_attempt_response(context: AttemptDeliverySession, *, attempt_id: str
         identity_metadata=identity_metadata,
         environment=context.environment,
     )
+    try:
+        _status = int(getattr(result, "status", 0) or 0)
+        if (
+            200 <= _status < 300
+            and getattr(result, "error", None) is None
+            and not getattr(result, "terminal_incomplete", False)
+        ):
+            _actual = getattr(log_entry, "actual_input_tokens", 0) or 0
+            _raw = getattr(log_entry, "raw_estimated_input_tokens", 0) or 0
+            _model = str(
+                getattr(log_entry, "resolved_model", "") or ""
+            ).strip()
+            if _actual > 0 and _raw > 0 and _model:
+                H._ctl().record_token_usage(_model, int(_raw), int(_actual))
+    except Exception:
+        pass
     # Relay only terminal-certain 2xx bodies here: the coordinator
     # always completes on success, so no second status can follow.
     # (Streams already relayed incrementally via _on_chunk.) A 2xx
@@ -87,6 +103,12 @@ def deliver_attempt_response(context: AttemptDeliverySession, *, attempt_id: str
     tail = redactor.flush()
     if tail and state["headers_sent"]:
         context.wire_writer.write_stream_bytes(tail)
+    # Any bytes left here never formed a complete SSE event (including
+    # bytes after an upstream terminal marker). Drop them before the
+    # request settles; a partial event is not valid downstream data.
+    pending = state.get("sse_wire_pending")
+    if isinstance(pending, bytearray):
+        pending.clear()
     if upstream_ok:
         observer.observe_delivery_completion(attempt_id, result)
     from gateway.runtime.http_stream_diagnostics import (

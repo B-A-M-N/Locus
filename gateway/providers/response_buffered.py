@@ -45,7 +45,11 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
                 % (len(body), max_body_bytes),
                 status=response.status,
             ),
-            evidence=(OutcomeEvidence.NOT_EXECUTED
+            # A generic HTTP 429 does not prove the provider never began
+            # inference (for example, an aggregator may relay an upstream
+            # provider's response). Only an adapter-specific protocol
+            # guarantee may downgrade this to NOT_EXECUTED.
+            evidence=(OutcomeEvidence.UNKNOWN
                       if response.status == 429
                       else OutcomeEvidence.EXECUTED),
         )
@@ -75,7 +79,7 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
                 status=response.status,
             ),
             terminal_incomplete=True,
-            evidence=(OutcomeEvidence.NOT_EXECUTED
+            evidence=(OutcomeEvidence.UNKNOWN
                       if response.status == 429
                       else OutcomeEvidence.EXECUTED),
         )
@@ -149,11 +153,9 @@ def _finish_buffered(adapter: Any, target: ProviderTarget,
         body=body,
         error=error,
         usage=usage,
-        # An upstream HTTP 429 is an explicit rejection before inference
-        # execution, so one bounded Retry-After retry is safe even for a
-        # normally non-idempotent generation POST. Other received statuses
-        # remain execution-uncertain and require idempotent semantics.
-        evidence=(OutcomeEvidence.NOT_EXECUTED
+        # A generic HTTP 429 is not proof that inference did not execute;
+        # adapter-specific protocol evidence is required before replay.
+        evidence=(OutcomeEvidence.UNKNOWN
                   if response.status == 429
                   else OutcomeEvidence.EXECUTED),
         guard_verdict=guard_verdict,

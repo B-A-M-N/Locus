@@ -768,6 +768,7 @@ class ExecuteAttemptTests(unittest.TestCase):
             "sse-ok",
             on_headers=lambda status, headers: seen.append(
                 ("headers", status)),
+            on_first_byte=lambda: seen.append(("first-byte", None)),
             on_stream_chunk=lambda chunk: seen.append(
                 ("chunk", bytes(chunk))) or True,
         )
@@ -779,7 +780,8 @@ class ExecuteAttemptTests(unittest.TestCase):
         self.assertEqual(seen[0], ("headers", 200))
         kinds = [kind for kind, _ in seen]
         self.assertEqual(kinds[0], "headers")
-        self.assertTrue(all(k == "chunk" for k in kinds[1:]))
+        self.assertEqual(kinds[1], "first-byte")
+        self.assertTrue(all(k == "chunk" for k in kinds[2:]))
         self.assertGreater(len(kinds), 1)
         rejoined = b"".join(payload for kind, payload in seen
                             if kind == "chunk")
@@ -799,6 +801,25 @@ class ExecuteAttemptTests(unittest.TestCase):
             (plain.status, plain.terminal_incomplete,
              plain.evidence, len(plain.events)))
         self.assertEqual(seen, [200])
+
+    def test_configured_stream_read_size_reaches_provider_pump(self):
+        from unittest import mock
+        from gateway.providers import response_stream
+
+        observed_sizes = []
+        original = response_stream._pump_chunks
+
+        def observe(*args, **kwargs):
+            observed_sizes.append(kwargs.get("chunk_size"))
+            yield from original(*args, **kwargs)
+
+        with mock.patch.object(
+                response_stream, "_pump_chunks", side_effect=observe):
+            result = self._attempt("sse-ok", stream_read_size=7)
+
+        self.assertEqual(result.status, 200)
+        self.assertFalse(result.terminal_incomplete)
+        self.assertIn(7, observed_sizes)
 
     def test_chunk_cancel_aborts_as_incomplete(self):
         seen = []
@@ -1033,6 +1054,62 @@ class StreamBoundsTests(unittest.TestCase):
         self.assertLessEqual(
             len(result.body), execution_mod.MAX_RETAINED_STREAM_BYTES)
         self.assertTrue(raw.closed)
+
+    def test_malformed_sse_data_is_protocol_error_before_done(self):
+        raw = _CursorCountingRaw(
+            b'data: {"choices":[{"delta":{"content": nope}}]}\n\n'
+            b'data: [DONE]\n\n')
+        result = self._execute(_IncrementalFakeAdapter(raw), raw)
+
+        self.assertTrue(result.terminal_incomplete)
+        self.assertIsNotNone(result.error)
+        self.assertEqual(
+            result.error.kind, ProviderErrorKind.PROTOCOL_VIOLATION)
+        self.assertEqual(len(result.events), 1)
+        self.assertEqual(result.events[0].kind, StreamEventKind.ERROR)
+        self.assertTrue(raw.closed)
+
+    def test_opaque_text_sse_data_remains_compatible(self):
+        raw = _CursorCountingRaw(
+            b"data: first\n\n"
+            b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+            b"data: [DONE]\n\n")
+        result = self._execute(_IncrementalFakeAdapter(raw), raw)
+
+        self.assertFalse(result.terminal_incomplete)
+        self.assertIsNone(result.error)
+        self.assertTrue(any(
+            event.kind == StreamEventKind.TEXT_DELTA and event.text == "first"
+            for event in result.events))
+        self.assertTrue(raw.closed)
+
+    def test_close_exception_does_not_mask_complete_stream(self):
+        class RaisingCloseRaw(_CursorCountingRaw):
+            def __init__(self, data):
+                super().__init__(data)
+                self.close_attempts = 0
+
+            def close(self):
+                self.close_attempts += 1
+                raise OSError("injected close failure")
+
+        raw = RaisingCloseRaw(
+            b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+            b'data: [DONE]\n\n')
+        result = self._execute(_IncrementalFakeAdapter(raw), raw)
+
+        self.assertGreaterEqual(raw.close_attempts, 1)
+        self.assertFalse(result.terminal_incomplete)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.evidence, OutcomeEvidence.EXECUTED)
+
+    def test_empty_sse_stream_is_incomplete_for_passthrough_adapter(self):
+        from gateway.providers.passthrough import PassthroughAdapter
+
+        events = list(PassthroughAdapter().interpret_stream(iter(())))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].kind, StreamEventKind.TERMINAL)
+        self.assertTrue(events[0].incomplete)
 
     def test_on_headers_raise_closes_upstream(self):
         # A raising on_headers hook must not leak the upstream handle:

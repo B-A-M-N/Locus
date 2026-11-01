@@ -31,10 +31,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import os
 import socket
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -60,14 +62,18 @@ def _fail(msg):
 
 
 GW_FILE = os.path.abspath(gateway.__file__)
-SMOKE_VENV = os.path.join(REPO_ROOT, ".venv-smoke")
-if GW_FILE.startswith(REPO_ROOT + os.sep) and not GW_FILE.startswith(
-        SMOKE_VENV + os.sep):
-    _fail("imported gateway from the source checkout (%s); "
-          "run with the smoke venv python instead" % GW_FILE)
+INSTALLED_PURELIB = os.path.realpath(sysconfig.get_paths()["purelib"])
+try:
+    _gateway_is_installed = os.path.commonpath(
+        [os.path.realpath(GW_FILE), INSTALLED_PURELIB]) == INSTALLED_PURELIB
+except ValueError:
+    _gateway_is_installed = False
+if not _gateway_is_installed:
+    _fail("imported gateway outside the active interpreter's site-packages "
+          "(%s); run with the smoke venv python instead" % GW_FILE)
 
 from fi_gateway import GatewayHandler  # noqa: E402
-from gateway.guard import _RG_SOURCE  # noqa: E402
+from gateway.guard import GUARD_ENABLED, _RG_SOURCE  # noqa: E402
 from gateway.config import (  # noqa: E402
     ClientCredential,
     GatewayConfig,
@@ -104,6 +110,34 @@ def check(name):
             return detail
         return run
     return deco
+
+
+def check_runaway_guard(expected_commit=""):
+    try:
+        assert GUARD_ENABLED, "shared runaway_guard is not active"
+        import runaway_guard
+        dependency = importlib.metadata.distribution("runaway_guard")
+        assert dependency.version == "0.1.0", dependency.version
+        installed_init = os.path.realpath(str(
+            dependency.locate_file("runaway_guard/__init__.py")))
+        loaded_init = os.path.realpath(str(runaway_guard.__file__ or ""))
+        assert loaded_init == installed_init, (
+            "loaded runaway_guard does not match the installed distribution")
+        recorded_commit = dependency.metadata.get("Source-Commit", "")
+        assert recorded_commit, "runaway_guard wheel has no Source-Commit metadata"
+        if expected_commit:
+            assert recorded_commit == expected_commit, (
+                "installed runaway_guard commit does not match the frozen pin")
+        detail = "version %s, commit %s" % (
+            dependency.version, recorded_commit)
+    except Exception as exc:
+        detail = "%s: %s" % (type(exc).__name__, exc)
+        RESULTS.append(("pinned-runaway-guard-installed", False, detail))
+        print("FAIL pinned-runaway-guard-installed: %s" % detail, flush=True)
+        return False
+    RESULTS.append(("pinned-runaway-guard-installed", True, detail))
+    print("PASS pinned-runaway-guard-installed: %s" % detail, flush=True)
+    return True
 
 
 def _expect(cond, msg):
@@ -230,6 +264,7 @@ class Gateway:
         "adapter_terminal_detection", "lifecycle_v2",
         "config_manager", "operational_audit_log",
         "runtime", "accounting_service", "uncertain_attempts",
+        "finish",
     )
 
     def __init__(self, upstream_url, manager=None, config=None,
@@ -257,6 +292,7 @@ class Gateway:
         self.log_path = os.path.join(
             tempfile.mkdtemp(prefix="fi-smoke-"), "requests.jsonl")
         self._log_file = open(self.log_path, "a", buffering=1)
+        self._log_completed = threading.Event()
         self._saved = {n: getattr(GatewayHandler, n) for n in self.ATTRS}
         handler = GatewayHandler
         handler.config = self.config
@@ -275,6 +311,13 @@ class Gateway:
         handler.adapter_terminal_detection = False
         handler.config_manager = None
         handler.operational_audit_log = None
+        finish_request = self._saved["finish"]
+
+        def finish_and_signal(request_handler):
+            finish_request(request_handler)
+            self._log_completed.set()
+
+        handler.finish = finish_and_signal
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.server.daemon_threads = True
         self._thread = threading.Thread(
@@ -287,6 +330,7 @@ class Gateway:
         return "http://127.0.0.1:%d" % self.server.server_port
 
     def post(self, path, body, headers=None, timeout=15.0):
+        self._log_completed.clear()
         merged = {"Content-Type": "application/json",
                   "X-FI-Gateway-Credential": CLIENT_SECRET}
         merged.update(headers or {})
@@ -294,9 +338,12 @@ class Gateway:
             self.url + path, data=body, headers=merged, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.status, dict(resp.headers), resp.read()
+                result = resp.status, dict(resp.headers), resp.read()
         except urllib.error.HTTPError as exc:
-            return exc.code, dict(exc.headers or {}), exc.read()
+            result = exc.code, dict(exc.headers or {}), exc.read()
+        if not self._log_completed.wait(timeout=5.0):
+            raise AssertionError("request log completion was not signaled")
+        return result
 
     def entries(self):
         self._log_file.flush()
@@ -535,7 +582,7 @@ def check_budget():
         up.close()
 
 
-@check("6-retry-after-429")
+@check("6-ambiguous-429-not-replayed")
 def check_retry():
     up = MockUpstream()
     gw = None
@@ -569,10 +616,10 @@ def check_retry():
         gw = Gateway(up.url, config=config)
         status, _, body = gw.post("/v1/chat/completions", CHAT_BODY,
                                   timeout=20.0)
-        _expect(status == 200, "after-429 status %r" % status)
-        _expect(b"hello there" in body, "genuine text missing")
-        _expect(up.hit_count() == 2, "hits %d" % up.hit_count())
-        return "429 -> 200, 2 dispatches"
+        _expect(status == 504, "ambiguous 429 status %r" % status)
+        _expect(b"hello there" not in body, "unexpected success body")
+        _expect(up.hit_count() == 1, "ambiguous request replayed: %d" % up.hit_count())
+        return "ambiguous 429 -> 504, 1 dispatch"
     finally:
         if gw is not None:
             gw.stop()
@@ -640,11 +687,10 @@ def check_disconnect():
 @check("8-generation-pinning-across-env-change")
 def check_pinning():
     # Adapter-bound gateway: the strict HTTPS-only FI adapter enforces
-    # the loopback-plaintext opt-in at dispatch. A provider 429 proves
-    # non-execution and forces a second physical attempt. Revoking the
-    # opt-in mid-request must not disturb that in-flight sequence (its
-    # generation snapshot stays pinned), while a NEW request snapshots
-    # the denial and is refused with zero upstream contact.
+    # the loopback-plaintext opt-in at dispatch. Once an in-flight request
+    # has reached the upstream, revoking the setting must not alter that
+    # request's pinned generation; a NEW request snapshots the denial and
+    # is refused with zero upstream contact.
     from gateway.providers.freeinference import FreeInferenceAdapter
     saved = os.environ.get("FI_GW_ALLOW_LOOPBACK_HTTP")
     saved_key = os.environ.get("FI_GW_API_KEY")
@@ -654,16 +700,13 @@ def check_pinning():
     gw = None
     try:
         state = {"n": 0}
+        dispatched = threading.Event()
+        release = threading.Event()
 
         def responder(handler):
             state["n"] += 1
-            if state["n"] == 1:
-                handler.send_response(429)
-                handler.send_header("Retry-After", "0")
-                handler.send_header("Content-Length", "2")
-                handler.end_headers()
-                handler.wfile.write(b"{}")
-                return None
+            dispatched.set()
+            release.wait(timeout=15.0)
             return chunked(handler, [FI_GENUINE_SSE])
 
         up.responder = responder
@@ -692,21 +735,19 @@ def check_pinning():
 
         worker = threading.Thread(target=do_post, daemon=True)
         worker.start()
-        deadline = time.time() + 10.0
-        while state["n"] < 1 and time.time() < deadline:
-            time.sleep(0.05)
-        _expect(state["n"] >= 1, "first attempt never dispatched")
+        _expect(dispatched.wait(timeout=10.0), "first attempt never dispatched")
         os.environ.pop("FI_GW_ALLOW_LOOPBACK_HTTP", None)
+        release.set()
         worker.join(timeout=20.0)
         _expect("e" not in result, "in-flight failed: %r"
                 % result.get("e"))
         status, _, body = result["r"]
         _expect(status == 200, "in-flight status %r" % status)
         _expect(b"hello there" in body, "truncated body")
-        _expect(up.hit_count() == 2, "hits %d" % up.hit_count())
+        _expect(up.hit_count() == 1, "in-flight request was replayed: %d" % up.hit_count())
         status2, _, _ = gw.post("/v1/chat/completions", STREAM_BODY)
         _expect(status2 != 200, "post-revoke admitted: %r" % status2)
-        _expect(up.hit_count() == 2, "revoked request dispatched")
+        _expect(up.hit_count() == 1, "revoked request dispatched")
         return "in-flight 200 across revoke, new request %s" % status2
     finally:
         if saved is None:
@@ -808,6 +849,7 @@ def check_control_route_kill_switch():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--wheel", required=True)
+    parser.add_argument("--guard-commit", default="")
     args = parser.parse_args()
     with open(args.wheel, "rb") as fh:
         digest = hashlib.sha256(fh.read()).hexdigest()
@@ -815,6 +857,7 @@ def main():
     saved_loopback = os.environ.get("FI_GW_ALLOW_LOOPBACK_HTTP")
     os.environ["FI_GW_ALLOW_LOOPBACK_HTTP"] = "1"
     try:
+        check_runaway_guard(args.guard_commit)
         check_streaming()
         check_stub()
         check_slow_drip()

@@ -18,6 +18,7 @@ routing failure. No routing algorithm lives here.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
 from gateway.models.capabilities import (
@@ -35,13 +36,50 @@ from gateway.router.errors import (
 )
 from gateway.router.resolver import RoutingDecision
 from gateway.security.authorization import authorize_scope
+from gateway.usage import estimate_serialized_input_tokens, estimate_tokens
 
 __all__ = [
     "apply_target_model",
+    "check_provider_schema_compatibility",
     "request_requirements",
     "resolve_executable_target",
     "routing_http_status",
 ]
+
+
+def check_provider_schema_compatibility(
+    body: bytes, provider_id: str,
+) -> Optional[Tuple[int, str, str]]:
+    """Refuse tool schemas the bound provider cannot represent (F-01).
+
+    Returns ``(http_status, error_code, message)`` when the body uses
+    regular-expression constructs the bound provider rejects with no
+    semantics-preserving translation, else ``None``. Provider knowledge
+    stays with the owning adapter: this function only resolves the
+    provider name and delegates. Unknown providers get no opinion here;
+    other layers decide their fate.
+    """
+    try:
+        from gateway.providers.registry import resolve_name
+    except Exception:
+        return None
+    try:
+        canonical = resolve_name(provider_id or "")
+    except Exception:
+        return None
+    if canonical != "freeinference":
+        return None
+    try:
+        from gateway.providers.freeinference import schema_incompatibility_reason
+    except Exception:
+        return None
+    try:
+        reason = schema_incompatibility_reason(body)
+    except Exception:
+        return None
+    if reason is None:
+        return None
+    return (400, "SCHEMA_PATTERN_UNSUPPORTED", reason)
 
 
 def request_requirements(
@@ -64,19 +102,69 @@ def request_requirements(
     if payload.get("stream") is True:
         features.append(FEATURE_STREAMING)
     messages = payload.get("messages")
-    if isinstance(payload.get("tools"), list) or (
+    # Presence alone demands nothing: the adapters gate on truthiness
+    # (``if request.tools`` etc.), so an empty declaration must route
+    # exactly like a missing one. Actual tool use in messages still counts.
+    tools = payload.get("tools")
+    if (isinstance(tools, list) and any(tools)) or (
         isinstance(messages, list)
         and any(isinstance(m, dict) and m.get("tool_calls") for m in messages)
     ):
         features.append(FEATURE_TOOLS)
-    if isinstance(payload.get("response_format"), dict):
+    if isinstance(payload.get("response_format"), dict) and payload.get("response_format"):
         features.append(FEATURE_STRUCTURED_OUTPUT)
-    if isinstance(payload.get("reasoning"), dict):
+    if isinstance(payload.get("reasoning"), dict) and payload.get("reasoning"):
         features.append(FEATURE_REASONING)
     content = payload.get("messages") or payload.get("content") or payload.get("input")
     if _has_non_text_content(content):
         features.append(FEATURE_MULTIMODAL)
     return tuple(features), None
+
+
+@dataclass(frozen=True)
+class ContextRequirement:
+    estimated_input_tokens: int
+    estimated_input_upper_bound: int
+    reserved_output_tokens: int
+    estimation_basis: str
+
+    @property
+    def total_upper_bound(self) -> int:
+        return self.estimated_input_upper_bound + self.reserved_output_tokens
+
+
+def context_requirement(body: bytes, chars_per_token: float) -> Optional[ContextRequirement]:
+    """Separate prompt estimate, uncertainty bound, and output reservation.
+
+    This is a serialized-body upper-bound estimate, not tokenizer output. A
+    missing or malformed request remains unknown rather than being treated as
+    a zero-token prompt.
+    """
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    prompt = estimate_serialized_input_tokens(body, chars_per_token)
+    prompt_upper_bound = max(prompt, estimate_tokens(body, chars_per_token))
+    reserved_output = 0
+    for key in ("max_completion_tokens", "max_tokens", "max_output_tokens"):
+        value = payload.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            reserved_output = max(reserved_output, value)
+    return ContextRequirement(
+        estimated_input_tokens=prompt,
+        estimated_input_upper_bound=prompt_upper_bound,
+        reserved_output_tokens=reserved_output,
+        estimation_basis="serialized_json_bytes_with_2x_uncertainty_margin",
+    )
+
+
+def context_requirement_tokens(body: bytes, chars_per_token: float) -> Optional[int]:
+    """Return the conservative total context reservation for router compatibility."""
+    requirement = context_requirement(body, chars_per_token)
+    return requirement.total_upper_bound if requirement is not None else None
 
 
 def _has_non_text_content(node: Any, depth: int = 0) -> bool:
@@ -119,7 +207,10 @@ def resolve_executable_target(
     # package at module load; resolver.py already depends on it.
     from gateway.security.auth import AuthorizationDenied
 
-    decision = router.resolve(
+    resolve = getattr(router, "resolve_with_fallback", None)
+    if not callable(resolve):
+        resolve = router.resolve
+    decision = resolve(
         requested_model,
         permissions=permissions,
         required_features=required_features,

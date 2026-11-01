@@ -294,6 +294,14 @@ class PassthroughAdapter(ProviderAdapter):
         # that ends without its terminal marker is incomplete, never a
         # successful completion.
         buffer = b"".join(chunks)
+        if not buffer:
+            yield StreamEvent(
+                kind=StreamEventKind.TERMINAL,
+                terminal_kind="",
+                incomplete=True,
+                detail="empty_stream",
+            )
+            return
         if b"data:" in buffer:
             for raw in buffer.split(b"\n\n"):
                 line = raw.strip()

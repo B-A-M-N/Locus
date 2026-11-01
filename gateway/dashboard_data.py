@@ -6,6 +6,7 @@ owns only bounded query semantics over the incremental request index.
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import math
 import re
@@ -18,10 +19,24 @@ from gateway.dashboard_index import SQLiteTelemetryIndex
 SCHEMA_VERSION = 1
 _WINDOWS = {"5m": 300, "15m": 900, "1h": 3600, "24h": 86400}
 _BUCKETS = {"5m": 15, "15m": 30, "1h": 120, "24h": 900}
+_LATENCY_SAMPLE_LIMIT = 2_000
+_REQUESTS_RESPONSE_BUDGET = 56 * 1024
+_REQUEST_SUMMARY_TEXT_LIMITS = {
+    "request_id": 128, "provider": 128, "model": 128,
+    "outcome": 64, "delivery_outcome": 64,
+    "latency_classification": 32,
+}
 _OUTCOMES = {
     "success", "upstream_error", "delivery_failed", "uncertain_outcome",
     "upstream_incomplete", "precommit_failed", "client_disconnected",
-    "route_disabled", "denied", "unknown",
+    "route_disabled", "denied", "unknown", "verified_success",
+    "upstream_failure", "client_disconnect", "precommit_failure",
+    "admission_denial", "other_failure",
+}
+_OUTCOME_CATEGORIES = {
+    "verified_success", "upstream_failure", "client_disconnect",
+    "uncertain_outcome", "precommit_failure", "delivery_failure",
+    "admission_denial", "other_failure", "unknown",
 }
 _IDENTITY_SEP = "\x1f"
 _IDENTITY_SAFE = re.compile(r"^[A-Za-z0-9_.:#-]{1,128}$")
@@ -50,6 +65,30 @@ def _int(value: Any, default: Optional[int] = None) -> Optional[int]:
         return int(value)
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _summary_text(value: Any, limit: int) -> str:
+    if isinstance(value, (dict, list, tuple)) or value is None:
+        return ""
+    return str(value)[:limit]
+
+
+def _latency_percentiles(values: Sequence[float]) -> Dict[str, Any]:
+    """Compute nearest-rank percentiles with one sort per bounded sample."""
+    if not values:
+        return {"sample_count": 0, "p50": None, "p95": None, "p99": None}
+    ordered = sorted(values)
+    count = len(ordered)
+
+    def at(percentile: float) -> float:
+        rank = max(1, int(math.ceil(count * percentile)))
+        return float(ordered[rank - 1])
+    return {
+        "sample_count": count,
+        "p50": at(0.50),
+        "p95": at(0.95),
+        "p99": at(0.99),
+    }
 
 
 def identity_key(environment: str, provider: str, account: str,
@@ -114,7 +153,8 @@ def _envelope(index: SQLiteTelemetryIndex, start: Optional[float],
     }
 
 
-def _filters(provider: str = "", model: str = "", outcome: str = "") -> Tuple[str, List[Any]]:
+def _filters(provider: str = "", model: str = "", outcome: str = "",
+             source_ip: str = "", caller: str = "") -> Tuple[str, List[Any]]:
     clauses: List[str] = []
     params: List[Any] = []
     if provider:
@@ -142,8 +182,21 @@ def _filters(provider: str = "", model: str = "", outcome: str = "") -> Tuple[st
     if outcome:
         if outcome not in _OUTCOMES:
             raise ValueError("unsupported outcome filter")
-        clauses.append("outcome=?")
+        clauses.append("outcome_category=?" if outcome in _OUTCOME_CATEGORIES
+                       else "outcome=?")
         params.append(outcome)
+    if source_ip:
+        try:
+            source_ip = ipaddress.ip_address(source_ip.strip()).compressed
+        except (AttributeError, ValueError):
+            raise ValueError("source_ip must be a valid IP address")
+        clauses.append("json_extract(payload, '$.source_ip')=?")
+        params.append(source_ip)
+    if caller:
+        if len(caller) > 96 or any(ord(char) < 32 for char in caller):
+            raise ValueError("caller filter is invalid")
+        clauses.append("json_extract(payload, '$.caller_identity')=?")
+        params.append(caller)
     return (" AND ".join(clauses), params)
 
 
@@ -173,11 +226,88 @@ def _cursor_decode(cursor: str, window: str) -> Tuple[float, str, float, float]:
         raise ValueError("invalid pagination cursor") from exc
 
 
+_CALLER_ATTRIBUTION_LIMIT = 50
+
+
 class DashboardData:
     """Bounded summary, request, provider, cache, and diagnostic queries."""
 
     def __init__(self, index: SQLiteTelemetryIndex) -> None:
         self.index = index
+
+    def _caller_attribution(self, start: float, end: float) -> Dict[str, Any]:
+        """Attribute exact window outcome splits to the calling client.
+
+        Downstream disconnects belong to whoever hung up, not to the
+        upstream provider: grouping the split by caller keeps one
+        chatty client from reading as provider-wide failure. The
+        caller label is client-asserted (or empty when unattributed)
+        and is already exposed per request, so no new identity is
+        published here.
+        """
+        rows = self.index.query(
+            "SELECT COALESCE(json_extract(payload, '$.caller_identity'), '') AS caller, "
+            "MAX(COALESCE(json_extract(payload, '$.caller_identity_mode'), '')) AS mode, "
+            "COUNT(*) AS requests, "
+            "SUM(CASE WHEN outcome_category='verified_success' THEN 1 ELSE 0 END) AS verified_success, "
+            "SUM(CASE WHEN outcome_category='upstream_failure' THEN 1 ELSE 0 END) AS upstream_failures, "
+            "SUM(CASE WHEN outcome_category='client_disconnect' THEN 1 ELSE 0 END) AS downstream_disconnects, "
+            "SUM(CASE WHEN outcome_category='uncertain_outcome' THEN 1 ELSE 0 END) AS uncertain_outcomes, "
+            "SUM(CASE WHEN downstream_outcome='closed_after_delivery' THEN 1 ELSE 0 END) AS closed_after_delivery "
+            "FROM requests WHERE completed>=? AND completed<=? "
+            "GROUP BY caller ORDER BY downstream_disconnects DESC, requests DESC "
+            "LIMIT ?", (start, end, _CALLER_ATTRIBUTION_LIMIT + 1),
+        )
+        truncated = len(rows) > _CALLER_ATTRIBUTION_LIMIT
+        callers = []
+        for row in rows[:_CALLER_ATTRIBUTION_LIMIT]:
+            caller = str(row.get("caller") or "")[:128] or "unattributed"
+            callers.append({
+                "caller_identity": caller,
+                "caller_identity_mode": str(row.get("mode") or "")[:32] or "unknown",
+                "requests": int(row.get("requests") or 0),
+                "verified_success": int(row.get("verified_success") or 0),
+                "upstream_failures": int(row.get("upstream_failures") or 0),
+                "downstream_disconnects": int(row.get("downstream_disconnects") or 0),
+                "uncertain_outcomes": int(row.get("uncertain_outcomes") or 0),
+                "closed_after_delivery": int(row.get("closed_after_delivery") or 0),
+            })
+        return {"callers": callers, "truncated": truncated,
+                "limit": _CALLER_ATTRIBUTION_LIMIT}
+
+    def _source_ip_attribution(self, start: float, end: float) -> Dict[str, Any]:
+        """Group traffic by validated source IP without inferring device identity."""
+        limit = 50
+        rows = self.index.query(
+            "SELECT COALESCE(json_extract(payload, '$.source_ip'), '') AS source_ip, "
+            "COALESCE(json_extract(payload, '$.source_ip_evidence'), 'unknown') AS evidence, "
+            "COUNT(*) AS requests, "
+            "COUNT(DISTINCT NULLIF(json_extract(payload, '$.caller_identity'), '')) AS callers, "
+            "COUNT(DISTINCT CASE WHEN json_extract(payload, '$.caller_identity_mode')='authenticated' "
+            "THEN json_extract(payload, '$.caller_identity') END) AS authenticated_callers, "
+            "SUM(attempt_count) AS physical_attempts, SUM(retry_count) AS retries "
+            "FROM requests WHERE completed>=? AND completed<=? "
+            "GROUP BY source_ip,evidence ORDER BY requests DESC,source_ip LIMIT ?",
+            (start, end, limit + 1),
+        )
+        groups = []
+        for row in rows[:limit]:
+            evidence = row.get("evidence")
+            if evidence not in {"direct_peer", "trusted_proxy", "loopback", "unknown"}:
+                evidence = "unknown"
+            source_ip = str(row.get("source_ip") or "")[:128]
+            groups.append({
+                "source_ip": source_ip or "unknown",
+                "source_ip_evidence": evidence,
+                "requests": int(row.get("requests") or 0),
+                "caller_identities": int(row.get("callers") or 0),
+                "authenticated_callers": int(
+                    row.get("authenticated_callers") or 0),
+                "physical_attempts": int(row.get("physical_attempts") or 0),
+                "retries": int(row.get("retries") or 0),
+            })
+        return {"sources": groups, "truncated": len(rows) > limit,
+                "limit": limit}
 
     def _range(self, window: str) -> Tuple[float, float, int]:
         self.index.ingest_once()
@@ -185,8 +315,9 @@ class DashboardData:
 
     @staticmethod
     def _where(start: float, end: float, provider: str = "", model: str = "",
-               outcome: str = "") -> Tuple[str, List[Any]]:
-        identity, params = _filters(provider, model, outcome)
+               outcome: str = "", source_ip: str = "",
+               caller: str = "") -> Tuple[str, List[Any]]:
+        identity, params = _filters(provider, model, outcome, source_ip, caller)
         clauses = ["completed>=?", "completed<=?"]
         values: List[Any] = [start, end]
         if identity:
@@ -203,22 +334,43 @@ class DashboardData:
         start, end, seconds = self._range(window)
         gateway_status = dict(gateway_status or {})
         readiness = dict(readiness or {})
+        operational = gateway_status.get("operational_health")
+        if (isinstance(operational, dict)
+                and operational.get("schema_version") == 1
+                and isinstance(operational.get("readiness"), dict)):
+            readiness = dict(operational["readiness"])
         where, values = self._where(start, end)
         rows = self.index.query(
             "SELECT COUNT(*) AS requests, "
-            "SUM(CASE WHEN outcome='success' THEN 1 ELSE 0 END) AS successes, "
-            "SUM(CASE WHEN outcome='success' THEN 0 ELSE 1 END) AS failures, "
-            "SUM(CASE WHEN failure_category<>'' THEN 1 ELSE 0 END) AS provider_errors "
+            "SUM(CASE WHEN outcome_category='verified_success' THEN 1 ELSE 0 END) AS successes, "
+            "SUM(CASE WHEN outcome_category='verified_success' THEN 0 ELSE 1 END) AS failures, "
+            "SUM(CASE WHEN outcome IN ('upstream_error','upstream_incomplete') "
+            "THEN 1 ELSE 0 END) AS provider_errors, "
+            "SUM(CASE WHEN outcome_category='upstream_failure' THEN 1 ELSE 0 END) AS upstream_failures, "
+            "SUM(CASE WHEN outcome_category='client_disconnect' THEN 1 ELSE 0 END) AS disconnects, "
+            "SUM(CASE WHEN outcome_category='uncertain_outcome' THEN 1 ELSE 0 END) AS uncertain, "
+            "SUM(CASE WHEN downstream_outcome='closed_after_delivery' THEN 1 ELSE 0 END) AS closed_after_delivery "
             "FROM requests WHERE " + where, values,
         )[0]
+        outcome_rows = self.index.query(
+            "SELECT outcome_category,COUNT(*) AS requests FROM requests WHERE "
+            + where + " GROUP BY outcome_category", values)
+        outcome_counts = {category: 0 for category in sorted(_OUTCOME_CATEGORIES)}
+        for outcome_row in outcome_rows:
+            category = outcome_row["outcome_category"]
+            if category in outcome_counts:
+                outcome_counts[category] = int(outcome_row["requests"] or 0)
         latest_start = end - 60
         recent = self.index.query(
             "SELECT COUNT(*) AS n FROM requests WHERE completed>=? AND completed<=?",
             (latest_start, end),
         )[0]["n"]
+        caller_attribution = self._caller_attribution(start, end)
+        source_ip_attribution = self._source_ip_attribution(start, end)
         cache = self._cache_summary(start, end, "", "")
         runtime = {
             "source_identity": _source_identity(gateway_status.get("deployment")),
+            "runtime_capacity": gateway_status.get("runtime_capacity") or {},
             "generation": gateway_status.get("generation"),
             "max_concurrent_global": gateway_status.get("max_concurrent_global"),
             "max_concurrent_per_client": (gateway_status.get("settings") or {}).get("max_concurrent_per_client"),
@@ -252,13 +404,24 @@ class DashboardData:
             "cache_reuse_rate": cache["summary"]["reuse_rate"],
             "cache_evidence_coverage": cache["summary"]["coverage"],
             "provider_errors": int(rows.get("provider_errors") or 0),
+            "upstream_failure_requests": int(rows.get("upstream_failures") or 0),
+            "downstream_disconnect_requests": int(rows.get("disconnects") or 0),
+            "uncertain_outcome_requests": int(rows.get("uncertain") or 0),
+            "closed_after_delivery_requests": int(rows.get("closed_after_delivery") or 0),
             "window_requests": int(rows.get("requests") or 0),
+            "non_success_requests": int(rows.get("failures") or 0),
+            "non_success_rate": (
+                int(rows.get("failures") or 0) / int(rows.get("requests") or 1)
+                if int(rows.get("requests") or 0) else None),
         }
         provider_rows = self._provider_rows(start, end, readiness_view, gateway_status)
         outcome_health = "unknown"
         if int(rows.get("requests") or 0):
             outcome_health = "degraded" if int(rows.get("failures") or 0) else "healthy"
         gateway = {
+            "operational_health": (operational if isinstance(operational, dict)
+                                   and operational.get("schema_version") == 1
+                                   else None),
             "data_source": {"connected": bool(status_connected),
                             "message": "Authenticated gateway status available" if status_connected else "Gateway status unavailable"},
             "liveness": liveness,
@@ -270,6 +433,14 @@ class DashboardData:
         return _envelope(
             self.index, start, end, window=window, gateway=gateway,
             runtime=runtime, kpis=kpis, providers=provider_rows[:8],
+            outcome_breakdown={
+                "counts": outcome_counts,
+                "request_count": int(rows.get("requests") or 0),
+                "non_success_count": int(rows.get("failures") or 0),
+                "non_success_rate": kpis["non_success_rate"],
+            },
+            caller_attribution=caller_attribution,
+            source_ip_attribution=source_ip_attribution,
             source_identity=runtime.get("source_identity"),
             measurement_seconds=seconds,
         )
@@ -283,10 +454,19 @@ class DashboardData:
         where, values = self._where(aligned_start, aligned_end, provider, model)
         rows = self.index.query(
             "SELECT CAST(completed/? AS INTEGER)*? AS bucket, COUNT(*) AS requests, "
-            "SUM(CASE WHEN outcome='success' THEN 1 ELSE 0 END) AS successes, "
-            "SUM(CASE WHEN outcome='success' THEN 0 ELSE 1 END) AS failures, "
-            "SUM(CASE WHEN admission_wait_ms>0 THEN 1 ELSE 0 END) AS queued_requests, "
-            "AVG(admission_wait_ms) AS avg_queue_wait_ms, "
+            "SUM(CASE WHEN outcome_category='verified_success' THEN 1 ELSE 0 END) AS successes, "
+            "SUM(CASE WHEN outcome_category='verified_success' THEN 0 ELSE 1 END) AS failures, "
+            "SUM(CASE WHEN entered_queue=1 THEN 1 ELSE 0 END) AS queued_requests, "
+            "SUM(CASE WHEN entered_queue IS NULL THEN 1 ELSE 0 END) AS unknown_queue_requests, "
+            "SUM(CASE WHEN outcome_category='admission_denial' THEN 1 ELSE 0 END) AS admission_denials, "
+            "AVG(CASE WHEN entered_queue=1 THEN queue_wait_ms END) AS avg_queue_wait_ms, "
+            "AVG(admission_wait_ms) AS avg_admission_wait_ms, "
+            "SUM(CASE WHEN outcome_category='upstream_failure' THEN 1 ELSE 0 END) AS upstream_failures, "
+            "SUM(CASE WHEN outcome_category='client_disconnect' THEN 1 ELSE 0 END) AS disconnects, "
+            "SUM(CASE WHEN outcome_category='uncertain_outcome' THEN 1 ELSE 0 END) AS uncertain, "
+            "SUM(CASE WHEN outcome_category='precommit_failure' THEN 1 ELSE 0 END) AS precommit_failures, "
+            "SUM(CASE WHEN outcome_category='delivery_failure' THEN 1 ELSE 0 END) AS delivery_failures, "
+            "SUM(CASE WHEN outcome_category='verified_success' THEN 1 ELSE 0 END) AS verified_successes, "
             "AVG(upstream_service_ms) AS avg_provider_ms "
             "FROM requests WHERE " + where + " GROUP BY bucket ORDER BY bucket",
             [interval, interval] + values,
@@ -302,7 +482,19 @@ class DashboardData:
                 "successes": int(row.get("successes") or 0),
                 "failures": int(row.get("failures") or 0),
                 "queued_requests": int(row.get("queued_requests") or 0),
+                "unknown_queue_requests": int(row.get("unknown_queue_requests") or 0),
+                "admission_denials": int(row.get("admission_denials") or 0),
                 "avg_queue_wait_ms": _num(row.get("avg_queue_wait_ms")),
+                "avg_admission_wait_ms": _num(row.get("avg_admission_wait_ms")),
+                "outcomes": {
+                    "verified_success": int(row.get("verified_successes") or 0),
+                    "upstream_failure": int(row.get("upstream_failures") or 0),
+                    "client_disconnect": int(row.get("disconnects") or 0),
+                    "uncertain": int(row.get("uncertain") or 0),
+                    "precommit_failure": int(row.get("precommit_failures") or 0),
+                    "delivery_failure": int(row.get("delivery_failures") or 0),
+                    "admission_denial": int(row.get("admission_denials") or 0),
+                },
                 "avg_provider_ms": _num(row.get("avg_provider_ms")),
             })
         return _envelope(
@@ -312,8 +504,8 @@ class DashboardData:
         )
 
     def requests(self, *, window: str = "15m", provider: str = "",
-                 model: str = "", outcome: str = "", limit: Any = 50,
-                 cursor: str = "") -> Dict[str, Any]:
+                 model: str = "", outcome: str = "", source_ip: str = "",
+                 caller: str = "", limit: Any = 50, cursor: str = "") -> Dict[str, Any]:
         start, end, _seconds = self._range(window)
         try:
             page_size = int(limit)
@@ -321,32 +513,301 @@ class DashboardData:
             raise ValueError("limit must be an integer")
         if page_size < 1 or page_size > 100:
             raise ValueError("limit must be between 1 and 100")
-        where, values = self._where(start, end, provider, model, outcome)
+        where, values = self._where(
+            start, end, provider, model, outcome, source_ip, caller)
         cursor_clause = ""
         cursor_values: List[Any] = []
         if cursor:
             stamp, logical_id, start, end = _cursor_decode(cursor, window)
-            where, values = self._where(start, end, provider, model, outcome)
+            where, values = self._where(
+                start, end, provider, model, outcome, source_ip, caller)
             cursor_clause = " AND (completed<? OR (completed=? AND logical_id<?))"
             cursor_values = [stamp, stamp, logical_id]
         total = int(self.index.query(
             "SELECT COUNT(*) AS n FROM requests WHERE " + where, values)[0]["n"])
         rows = self.index.query(
-            "SELECT payload FROM requests WHERE " + where + cursor_clause +
+            "SELECT logical_id,completed,payload FROM requests WHERE " + where + cursor_clause +
             " ORDER BY completed DESC,logical_id DESC LIMIT ?",
             values + cursor_values + [page_size + 1],
         )
-        has_more = len(rows) > page_size
-        payloads = [json.loads(row["payload"]) for row in rows[:page_size]]
-        next_cursor = None
-        if has_more and payloads:
-            last = payloads[-1]
-            next_cursor = _cursor_encode(
-                float(last["timestamp_completed"]), last["logical_request_id"], start, end, window)
-        return _envelope(
+        base = _envelope(
             self.index, start, end, window=window,
-            requests=payloads, total_in_window=total,
-            next_cursor=next_cursor,
+            requests=[], total_in_window=total, next_cursor=None,
+        )
+        summaries = []
+        next_cursor = None
+        for position, row in enumerate(rows[:page_size]):
+            item = json.loads(row["payload"])
+            summary = {
+                "request_id": _summary_text(
+                    row["logical_id"], _REQUEST_SUMMARY_TEXT_LIMITS["request_id"]),
+                "timestamp": _num(row["completed"]),
+                "provider": _summary_text(
+                    item.get("provider"), _REQUEST_SUMMARY_TEXT_LIMITS["provider"]),
+                "model": _summary_text(
+                    item.get("model"), _REQUEST_SUMMARY_TEXT_LIMITS["model"]),
+                "outcome": _summary_text(
+                    item.get("final_gateway_outcome"),
+                    _REQUEST_SUMMARY_TEXT_LIMITS["outcome"]),
+                "duration_ms": _num(item.get("duration_ms")),
+                "admission_wait_ms": _num(item.get("admission_wait_ms")),
+                "upstream_service_ms": _num(item.get("upstream_service_ms")),
+                "delivery_outcome": _summary_text(
+                    item.get("downstream_outcome"),
+                    _REQUEST_SUMMARY_TEXT_LIMITS["delivery_outcome"]),
+                "attempt_count": _int(item.get("physical_attempt_count"), 0),
+                "input_tokens": item.get("input_tokens"),
+                "estimated_input_tokens": item.get("estimated_input_tokens"),
+                "admission_token_weight": item.get("admission_token_weight"),
+                "cached_input_tokens": item.get("cache_read_tokens"),
+                "cache_read_provenance": item.get("cache_read_provenance", "absent"),
+                "output_tokens": item.get("output_tokens"),
+                "output_tokens_provenance": item.get(
+                    "output_tokens_provenance", "absent"),
+                "cache_write_tokens": item.get("cache_write_tokens"),
+                "cache_write_provenance": item.get(
+                    "cache_write_provenance", "absent"),
+                "cache_eligible_input_tokens": item.get(
+                    "cache_eligible_input_tokens"),
+                "cache_eligible_input_provenance": item.get(
+                    "cache_eligible_input_provenance", "absent"),
+                "cache_anomaly": item.get("cache_anomaly", ""),
+                "context_prompt_estimate": item.get("context_prompt_estimate"),
+                "context_prompt_upper_bound": item.get(
+                    "context_prompt_upper_bound"),
+                "context_reserved_output_tokens": item.get(
+                    "context_reserved_output_tokens"),
+                "context_estimation_basis": item.get(
+                    "context_estimation_basis", "unknown"),
+                "context_capacity": item.get("context_capacity", "unknown"),
+                "input_policy_limit": item.get("input_policy_limit"),
+                "input_policy_limit_source": item.get(
+                    "input_policy_limit_source", "unset"),
+                "uncached_input_tokens": (
+                    max(0, item["input_tokens"] - item["cache_read_tokens"])
+                    if isinstance(item.get("input_tokens"), int)
+                    and isinstance(item.get("cache_read_tokens"), int)
+                    and item.get("cache_read_provenance") == "reported"
+                    else None),
+                "caller_identity": item.get("caller_identity", ""),
+                "caller_identity_mode": item.get("caller_identity_mode", "unknown"),
+                "peer_address": item.get("peer_address", ""),
+                "peer_port": item.get("peer_port", 0),
+                "source_ip": item.get("source_ip", ""),
+                "source_ip_evidence": item.get("source_ip_evidence", "unknown"),
+                "client_machine_label": item.get("client_machine_label", ""),
+                "client_machine_evidence": item.get(
+                    "client_machine_evidence", "unknown"),
+                "provider_destination_host": item.get(
+                    "provider_destination_host", ""),
+                "upstream_peer_address": item.get("upstream_peer_address", ""),
+                "outbound_local_address": item.get("outbound_local_address", ""),
+                "public_egress_address": item.get("public_egress_address", ""),
+                "outbound_address_evidence": item.get(
+                    "outbound_address_evidence", "unknown"),
+                "muse_instance_id": item.get("muse_instance_id", ""),
+                "muse_session_id": item.get("muse_session_id", ""),
+                "resolved_model": item.get("resolved_model", ""),
+                "request_fingerprint": item.get("request_fingerprint", ""),
+                "input_policy_state": item.get("input_policy_state", "not_evaluated"),
+                "estimated_request_cost_usd": item.get("estimated_request_cost_usd"),
+                "request_cost_provenance": item.get("request_cost_provenance", "unavailable"),
+                "request_cost_warning": item.get("request_cost_warning", False),
+                "latency_classification": _summary_text(
+                    item.get("latency_classification") or "UNKNOWN",
+                    _REQUEST_SUMMARY_TEXT_LIMITS["latency_classification"]),
+            }
+            summaries.append(summary)
+            has_more = position < len(rows) - 1 or len(rows) > page_size
+            candidate_cursor = (
+                _cursor_encode(float(row["completed"]), str(row["logical_id"]),
+                               start, end, window)
+                if has_more else None
+            )
+            candidate = dict(base, requests=list(summaries),
+                             next_cursor=candidate_cursor)
+            encoded_size = len(json.dumps(
+                candidate, separators=(",", ":"),
+                ensure_ascii=True).encode("utf-8"))
+            if encoded_size > _REQUESTS_RESPONSE_BUDGET:
+                summaries.pop()
+                if not summaries:
+                    raise ValueError("request summary exceeds response size limit")
+                last = rows[position - 1]
+                next_cursor = _cursor_encode(
+                    float(last["completed"]), str(last["logical_id"]),
+                    start, end, window)
+                break
+            next_cursor = candidate_cursor
+        result = dict(base, requests=summaries, next_cursor=next_cursor)
+        if len(json.dumps(result, separators=(",", ":"),
+                          ensure_ascii=True).encode("utf-8")) > _REQUESTS_RESPONSE_BUDGET:
+            raise ValueError("request summary exceeds response size limit")
+        return result
+
+    def muse_activity(self, *, window: str = "15m") -> Dict[str, Any]:
+        """Summarize bounded recent traffic by client-asserted Muse labels.
+
+        The request log is written at settlement, so this endpoint reports
+        recent completed requests only. It never infers that a session is
+        currently active or idle.
+        """
+        start, end, _seconds = self._range(window)
+        sample_limit = 2_000
+        rows = self.index.query(
+            "SELECT payload FROM requests WHERE completed>=? AND completed<=? "
+            "ORDER BY completed DESC,logical_id DESC LIMIT ?",
+            (start, end, sample_limit + 1),
+        )
+        truncated = len(rows) > sample_limit
+        groups: Dict[Tuple[str, str, str, str, str], Dict[str, Any]] = {}
+        for row in rows[:sample_limit]:
+            item = json.loads(row["payload"])
+            instance = item.get("muse_instance_id") or ""
+            session = item.get("muse_session_id") or ""
+            thread = item.get("muse_thread_id") or ""
+            # Keep uncorrelated traffic visible as one bucket; do not treat
+            # the authenticated caller fingerprint as a Muse session ID.
+            caller = item.get("caller_identity") or ""
+            key = (instance or "unattributed", session, thread,
+                   item.get("client_credential_reference") or "", caller)
+            group = groups.get(key)
+            if group is None:
+                group = {
+                    "instance_id": instance,
+                    "session_id": session,
+                    "thread_id": thread,
+                    "client_credential_reference": key[3],
+                    "caller_identity": caller,
+                    "caller_identity_mode": item.get(
+                        "caller_identity_mode", "unknown"),
+                    "correlation_trust": item.get(
+                        "muse_correlation_trust", "absent"),
+                    "request_count": 0,
+                    "reported_input_tokens": 0,
+                    "reported_input_token_requests": 0,
+                    "estimated_input_tokens": 0,
+                    "estimated_input_token_requests": 0,
+                    "reported_output_tokens": 0,
+                    "reported_output_token_requests": 0,
+                    "cache_read_tokens": 0,
+                    "cache_read_token_requests": 0,
+                    "last_seen": item.get("timestamp_completed"),
+                    "last_outcome": item.get("final_gateway_outcome"),
+                    "last_stream_requested": bool(
+                        item.get("stream_requested")),
+                    "last_delivery_evidence": item.get(
+                        "delivery_evidence", "stream_delivery_unverified"),
+                    "active_state": "unknown",
+                    "correlated": bool(instance or session or thread),
+                    "input_series": [],
+                    "fingerprint_series": [],
+                    "request_attempt_replays": 0,
+                    "request_cost_warnings": 0,
+                    "input_limit_exceedances": 0,
+                    "physical_attempt_total": 0,
+                    "max_input_tokens": 0,
+                    "max_input_request_id": "",
+                    "max_input_cache_tokens": None,
+                    "max_input_cache_eligible_tokens": None,
+                    "max_input_cache_provenance": "absent",
+                    "max_input_output_tokens": None,
+                    "max_input_attempts": 0,
+                    "max_input_body_finished": None,
+                    "max_input_terminal_event_present": None,
+                    "latest_request_id": item.get("logical_request_id", ""),
+                }
+                groups[key] = group
+            group["request_count"] += 1
+            for source, total, coverage in (
+                ("input_tokens", "reported_input_tokens",
+                 "reported_input_token_requests"),
+                ("estimated_input_tokens", "estimated_input_tokens",
+                 "estimated_input_token_requests"),
+                ("output_tokens", "reported_output_tokens",
+                 "reported_output_token_requests"),
+                ("cache_read_tokens", "cache_read_tokens",
+                 "cache_read_token_requests"),
+            ):
+                value = item.get(source)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    group[total] += value
+                    group[coverage] += 1
+            input_value = item.get("input_tokens")
+            if not isinstance(input_value, int) or isinstance(input_value, bool):
+                input_value = item.get("estimated_input_tokens")
+            if isinstance(input_value, int) and not isinstance(input_value, bool) and input_value >= 0:
+                group["input_series"].append((
+                    item.get("timestamp_completed") or 0, input_value))
+                if input_value > group["max_input_tokens"]:
+                    group["max_input_tokens"] = input_value
+                    group["max_input_request_id"] = item.get("logical_request_id", "")
+                    group["max_input_cache_tokens"] = item.get("cache_read_tokens")
+                    group["max_input_cache_eligible_tokens"] = item.get(
+                        "cache_eligible_input_tokens")
+                    group["max_input_cache_provenance"] = item.get(
+                        "cache_read_provenance", "absent")
+                    group["max_input_output_tokens"] = item.get("output_tokens")
+                    group["max_input_attempts"] = item.get(
+                        "physical_attempt_count", 0)
+                    group["max_input_body_finished"] = item.get("body_finished")
+                    group["max_input_terminal_event_present"] = item.get(
+                        "terminal_event_present")
+            fingerprint = item.get("request_fingerprint") or ""
+            if fingerprint:
+                group["fingerprint_series"].append((
+                    item.get("timestamp_completed") or 0, fingerprint))
+            attempts = item.get("physical_attempt_count")
+            if isinstance(attempts, int) and not isinstance(attempts, bool):
+                group["request_attempt_replays"] += max(0, attempts - 1)
+                group["physical_attempt_total"] += max(0, attempts)
+            if item.get("request_cost_warning") is True:
+                group["request_cost_warnings"] += 1
+            if item.get("input_policy_state") in {
+                    "exceeded_observed", "exceeded_enforced"}:
+                group["input_limit_exceedances"] += 1
+        for group in groups.values():
+            series = sorted(group.pop("input_series"))
+            group["observed_input_min"] = min(
+                (value for _stamp, value in series), default=None)
+            group["observed_input_max"] = max(
+                (value for _stamp, value in series), default=None)
+            group["consecutive_growth_events"] = sum(
+                1 for previous, current in zip(series, series[1:])
+                if current[1] > previous[1])
+            fingerprints = sorted(group.pop("fingerprint_series"))
+            latest_by_fingerprint: Dict[str, Any] = {}
+            repeated_in_five_minutes = 0
+            for stamp, fingerprint in fingerprints:
+                previous = latest_by_fingerprint.get(fingerprint)
+                if previous is not None and 0 <= stamp - previous <= 300:
+                    repeated_in_five_minutes += 1
+                latest_by_fingerprint[fingerprint] = stamp
+            group["repeated_fingerprint_requests"] = repeated_in_five_minutes
+            if not group["correlated"]:
+                group["consecutive_growth_events"] = None
+                group["repeated_fingerprint_requests"] = None
+            cached = group.get("max_input_cache_tokens")
+            eligible = group.get("max_input_cache_eligible_tokens")
+            group["max_input_cache_reuse"] = (
+                round(cached / eligible, 4)
+                if isinstance(cached, int) and isinstance(eligible, int)
+                and eligible > 0
+                and group.get("max_input_cache_provenance") == "reported" else None)
+            output = group.get("max_input_output_tokens")
+            group["large_input_small_output_signal"] = bool(
+                group["max_input_tokens"] >= 32_000
+                and isinstance(output, int) and output < 256)
+        activity = sorted(
+            groups.values(),
+            key=lambda group: (group["request_count"], group["last_seen"] or 0),
+            reverse=True,
+        )[:100]
+        return _envelope(
+            self.index, start, end, window=window, activity=activity,
+            sampled_requests=min(sample_limit, len(rows)), truncated=truncated,
+            active_state_note=(
+                "Current per-session activity is unavailable from settled request logs."),
         )
 
     def request_detail(self, logical_id: str) -> Dict[str, Any]:
@@ -373,13 +834,19 @@ class DashboardData:
                   gateway_status: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
         start, end, _seconds = self._range(window)
         readiness = dict(readiness or {})
-        configured = readiness.get("status") != "unknown" and bool(readiness)
+        configured = (
+            bool(readiness)
+            and readiness.get("status") != "unknown"
+            and readiness.get("configured", True) is not False
+        )
+        readiness["configured"] = configured
         availability = {
             str(item.get("provider")): item for item in readiness.get("providers", [])
             if isinstance(item, dict)
         }
         gateway_status = dict(gateway_status or {})
-        rows = self._provider_rows(start, end, readiness, gateway_status)
+        all_rows = self._provider_rows(start, end, readiness, gateway_status)
+        rows = list(all_rows)
         p_filter = _decode_identity(provider, (3, 4)) if provider else None
         m_filter = _decode_identity(model, (4, 5)) if model else None
         if p_filter:
@@ -390,7 +857,7 @@ class DashboardData:
                     and (len(m_filter) == 4 or r.get("route") == m_filter[4])]
         provider_opts = {}
         model_opts = {}
-        for row in self._provider_rows(start, end, readiness, gateway_status):
+        for row in all_rows:
             pkey = identity_key(row.get("environment", ""), row.get("provider", ""), row.get("account", ""), route=row.get("route", ""))
             mkey = identity_key(row.get("environment", ""), row.get("provider", ""), row.get("account", ""), row.get("model", ""), row.get("route", ""))
             provider_opts[pkey] = {"value": pkey, "label": _display_identity(row, include_model=False)}
@@ -403,7 +870,7 @@ class DashboardData:
             coverage={
                 "measured_requests": sum(int(r.get("requests") or 0) for r in rows),
                 "availability_configured": configured,
-                "message": ("Availability is unconfigured; request outcomes remain separately available." if not configured else
+                "message": ("Provider health monitoring is not configured; request outcomes remain separately available." if not configured else
                             "Availability is outcome-based; unverified routes have not produced a confirming live result."),
             },
         )
@@ -436,19 +903,35 @@ class DashboardData:
         )[0]
         diagnostics = self.index.query(
             "SELECT payload FROM requests WHERE " + where +
-            " AND (outcome<>'success' OR retry_count>0 OR failure_category<>'') "
+            " AND (outcome<>'success' OR retry_count>0) "
             "ORDER BY completed DESC,logical_id DESC LIMIT 100", values,
         )
         details = []
         for row in diagnostics:
             item = json.loads(row["payload"])
+            outcome = item.get("final_gateway_outcome") or "unknown"
+            retry_count = int(item.get("retry_count") or 0)
+            if outcome == "client_disconnected":
+                diagnostic_category = "downstream_disconnected"
+            elif outcome == "uncertain_outcome":
+                diagnostic_category = "uncertain_outcome"
+            elif outcome == "delivery_failed":
+                diagnostic_category = "delivery_failed"
+            elif outcome == "success" and retry_count:
+                diagnostic_category = "retried_success"
+            else:
+                diagnostic_category = (
+                    item.get("failure_category") or outcome)
             details.append({
+                "request_id": item.get("logical_request_id"),
                 "timestamp_completed": item.get("timestamp_completed"),
                 "environment": item.get("environment"), "provider": item.get("provider"),
+                "diagnostic_category": diagnostic_category,
                 "failure_category": item.get("failure_category"),
                 "gateway_error_code": item.get("gateway_error_code"),
                 "retry_decision": item.get("retry_decision"),
                 "physical_attempt_count": item.get("physical_attempt_count"),
+                "retry_count": retry_count,
                 "final_gateway_outcome": item.get("final_gateway_outcome"),
                 "settlement_state": "unavailable",
             })
@@ -462,12 +945,52 @@ class DashboardData:
                        gateway_status: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
         rows = self.index.query(
             "SELECT environment,provider,account,route,model,credential_ref,"
-            "COUNT(*) AS requests,SUM(CASE WHEN outcome='success' THEN 0 ELSE 1 END) AS errors,"
+            "COUNT(*) AS requests,"
+            "SUM(CASE WHEN outcome='success' THEN 1 ELSE 0 END) AS successes,"
+            "SUM(CASE WHEN outcome IN ('upstream_error','upstream_incomplete') THEN 1 ELSE 0 END) AS errors,"
+            "SUM(CASE WHEN outcome='client_disconnected' THEN 1 ELSE 0 END) AS downstream_disconnects,"
+            "SUM(CASE WHEN outcome='uncertain_outcome' THEN 1 ELSE 0 END) AS uncertain_outcomes,"
+            "SUM(CASE WHEN outcome='delivery_failed' THEN 1 ELSE 0 END) AS delivery_failures,"
+            "SUM(CASE WHEN downstream_outcome='closed_after_delivery' THEN 1 ELSE 0 END) AS closed_after_delivery,"
+            "SUM(CASE WHEN outcome='upstream_incomplete' OR gateway_error_code='UPSTREAM_RESPONSE_INCOMPLETE' THEN 1 ELSE 0 END) AS incomplete_requests,"
+            "MAX(CASE WHEN outcome<>'success' THEN completed ELSE NULL END) AS last_failure_at,"
             "AVG(upstream_service_ms) AS provider_time_avg_ms "
             "FROM requests WHERE completed>=? AND completed<=? "
             "GROUP BY environment,provider,account,route,model,credential_ref "
             "ORDER BY environment,provider,account,model LIMIT 201", (start, end),
         )
+        # Percentiles use a fixed-size newest-first sample of scalar timing
+        # columns. The exact request/error counts above remain unbounded SQL
+        # aggregates; sample completeness is explicit when the cap is hit.
+        latency_rows = self.index.query(
+            "SELECT environment,provider,account,route,model,credential_ref,"
+            "outcome,duration_ms,admission_wait_ms,upstream_service_ms "
+            "FROM requests WHERE completed>=? AND completed<=? "
+            "ORDER BY completed DESC,logical_id DESC LIMIT ?",
+            (start, end, _LATENCY_SAMPLE_LIMIT),
+        )
+        latency_samples: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+        for sample in latency_rows:
+            identity = tuple(sample.get(name) or "" for name in (
+                "environment", "provider", "account", "route", "model",
+                "credential_ref"))
+            bucket = latency_samples.setdefault(identity, {
+                "rows": 0,
+                "request_total_ms": [], "admission_wait_ms": [],
+                "upstream_service_ms": [],
+            })
+            bucket["rows"] += 1
+            for field, column in (
+                    ("request_total_ms", "duration_ms"),
+                    ("admission_wait_ms", "admission_wait_ms"),
+                    ("upstream_service_ms", "upstream_service_ms")):
+                value = sample.get(column)
+                if (not isinstance(value, bool)
+                        and isinstance(value, (int, float))
+                        and math.isfinite(value) and value >= 0):
+                    bucket[field].append(float(value))
+        latency_sample_complete = len(latency_rows) < _LATENCY_SAMPLE_LIMIT
+        window_seconds = max(0.0, float(end) - float(start))
         readiness_items = {
             str(item.get("provider")): item for item in readiness.get("providers", [])
             if isinstance(item, dict)
@@ -478,21 +1001,64 @@ class DashboardData:
             item = (readiness_items.get(str(data.get("environment"))) or
                     readiness_items.get(str(data.get("provider"))))
             if not readiness.get("configured", readiness.get("status") != "unknown"):
-                availability = {"configured": False, "usable": None, "verified": None, "state": "not configured"}
+                availability = {"configured": False, "usable": None, "verified": None, "state": "not monitored", "verification_state": "unverified", "evidence_source": "none", "last_observed_at": None, "reason": "Independent provider monitoring is disabled."}
             elif item is None:
-                availability = {"configured": True, "usable": None, "verified": None, "state": "unverified"}
+                availability = {"configured": True, "usable": None, "verified": None, "state": "unverified", "verification_state": "unverified", "evidence_source": "none", "last_observed_at": None, "reason": "No provider health evidence is available."}
             else:
                 usable = bool(item.get("usable"))
                 verified = bool(item.get("verified"))
                 availability = {"configured": True, "usable": usable, "verified": verified,
-                                "state": ("up" if usable else "down") if verified else "unverified"}
+                                "state": ("request_ok" if usable else "request_failed") if verified else "unverified",
+                                "verification_state": item.get("verification_state", "verified" if verified else "unverified"),
+                                "evidence_source": item.get("evidence_source", "unknown"),
+                                "last_observed_at": _num(item.get("last_observed_at")),
+                                "reason": _summary_text(item.get("reason"), 160)}
+            if item and isinstance(item.get("availability_probe"), dict):
+                probe = item["availability_probe"]
+                availability["probe"] = {
+                    "configured": bool(probe.get("configured", True)),
+                    "status": _summary_text(probe.get("status"), 32),
+                    "source": "provider_metadata_api",
+                    "last_observed_at": _num(probe.get("last_observed_at")),
+                    "status_code": _int(probe.get("status_code")),
+                    "stale": probe.get("stale"),
+                    "freshness_state": _summary_text(
+                        probe.get("freshness_state"), 16) or "unknown",
+                    "reason": _summary_text(probe.get("reason"), 160),
+                }
             data["availability"] = availability
             data["provider_key"] = identity_key(data.get("environment", ""), data.get("provider", ""), data.get("account", ""), route=data.get("route", ""))
             data["model_key"] = identity_key(data.get("environment", ""), data.get("provider", ""), data.get("account", ""), data.get("model", ""), data.get("route", ""))
             data["credential_reference"] = data.pop("credential_ref", "") or None
             data["requests"] = int(data["requests"] or 0)
+            data["successes"] = int(data["successes"] or 0)
             data["errors"] = int(data["errors"] or 0)
+            data["downstream_disconnects"] = int(
+                data["downstream_disconnects"] or 0)
+            data["uncertain_outcomes"] = int(data["uncertain_outcomes"] or 0)
+            data["delivery_failures"] = int(data["delivery_failures"] or 0)
+            data["closed_after_delivery"] = int(data.get("closed_after_delivery") or 0)
+            data["incomplete_requests"] = int(data.get("incomplete_requests") or 0)
+            data["last_failure_at"] = _num(data.get("last_failure_at"))
             data["provider_time_avg_ms"] = _num(data["provider_time_avg_ms"])
+            identity = tuple(str(data.get(name) or "") for name in (
+                "environment", "provider", "account", "route", "model")) + (
+                    str(data.get("credential_reference") or ""),)
+            sample = latency_samples.get(identity, {})
+            data["completed_requests_per_second"] = (
+                data["requests"] / window_seconds if window_seconds else None)
+            data["successful_requests_per_second"] = (
+                data["successes"] / window_seconds
+                if window_seconds else None)
+            data["latency_sample_count"] = int(sample.get("rows", 0))
+            data["latency_sample_complete"] = latency_sample_complete
+            data["latency_sample_limit"] = _LATENCY_SAMPLE_LIMIT
+            data["latency_percentile_method"] = "nearest_rank"
+            data["latency_percentiles_ms"] = {}
+            for field in ("request_total_ms", "admission_wait_ms",
+                          "upstream_service_ms"):
+                data["latency_percentiles_ms"][field] = (
+                    _latency_percentiles(sample.get(field, [])))
             result.append(data)
         # Preserve configured route identity even before it has produced a request.
         # A missing request outcome is not evidence that the route is unhealthy.
@@ -514,17 +1080,38 @@ class DashboardData:
                         continue
                     item = readiness_items.get(environment) or readiness_items.get(provider_name)
                     if not readiness.get("configured", readiness.get("status") != "unknown"):
-                        availability = {"configured": False, "usable": None, "verified": None, "state": "not configured"}
+                        availability = {"configured": False, "usable": None, "verified": None, "state": "not monitored", "verification_state": "unverified", "evidence_source": "none", "last_observed_at": None, "reason": "Independent provider monitoring is disabled."}
                     elif item is None:
-                        availability = {"configured": True, "usable": None, "verified": None, "state": "unverified"}
+                        availability = {"configured": True, "usable": None, "verified": None, "state": "unverified", "verification_state": "unverified", "evidence_source": "none", "last_observed_at": None, "reason": "No provider health evidence is available."}
                     else:
                         usable, verified = bool(item.get("usable")), bool(item.get("verified"))
                         availability = {"configured": True, "usable": usable, "verified": verified,
-                                        "state": ("up" if usable else "down") if verified else "unverified"}
+                                        "state": ("request_ok" if usable else "request_failed") if verified else "unverified",
+                                        "verification_state": item.get("verification_state", "verified" if verified else "unverified"),
+                                        "evidence_source": item.get("evidence_source", "unknown"),
+                                        "last_observed_at": _num(item.get("last_observed_at")),
+                                        "reason": _summary_text(item.get("reason"), 160)}
+                    if item and isinstance(item.get("availability_probe"), dict):
+                        probe = item["availability_probe"]
+                        availability["probe"] = {
+                            "configured": bool(probe.get("configured", True)),
+                            "status": _summary_text(probe.get("status"), 32),
+                            "source": "provider_metadata_api",
+                            "last_observed_at": _num(probe.get("last_observed_at")),
+                            "status_code": _int(probe.get("status_code")),
+                            "stale": probe.get("stale"),
+                            "freshness_state": _summary_text(
+                                probe.get("freshness_state"), 16) or "unknown",
+                            "reason": _summary_text(probe.get("reason"), 160),
+                        }
                     result.append({
                         "environment": environment, "provider": provider_name,
                         "account": account, "route": str(route_key), "model": str(model_name),
-                        "requests": 0, "errors": 0, "provider_time_avg_ms": None,
+                        "requests": 0, "successes": 0, "errors": 0,
+                        "downstream_disconnects": 0, "uncertain_outcomes": 0,
+                        "delivery_failures": 0, "closed_after_delivery": 0,
+                        "incomplete_requests": 0,
+                        "last_failure_at": None, "provider_time_avg_ms": None,
                         "availability": availability,
                         "provider_key": identity_key(environment, provider_name, account, route=str(route_key)),
                         "model_key": identity_key(environment, provider_name, account, str(model_name), str(route_key)),
@@ -554,7 +1141,7 @@ class DashboardData:
                     verified = bool(item.get("verified")) if item else False
                     usable = bool(item.get("usable")) if item else False
                     availability = ({"configured": False, "usable": None, "verified": None,
-                                     "state": "not configured"} if not configured else
+                                     "state": "not monitored"} if not configured else
                                     {"configured": True, "usable": usable if item else None,
                                      "verified": verified if item else None,
                                      "state": (("up" if usable else "down") if verified else "unverified")})
@@ -562,13 +1149,78 @@ class DashboardData:
                     result.append({
                         "environment": str(env_name), "provider": provider_name,
                         "account": "", "route": str(env_status.get("endpoint_id") or provider_name),
-                        "model": model_name, "requests": 0, "errors": 0,
+                        "model": model_name, "requests": 0, "successes": 0,
+                        "errors": 0, "downstream_disconnects": 0,
+                        "uncertain_outcomes": 0, "delivery_failures": 0,
+                        "closed_after_delivery": 0,
                         "capacity": model_info.get("concurrency_limit") if isinstance(model_info, dict) else None,
                         "provider_time_avg_ms": None, "availability": availability,
                         "provider_key": identity_key(str(env_name), provider_name, "", route=str(env_status.get("endpoint_id") or provider_name)),
                         "model_key": identity_key(str(env_name), provider_name, "", model_name, str(env_status.get("endpoint_id") or provider_name)),
                         "credential_reference": None,
                     })
+        # Join live route/admission state from its owner. Keep each signal
+        # distinct: configured routes may be disabled, cooling down,
+        # throttled, degraded, or draining. Caller and model eligibility
+        # remain request-specific and are labeled separately.
+        configured_route_ids = runtime.get("route_environments")
+        configured_routes = (set(map(str, configured_route_ids))
+                             if isinstance(configured_route_ids, (list, tuple, set)) else None)
+        disabled_routes = runtime.get("disabled_routes")
+        disabled_routes = disabled_routes if isinstance(disabled_routes, dict) else {}
+        route_policies = runtime.get("route_policies")
+        route_policies = route_policies if isinstance(route_policies, dict) else {}
+        controllers = runtime.get("environments")
+        controllers = controllers if isinstance(controllers, dict) else {}
+        for data in result:
+            environment = str(data.get("environment") or "")
+            controller = controllers.get(environment)
+            controller = controller if isinstance(controller, dict) else None
+            account_limit = controller.get("account_rate_limit") if controller else None
+            account_limit = account_limit if isinstance(account_limit, dict) else {}
+            model_limits = controller.get("model_rate_limits") if controller else None
+            model_limits = model_limits if isinstance(model_limits, dict) else {}
+            model_capacity = controller.get("model_capacity") if controller else None
+            model_capacity = model_capacity if isinstance(model_capacity, dict) else {}
+            model_state = model_capacity.get(str(data.get("model") or ""), {})
+            model_state = model_state if isinstance(model_state, dict) else {}
+            policy = route_policies.get(environment)
+            policy = policy if isinstance(policy, dict) else {}
+            runtime_disabled = bool(policy.get("runtime_disabled")) or environment in disabled_routes
+            static_disabled = bool(policy.get("static_disabled"))
+            disabled = runtime_disabled or static_disabled
+            cooling = bool(controller and (
+                controller.get("cooldown") == "yes"
+                or model_state.get("paused") is True))
+            model_throttle_count = sum(
+                1 for item in model_limits.values()
+                if isinstance(item, dict) and item.get("active") is True)
+            throttled = bool(account_limit.get("active")
+                             or model_state.get("paused") is True)
+            circuit = (str(controller.get("availability_state", "unknown")).lower()
+                       if controller else "unknown")
+            draining = bool(controller and controller.get("draining"))
+            degraded = bool(controller and str(controller.get("health_state", "")).lower()
+                            not in ("", "healthy", "unknown"))
+            blocked = disabled or cooling or throttled or circuit == "open" or draining
+            data["route_runtime"] = {
+                "configured": (environment in configured_routes
+                               if configured_routes is not None else
+                               True if controller is not None else None),
+                "disabled": disabled,
+                "runtime_disabled": runtime_disabled,
+                "static_disabled": static_disabled,
+                "disabled_reason": ((disabled_routes.get(environment) or {}).get("reason", "")
+                                    if isinstance(disabled_routes.get(environment), dict) else ""),
+                "cooling_down": cooling,
+                "throttled": throttled,
+                "active_model_throttle_count": model_throttle_count,
+                "degraded": degraded,
+                "draining": draining,
+                "circuit_state": circuit,
+                "route_eligible": (not blocked) if controller is not None else None,
+                "eligibility_scope": "route-level only; caller permissions and model binding are request-specific",
+            }
         return result
 
     def _cache_rows(self, start: float, end: float, provider: str,

@@ -61,16 +61,20 @@ def execute_http_lifecycle(
             generation, "transport_allow_insecure_auth", False))
         allow_reuse = bool(getattr(
             generation, "transport_allow_connection_reuse", False))
+        reuse_providers = tuple(getattr(
+            generation, "transport_connection_reuse_providers", ()) or ())
         has_generation_policy = (
             hasattr(generation, "transport_allow_loopback_plaintext")
             or hasattr(generation, "transport_allow_insecure_auth")
-            or hasattr(generation, "transport_allow_connection_reuse"))
+            or hasattr(generation, "transport_allow_connection_reuse")
+            or hasattr(generation, "transport_connection_reuse_providers"))
         if has_generation_policy:
             transport_pin_token = pin_transport_policy(
                 TransportPolicySnapshot(
                     allow_loopback_plaintext=allow_loopback,
                     allow_insecure_upstream_auth=allow_insecure,
                     allow_upstream_connection_reuse=allow_reuse,
+                    upstream_connection_reuse_providers=reuse_providers,
                 ))
         else:
             transport_pin_token = pin_transport_policy()
@@ -96,7 +100,11 @@ def execute_http_lifecycle(
             cancel_check=cancel_check,
             policy="default",
             idempotent=bool(idempotent),
-            provider_supports_retry=True,
+            # Adapter retry support is an explicit provider contract, not a
+            # gateway-wide assumption. Proven non-dispatch remains retryable
+            # in lifecycle policy without this capability.
+            provider_supports_retry=bool(
+                getattr(adapter, "supports_retry", False)),
             execute=execute,
             retry_wait=retry_wait,
             retry_wait_observed=retry_wait_observed,

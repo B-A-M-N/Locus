@@ -61,13 +61,21 @@ def endpoint_id_from_url(url: str) -> str:
     return f"{parsed.scheme}://{host}{port_part}{path}"
 
 
-def build_circuit_id(model_id: str, provider_id: str, endpoint_id: str) -> str:
-    """Build a collision-resistant, credential-free structured circuit ID."""
+def build_circuit_id(
+    model_id: str, provider_id: str, endpoint_id: str, account_id: str = "",
+) -> str:
+    """Build a collision-resistant circuit ID for one provider account route.
+
+    Account is part of the health boundary: failures for one billing/key
+    account must not open the circuit for another account that happens to use
+    the same provider endpoint and model. The secret itself is never included.
+    """
     values = (model_id, provider_id, endpoint_id)
     if any(not isinstance(value, str) or not value.strip() for value in values):
         raise ValueError("model, provider, and endpoint IDs must be nonempty")
     return json.dumps(
-        {"endpoint": endpoint_id, "model": model_id, "provider": provider_id},
+        {"account": account_id, "endpoint": endpoint_id,
+         "model": model_id, "provider": provider_id},
         ensure_ascii=True,
         sort_keys=True,
         separators=(",", ":"),
@@ -80,7 +88,8 @@ def validate_route_identities(routes) -> List[str]:
     seen = set()
     for route in routes:
         circuit_id = build_circuit_id(
-            route["model"], route["provider"], route["endpoint"]
+            route["model"], route["provider"], route["endpoint"],
+            route.get("account", ""),
         )
         if circuit_id in seen:
             raise ValueError(f"duplicate circuit identity for route {circuit_id}")

@@ -859,6 +859,27 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(get("claude").name, "anthropic")
         self.assertEqual(get("llamacpp").name, "llama_cpp")
 
+    def test_freeinference_staging_has_separate_provider_identity(self):
+        production = get("freeinference")
+        staging = get("freeinference_staging")
+        self.assertEqual(production.name, "freeinference")
+        self.assertEqual(staging.name, "freeinference_staging")
+        self.assertEqual(staging.capabilities().provider, "freeinference_staging")
+        self.assertIsNot(production, staging)
+        self.assertEqual(
+            production.capabilities().features,
+            staging.capabilities().features,
+        )
+
+    def test_jev_openrouter_account_has_separate_provider_identity(self):
+        general = get("openrouter")
+        jev = get("openrouter_jev")
+        self.assertEqual(general.name, "openrouter")
+        self.assertEqual(jev.name, "openrouter_jev")
+        self.assertEqual(jev.capabilities().provider, "openrouter_jev")
+        self.assertIsNot(general, jev)
+        self.assertEqual(general.capabilities().features, jev.capabilities().features)
+
     def test_unknown_provider_fails_loudly(self):
         with self.assertRaises(UnknownProviderError) as ctx:
             get("definitely-not-a-provider")

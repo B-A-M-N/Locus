@@ -47,8 +47,15 @@ def report_attempt_headers(context: HeaderPhaseContext, status: int,
     state["first_downstream_commit_latency_ms"] = None
     state["precommit_hold_ms"] = None
     state["first_upstream_byte_monotonic"] = None
+    state["first_upstream_chunk_monotonic"] = None
+    state["last_stream_chunk_monotonic"] = None
+    state["max_upstream_chunk_gap_ms"] = None
     state["gateway_parse_cpu_ms"] = 0.0
     state["downstream_write_block_ms"] = 0.0
+    state["downstream_write_count"] = 0
+    state["downstream_write_attempt_bytes"] = 0
+    state["downstream_first_write_monotonic"] = None
+    state["downstream_last_write_monotonic"] = None
     # A new physical attempt re-arms the precommit window: held
     # bytes from a previous attempt must never leak into this
     # one's gate (and a previous verdict stays on its own
@@ -57,6 +64,8 @@ def report_attempt_headers(context: HeaderPhaseContext, status: int,
         str(key).lower() == "content-type"
         and "text/event-stream" in str(value).lower()
         for key, value in state["headers"].items())
+    state["sse_wire_pending"] = bytearray()
+    state["sse_wire_scan_from"] = 0
     state["precommit_held"] = bytearray()
     state["precommit_scanned_frames"] = None
     state["precommit_scan_terminal"] = None

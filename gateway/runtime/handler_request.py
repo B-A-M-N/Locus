@@ -51,6 +51,9 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
         self.guard_bridge = None
         self._executable_target = None
         self._gateway_request_id = ""
+        self._proxy_entry_monotonic = 0.0
+        self._proxy_entry_to_admission_ms = None
+        self._proxy_admission_return_monotonic = 0.0
         self.path = ""
         self.headers = None
         self.raw_requestline = b""
@@ -263,6 +266,8 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
             self._handle_liveness()
         elif path == "/__fi_gateway_readiness":
             self._handle_readiness()
+        elif path == "/__fi_gateway_credentials":
+            self._handle_credentials(rotate=False)
         elif path == "/muse-code/models":
             self._handle_muse_catalog()
         elif self._is_proxy_path(path):
@@ -288,6 +293,10 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
             self._proxy(method="POST")
         elif path == "/__fi_gateway_reload":
             self._handle_reload()
+        elif path == "/__fi_gateway_credentials/rotate":
+            self._handle_credentials(rotate=True)
+        elif path == "/__fi_gateway_route":
+            self._handle_route_policy()
         else:
             self.send_error(404, "not found")
 

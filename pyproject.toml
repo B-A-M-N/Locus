@@ -80,7 +80,8 @@ packages = [
 py-modules = ["fi_gateway"]
 
 [tool.setuptools.package-data]
-gateway = ["dashboard.html", "dashboard.css", "dashboard.js"]
+gateway = ["dashboard.html", "dashboard.css", "dashboard.js",
+           "dashboard_fonts/*.woff2", "dashboard_fonts/LICENSE.txt"]
 
 [tool.fi-gateway]
 # Source dependency that is not published to a package index.  Build a

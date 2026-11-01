@@ -88,10 +88,20 @@ class RequestIdentity:
         # route is bound yet.
         effective = self._ctl().config
         if effective.client_identity_mode == "authenticated":
+            # Throttle key is the authentication domain (environment), not
+            # the guessed secret: keying by secret fingerprint would give
+            # each distinct guess a fresh budget and never throttle a
+            # rotating-secret attack. Per-env keying means an attacker can
+            # briefly deny the env, but cannot guess unboundedly; the
+            # window decays so the throttle cannot lock out forever.
+            throttle_key = "auth-env:" + str(
+                getattr(getattr(self, "route", None), "environment", ""))
+            self.principal_resolver.check_auth_throttle(throttle_key)
             credential = self._resolve_authenticated_credential()
             if credential is None:
                 # Never fall back to cooperative mode: that would let a caller
                 # opt out of authentication simply by omitting the credential.
+                self.principal_resolver.record_auth_failure(throttle_key)
                 raise AuthenticationFailed(
                     f"a valid gateway client credential is required when "
                     f"client_identity_mode is 'authenticated' for environment "
@@ -100,6 +110,7 @@ class RequestIdentity:
             # The credential id is the truncated SHA-256 fingerprint, so
             # rotating the secret changes the id (a credential-version audit
             # trail) and the secret itself is never recorded.
+            self.principal_resolver.reset_auth_failures(throttle_key)
             return self.principal_resolver.resolve_authenticated(
                 credential.name, credential_fingerprint(credential.secret)
             )

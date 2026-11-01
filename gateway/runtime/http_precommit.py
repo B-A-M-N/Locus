@@ -46,6 +46,15 @@ class PrecommitController(PrecommitClassificationMixin):
         self.context = context
         self.watchdog = PrecommitWatchdog(context.state, self.gate)
 
+    @staticmethod
+    def _record_precommit_hold_elapsed(state: Any) -> None:
+        """Record the first-byte-to-gate-decision time, including failures."""
+        first_byte = state.get("first_upstream_byte_monotonic")
+        if first_byte is None or state.get("precommit_hold_ms") is not None:
+            return
+        state["precommit_hold_ms"] = max(
+            0.0, time.monotonic() - float(first_byte)) * 1000
+
     def send_downstream_headers(self, status: int) -> None:
         self.context.wire_writer.send_stream_headers(status)
 
@@ -158,6 +167,7 @@ class PrecommitController(PrecommitClassificationMixin):
                 with state["gate_lock"]:
                     state["precommit_released"] = False
             raise
+        self._record_precommit_hold_elapsed(state)
         return True
 
     def pump_wait_tick(
@@ -166,6 +176,8 @@ class PrecommitController(PrecommitClassificationMixin):
         H = self.context.handler
         _release_precommit_live = self.release_precommit_live
         state = self.context.state
+        state["upstream_wait_poll_count"] = int(
+            state.get("upstream_wait_poll_count", 0) or 0) + 1
         """Request-thread pump wait tick (0.25s granularity, P0-01/P0-02).
 
         Runs on the request thread inside the pump's idle wait -- the
@@ -182,12 +194,20 @@ class PrecommitController(PrecommitClassificationMixin):
             if H._client_is_disconnected():
                 state["downstream_disconnected"] = True
                 state["precommit_error"] = "downstream_disconnected"
+                state["downstream_disconnect_detected_by_wait_poll"] = True
+                if state.get("downstream_disconnect_detected_monotonic") is None:
+                    state["downstream_disconnect_detected_monotonic"] = (
+                        time.monotonic())
                 return False
-        except Exception as exc:
-            state["precommit_error"] = "disconnect_check: %s: %s" % (
-                type(exc).__name__,
-                exc,
-            )
+        except Exception:
+            # A broken disconnect probe is downstream loss, not an
+            # upstream pre-commit timeout.
+            state["downstream_disconnected"] = True
+            state["precommit_error"] = "downstream_disconnected"
+            state["downstream_disconnect_probe_failed"] = True
+            if state.get("downstream_disconnect_detected_monotonic") is None:
+                state["downstream_disconnect_detected_monotonic"] = (
+                    time.monotonic())
             return False
         gate = state.get("precommit_gate")
         if gate is None:
@@ -254,6 +274,7 @@ class PrecommitController(PrecommitClassificationMixin):
                 state["precommit_stall_reason"] = stall_reason
         except Exception:
             pass
+        self._record_precommit_hold_elapsed(state)
         return False
 
     def precommit_watchdog_fire(
@@ -304,6 +325,7 @@ class PrecommitController(PrecommitClassificationMixin):
         # Never commits headers; never relays held bytes. Delivery
         # synthesizes the typed 504/502 pre-commit.
         state = self.context.state
+        self._record_precommit_hold_elapsed(state)
         state["precommit_error"] = reason
         with state["gate_lock"]:
             state["precommit_stall_reason"] = reason

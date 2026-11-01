@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from gateway.environment import gateway_env
 
 from gateway.credentials.resolution_types import ManagedCredentialUnavailable
 
@@ -38,11 +39,11 @@ def resolve_upstream_credential(environment: str, provider_id: str) -> str:
     """
     name = (environment or "").upper().replace("-", "_")
     if name:
-        direct = os.environ.get(f"FI_GW_{name}_API_KEY", "")
+        direct = gateway_env(f"LOCUS_{name}_API_KEY", "") or ""
         if direct:
             return direct
     if environment == provider_id:
-        return os.environ.get("FI_GW_API_KEY", "")
+        return gateway_env("API_KEY", "") or ""
     return ""
 
 
@@ -83,7 +84,8 @@ def assert_route_enabled(environment: str) -> None:
     bypass.
     """
     flag = route_enabled_flag(environment)
-    if flag and os.environ.get(flag, "").strip().lower() in (
+    canonical_flag = flag.replace("FI_GW_", "LOCUS_", 1)
+    if flag and (gateway_env(canonical_flag, "") or "").strip().lower() in (
             "0", "false", "no", "off", "disabled"):
         raise ManagedCredentialUnavailable(
             "route %r is administratively disabled via %s" % (

@@ -97,10 +97,13 @@ def adopt_handler_runtime(handler: Any, manager: Any = None,
             _adopt_tp, "allow_insecure_upstream_auth", False))
         _adopt_reuse = bool(getattr(
             _adopt_tp, "allow_upstream_connection_reuse", False))
+        _adopt_reuse_providers = tuple(getattr(
+            _adopt_tp, "upstream_connection_reuse_providers", ()) or ())
     except Exception:
         _adopt_loop = False
         _adopt_insec = False
         _adopt_reuse = False
+        _adopt_reuse_providers = ()
     generation = RuntimeGeneration(
         generation=(manager.generation if manager is not None
                     else int(getattr(getattr(handler, "config", None),
@@ -128,6 +131,7 @@ def adopt_handler_runtime(handler: Any, manager: Any = None,
         transport_allow_loopback_plaintext=_adopt_loop,
         transport_allow_insecure_auth=_adopt_insec,
         transport_allow_connection_reuse=_adopt_reuse,
+        transport_connection_reuse_providers=_adopt_reuse_providers,
         source="adopted",
     )
     return Runtime(generation=generation, manager=manager,

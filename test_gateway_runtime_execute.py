@@ -85,6 +85,7 @@ def test_retryable_then_success_replays_once_and_waits():
         return _ok()
 
     outcome = _run(_plan(), execute,
+                   idempotent=True, provider_supports_retry=True,
                    retry_wait=lambda n, d: waits.append(n) or 0)
     assert outcome.status == "completed"
     assert outcome.attempts == 2
@@ -225,22 +226,8 @@ def test_unknown_evidence_retries_under_legacy_opt_out():
         return _err(500, ProviderErrorKind.UPSTREAM_OUTAGE,
                     evidence=OutcomeEvidence.UNKNOWN)
 
-    outcome = _run(_plan(), execute, lifecycle_v2=False, max_attempts=3)
-    assert outcome.status == "failed"
-    assert outcome.attempts == 3
-    assert len(calls) == 3
-    # Legacy contract (explicit opt-out only): with lifecycle_v2 off,
-    # UNKNOWN retries per the transient policy instead of terminating
-    # UNCERTAIN. A retryable 500 therefore dispatches to the attempt
-    # budget, then fails -- never silently, never unlimited.
-    calls = []
-
-    def execute(**kw):
-        calls.append(1)
-        return _err(500, ProviderErrorKind.UPSTREAM_OUTAGE,
-                    evidence=OutcomeEvidence.UNKNOWN)
-
-    outcome = _run(_plan(), execute, lifecycle_v2=False, max_attempts=3)
+    outcome = _run(_plan(), execute, lifecycle_v2=False, max_attempts=3,
+                   idempotent=True, provider_supports_retry=True)
     assert outcome.status == "failed"
     assert outcome.attempts == 3
     assert len(calls) == 3
@@ -284,7 +271,8 @@ def test_attempt_budget_bounds_retries():
         calls.append(1)
         return _err(503, ProviderErrorKind.UPSTREAM_OUTAGE)
 
-    outcome = _run(_plan(), execute, max_attempts=2)
+    outcome = _run(_plan(), execute, max_attempts=2,
+                   idempotent=True, provider_supports_retry=True)
     assert outcome.status == "failed"
     assert outcome.attempts == 2
     assert len(calls) == 2
@@ -397,7 +385,8 @@ def test_cancel_before_next_attempt_stops_loop():
         cancelled["stop"] = True
         return _err(503, ProviderErrorKind.UPSTREAM_OUTAGE)
 
-    outcome = _run(_plan(), execute2, cancel_check=cancel_check)
+    outcome = _run(_plan(), execute2, cancel_check=cancel_check,
+                   idempotent=True, provider_supports_retry=True)
     assert outcome.status == "cancelled"
     assert outcome.attempts == 1
     assert len(calls) == 1
@@ -474,10 +463,11 @@ def test_wasted_retry_attempts_are_marked():
     def execute(**kw):
         calls.append(1)
         if len(calls) == 1:
-            return _err(429, ProviderErrorKind.RATE_LIMITED)
+            return _err(503, ProviderErrorKind.UPSTREAM_OUTAGE)
         return _ok()
 
-    outcome = _run(plan, execute)
+    outcome = _run(plan, execute, idempotent=True,
+                   provider_supports_retry=True)
     assert outcome.status == "completed"
     assert [o.wasted for o in seen] == [True, False]
 
@@ -717,7 +707,8 @@ def test_retry_denied_when_recorded_spend_exhausts_budget():
 
     outcome = _run(plan, fail_expensive_then_ok, reservation=reservation,
                    target=SimpleNamespace(provider="openai", account="a"),
-                   max_attempts=3)
+                   max_attempts=3, idempotent=True,
+                   provider_supports_retry=True)
     assert len(calls) == 1
     assert outcome.status == "abandoned"
     assert "GATEWAY_RETRY_BUDGET_EXHAUSTED" in outcome.reason
@@ -800,7 +791,8 @@ def test_retry_allowed_when_budget_covers_cumulative_spend():
 
     outcome = _run(plan, fail_expensive_then_ok, reservation=reservation,
                    target=SimpleNamespace(provider="openai", account="a"),
-                   max_attempts=3)
+                   max_attempts=3, idempotent=True,
+                   provider_supports_retry=True)
     assert outcome.status == "completed"
     assert len(calls) == 2
     assert service._ledger.sum_spend() == Decimal("1.50")
@@ -991,7 +983,8 @@ def test_retry_then_unknown_cost_success_retains():
     reservation = SimpleNamespace(amount=Decimal("1.00"))
     outcome = _run(
         _executing_plan("lreq-retry-unknown", service),
-        execute, reservation=reservation, lifecycle_v2=True)
+        execute, reservation=reservation, lifecycle_v2=True,
+        idempotent=True, provider_supports_retry=True)
     assert outcome.status == "completed"
     assert outcome.attempts == 2
     assert settled
@@ -1079,7 +1072,8 @@ def test_retry_dispatch_marker_cites_reauthorized_reservation():
         return _ok()
 
     first = FakeReservation("r1", "0.75")
-    outcome = _run(plan, execute, reservation=first)
+    outcome = _run(plan, execute, reservation=first,
+                   idempotent=True, provider_supports_retry=True)
     assert outcome.status == "completed"
     assert [attempt for attempt, _ in markers] == [
         "lreq-reauth#a1", "lreq-reauth#a2"]

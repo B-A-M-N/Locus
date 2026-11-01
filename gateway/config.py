@@ -30,15 +30,18 @@ MAX_GATEWAY_QUEUE_WAIT_SECONDS = (
 
 @dataclass
 class GatewayConfig:
-    """All limits configurable via environment variables (FI_GW_* prefix)."""
+    """Gateway settings read from canonical LOCUS_* variables."""
 
     # --- Network ---
     port: int = 18769
     bind: str = "127.0.0.1"
+    #: Networks allowed to supply a validated X-Forwarded-For chain. Empty
+    #: means forwarding headers are never trusted.
+    trusted_proxy_cidrs: Tuple[str, ...] = ()
     upstream: str = "https://freeinference.org"
     provider_id: str = "freeinference"
     #: Secondary environments served by this listener, mapping an environment
-    #: name to its upstream base URL. Configured via ``FI_GW_UPSTREAMS`` as
+    #: name to its upstream base URL. Configured via ``LOCUS_UPSTREAMS`` as
     #: ``name=url,name=url``; an environment called ``staging`` is then reachable
     #: under ``/staging/v1/...`` while the primary stays on ``/v1/...``.
     #: The environment is selected ONLY by path prefix, never by request header
@@ -86,20 +89,28 @@ class GatewayConfig:
     #: its label. A missing or invalid credential is rejected rather than falling
     #: back to cooperative mode.
     client_identity_mode: str = "cooperative"
+    #: Compatibility preserves the existing local identity policy. Hardened
+    #: requires authenticated clients and explicit provider/account/model
+    #: grants on every configured credential.
+    security_profile: str = "compatibility"
+    #: In the hardened profile, replacing a managed credential whose provider
+    #: cannot validate keys is denied unless this explicit operator policy is
+    #: enabled. Compatibility profile retains the historical honest warning.
+    allow_unverified_credential_rotation: bool = False
     #: Operator-managed ``name:secret`` pairs, separate from the FI upstream key.
     #: Never logged, and stripped before forwarding upstream.
     client_credentials: Tuple[ClientCredential, ...] = ()
     priority_clients: Tuple[str, ...] = ()
-    #: Per-client permission grants, parsed from ``FI_GW_CLIENT_PERMISSIONS``.
+    #: Per-client permission grants, parsed from ``LOCUS_CLIENT_PERMISSIONS``.
     #: Format: ``name:perm,perm;other:perm``. Stored as plain tuples so this
     #: module stays free of any gateway.security dependency; the resolver
     #: converts them into a permission set.
     client_permissions: Dict[str, Tuple[str, ...]] = field(default_factory=dict)
-    #: Per-client quota grants, parsed from ``FI_GW_CLIENT_QUOTAS``.
+    #: Per-client quota grants, parsed from ``LOCUS_CLIENT_QUOTAS``.
     #: Format: ``name:key=value,key=value``. Values are numeric; zero or an
     #: absent key means unlimited.
     client_quotas: Dict[str, Dict[str, float]] = field(default_factory=dict)
-    #: Per-provider concurrency caps, parsed from ``FI_GW_PROVIDER_LIMITS``.
+    #: Per-provider concurrency caps, parsed from ``LOCUS_PROVIDER_LIMITS``.
     #: Format: ``name=int``. Zero or an absent provider means tracked but
     #: not independently limited. Each upstream gets its own enforceable
     #: ceiling instead of sharing one global number.
@@ -113,6 +124,9 @@ class GatewayConfig:
     declared_providers: Tuple[Mapping[str, Any], ...] = ()
     declared_accounts: Tuple[Mapping[str, Any], ...] = ()
     declared_models: Tuple[Mapping[str, Any], ...] = ()
+    #: Declarative router policy compiled with the model catalog. Empty by
+    #: default so existing deployments keep their historical routing order.
+    routing_policy: Mapping[str, Any] = field(default_factory=dict)
     #: The status credential. Excluded from ``repr()``/``str()`` for the same
     #: reason as :attr:`ClientCredential.secret`: the configuration object is
     #: printed in diagnostics and must not carry the credential.
@@ -167,6 +181,13 @@ class GatewayConfig:
 
     # --- Request limits ---
     max_body_size: int = 64 * 1024 * 1024  # 64 MiB
+    #: Per-request input guard. A zero token value leaves that bound unset;
+    #: mode selects whether configured bounds only warn or reject pre-dispatch.
+    input_guard_mode: str = "observe"
+    input_warn_tokens: int = 0
+    input_hard_limit_tokens: int = 0
+    #: Investigative signal threshold; it never blocks inference.
+    request_cost_warn_usd: float = 0.0
     #: Operator-configured default ceiling for output-token exposure used
     #: in enforced-spending preflight when the request declares no output
     #: cap and the adapter declares no model maximum (C1-04). Zero (the
@@ -183,6 +204,9 @@ class GatewayConfig:
     allow_legacy_credential_passthrough: bool = False
     request_header_timeout: float = 15.0
     request_body_timeout: float = 120.0
+    #: Maximum time a downstream socket write may block. Applied only while
+    #: writing a response chunk, then restored before upstream work resumes.
+    downstream_write_timeout: float = 30.0
     max_inbound_connections: int = 128
     # ``upstream_timeout`` is the hard lifecycle deadline. The narrower
     # deadlines preserve healthy long streams while bounding stalls.
@@ -226,9 +250,9 @@ class GatewayConfig:
     # One absolute logical-request budget, anchored before initial admission;
     # it bounds initial queue time, each provider attempt, retry backoff, and
     # retry re-admission rather than restarting after the first failure.
-    # Match the hard upstream lifecycle bound so long generations are not
-    # truncated by a retry-only budget. Retry count and each retry delay stay
-    # bounded independently.
+    # Match the hard upstream lifecycle bound so healthy long generations
+    # retain their full deadline. Retry count and each retry delay stay bounded
+    # independently.
     retry_total_seconds: float = 600.0
 
     # --- Stub / warmup detection (provider semantic failures) ---
@@ -248,7 +272,9 @@ class GatewayConfig:
     stub_empty_detection_enabled: bool = True
     stub_min_text_chars: int = 1
     stub_large_prompt_tokens: int = 32_000
-    stub_retry_budget: int = 2
+    # A single detected no-progress attempt is enough to stop the default
+    # FreeInference warmup path; completed inference is not replayed.
+    stub_retry_budget: int = 1
 
     # --- Runaway-token fuse ---
     # Counts input tokens only on attempts classified as transient/no-progress,
@@ -415,7 +441,8 @@ def route_provider(config: GatewayConfig, environment: str) -> str:
         )
         raise RouteProviderConfigError(
             f"environment {environment!r} has no provider binding: "
-            "FI_GW_ENVIRONMENT_PROVIDERS must map every configured "
+            "LOCUS_ENVIRONMENT_PROVIDERS (legacy alias: "
+            "FI_GW_ENVIRONMENT_PROVIDERS) must map every configured "
             f"environment (mapped: {mapped})"
         ) from None
 
@@ -447,11 +474,11 @@ def active_generation_config(handler) -> GatewayConfig:
 
 
 def env_rebuild_candidate(previous_key: str) -> GatewayConfig:
-    """Rebuild the configuration from the FI_GW_* environment for install.
+    """Rebuild the configuration from the LOCUS_* environment for install.
 
     Mirrors :meth:`ConfigManager.reload_from_env` (the same ``from_env``
     source, validated by ``install`` at publication) with one operator-facing
-    addition: an env rebuild that does NOT set FI_GW_STATUS_API_KEY would
+    addition: an env rebuild that does NOT set LOCUS_STATUS_API_KEY would
     install an empty control credential and fail closed, locking the operator
     out of the very control plane the rebuild was authorized through. When
     the previous generation carried a non-empty credential and the rebuild

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, Dict
 
@@ -16,6 +18,24 @@ from gateway.runtime.composition import (
     RuntimePublicationError,
     restart_required_changes,
 )
+
+
+def _unique_control_json(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON property")
+        result[key] = value
+    return result
+
+
+def _jsonable_control_value(value):
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable_control_value(item)
+                for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_jsonable_control_value(item) for item in value]
+    return value
 
 class GatewayControlMixin:
     def _handle_status(self):
@@ -40,8 +60,9 @@ class GatewayControlMixin:
         status = dict(self.admission_controller.get_status())
         active_config = self._active_config()
         # The dashboard needs an editable view of operational settings. Keep
-        # this an explicit allowlist so credentials and internal paths never
-        # enter the public status document.
+        # this an explicit allowlist so credentials never enter status. The
+        # authenticated local dashboard also needs the actual request-log
+        # source to avoid indexing an unrelated checkout file.
         setting_names = (
             "max_concurrent_global", "max_concurrent_per_client",
             "max_concurrent_per_credential",
@@ -49,12 +70,19 @@ class GatewayControlMixin:
             "max_queue_wait_seconds", "circuit_breaker_threshold",
             "max_retries_small", "max_retries_medium",
             "max_retries_large", "max_retries_very_large",
-            "provider_limits",
+            "provider_limits", "client_permissions", "client_quotas",
+            "priority_clients", "environment_providers", "routing_policy",
+            "declared_models", "declared_providers", "declared_accounts",
         )
-        status["settings"] = {
-            name: (dict(getattr(active_config, name))
-                   if name == "provider_limits" else getattr(active_config, name))
-            for name in setting_names
+        status["settings"] = {}
+        for name in setting_names:
+            value = _jsonable_control_value(getattr(active_config, name))
+            status["settings"][name] = value
+        log_path = str(getattr(active_config, "log_file", "") or "").strip()
+        status["request_log_source"] = {
+            "configured": bool(log_path),
+            "path": (os.path.abspath(os.path.expanduser(log_path))
+                if log_path else ""),
         }
         status["provider_ids"] = sorted({
             str(getattr(controller, "shared_provider_id",
@@ -64,7 +92,45 @@ class GatewayControlMixin:
                        getattr(controller, "_provider_id", ""))
         })
         status["generation"] = getattr(active_config, "generation", 0)
+        status["route_environments"] = sorted(
+            {str(getattr(active_config, "provider_id", ""))}
+            | set((getattr(active_config, "upstreams", {}) or {}).keys()))
+        from gateway.credentials import route_state
+        status["disabled_routes"] = route_state.disabled_snapshot()
+        status["route_policies"] = {
+            name: route_state.route_status(name)
+            for name in status["route_environments"]
+        }
         status["telemetry_logging_degraded"] = bool(self.log_degraded)
+        try:
+            from gateway.providers.connection_pool import (
+                _DIRECT_CONNECTION_POOL,
+            )
+            status["upstream_connection_pool"] = (
+                _DIRECT_CONNECTION_POOL.stats())
+        except Exception:
+            status["upstream_connection_pool"] = {"available": False}
+        # Report the effective immutable generation policy, not the live
+        # environment: changing an environment variable cannot change an
+        # already-published transport snapshot. This remains credential-free
+        # and is covered by the same status-authentication gate above.
+        try:
+            application = getattr(
+                getattr(self, "server", None), "application", None)
+            runtime = getattr(application, "runtime", None)
+            generation = getattr(runtime, "generation", None)
+            if generation is None:
+                status["upstream_transport_policy"] = {"available": False}
+            else:
+                status["upstream_transport_policy"] = {
+                    "connection_reuse_enabled_globally": bool(getattr(
+                        generation, "transport_allow_connection_reuse", False)),
+                    "connection_reuse_providers": list(getattr(
+                        generation, "transport_connection_reuse_providers", ())
+                        or ()),
+                }
+        except Exception:
+            status["upstream_transport_policy"] = {"available": False}
         try:
             _receipt = dict(
                 getattr(self, "deployment_receipt", None)
@@ -83,14 +149,17 @@ class GatewayControlMixin:
         if not environments:
             environments[status.get("environment", "primary")] = status
         status["environments"] = environments
+        from gateway.runtime.server import runtime_capacity_snapshot
+        status["runtime_capacity"] = runtime_capacity_snapshot(
+            getattr(self, "server", None),
+            self.admission_controllers or {},
+        )
         # Provider availability is separate from request-outcome aggregates.
         # Keep this readiness snapshot behind the status credential.
+        from gateway.observability.health import operational_health_snapshot
         health = getattr(self, "health_service", None)
-        status["provider_readiness"] = (
-            health.readiness() if health is not None else {
-                "status": "unknown", "ready": False, "providers": [],
-            }
-        )
+        status["operational_health"] = operational_health_snapshot(health)
+        status["provider_readiness"] = status["operational_health"]["readiness"]
         # OPT-IN operational views: an ADDITIONAL sub-object behind the SAME
         # auth gate (or absent entirely when the views are unconfigured).
         views = getattr(self, "operational_views", None)
@@ -159,12 +228,10 @@ class GatewayControlMixin:
         usable. Unconfigured, reports structurally-derived defaults from the
         live admission controllers without inventing provider health.
         """
+        from gateway.observability.health import operational_health_snapshot
         health = getattr(self, "health_service", None)
-        if health is not None:
-            payload = health.readiness()
-        else:
-            payload = {"status": "unknown", "ready": False,
-                       "core_usable": [], "degraded_providers": []}
+        snapshot = operational_health_snapshot(health)
+        payload = snapshot["readiness"]
         # P1-8: durable credential-health state is part of readiness
         # (see gateway.observability.health.credential_health_readiness
         # for the contract). When durability is opted in and degraded,
@@ -363,6 +430,132 @@ class GatewayControlMixin:
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_credentials(self, rotate: bool = False):
+        """Authenticated, secret-safe credential inventory and rotation."""
+        if not self._authorize_control_endpoint():
+            self._send_client_error(401, "gateway_authentication_required",
+                                    "A valid status credential is required.")
+            return
+        manager = getattr(self, "credential_manager", None)
+        if manager is None:
+            self._send_control_json(503, {"available": False,
+                "message": "Managed credential storage is not configured."})
+            return
+        if not rotate:
+            raw = manager.status()
+            credentials = []
+            for row in raw.get("credentials", ()):
+                credentials.append({key: row.get(key) for key in (
+                    "credential_id", "provider", "account", "version", "status",
+                    "fingerprint", "expires_at", "expired_now", "inflight")})
+            providers = sorted({row["provider"] for row in credentials if row.get("provider")})
+            capabilities = {}
+            for provider in providers:
+                adapter = manager.provider_adapter(provider)
+                capabilities[provider] = {
+                    "validation_supported": bool(adapter.supports_validate()),
+                    "revocation_supported": bool(adapter.supports_revoke()),
+                }
+            self._send_control_json(200, {"available": True,
+                "credentials": credentials, "provider_capabilities": capabilities})
+            return
+        try:
+            raw = _runtime_http_mod.read_control_body(self)
+            payload = json.loads(raw, object_pairs_hook=_unique_control_json)
+            if (not isinstance(payload, dict) or set(payload) != {"provider", "account", "secret"}
+                    or any(not isinstance(payload[k], str) for k in payload)
+                    or not payload["provider"] or not payload["account"]
+                    or not payload["secret"]):
+                raise ValueError("provider, account, and secret are required")
+            if len(payload["provider"]) > 96 or len(payload["account"]) > 96 or len(payload["secret"]) > 8192:
+                raise ValueError("credential rotation field exceeds its size limit")
+            active_config = self._active_config()
+            require_validation = (
+                getattr(active_config, "security_profile", "compatibility")
+                == "hardened"
+                and not getattr(
+                    active_config,
+                    "allow_unverified_credential_rotation",
+                    False,
+                )
+            )
+            result = manager.rotate(
+                payload["provider"], payload["account"], payload["secret"],
+                actor="dashboard",
+                require_provider_validation=require_validation,
+            )
+        except _runtime_http_mod.ControlBodyError as exc:
+            self._send_client_error(exc.status, exc.code, str(exc))
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self._send_client_error(400, "invalid_credential_rotation", str(exc))
+            return
+        except Exception:
+            self._send_client_error(400, "credential_rotation_failed",
+                                    "Credential rotation was rejected.")
+            return
+        def safe_record(record):
+            if record is None:
+                return None
+            data = record.as_dict()
+            return {key: data.get(key) for key in (
+                "credential_id", "provider", "account", "version", "status",
+                "fingerprint", "expires_at")}
+        self._send_control_json(200 if result.success else 400, {
+            "success": result.success,
+            "promoted": safe_record(result.promoted),
+            "retired": safe_record(result.retired),
+            "validation_performed": result.validation_performed,
+            "provider_revocation_performed": result.provider_revocation_performed,
+            "failure_reason": "rotation rejected" if not result.success else "",
+        })
+
+    def _handle_route_policy(self):
+        """Toggle an existing environment route through the shared registry."""
+        if not self._authorize_control_endpoint():
+            self._send_client_error(401, "gateway_authentication_required",
+                                    "A valid status credential is required.")
+            return
+        try:
+            raw = _runtime_http_mod.read_control_body(self)
+            payload = json.loads(raw, object_pairs_hook=_unique_control_json)
+            if (not isinstance(payload, dict) or set(payload) - {"action", "environment", "reason"}
+                    or payload.get("action") not in ("enable", "disable")
+                    or not isinstance(payload.get("environment"), str)
+                    or not payload["environment"] or len(payload["environment"]) > 96
+                    or ("reason" in payload and
+                        (not isinstance(payload["reason"], str)
+                         or len(payload["reason"]) > 256
+                         or any(ord(ch) < 32 for ch in payload["reason"])) )):
+                raise ValueError("action and environment are required")
+            from gateway.credentials import route_state
+            if payload["action"] == "disable":
+                result = route_state.disable_route(payload["environment"],
+                    str(payload.get("reason", "dashboard operator action"))[:256])
+            else:
+                result = route_state.enable_route(payload["environment"])
+        except _runtime_http_mod.ControlBodyError as exc:
+            self._send_client_error(exc.status, exc.code, str(exc))
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self._send_client_error(400, "invalid_route_policy", str(exc))
+            return
+        except Exception:
+            self._send_client_error(400, "route_policy_rejected",
+                                    "Route policy change was rejected.")
+            return
+        self._send_control_json(200, result)
+
+    def _send_control_json(self, status: int, value: dict):
+        body = json.dumps(value, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)

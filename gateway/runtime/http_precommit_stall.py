@@ -38,7 +38,8 @@ def amend_stalled_precommit_result(context: Any, result: Any) -> Any:
             if not _gone:
                 _gone = bool(H._client_is_disconnected())
         except Exception:
-            _gone = bool(state.get("downstream_disconnected"))
+            _gone = True
+            state["downstream_disconnected"] = True
         if _gone:
             state["downstream_disconnected"] = True
         if (

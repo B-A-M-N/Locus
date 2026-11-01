@@ -61,7 +61,7 @@ def evaluate_retry_policy(
             RetryDecision.RETRY_REFUSED,
             "request policy allows retries only for idempotent operations",
         )
-    if not provider_supports_retry:
+    if not proven_not_executed and not provider_supports_retry:
         return RetryDecision(
             RetryDecision.RETRY_REFUSED,
             "provider/adapter does not declare retry support",

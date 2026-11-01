@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import json
 import threading
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 import sys
@@ -28,7 +29,12 @@ import fi_gateway
 from fi_gateway import GatewayConfig, GatewayHandler
 from gateway.credentials.manager import CredentialManager
 from gateway.models import ModelCapabilities, ModelRegistry, ModelSpec
-from gateway.models.capabilities import FEATURE_STREAMING, FEATURE_TOOLS
+from gateway.models.capabilities import (
+    FEATURE_REASONING,
+    FEATURE_STREAMING,
+    FEATURE_STRUCTURED_OUTPUT,
+    FEATURE_TOOLS,
+)
 from gateway.router import (
     CrossEnvironmentFallbackDenied,
     NotPermittedError,
@@ -39,12 +45,14 @@ from gateway.router import (
 from gateway.router.errors import NoCapabilityMatchError
 from gateway.router.execution import (
     apply_target_model,
+    context_requirement_tokens,
     request_requirements,
     resolve_executable_target,
 )
 from gateway.runtime.coordinator import RequestCoordinator
 from gateway.runtime.context import RequestPlan, RuntimeGeneration
 from gateway.security import PERMISSION_ALL, PermissionSet
+from gateway.usage import estimate_tokens
 
 
 SECRET_ALPHA = "managed-secret-alpha-001"
@@ -103,6 +111,7 @@ def reset_upstreams() -> None:
 def make_registry(root_alpha: str, root_beta: str,
                   beta_environment: str = INBOUND_ENV,
                   beta_features=frozenset({FEATURE_TOOLS, FEATURE_STREAMING}),
+                  beta_context_window: int | None = 128_000,
                   ) -> ModelRegistry:
     return ModelRegistry([
         ModelSpec(
@@ -126,7 +135,7 @@ def make_registry(root_alpha: str, root_beta: str,
             upstream_model_id=UPSTREAM_MODEL_BETA,
             capabilities=ModelCapabilities(
                 features=beta_features,
-                context_window=128_000,
+                context_window=beta_context_window,
             ),
             environment=beta_environment,
             upstream_root=root_beta,
@@ -225,6 +234,17 @@ class RoutingDenialTests(unittest.TestCase):
         outcome = self._execution(requested_model="no-such-model")
         self.assertEqual(outcome[:3], ("routing_error", 404, "model_not_routed"))
 
+    def test_context_requirement_includes_reserved_output(self):
+        body = json.dumps({"model": "deep", "input": "hello",
+                           "max_completion_tokens": 256}).encode()
+        self.assertEqual(
+            context_requirement_tokens(body, 3.5),
+            estimate_tokens(body, 3.5) + 256,
+        )
+
+    def test_unknown_context_requirement_stays_unknown(self):
+        self.assertIsNone(context_requirement_tokens(b"not-json", 3.5))
+
     def test_disallowed_model_is_404(self):
         perms = PermissionSet(("model:granted-elsewhere",))
         with self.assertRaises(NotPermittedError):
@@ -316,6 +336,58 @@ class BindExecutableTargetTests(unittest.TestCase):
         self.assertEqual(inbound.target_provider, "")
 
 
+class GenerationRouterCredentialHealthTests(unittest.TestCase):
+    def test_alias_skips_model_with_exhausted_declared_credential(self):
+        from unittest import mock
+        from gateway.credentials.health import CredentialHealthRegistry
+        from gateway.runtime.generation_components import _build_model_router
+
+        health = CredentialHealthRegistry()
+        config = SimpleNamespace(
+            provider_id="provider",
+            declared_models=(
+                {"id": "primary", "provider": "provider",
+                 "account": "account-a", "credential_id": "key-a",
+                 "environment": INBOUND_ENV, "aliases": ("chat",)},
+                {"id": "backup", "provider": "provider",
+                 "account": "account-b", "credential_id": "key-b",
+                 "environment": INBOUND_ENV, "aliases": ("chat",)},
+            ),
+        )
+        health.mark_exhausted("key-a", reason="quota")
+        with mock.patch(
+                "gateway.credentials.health.default_registry",
+                return_value=health):
+            router = _build_model_router(config)
+
+        decision = router.resolve("chat")
+        self.assertEqual(decision.served_model, "backup")
+        self.assertEqual(decision.target.credential_id, "key-b")
+
+    def test_permitted_equivalent_fallback_is_reachable_in_execution_path(self):
+        registry = ModelRegistry([
+            ModelSpec(
+                model_id="primary", provider="provider", account="account",
+                credential_id="key-a", environment=INBOUND_ENV,
+                equivalent_group="chat-family"),
+            ModelSpec(
+                model_id="backup", provider="provider", account="account",
+                credential_id="key-b", environment=INBOUND_ENV,
+                equivalent_group="chat-family"),
+        ])
+        router = Router(registry, RoutingPolicy(
+            permitted_fallbacks={"primary": ("backup",)},
+            health={"primary": False, "backup": True},
+        ))
+
+        decision = resolve_executable_target(
+            router=router, requested_model="primary", permissions=None,
+            inbound_environment=INBOUND_ENV)
+
+        self.assertEqual(decision.served_model, "backup")
+        self.assertTrue(decision.fallback.substituted)
+
+
 class LiveExecutableRoutingTests(unittest.TestCase):
     """Two providers, two endpoints, two credentials: the gateway sends the
     correct body to the intended provider alone."""
@@ -384,12 +456,14 @@ class LiveExecutableRoutingTests(unittest.TestCase):
 
     def _install_router(self, beta_environment=INBOUND_ENV,
                         beta_features=frozenset(
-                            {FEATURE_TOOLS, FEATURE_STREAMING})):
+                            {FEATURE_TOOLS, FEATURE_STREAMING}),
+                        beta_context_window: int | None = 128_000):
         registry = make_registry(
             f"http://127.0.0.1:{self.alpha_port}",
             f"http://127.0.0.1:{self.beta_port}",
             beta_environment=beta_environment,
             beta_features=beta_features,
+            beta_context_window=beta_context_window,
         )
         GatewayHandler.model_router = make_router(registry)
 
@@ -450,6 +524,63 @@ class LiveExecutableRoutingTests(unittest.TestCase):
             f"Bearer {SECRET_BETA}")
         self.assertEqual(UpstreamBeta.last_path, "/v1/chat/completions")
 
+    def test_enforced_input_limit_rejects_before_provider_dispatch(self):
+        # This request's conservative estimate is about 187k tokens; the
+        # selected test model can carry it so the independent request cap is
+        # the pre-dispatch rejection owner.
+        self._install_router(beta_context_window=250_000)
+        GatewayHandler.config.input_guard_mode = "enforce"
+        GatewayHandler.config.input_hard_limit_tokens = 128_000
+        request_payload = {
+            "model": "route-deep",
+            "messages": [{"role": "user", "content": "x" * 327_000}],
+        }
+        self.assertGreater(estimate_tokens(json.dumps(request_payload).encode()),
+                           128_000)
+        GatewayHandler.config.log_enabled = True
+        with tempfile.TemporaryFile(mode="w+t") as log_file:
+            GatewayHandler.log_file_handle = log_file
+            status, raw = self._post(request_payload)
+            log_file.seek(0)
+            logged = json.loads(log_file.readline())
+        self.assertEqual(status, 413, raw[:500])
+        self.assertIn(b"input_token_policy_exceeded", raw)
+        self.assertIn(b"128000 tokens (global)", raw)
+        self.assertIn(b"serialized_json_bytes_conservative_2x_estimate", raw)
+        self.assertEqual(logged["gateway_error_code"], "input_token_policy_exceeded")
+        self.assertEqual(logged["input_policy_state"], "exceeded_enforced")
+        self.assertEqual(logged["input_policy_limit"], 128_000)
+        self.assertEqual(UpstreamBeta.request_count, 0)
+        self.assertEqual(UpstreamAlpha.request_count, 0)
+
+    def test_observe_mode_allows_oversized_request_to_continue(self):
+        self._install_router(beta_context_window=250_000)
+        GatewayHandler.config.input_guard_mode = "observe"
+        GatewayHandler.config.input_hard_limit_tokens = 128_000
+        captured = []
+        settled = threading.Event()
+        original_log_request = GatewayHandler._log_request
+        def capture_log(handler, entry):
+            captured.append(entry)
+            settled.set()
+        GatewayHandler._log_request = capture_log
+        try:
+            status, raw = self._post({
+                "model": "route-deep",
+                "messages": [{"role": "user", "content": "x" * 327_000}],
+            })
+            self.assertTrue(settled.wait(2), "request log did not settle")
+        finally:
+            GatewayHandler._log_request = original_log_request
+        self.assertEqual(status, 200, raw[:500])
+        self.assertEqual(UpstreamBeta.request_count, 1)
+        self.assertEqual(UpstreamAlpha.request_count, 0)
+        # Observe annotates, it does not change delivery: the warning
+        # must be recorded on the request log entry.
+        self.assertEqual(captured[0].input_policy_mode, "observe")
+        self.assertEqual(captured[0].input_policy_state, "exceeded_observed")
+        self.assertEqual(captured[0].input_policy_limit, 128_000)
+
     def test_unknown_alias_makes_zero_upstream_calls(self):
         status, raw = self._post({
             "model": "no-such-model",
@@ -475,6 +606,176 @@ class LiveExecutableRoutingTests(unittest.TestCase):
         self.assertEqual(UpstreamAlpha.request_count, 0)
         self.assertEqual(UpstreamBeta.request_count, 0)
 
+class _BlockingUpstream(BaseHTTPRequestHandler):
+    """Upstream that holds the request open until the test releases it."""
+
+    entered = threading.Event()
+    release = threading.Event()
+    request_count = 0
+
+    @classmethod
+    def reset(cls):
+        cls.entered = threading.Event()
+        cls.release = threading.Event()
+        cls.request_count = 0
+
+    def do_POST(self):  # noqa: N802 - handler protocol
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        if length:
+            self.rfile.read(length)
+        type(self).request_count += 1
+        type(self).entered.set()
+        type(self).release.wait(timeout=30)
+        response = json.dumps({
+            "id": "msg_blocking",
+            "model": "served-by-mock",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        }).encode()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, *args):  # silence test output
+        pass
+
+
+class LiveReloadRaceTests(LiveExecutableRoutingTests):
+    """C3: faults combined with lifecycle events over real HTTP.
+
+    Each test checks all three dimensions: the client-visible result,
+    internal settlement (leases balanced by tearDown, exact upstream
+    call counts so no retry storm or silent substitution), and the
+    follow-up request that proves no leaked reservation.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.blocking = ThreadingHTTPServer(
+            ("127.0.0.1", 0), _BlockingUpstream)
+        cls.blocking_port = cls.blocking.server_address[1]
+        thread = threading.Thread(target=cls.blocking.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.blocking.shutdown()
+        super().tearDownClass()
+
+    def setUp(self):
+        super().setUp()
+        _BlockingUpstream.reset()
+
+    def _install_beta_router(self, beta_url, **kwargs):
+        registry = make_registry(
+            f"http://127.0.0.1:{self.alpha_port}",
+            beta_url,
+            **kwargs,
+        )
+        GatewayHandler.model_router = make_router(registry)
+
+    def _deep_tools_payload(self):
+        return {
+            "model": "route-deep",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function",
+                       "function": {"name": "f", "parameters": {}}}],
+        }
+
+    def test_router_swap_midflight_keeps_pinned_binding(self):
+        # Reload race: the in-flight request was bound before republication
+        # and must complete on its pinned destination; later requests use
+        # the republished router. No silent substitution, no double dispatch.
+        self._install_beta_router(
+            f"http://127.0.0.1:{self.blocking_port}")
+        results = {}
+
+        def run():
+            try:
+                results["status"], results["raw"] = self._post(
+                    self._deep_tools_payload())
+            except Exception as exc:  # client-visible failure, if any
+                results["error"] = exc
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.assertTrue(
+            _BlockingUpstream.entered.wait(timeout=15),
+            "upstream never received the in-flight request")
+        self._install_beta_router(f"http://127.0.0.1:{self.alpha_port}")
+        _BlockingUpstream.release.set()
+        thread.join(timeout=20)
+        self.assertIsNone(results.get("error"), results.get("error"))
+        self.assertEqual(results["status"], 200, results.get("raw", b"")[:500])
+        self.assertEqual(_BlockingUpstream.request_count, 1)
+        self.assertEqual(UpstreamAlpha.request_count, 0)
+        status, raw = self._post(self._deep_tools_payload())
+        self.assertEqual(status, 200, raw[:500])
+        self.assertEqual(UpstreamAlpha.request_count, 1)
+        self.assertEqual(_BlockingUpstream.request_count, 1)
+
+    def test_cancel_midflight_releases_for_followup(self):
+        # Client cancel during upstream flight: exactly one upstream call
+        # (no retry storm), the cancel is client-visible, and a follow-up
+        # request is served (no leaked reservation blocks it).
+        self._install_beta_router(
+            f"http://127.0.0.1:{self.blocking_port}")
+        import http.client
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.port, timeout=10)
+        body = json.dumps(self._deep_tools_payload()).encode()
+        errors = []
+
+        def read():
+            try:
+                response = conn.getresponse()
+                response.read()
+            except Exception as exc:
+                errors.append(exc)
+
+        reader = threading.Thread(target=read)
+        conn.request(
+            "POST", "/v1/chat/completions", body=body,
+            headers={"Content-Type": "application/json",
+                     "X-FI-Local-Client": "freeze-test"})
+        reader.start()
+        self.assertTrue(
+            _BlockingUpstream.entered.wait(timeout=15),
+            "upstream never received the request")
+        conn.close()
+        reader.join(timeout=15)
+        self.assertTrue(errors, "client-side cancel was not observed")
+        # The cancelled request caused exactly one upstream call: no retry
+        # storm after the client went away.
+        self.assertEqual(_BlockingUpstream.request_count, 1)
+        _BlockingUpstream.release.set()
+        status, raw = self._post(self._deep_tools_payload())
+        self.assertEqual(status, 200, raw[:500])
+        self.assertEqual(_BlockingUpstream.request_count, 2)
+
+    def test_empty_tools_list_routes_like_no_tools(self):
+        # B1 over HTTP: an empty tools declaration demands no capability,
+        # so it routes exactly like a body without the key — even when no
+        # provider supports tools. A non-empty declaration still fails
+        # closed (see test_missing_capability_makes_zero_upstream_calls).
+        self._install_router(
+            beta_features=frozenset({FEATURE_STREAMING}))
+        status, raw = self._post({
+            "model": "route-deep",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [],
+        })
+        self.assertEqual(status, 200, raw[:500])
+        self.assertEqual(UpstreamBeta.request_count, 1)
+        self.assertEqual(UpstreamAlpha.request_count, 0)
+
     def test_cross_environment_fallback_makes_zero_upstream_calls(self):
         self._install_router(beta_environment="staging")
         status, raw = self._post({
@@ -487,6 +788,98 @@ class LiveExecutableRoutingTests(unittest.TestCase):
             "cross_environment_fallback_denied")
         self.assertEqual(UpstreamAlpha.request_count, 0)
         self.assertEqual(UpstreamBeta.request_count, 0)
+
+
+def _compat_tool_body(pattern):
+    tool = {"function": {"name": "f", "parameters": {
+        "properties": {"q": {"type": "string", "pattern": pattern}},
+    }}}
+    return json.dumps({"model": "route-deep", "tools": [tool]}).encode()
+
+
+class ProviderSchemaCompatibilityTests(unittest.TestCase):
+    """Unsupported regex dialects are refused per bound provider (F-01).
+
+    The gateway preserves caller validation semantics: a tool schema the
+    bound provider cannot represent is an explicit eligibility failure,
+    never a silent rewrite.
+    """
+
+    BODY_UNICODE = _compat_tool_body(r"^\p{L}+$")
+    BODY_CLEAN = _compat_tool_body(r"^[a-z]+$")
+
+    def test_freeinference_refuses_unicode_property_pattern(self):
+        from gateway.router.execution import check_provider_schema_compatibility
+        result = check_provider_schema_compatibility(self.BODY_UNICODE, "freeinference")
+        self.assertIsNotNone(result)
+        status, code, message = result
+        self.assertEqual(status, 400)
+        self.assertEqual(code, "SCHEMA_PATTERN_UNSUPPORTED")
+        self.assertIn("\\p{L}", message)
+
+    def test_freeinference_alias_is_checked(self):
+        from gateway.router.execution import check_provider_schema_compatibility
+        result = check_provider_schema_compatibility(self.BODY_UNICODE, "fi")
+        self.assertIsNotNone(result)
+        self.assertEqual(result[0], 400)
+        self.assertEqual(result[1], "SCHEMA_PATTERN_UNSUPPORTED")
+
+    def test_other_providers_pass_through_unchanged(self):
+        from gateway.router.execution import check_provider_schema_compatibility
+        self.assertIsNone(check_provider_schema_compatibility(self.BODY_UNICODE, "openai"))
+        self.assertIsNone(check_provider_schema_compatibility(self.BODY_UNICODE, "meta"))
+
+    def test_clean_body_passes_for_freeinference(self):
+        from gateway.router.execution import check_provider_schema_compatibility
+        self.assertIsNone(check_provider_schema_compatibility(self.BODY_CLEAN, "freeinference"))
+
+
+class RequestRequirementsTests(unittest.TestCase):
+    """B1: presence in JSON is not a requirement; empties demand nothing.
+
+    The adapters gate on truthiness (``if request.tools``,
+    ``if request.response_format``, ``if request.reasoning``), so an
+    empty declaration must not route as if the capability were needed.
+    """
+
+    @staticmethod
+    def _features(**fields):
+        body = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+        body.update(fields)
+        features, _ = request_requirements(json.dumps(body).encode())
+        return features
+
+    def test_empty_tools_list_demands_no_capability(self):
+        self.assertEqual(self._features(tools=[]), ())
+
+    def test_empty_tools_matches_missing_tools_key(self):
+        self.assertEqual(self._features(tools=[]), self._features())
+
+    def test_usable_tools_still_demand_tool_capability(self):
+        # Overcorrection guard: a real tool declaration keeps routing.
+        features = self._features(tools=[{
+            "type": "function",
+            "function": {"name": "f", "parameters": {}},
+        }])
+        self.assertIn(FEATURE_TOOLS, features)
+
+    def test_tool_calls_in_messages_still_demand_tool_capability(self):
+        body = {"model": "m", "messages": [
+            {"role": "assistant", "tool_calls": [{"id": "c1"}]}]}
+        features, _ = request_requirements(json.dumps(body).encode())
+        self.assertIn(FEATURE_TOOLS, features)
+
+    def test_empty_response_format_and_reasoning_demand_nothing(self):
+        self.assertEqual(
+            self._features(response_format={}, reasoning={}), ())
+
+    def test_nonempty_response_format_and_reasoning_demand_capabilities(self):
+        features = self._features(
+            response_format={"type": "json_object"},
+            reasoning={"effort": "high"},
+        )
+        self.assertIn(FEATURE_STRUCTURED_OUTPUT, features)
+        self.assertIn(FEATURE_REASONING, features)
 
 
 if __name__ == "__main__":

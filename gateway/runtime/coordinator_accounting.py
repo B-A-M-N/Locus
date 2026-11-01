@@ -25,6 +25,7 @@ class CoordinatorAccountingMixin:
         route_id: str = "",
         model: str = "",
         attempt_id: str = "",
+        estimated_input_tokens: int | None = None,
     ) -> Any:
         """Reserve estimated spend for the plan before dispatch.
 
@@ -65,6 +66,7 @@ class CoordinatorAccountingMixin:
             model=model,
             estimate=estimate,
             attempt_id=attempt_id,
+            estimated_input_tokens=estimated_input_tokens,
         )
         return ("reserved", reservation)
 
@@ -125,6 +127,8 @@ class CoordinatorAccountingMixin:
                 getattr(reservation, "client_identity", None)
                 or getattr(plan, "client_identity", None)
             ),
+            estimated_input_tokens=getattr(
+                reservation, "estimated_input_tokens", None),
         )
 
     def record_attempt_result(
@@ -291,6 +295,8 @@ class CoordinatorAccountingMixin:
                 attempt_id=physical_attempt_id(
                     plan.logical_request_id, attempt_number + 1
                 ),
+                estimated_input_tokens=getattr(
+                    current, "estimated_input_tokens", None),
             )
         except BudgetExceededError:
             return "denied"

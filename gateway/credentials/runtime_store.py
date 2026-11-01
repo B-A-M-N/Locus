@@ -8,12 +8,13 @@ from pathlib import Path
 
 from gateway.credentials.manager import CredentialManager
 from gateway.credentials.store import open_credential_store
+from gateway.environment import gateway_env
 
 
-ENABLE_ENV = "FI_GW_CREDENTIAL_MANAGER"
-STORE_DIR_ENV = "FI_GW_CREDENTIAL_STORE_DIR"
-SECRET_BACKEND_ENV = "FI_GW_CREDENTIAL_SECRET_BACKEND"
-MASTER_KEY_ENV = "FI_GATEWAY_CREDENTIALS_MASTER_KEY"
+ENABLE_ENV = "LOCUS_CREDENTIAL_MANAGER"
+STORE_DIR_ENV = "LOCUS_CREDENTIAL_STORE_DIR"
+SECRET_BACKEND_ENV = "LOCUS_CREDENTIAL_SECRET_BACKEND"
+MASTER_KEY_ENV = "LOCUS_CREDENTIALS_MASTER_KEY"
 
 
 def _enabled(value: str) -> bool:
@@ -38,12 +39,12 @@ def _configured_settings_key() -> tuple | None:
     explicit disable retires the manager (pinned generations keep
     their own reference until they drain).
     """
-    if not _enabled(os.environ.get(ENABLE_ENV, "")):
+    if not _enabled(gateway_env(ENABLE_ENV, "") or ""):
         return None
-    configured = os.environ.get(STORE_DIR_ENV, "").strip()
+    configured = (gateway_env(STORE_DIR_ENV, "") or "").strip()
     directory = str(Path(configured).expanduser() if configured else _default_store_directory())
-    backend = os.environ.get(SECRET_BACKEND_ENV, "auto").strip().lower() or "auto"
-    master_key = bool(os.environ.get(MASTER_KEY_ENV, ""))
+    backend = (gateway_env(SECRET_BACKEND_ENV, "auto") or "auto").strip().lower() or "auto"
+    master_key = bool(gateway_env(MASTER_KEY_ENV, ""))
     return ("v1", directory, backend, master_key)
 
 
@@ -66,7 +67,7 @@ def credential_manager_from_env(previous: CredentialManager | None = None):
             previous, "gateway_settings_key", None) == key:
         return previous
 
-    configured = os.environ.get(STORE_DIR_ENV, "").strip()
+    configured = (gateway_env(STORE_DIR_ENV, "") or "").strip()
     directory = Path(configured).expanduser() if configured else _default_store_directory()
     if not directory.is_absolute():
         raise ValueError(f"{STORE_DIR_ENV} must be an absolute path")
@@ -80,7 +81,7 @@ def credential_manager_from_env(previous: CredentialManager | None = None):
         raise ValueError("credential store directory must be a real directory")
     os.chmod(directory, 0o700)
 
-    backend = os.environ.get(SECRET_BACKEND_ENV, "auto").strip().lower() or "auto"
+    backend = (gateway_env(SECRET_BACKEND_ENV, "auto") or "auto").strip().lower() or "auto"
     if backend in ("plaintext-file", "memory"):
         raise ValueError("the gateway runtime requires a durable, non-plaintext credential backend")
 

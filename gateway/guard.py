@@ -27,6 +27,19 @@ import os
 import sys
 
 
+def _gateway_env(name: str, default: str = "") -> str:
+    """Canonical-first environment read kept stdlib-only for guard discovery."""
+    if name.startswith("LOCUS_"):
+        canonical = name
+    else:
+        canonical = "LOCUS_" + name
+    if canonical in os.environ:
+        return os.environ[canonical]
+    suffix = canonical[len("LOCUS_"):]
+    return os.environ.get("FI_GW_" + suffix,
+                          os.environ.get("FI_GATEWAY_" + suffix, default))
+
+
 def _load_runaway_guard():
     global _RG_SOURCE
     import importlib
@@ -136,7 +149,7 @@ class GuardUnavailableError(Exception):
 #: `ensure_guard_available`, which raises `GuardUnavailableError` if the
 #: guard could not be loaded. Default (unset/empty): the guard stays
 #: optional and `guard_status` reports the fallback explicitly.
-GUARD_REQUIRED_ENV_VAR = "FI_GW_REQUIRE_GUARD"
+GUARD_REQUIRED_ENV_VAR = "LOCUS_REQUIRE_GUARD"
 
 #: Optional digest pin for the qualified installed guard artifact. When
 #: ``FI_GW_GUARD_DIGEST`` is set to a sha256 hex digest, startup (via
@@ -145,12 +158,12 @@ GUARD_REQUIRED_ENV_VAR = "FI_GW_REQUIRE_GUARD"
 #: the qualified installed guard build instead of whatever checkout copy
 #: happens to be importable. Unset/empty: no pin is enforced and the
 #: discovery behavior is unchanged.
-GUARD_DIGEST_ENV_VAR = "FI_GW_GUARD_DIGEST"
+GUARD_DIGEST_ENV_VAR = "LOCUS_GUARD_DIGEST"
 
 
 def guard_required() -> bool:
     """Whether the operator explicitly required the shared guard."""
-    return os.environ.get(GUARD_REQUIRED_ENV_VAR, "").strip().lower() in (
+    return _gateway_env(GUARD_REQUIRED_ENV_VAR, "").strip().lower() in (
         "1",
         "true",
         "yes",
@@ -279,7 +292,7 @@ def ensure_guard_available(required: bool | None = None) -> dict:
             f"(source={_RG_SOURCE}); refusing to run without the required "
             "guard"
         )
-    expected = os.environ.get(GUARD_DIGEST_ENV_VAR, "").strip().lower()
+    expected = _gateway_env(GUARD_DIGEST_ENV_VAR, "").strip().lower()
     if expected:
         actual = status.get("digest")
         if not GUARD_ENABLED or not actual:

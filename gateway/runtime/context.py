@@ -61,6 +61,7 @@ class RuntimeGeneration:
     transport_allow_loopback_plaintext: bool = False
     transport_allow_insecure_auth: bool = False
     transport_allow_connection_reuse: bool = False
+    transport_connection_reuse_providers: tuple[str, ...] = ()
     # OPT-IN coordinator-executed transport (FI_GW_COORDINATOR_EXECUTE):
     # one physical attempt goes through the bound provider adapter
     # (adapter-owned serialization + isolated transport) instead of the
@@ -90,6 +91,13 @@ class RuntimeGeneration:
         object.__setattr__(
             self, "uncertain_attempts",
             tuple(self.uncertain_attempts or ()))
+        object.__setattr__(
+            self, "transport_connection_reuse_providers",
+            tuple(sorted({
+                str(value).strip().casefold()
+                for value in (self.transport_connection_reuse_providers or ())
+                if str(value).strip()
+            })))
 
 
 @dataclass(frozen=True)
@@ -115,6 +123,8 @@ class RequestPlan:
     # Stored as one immutable value, not duplicated fields: credential,
     # budget and execution stages must all read the SAME target.
     target: Any = None
+    context_capacity: str = "not_checked"
+    context_requirement: Any = None
 
 
 @dataclass(frozen=True)

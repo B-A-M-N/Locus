@@ -39,6 +39,17 @@ the listed tests for the affected boundary.
   authority. `authorize_retry()` remains the retry transition authority.
 - The logical finalizer claims settlement before invoking accounting, so
   re-entry cannot settle the same reservation twice.
+- Timing evidence uses monotonic request-local boundaries. Proxy entry starts
+  at `_proxy`; the pre-admission marker is immediately before the admission
+  call; the post-admission interval ends after `adapter.build_request()` and
+  before `adapter.send()`. Transport connection setup, request write, and
+  response-header wait are recorded separately. First upstream byte and first
+  qualifying answer/tool output are measured from attempt start. The current
+  downstream-commit marker is the HTTP response-header commit; it does not
+  measure first answer-body delivery. These intervals overlap by design and
+  must not be summed as independent cost buckets. The output-to-commit delta
+  is absent if headers committed before qualifying output, since that ordering
+  is not a zero-length output-to-commit delay.
 - Downstream commitment is read from the wire state. An uncertain commitment
   blocks replay; the coordinator never infers commitment from upstream status.
 - A handler instance can serve sequential keep-alive requests. Request route,
@@ -47,10 +58,16 @@ the listed tests for the affected boundary.
 - Generation installs serialize post-swap health activation and route-set
   synchronization; an earlier install cannot publish route state after a
   later install.
+- A required post-swap publication effect failure leaves the newly installed
+  generation in place, latches dispatch unready, rejects new request planning
+  with 503, and makes readiness return 503. A later complete generation
+  publication must repair the effects before dispatch resumes. This is
+  fail-closed recovery, not rollback of the already installed generation.
 - The Muse origin-root catalog has its own handler mixin and uses the regular
   coordinator for authorization and route binding.
 
-Runtime health activation and environment synchronization still run after the
-generation swap and currently suppress exceptions. Their readiness semantics
-remain a separate publication issue; this map does not characterize those
-effects as optional telemetry.
+Runtime health activation and route-set synchronization run after the
+generation swap. Failures are recorded in `Runtime.publication_failure`, raised
+as `RuntimePublicationError`, surfaced by readiness, and block new dispatch
+until a later complete publication succeeds. These are required runtime
+effects, not optional telemetry.

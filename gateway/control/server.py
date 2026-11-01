@@ -48,7 +48,7 @@ import stat
 import threading
 from typing import Any, Callable, Dict, Optional
 
-CONTROL_SOCKET_ENV = "FI_GW_CONTROL_SOCKET"
+CONTROL_SOCKET_ENV = "LOCUS_CONTROL_SOCKET"
 MAX_REQUEST_BYTES = 16 * 1024
 READ_DEADLINE_S = 5.0
 _MAX_WORKERS = 4

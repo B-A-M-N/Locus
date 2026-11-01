@@ -1,1475 +1,696 @@
-# LOCUS
+The current README describes something substantially broader than a FreeInference rate-limit governor.
 
-### The Local-First Intelligence Gateway
+Locus is intended to be a local, provider-aware AI inference gateway that controls how multiple clients access models, credentials, capacity, and upstream services through one coordinated execution boundary.
 
-**One endpoint. Every model. Independent execution. Unified intelligence.**
+Its central purpose is to make inference traffic reliable, efficient, accountable, secure, and predictable, without requiring every client to implement its own scheduling, retry, routing, and credential-management logic.
 
-Locus is a self-hosted, security-first inference gateway and orchestration system that connects applications, coding agents, autonomous workflows, and users to multiple AI providers through one reliable interface.
+Below is the idealized README derived from the supplied document. It describes the intended complete system, not a claim that every component is currently operational.&#x20;
 
-It provides unified API access, credential isolation, intelligent routing, parallel execution, streaming, adaptive resource scheduling, durable accounting, policy enforcement, and multi-model result synthesis.
+Pasted text.txt
 
-Locus is designed to make inference infrastructure **predictable, observable, secure, and controllable** without sacrificing the capabilities of the underlying models or providers.
 
-It is not another model provider. It is the infrastructure between clients and intelligence.
 
-> **Product vision:** This README describes Locus in its idealized, fully implemented state. It is the target architecture and behavior, not an assertion of current release readiness.
+# Locus
 
----
+### Local AI Inference Gateway, Traffic Governor & Resource Coordinator
 
-## 1. Why Locus Exists
+Locus is a self-hosted, localhost-first AI inference gateway that provides a single, coordinated access point for AI models and inference providers.
 
-AI applications increasingly depend on multiple models, multiple providers, different API protocols, separate credentials, incompatible usage accounting, and inconsistent failure semantics.
+It sits between AI applications and inference services, managing request admission, concurrency, routing, credentials, rate limits, streaming, retries, usage accounting, and operational visibility.
 
-A single application may need:
+Instead of allowing every AI client to independently compete for provider capacity, Locus coordinates their traffic through a shared set of policies and resource limits.
 
-- A fast coding model for implementation.
-- A reasoning model for difficult decisions.
-- A separate model for independent verification.
-- Several providers for availability and price optimization.
-- Local inference for privacy, offline operation, or reduced cost.
-- Consistent streaming behavior across all of them.
+**The objective is simple: make the best practical use of available inference capacity while protecting correctness, reliability, security, and client responsiveness.**
 
-Existing approaches often force developers to integrate every provider individually or use a proxy that hides important operational behavior.
+Locus is not an inference engine or an AI agent. It is the infrastructure that manages how applications use inference engines and provider APIs.
 
-That introduces unnecessary complexity.
+## 1. What Locus Does
 
-A request may appear slow because of local queueing rather than provider inference. One exhausted API credential may degrade unrelated traffic. A partial response may be reported as success. A retry may repeat a chargeable operation. A model comparison may mistake agreement for correctness.
+Locus provides a common inference access layer for multiple applications, models, providers, and credentials.
 
-Locus makes these boundaries explicit.
+It is responsible for:
 
-**The client describes what it needs. Locus determines how to execute it within the client's authorized policy.**
+- Receiving and forwarding inference requests.
+- Identifying the requesting application.
+- Selecting the configured provider, account, credential, and model.
+- Coordinating concurrency across clients and routes.
+- Managing request queues and priorities.
+- Adapting traffic to observed provider capacity.
+- Handling rate limits, overload, and upstream failures.
+- Preserving streaming response behavior.
+- Preventing unsafe retries and duplicate generations.
+- Enforcing configured access restrictions.
+- Managing isolated provider credentials.
+- Measuring inference usage and associated costs.
+- Exposing system health, request activity, and operational diagnostics.
+- Providing local administrative and configuration controls.
 
-The result is a unified inference system with independent resource ownership, verifiable request lifecycles, and complete operational visibility.
+Locus centralizes these responsibilities so individual clients do not need to independently solve the same problems.
 
----
+## 2. How Locus Fits Into the System
 
-## 2. Core Principles
-
-Locus is built around a small set of non-negotiable principles.
-
-**Local-first ownership.** The operator owns configuration, credentials, routing, logs, policies, and deployment. No Locus-operated cloud account is required.
-
-**Independence by default.** Different providers, accounts, models, clients, and streams have independent execution and failure domains unless an explicit shared resource or policy connects them.
-
-**Security before convenience.** Identity, authorization, destination validation, credential selection, and budget checks occur before upstream dispatch.
-
-**One authoritative lifecycle.** Every request has one coordinator responsible for its execution state, attempts, retries, delivery, and final outcome.
-
-**Explicit uncertainty.** Unknown execution, incomplete delivery, unreliable usage, and unverified results remain unknown. Locus never invents successful outcomes.
-
-**Performance without hidden coupling.** A stalled provider cannot silently consume another provider's dedicated capacity. Shared resources are visible, bounded, and governed.
-
-**Evidence over assumptions.** Routing decisions, failures, provider performance, expenditure, and synthesis results carry the evidence needed to explain them.
-
-**Minimal operational friction.** The simplest deployment is one installation, one configuration, and one local endpoint. Advanced capabilities are opt-in and composable.
-
-**Compatibility by contract.** API translations preserve meaning or reject unsupported behavior. They never silently discard required capabilities.
-
----
-
-## 3. What Locus Provides
-
-| Capability | Full-product behavior |
-|---|---|
-| Unified inference API | OpenAI-compatible, Anthropic-compatible, and native provider protocols through one gateway |
-| Multi-provider connectivity | Cloud, enterprise, and local inference backends |
-| Independent concurrency | Isolated provider, account, model, client, and stream capacity domains |
-| Intelligent routing | Policy-driven selection by capability, latency, cost, health, context, and preference |
-| Parallel inference | One request dispatched to multiple authorized targets concurrently |
-| Multi-model synthesis | Compare, rank, verify, reconcile, and merge provider results |
-| Credential management | Dedicated identities, leases, rotation, quarantine, health, and usage attribution |
-| Streaming | Incremental, bounded, protocol-correct delivery with backpressure and cancellation |
-| Reliability | Typed failures, circuit breakers, retry authorization, graceful degradation, and recovery |
-| Accounting | Request-level token usage, estimated costs, budgets, reservations, and durable settlement |
-| Operations | CLI, TUI, WebUI, runtime controls, diagnostics, and hot reload |
-| Security | Zero-trust access policy, auditability, secret protection, and constrained outbound destinations |
-| Automation | Workload profiles, batch execution, scheduling, and programmable policies |
-| Deployment | Local service, standalone host, or explicitly configured distributed topology |
-
----
-
-# 4. Quick Start
-
-Locus is designed to be usable immediately after installation.
-
-```bash
-locus init
-locus serve
+```
+AI Applications and Coding Agents
+            |
+            v
+     Locus Local Gateway
+            |
+            +-- Client Identity & Authorization
+            |
+            +-- Model & Route Resolution
+            |
+            +-- Credential Selection
+            |
+            +-- Shared Admission Controller
+            |
+            +-- Priority & Fairness Scheduler
+            |
+            +-- Provider Health & Rate Limits
+            |
+            +-- Request Lifecycle & Streaming
+            |
+            +-- Usage, Cost & Observability
+            |
+            v
+     Provider Adapters
+            |
+            +-- FreeInference
+            +-- OpenRouter
+            +-- OpenAI / Compatible APIs
+            +-- Anthropic
+            +-- NVIDIA NIM
+            +-- Ollama
+            +-- llama.cpp
+            |
+            v
+       AI Models
 ```
 
-The gateway starts on the local interface:
+Applications communicate with Locus through supported API interfaces. Locus then processes each request according to the configured route, identity, and resource policies before forwarding it upstream.
 
-```text
-LOCUS
+Provider adapters account for differences between supported services without requiring Locus to treat every provider as identical.
 
-Status           READY
-Gateway          http://127.0.0.1:18769
-Control          ~/.local/share/locus/control.sock
-Configuration    ~/.config/locus/config.toml
+Locus coordinates traffic locally. It does not claim to synchronize rate-limit reservations across independent machines.
 
-Providers        5 configured
-Models           18 available
-Routes           12 active
-Security         Enforced
-Accounting       Active
-Observability    Active
-```
+## 3. Client and API Compatibility
 
-Clients connect to one API endpoint.
+Locus supports applications using OpenAI-compatible, Anthropic-compatible, and OpenAI Responses API interfaces.
 
-```bash
-export OPENAI_BASE_URL=http://127.0.0.1:18769/v1
-export OPENAI_API_KEY="$LOCUS_CLIENT_TOKEN"
-```
+Its documented client examples include Claude Code, Codex, OpenCode, and other compatible applications.
 
-A conventional request remains conventional:
+Supported API surfaces include:
 
-```python
-from openai import OpenAI
+| Interface                  | Purpose                                |
+| -------------------------- | -------------------------------------- |
+| `/v1/chat/completions`     | OpenAI-compatible inference            |
+| `/v1/messages`             | Anthropic-compatible inference         |
+| `/v1/responses`            | Responses API inference                |
+| `/v1/models`               | Model discovery                        |
+| `/jev/v1/models`           | OpenRouter model discovery for Jev     |
+| `/jev/api/alpha/decisions` | Typed Jev decisions through OpenRouter |
 
-client = OpenAI(
-    base_url="http://127.0.0.1:18769/v1",
-    api_key="LOCUS_CLIENT_TOKEN",
-)
+Clients select Locus as their API endpoint instead of communicating directly with the corresponding upstream service.
 
-response = client.chat.completions.create(
-    model="coding/default",
-    messages=[
-        {"role": "user", "content": "Review this function."}
-    ],
-)
+Where supported, applications retain their native request and response formats. Locus should not silently discard requested model capabilities or reinterpret incompatible features as successful requests.
 
-print(response.choices[0].message.content)
-```
+## 4. Shared Traffic Admission and Concurrency
 
-Locus handles the authorized model resolution, credential binding, admission, transport, response translation, usage accounting, and cleanup.
+Locus maintains a coordinated view of active inference traffic.
 
-The client does not need to know which credential or provider account was selected.
+Requests are admitted according to available capacity and configured limits rather than being forwarded immediately without regard to other traffic.
 
----
+Its admission model distinguishes:
 
-# 5. System Architecture
+- Gateway-wide concurrency.
+- Client concurrency.
+- Provider capacity.
+- Provider/account-specific capacity.
+- Credential usage.
+- Model and route concurrency.
 
-```text
-                        CLIENTS
-      ┌──────────────────────────────────────────┐
-      │ Muse · Hermes · OpenCode · Codex         │
-      │ CLI tools · Web applications · Agents     │
-      │ SDKs · Services · Automation              │
-      └─────────────────────┬────────────────────┘
-                            │
-                    UNIFIED API GATEWAY
-                            │
-      ┌─────────────────────▼────────────────────┐
-      │           IDENTITY & SECURITY             │
-      │ Authentication · Authorization · Scopes   │
-      │ Client Policy · Destination Validation    │
-      └─────────────────────┬────────────────────┘
-                            │
-      ┌─────────────────────▼────────────────────┐
-      │              REQUEST PLANNER              │
-      │ Capabilities · Model Resolution · Policy  │
-      │ Execution Strategy · Budget Preflight     │
-      └─────────────────────┬────────────────────┘
-                            │
-      ┌─────────────────────▼────────────────────┐
-      │           EXECUTION COORDINATOR           │
-      │ Lifecycle · Attempts · Retry Authority    │
-      │ Reservation · Cancellation · Settlement   │
-      └─────────────────────┬────────────────────┘
-                            │
-      ┌─────────────────────▼────────────────────┐
-      │        ISOLATED ADMISSION DOMAINS         │
-      │ Provider · Account · Model · Client       │
-      │ Governor · Fair Queues · Circuit Breakers │
-      └────┬────────┬────────┬────────┬───────────┘
-           │        │        │        │
-       ┌───▼──┐ ┌───▼──┐ ┌───▼──┐ ┌───▼──┐
-       │ Meta │ │  FI  │ │  OR  │ │Local │  ...
-       └───┬──┘ └───┬──┘ └───┬──┘ └───┬──┘
-           │        │        │        │
-       Independent upstream transports
-           │        │        │        │
-       ┌───▼────────▼────────▼────────▼───┐
-       │      DELIVERY & EVIDENCE          │
-       │ SSE · Backpressure · Terminal     │
-       │ Classification · Usage Receipts   │
-       └────────────────┬─────────────────┘
-                        │
-       ┌────────────────▼─────────────────┐
-       │       OPTIONAL SYNTHESIS          │
-       │ Comparison · Quorum · Adjudication│
-       │ Weighted Fusion · Verification    │
-       └────────────────┬─────────────────┘
-                        │
-                    CLIENT RESULT
+These limits serve different purposes and must remain distinguishable.
 
-Cross-cutting systems:
-Credential Authority · Accounting Ledger
-Policy Registry · Audit Log · Telemetry
-Configuration Generation · Control Plane
-```
+For example, several applications using the same upstream account should not independently consume more capacity than the gateway permits.
 
-The architecture separates **control plane**, **execution plane**, and **evidence plane**.
+Likewise, one heavily loaded provider should not automatically consume all capacity reserved for other configured providers.
 
-The control plane decides what is permitted and configured.
+Reservations are acquired when work is admitted and released when it terminates, fails, or is cancelled.
 
-The execution plane performs authorized work.
+**Admission must reflect actual active work, not merely the number of requests received.**
 
-The evidence plane records what actually occurred.
+The system maintains bounded internal state and refuses to claim cross-process coordination where no shared reservation authority exists.
 
-No layer may silently assume authority belonging to another.
+## 5. Adaptive Capacity Management
 
----
+Locus adapts concurrency according to observed upstream behavior.
 
-# 6. Provider and Model Connectivity
+Each model begins conservatively, with one in-flight request. Its usable concurrency increases incrementally after stable successful responses demonstrate available capacity.
 
-Locus supports heterogeneous inference infrastructure through provider adapters.
+The system monitors:
 
-### Provider categories
+- Successful request completion.
+- Rate-limit responses.
+- Upstream failures.
+- Sustained latency pressure.
+- Provider and credential availability.
+- Circuit-breaker and cooldown state.
 
-**Managed cloud providers**
+When a model or provider demonstrates reduced capacity, Locus contracts the corresponding concurrency allowance.
 
-Connect to hosted model APIs using their supported authentication, endpoint, rate-limit, and response protocols.
+Recovery is controlled rather than immediate. A degraded route can resume through limited probes and gradually restore capacity when successful upstream responses justify doing so.
 
-**Inference aggregators**
+Locus should avoid both unnecessary serialization of healthy requests and flooding an upstream service with concurrency it cannot sustain.
 
-Connect to services that expose multiple models or upstream accounts through one provider API.
+Adaptive capacity is constrained by configured gateway, provider, account, and model ceilings.
 
-**Direct model providers**
+## 6. Request Scheduling, Fairness, and Priority
 
-Connect to individual model vendors with provider-specific capabilities and transport behavior.
+Locus schedules competing requests rather than treating every request as equally urgent.
 
-**Local inference**
+The documented scheduling order is:
 
-Connect to local engines such as llama.cpp or other compatible HTTP inference servers, subject to the model and endpoint capabilities they actually expose.
+1. Primary interactive inference.
+2. Required supporting work.
+3. Optional or background work.
 
-**Private enterprise endpoints**
+The scheduler also enforces fairness so one application cannot indefinitely prevent other applications from receiving service.
 
-Connect to explicitly authorized private or on-premises inference infrastructure.
+Retries yield to fresh interactive requests where appropriate.
 
-### Provider adapters
+Queue admission has a bounded waiting period. Requests that cannot be admitted within their allowed budget receive a controlled failure rather than waiting indefinitely.
 
-Every adapter declares its capabilities.
+A client that disconnects while queued has its pending request withdrawn before upstream dispatch.
 
-These may include:
+Background requests may be rejected when the gateway is degraded, preserving remaining capacity for more important work.
 
-- Supported request and response protocols.
-- Chat, completion, message, and response endpoints.
-- Tool calling and structured outputs.
+Priority privileges are subject to authenticated client policy rather than unrestricted self-declared labels.
+
+## 7. Model Registry and Intelligent Routing
+
+Locus maintains distinct identities for five routing concepts:
+
+| Concept    | Meaning                                                              |
+| ---------- | -------------------------------------------------------------------- |
+| Provider   | The upstream service or adapter implementation                       |
+| Account    | The configured environment owning credentials and rate-limit context |
+| Credential | A specific upstream key identity and version                         |
+| Model      | The requested or configured inference model                          |
+| Route      | The executable destination selected for a request                    |
+
+This separation prevents unrelated provider, credential, and model states from being conflated.
+
+### Model aliases
+
+Locus can expose stable model aliases while resolving them to configured upstream model identities.
+
+Aliases allow a client-facing model name to remain consistent with the configuration used by the gateway.
+
+### Route selection
+
+Routes may be selected according to configured preferences, available credentials, provider health, model capabilities, and authorized fallback rules.
+
+### Conservative fallback
+
+Locus does not arbitrarily replace a requested model.
+
+Fallback is permitted only when expressly configured or when the destination belongs to a declared equivalent model group.
+
+If an appropriate destination is unavailable, Locus refuses the substitution rather than silently sending work to a different model.
+
+Once a request is dispatched, its selected execution target remains pinned for the duration of that logical request.
+
+**Routing is policy-driven, not an invitation to silently change model behavior.**
+
+## 8. Provider Integration and Capability Preservation
+
+Locus supports multiple provider implementations through dedicated adapters.
+
+The documented adapters include FreeInference, OpenAI, generic OpenAI-compatible services, Anthropic, OpenRouter, NVIDIA NIM, Ollama, and llama.cpp.
+
+Each adapter is responsible for its provider's specific:
+
+- Authentication mechanism.
+- API endpoint conventions.
 - Streaming and terminal-event semantics.
-- Reasoning-output handling.
-- Context and output limits.
-- Usage-reporting provenance.
-- Retry and idempotency support.
-- Rate-limit signals and account quotas.
-- Batch support, when offered by that provider.
-- Pricing metadata and billing units.
+- Error classification.
+- Token usage reporting.
+- Supported model capabilities.
 
-An adapter cannot claim a feature merely because its API resembles another provider's API.
+Provider errors are normalized into common categories, including authentication failure, rate limiting, quota exhaustion, overload, invalid requests, upstream outages, protocol violations, capability errors, and unknown failures.
 
-If a requested capability cannot be faithfully represented, Locus rejects the operation with a typed capability error or selects another authorized target.
+Locus distinguishes between features supported by a particular provider and those that cannot be preserved.
 
-### Model registry
+Requests involving tools, structured outputs, reasoning, streaming, or multimodal content must not be silently downgraded if the selected adapter cannot support them correctly.
 
-Each executable model is represented by a qualified identity:
+An unsupported feature produces an explicit capability error.
 
-```text
-provider / account / model / revision
-```
+Locus preserves provider-specific response information needed by clients, including applicable rate-limit metadata and request identifiers.
 
-For example:
+## 9. Rate-Limit Management and Failure Recovery
 
-```text
-meta/account-main/model-a
-freeinference/account-prod/model-b
-openrouter/account-jev/model-c
-local/workstation/model-d
-```
+Locus coordinates responses to upstream throttling and failures.
 
-User-facing aliases resolve to one or more of these qualified targets.
+### Rate limiting
 
-```text
-coding/default
-reasoning/strong
-analysis/fast
-verification/independent
-local/private
-```
+When an upstream service returns HTTP 429, Locus examines the available evidence to determine whether the restriction applies to a model, credential, account, or broader route.
 
-Aliases are configurable policies, not hard-coded assumptions about model quality.
+A model-specific cooldown is used only when provider evidence supports that scope.
 
----
+When the scope cannot be established, Locus applies conservative restrictions rather than assuming that unrelated models are unaffected.
 
-# 7. Intelligent Routing
-
-Locus routes based on declared requirements, live state, and operator-defined objectives.
-
-### Routing inputs
-
-A routing decision may consider:
-
-- Required API capabilities.
-- Accepted models and providers.
-- Client-specific permissions.
-- Available credentials and accounts.
-- Provider health and circuit state.
-- Model context and output limits.
-- Observed time to first token.
-- Observed generation throughput.
-- Current queue depth and admission availability.
-- Pricing and remaining budgets.
-- Task classification.
-- Privacy and data-egress restrictions.
-- Operator preference and pinned routes.
-- Historical, qualified task performance.
-
-Routing is deterministic for a given policy snapshot and evidence set. Dynamic signals can change the result, but every decision is attributable to a specific policy version and observation snapshot.
-
-### Routing strategies
-
-| Strategy | Behavior |
-|---|---|
-| `pinned` | Use one explicitly selected executable model |
-| `priority` | Try authorized targets in configured order, subject to safe failure semantics |
-| `lowest_cost` | Prefer qualifying targets with the lowest estimated cost |
-| `lowest_latency` | Prefer qualifying targets with the lowest observed latency |
-| `balanced` | Optimize a configured latency/cost/reliability objective |
-| `capability` | Choose based on required features |
-| `adaptive` | Select using qualified, current performance and capacity evidence |
-| `parallel` | Execute across multiple targets concurrently |
-| `quorum` | Seek a configured degree of independent agreement |
-| `ensemble` | Execute and synthesize multiple results |
-| `shadow` | Run controlled comparisons without changing the primary result |
-| `canary` | Route a bounded workload fraction to a candidate target |
-
-Routing never bypasses client authorization, credential policy, provider restrictions, or spending limits.
-
----
-
-# 8. Independent Concurrency and Resource Scheduling
-
-**Locus treats concurrency isolation as a correctness guarantee, not just a performance optimization.**
-
-A request targeting one provider must not consume another provider's dedicated model or account concurrency capacity.
-
-### Hierarchical capacity ownership
-
-```text
-HOST SAFETY ENVELOPE
-    │
-    ├── PROVIDER A
-    │     ├── ACCOUNT A1
-    │     │     ├── MODEL X
-    │     │     └── MODEL Y
-    │     └── ACCOUNT A2
-    │           └── MODEL X
-    │
-    ├── PROVIDER B
-    │     └── ACCOUNT B1
-    │           ├── MODEL Z
-    │           └── MODEL Q
-    │
-    └── LOCAL INFERENCE
-          ├── GPU WORKER
-          └── CPU WORKER
-```
-
-Each resource domain has explicit ownership of its capacity, queues, cooldowns, concurrency limits, and governor observations.
-
-The same model identifier on two providers does not imply shared capacity.
-
-Two aliases backed by the same upstream account do not receive fictitiously independent rate limits.
-
-### Shared resources
-
-Some resources are necessarily shared:
-
-- Host CPU and memory.
-- File descriptors and network interfaces.
-- The gateway's HTTP worker or event-loop capacity.
-- Storage and accounting services.
-- Shared upstream accounts or credential pools.
-
-Locus models these separately from model-specific capacity.
-
-Where host capacity must be shared, the scheduler supports guaranteed provider reservations, fair borrowing of idle capacity, and explicit overload behavior.
-
-**A busy provider cannot exhaust another provider's guaranteed minimum simply by starting earlier.**
-
-### Admission lifecycle
-
-Every physical execution receives an atomic capacity reservation.
-
-A reservation belongs to its original capacity domain and policy generation. It is released exactly once.
-
-Retries acquire new physical-attempt admission after releasing prior physical capacity, without starting a second logical request.
-
-Queued work is cancellable and does not occupy upstream execution slots.
-
-### Adaptive concurrency governor
-
-The governor independently adjusts eligible model capacity using trustworthy observations:
-
-- Provider-reported output-token throughput.
-- Time to first semantic event.
-- Upstream service duration.
-- Provider-specific throttling.
-- Error rates and recovery behavior.
-- Saturation and queue pressure.
-
-It never uses downstream-client slowdown as an unqualified indication of upstream model congestion.
-
-It never mixes estimated token counts with provider-reported usage as though both had equal provenance.
-
-Every contraction and recovery includes a recorded reason.
-
----
-
-# 9. Streaming Engine
-
-Locus supports first-class streaming across providers and API dialects.
-
-Each active stream is independently owned, bounded, cancellable, and observable.
-
-### Streaming guarantees
-
-**Incremental delivery.** Data is forwarded as usable output becomes available, subject to configured precommit verification.
-
-**Protocol correctness.** SSE, JSON, and other supported streaming formats are parsed according to their actual framing rules.
-
-**Backpressure.** A slow downstream client cannot force unbounded buffering.
-
-**Cancellation propagation.** A disconnected or cancelled client releases all safely releasable resources and terminates unnecessary upstream work where supported.
-
-**Terminal-state verification.** A transport EOF is not automatically equivalent to a successful model completion.
-
-**Commitment integrity.** After successful downstream headers or content have been committed, Locus cannot fabricate a second HTTP response or silently replay the request.
-
-**Independent stream scheduling.** Streams belonging to different provider/model capacity domains are not serialized through a single global stream-processing lock.
-
-### Precommit verification
-
-Some providers can return an apparently successful HTTP 200 while their streaming payload contains only a placeholder, transient failure, incomplete response, or unusable initialization.
-
-Locus can hold a bounded prefix until it has sufficient evidence to safely commit downstream output.
-
-The precommit controller has explicit outcomes:
-
-```text
-HOLD
-COMMIT
-REJECT
-INCOMPLETE
-CLASSIFICATION_ERROR
-```
-
-It uses one incremental frame parser and one terminal-classification authority.
-
-A watchdog may signal a timeout, but only the request's delivery owner writes downstream.
-
-### Stream integrity evidence
-
-Every stream produces a delivery receipt recording:
-
-- Upstream execution status.
-- Provider terminal event.
-- Bytes received.
-- Bytes delivered.
-- Header commitment.
-- Output commitment.
-- Client cancellation.
-- Truncation or framing errors.
-- Usage-report provenance.
-- Final delivery classification.
-
-A successful provider execution and a successful client delivery are distinct facts.
-
----
-
-# 10. Reliability and Failure Management
-
-Locus distinguishes failures by cause, scope, and whether an operation may have executed.
-
-### Failure categories
-
-```text
-CLIENT_ERROR
-AUTHORIZATION_DENIED
-CREDENTIAL_UNAVAILABLE
-RATE_LIMITED
-QUOTA_EXHAUSTED
-PROVIDER_UNAVAILABLE
-PROVIDER_OVERLOADED
-TRANSPORT_FAILURE
-STREAM_INCOMPLETE
-PRECOMMIT_REJECTED
-BUDGET_DENIED
-ROUTE_DISABLED
-CANCELLED
-UNKNOWN_EXECUTION
-ACCOUNTING_UNCERTAIN
-```
-
-Categories determine which recovery operations are legal.
-
-### Retries
-
-Retries are governed by the logical request coordinator.
-
-A retry requires:
-
-1. Authorization under the current request policy.
-2. Provider and operation-level retry eligibility.
-3. Verified execution and delivery state.
-4. Remaining retry/time budget.
-5. Valid credential and routing state.
-6. Fresh physical admission.
-7. Adequate remaining spending authority.
-
-A request that may already have executed is never blindly replayed.
-
-A request that has committed downstream output cannot be restarted as if nothing happened.
+Cooldowns are bounded, tracked, and reflected in operational status.
 
 ### Circuit breakers
 
-Circuit breakers operate at the narrowest justified scope.
+Repeated qualifying upstream failures can open a circuit and temporarily suspend dispatch to the affected route.
 
-A failure on one model does not automatically open another model's circuit.
+Circuits recover through controlled half-open probes.
 
-An account-level quota exhaustion affects the account's eligible routes.
+This prevents clients from repeatedly sending requests into a known failing upstream service.
 
-A provider-wide outage can degrade the provider when evidence supports that scope.
+### Graceful degradation
 
-Recovery probes are bounded and paced, with a clear transition from open to half-open to closed.
+Failures should affect the smallest scope justified by reliable evidence.
 
-### Fallback
+An optional provider failing should not automatically make an otherwise usable gateway unavailable.
 
-Fallback is never an unconditional response to errors.
+### Controlled recovery
 
-A fallback target must independently satisfy:
+Locus uses paced recovery and bounded backoff to avoid a thundering herd after outages and cooldowns.
 
-- Authorization.
-- Capability requirements.
-- Data-egress policy.
-- Credential eligibility.
-- Budget eligibility.
-- Retry safety.
+The goal is to resume useful throughput without immediately recreating the failure conditions.
 
-Uncertain execution and committed output block fallback unless a specific protocol supplies a verified safe continuation mechanism.
+## 10. Safe Retries and Request Correctness
 
----
+Inference generation is treated as potentially non-idempotent.
 
-# 11. Credential Authority
+A failed HTTP request does not necessarily mean the upstream model never executed.
 
-Locus centrally manages upstream credentials without exposing them to clients.
+Locus distinguishes a logical request from its physical upstream attempts.
 
-### Credential capabilities
+A logical request has a defined lifecycle:
 
-- Distinct provider and account bindings.
-- Versioned credentials.
-- Atomic credential installation and rotation.
-- In-flight credential leases.
-- Explicit account sharing.
-- Credential-scoped rate limiting.
-- Quota exhaustion tracking.
-- Authentication-failure quarantine.
-- Durable health exclusions.
-- Operator-controlled requalification.
-- Auditable lifecycle events.
+```
+RECEIVED
+   |
+AUTHORIZED
+   |
+ROUTED
+   |
+QUEUED
+   |
+ADMITTED
+   |
+DISPATCHED
+   |
+RESPONSE_STARTED
+   |
+COMPLETED
+```
 
-Credential identities and secret values are different objects.
+Other terminal outcomes include rejected, cancelled, failed, and uncertain.
 
-Two names that resolve to the same actual upstream credential do not create independent spending or health domains.
+Locus owns its internal retry policy and enforces absolute request budgets.
+
+A request can be replayed automatically only when the available evidence establishes that its previous execution did not occur.
+
+If upstream execution may have occurred but the outcome is unknown, Locus records an uncertain outcome.
+
+Once client-visible output has been committed, the request cannot be automatically replayed.
+
+Locus also uses request-size-aware retry budgets and protects upstream capacity from repeated identical large requests after qualifying failures.
+
+**Locus must never turn uncertainty into an additional potentially billable generation merely to make an error disappear.**
+
+## 11. Streaming and Response Lifecycle
+
+Locus supports streamed inference responses, including server-sent events.
+
+It manages the lifecycle from upstream response initiation through downstream completion, cancellation, or failure.
+
+Its streaming responsibilities include:
+
+- Preserving provider response semantics.
+- Recognizing provider-specific terminal events.
+- Handling text, tool-call, reasoning, usage, terminal, and error events.
+- Distinguishing upstream bytes from bytes delivered downstream.
+- Enforcing request and stream resource bounds.
+- Stopping upstream work promptly after downstream disconnection.
+- Avoiding duplicate or artificial completion.
+- Preserving existing long-running generation behavior.
+
+### Streaming profiles
+
+Locus supports two documented operating profiles.
+
+**Long-running:** The default behavior, intended to preserve legitimate extended generations and reasoning periods.
+
+**Interactive:** An optional profile that imposes an absolute deadline for receiving qualifying response evidence.
+
+In interactive mode, a stream that produces only non-answer activity beyond the configured deadline may terminate with a typed incomplete outcome.
+
+This prevents indefinite apparent activity from being mistaken for a usable response.
+
+The interactive policy does not expose hidden reasoning or automatically replay the failed generation.
+
+## 12. Credential and Account Management
+
+Locus supports two upstream authentication arrangements.
+
+**Pass-through authentication:** The client provides its upstream credential, and Locus forwards the appropriate authorization to the destination.
+
+**Managed authentication:** Locus selects an upstream credential associated with the configured provider/account environment.
+
+The credential manager supports multiple credentials and versioned rotations.
+
+The documented lifecycle includes registration, staging a replacement, optional provider validation, activation, retirement, revocation, quarantine, expiration, and purging.
+
+In-flight requests retain the credential version assigned when they began.
+
+New requests can use an activated replacement without requiring a gateway restart.
 
 ### Credential isolation
 
-A client authenticates to Locus using its own identity.
+Credentials belong to specific provider/account contexts.
 
-Locus selects an upstream credential only after authorization and target resolution.
+Locus must not silently substitute an unrelated credential from another provider or account.
 
-Client gateway credentials are never forwarded as upstream credentials on managed routes.
+Provider-confirmed authentication and quota failures can exclude the affected credential version from future selection without automatically disabling healthy sibling credentials.
 
-One client cannot select another client's credential, account, budget, or provider authorization.
+### Secret protection
 
-### Rotation
+Managed credentials use private storage, with supported durable protection through an operating-system keyring or encrypted file store.
 
-Rotation does not terminate valid in-flight leases without an explicit revocation policy.
+Credential metadata and audit records are separate from plaintext secret values.
 
-New requests use the promoted version. Old requests finish under their pinned credential version where allowed.
+### SeqPass integration
 
-Revocation and quota exhaustion are enforceable at the next authorized dispatch boundary.
+Locus can receive authorized credential handoffs from SeqPass through a local Unix socket.
 
-### Failure policy
+The receiving identity is checked using operating-system socket credentials, and handoffs update the live credential manager for the specified provider and account.
 
-Credential-health uncertainty is never silently interpreted as a healthy managed credential under strict policy.
+No public HTTP credential-ingestion endpoint is required.
 
-Durability failures become explicit degraded-readiness conditions.
+## 13. Client Identity, Permissions, and Quotas
 
-Credential health is keyed to the precise provider/account/credential-version scope required by its upstream semantics.
+Locus distinguishes cooperating local applications from authenticated clients.
 
----
+### Cooperative mode
 
-# 12. Security Architecture
+Applications supply a stable local client label.
 
-Locus assumes that client input, upstream responses, provider metadata, model output, and external configuration may be hostile or malformed.
+These labels support traffic attribution, fairness, and diagnostics, but are not proof of identity.
 
-### Authentication
+They cannot safely provide enforceable per-client security restrictions.
 
-Locus supports authenticated client identities using scoped gateway credentials or explicitly configured stronger identity mechanisms.
+### Authenticated mode
 
-Every client receives a stable identity and a defined authorization policy.
+Applications present a configured gateway credential.
 
-### Authorization
+The authenticated identity determines access privileges and applicable policy.
 
-Permissions may constrain:
+Permissions may restrict use by:
 
-- Providers and models.
-- Specific provider accounts.
-- Route aliases.
-- Maximum spending.
-- Concurrency and request rates.
-- Maximum request and response sizes.
-- Tool-capability forwarding.
-- Data-egress destinations.
-- Advanced orchestration strategies.
-- Administrative operations.
+- Inference traffic authorization.
+- Provider.
+- Account/environment.
+- Requested model.
 
-Authorization is checked before request-body processing where feasible, and again when target-specific authority becomes known.
+Unsupported or unauthorized access is rejected before upstream dispatch.
 
-### Outbound network policy
+### Client quotas
 
-Upstream destinations are validated against explicit provider bindings.
+The documented quota model includes:
 
-Locus blocks unauthorized destination changes, redirects, credential-bearing cross-origin forwarding, and disallowed private-network access.
+- Requests per minute.
+- Concurrent requests.
+- Daily input-token usage.
+- Daily spending.
+- Monthly spending.
 
-A custom provider endpoint must be explicitly authorized.
+These represent the intended per-client policy surface. Their complete enforcement requires integration into the live admission and accounting paths.
 
-DNS resolution, redirects, and connection establishment are treated as part of the destination security boundary.
+## 14. Usage Accounting, Cost Tracking, and Budgets
 
-### Data security
+Locus separates raw traffic measurements from provider usage and monetary accounting.
 
-Locus protects:
+Its usage model distinguishes:
 
-- Gateway credentials.
-- Upstream API keys.
-- Prompt and tool content in logs.
-- Sensitive response data.
-- Authorization headers.
-- Account-identifying diagnostics where required.
-- Credential rotation material.
+- Upstream and downstream bytes.
+- Provider-reported token usage.
+- Gateway-estimated token usage.
+- Input and output usage.
+- Cached input reads and writes.
+- Conservative estimates used for admission.
+- Actual versus estimated cost.
 
-Content-free diagnostics remain usable without revealing secrets.
+Usage records retain whether measurements were reported or estimated.
 
-### Remote access
+Pricing is provider- and model-specific, with explicit pricing versions.
 
-Locus listens on loopback by default.
+An unknown model price must not be silently replaced with an unrelated model's price.
 
-Remote access is enabled through an explicitly configured secure transport, such as an authenticated tunnel, private network, or properly secured reverse proxy.
+The intended budget system tracks spending in a ledger and supports daily and monthly limits, including per-client restrictions.
 
-A public endpoint never becomes trusted merely because it uses HTTPS.
+Budget enforcement should use the accounting system rather than infer cost from raw response size alone.
 
-Remote exposure requires appropriate authentication, TLS, origin controls, resource limits, and administrative endpoint separation.
+Token diagnostics and repeated-request fingerprints help Locus estimate admission pressure without storing request bodies in operational logs.
 
-### Administrative control
+## 15. Observability and Diagnostics
 
-Administrative commands use a separate protected control channel.
+Locus provides operational visibility into the state of inference traffic.
 
-Client inference credentials do not grant administrative authority.
+The documented operational views cover:
 
-Sensitive administrative operations are authenticated, authorized, logged, and individually attributable.
+| View              | Information                                                     |
+| ----------------- | --------------------------------------------------------------- |
+| Provider health   | Upstream availability and failures                              |
+| Credential status | Active, excluded, expired, or otherwise unavailable credentials |
+| Route capacity    | Concurrency allowances and active reservations                  |
+| Client usage      | Request and resource use attributable to a client               |
+| Active streams    | Currently running streamed requests                             |
+| Errors            | Upstream and gateway failure classification                     |
+| Cost              | Available usage and monetary accounting                         |
 
----
+Locus also exposes queue depth, priority distribution, cooldown duration, model activity, retry counts, and recent rate-limit or server errors.
 
-# 13. Durable Accounting and Spending Control
+### Health reporting
 
-Locus distinguishes logical requests, physical provider attempts, and chargeable executions.
+Locus distinguishes process liveness from serving readiness.
 
-### Accounting model
+Liveness answers whether the gateway process is operating.
 
-```text
-LOGICAL REQUEST
-    │
-    ├── Budget preflight
-    │
-    ├── PHYSICAL ATTEMPT 1
-    │     ├── Admission reservation
-    │     ├── Possible upstream dispatch
-    │     └── Recorded usage / uncertainty
-    │
-    ├── PHYSICAL ATTEMPT 2
-    │     ├── New admission reservation
-    │     ├── Possible upstream dispatch
-    │     └── Recorded usage / uncertainty
-    │
-    └── LOGICAL SETTLEMENT
-          ├── Known spending
-          ├── Remaining reservation release
-          └── Uncertain liabilities retained
+Readiness answers whether it can currently serve its required inference traffic.
+
+Optional providers can degrade independently.
+
+Readiness is based on configured routes and observed request outcomes; it does not imply continuous synthetic provider probing.
+
+### Logs and audit records
+
+Request logging is structured and bounded.
+
+Locus records operational metadata without retaining raw prompts or credentials.
+
+The durable audit model includes configuration changes, credential rotations, and access-policy updates.
+
+The monitoring system must report degraded telemetry rather than falsely implying that logging continues successfully after a runtime write failure.
+
+## 16. Local Operations Dashboard
+
+Locus includes a browser-based local dashboard for monitoring the gateway.
+
+The intended operator experience is straightforward:
+
+- See whether the gateway is healthy.
+- See active and queued requests.
+- See which clients and models are consuming capacity.
+- Inspect upstream rate limits, errors, and cooldowns.
+- Examine provider availability.
+- Review available usage and cost information.
+- Inspect supported operational state.
+- Change supported admission and retry settings through authenticated configuration reload.
+
+The dashboard is separate from the gateway service and communicates through the local authenticated status and control facilities.
+
+It is an operations interface, not another inference scheduler.
+
+## 17. Configuration and Administration
+
+Locus can be configured through environment variables and a TOML configuration file.
+
+The canonical environment prefix is `LOCUS_*`, with compatibility aliases for earlier gateway names.
+
+Configuration covers providers, accounts, models, routing policy, admission limits, credentials, security, retries, streaming, logging, and operational settings.
+
+Configuration files use secret references instead of embedding literal credentials.
+
+### Validated hot reload
+
+Locus supports loading a complete candidate configuration, validating it, and activating it atomically.
+
+A rejected configuration must leave the previous valid configuration active.
+
+Requests retain the configuration generation they acquired when accepted, rather than mixing policy generations in one execution.
+
+### Local administrative controls
+
+The documented command-line operations include:
+
 ```
-
-### Accounting guarantees
-
-- Logical request rates are charged once per logical request.
-- Physical execution attempts are recorded individually.
-- Spending reservations are never released based on an unsupported assumption that execution did not occur.
-- Unknown outcomes retain conservative financial liability.
-- Usage estimates are explicitly distinguished from provider-reported counts.
-- Settlement is idempotent and durable.
-- Crash recovery preserves unresolved attempts.
-- Processes cannot independently enforce the same spending pool without shared reservation authority.
-
-### Budgets
-
-Budgets can apply at the following scopes:
-
-```text
-Global
-Provider
-Account
-Client
-Model
-Workflow
-Session
-Task
-```
-
-Supported controls include daily/monthly ceilings, per-request limits, token limits, concurrency limits, and policy-defined hard or soft thresholds.
-
-Pricing is provider-, model-, and version-specific, with effective dates and usage-unit provenance.
-
-Locus never claims exact spending where provider billing information is unavailable.
-
----
-
-# 14. Multi-Model Intelligence Orchestration
-
-Locus is not limited to selecting one model.
-
-It can execute a task against several providers and combine their results under an explicit orchestration contract.
-
-### Parallel execution
-
-A client can request independent responses from multiple models:
-
-```bash
-locus run \
-  --strategy parallel \
-  --models meta/model-a,fi/model-b,openrouter/model-c \
-  --task "Analyze this implementation."
-```
-
-Each branch receives its own execution identity, admission reservation, credential binding, stream, outcome, and accounting record.
-
-A failure in one branch does not inherently fail the others.
-
-### Synthesis strategies
-
-**Comparison**
-
-Preserves each model's original response and produces a structured comparison.
-
-**Majority/quorum**
-
-Determines whether independently produced answers satisfy a defined agreement criterion.
-
-**Adjudication**
-
-Uses a designated authorized model or verifier to assess conflicting results against available evidence.
-
-**Weighted fusion**
-
-Combines results using a configurable weighting function.
-
-**Specialist routing**
-
-Decomposes work into distinct authorized subtasks assigned to models with relevant capabilities.
-
-**Verification**
-
-Runs independent checks against claims, calculations, code changes, or structured outputs.
-
-### Dynamic weighting
-
-Weights may depend on:
-
-- Task category.
-- Model performance on comparable verified tasks.
-- Historical correctness evidence.
-- Response quality under a declared rubric.
-- Latency and current capacity.
-- Cost and spending limits.
-- Agreement and contradiction signals.
-- Independent verification outcomes.
-- Calibration reliability.
-
-Latency and cost can influence selection and utility, but neither is automatically evidence of correctness.
-
-Agreement among models is not proof that an answer is correct.
-
-Where truth cannot be independently established, Locus preserves uncertainty rather than manufacturing confidence.
-
-### Example execution
-
-```text
-TASK: Review a proposed code change
-
-Meta Model A       COMPLETED
-FI Model B         COMPLETED
-OpenRouter Model C COMPLETED
-
-Agreement: 2 of 3
-Contradictions: 1 material
-Independent tests: 8 passed, 1 failed
-
-SYNTHESIS: CHANGES REQUIRED
-
-Reason:
-Model C identified an unhandled cancellation
-path. Independent execution reproduced it.
-
-Evidence:
-verification-run-1842
-```
-
-### Multi-model streaming
-
-Parallel streams are kept independent until they are combined by the orchestration layer.
-
-Clients may receive an explicit multiplexed event format containing:
-
-```text
-branch.started
-branch.delta
-branch.completed
-branch.failed
-verification.started
-verification.completed
-synthesis.delta
-synthesis.completed
-```
-
-Standard OpenAI-compatible clients receive a valid single response format instead. They are never sent a proprietary mixed-provider stream unless they explicitly request and support it.
-
----
-
-# 15. Batch and Asynchronous Execution
-
-Locus supports several execution modes.
-
-### Interactive
-
-Low-latency inference intended for active clients.
-
-### Background job
-
-A durable local job that can be submitted, inspected, cancelled, and retrieved later.
-
-### Provider-native batch
-
-Uses provider-supported batch APIs when available and authorized.
-
-### Gateway-managed batch
-
-Schedules many individual provider requests as a durable workload when the upstream does not provide native batch support.
-
-These modes have different latency, availability, and cost characteristics. Locus does not represent gateway-managed parallel requests as provider-native batch execution.
-
-Long-running jobs preserve progress, cancellation, retries, intermediate receipts, and spending state across supported restarts.
-
----
-
-# 16. Operator Experience
-
-Locus provides three complementary interfaces.
-
-## Command-line interface
-
-The CLI is the primary interface for scripting and administration.
-
-```bash
+locus start
 locus status
-locus providers
-locus models
-locus routes
-locus clients
-locus metrics
-locus costs
-locus health
+locus dashboard
+locus pause
+locus resume
+locus route pause jev
+locus route resume jev
+locus stop
 ```
 
-Operator actions use `locusctl`.
-
-```bash
-locusctl route disable jev
-locusctl route enable jev
-
-locusctl drain
-locusctl undrain
-
-locusctl credential rotate openrouter/account-main
-locusctl governor inspect meta/model-a
-locusctl diagnose --last 30m
-
-locusctl stop --grace 30s
-```
-
-Commands return explicit outcomes and machine-readable output.
-
-Administrative changes are verified against the currently installed policy generation.
-
-## Terminal dashboard
-
-The TUI displays:
-
-- Provider health.
-- Active model streams.
-- Queue depth and admission wait.
-- Per-model effective concurrency.
-- Circuit breakers and rate limits.
-- Credential health.
-- Request throughput.
-- Input/output token rates.
-- Cache usage and provenance.
-- Spending.
-- Errors and retry outcomes.
-- Governor contractions and recovery.
-- Service and deployment state.
-
-It can inspect individual requests without exposing sensitive content.
-
-## Web interface
-
-The WebUI exposes the same operational capabilities through an authenticated interface.
-
-Major views:
-
-| View | Purpose |
-|---|---|
-| Overview | Overall gateway state and live health |
-| Providers | Configured upstreams and accounts |
-| Models | Availability, capabilities, and limits |
-| Traffic | Live requests, queues, streams, and throughput |
-| Routing | Policies, aliases, and decisions |
-| Orchestration | Parallel tasks, branches, synthesis, and verification |
-| Credentials | Binding and rotation metadata; never raw keys |
-| Security | Clients, permissions, denials, and audit events |
-| Accounting | Usage, budgets, costs, and unresolved liabilities |
-| Operations | Reload, drain, stop, release inspection, and diagnostics |
-| Diagnostics | Correlated execution traces and bottleneck attribution |
-
-The WebUI is a separate presentation surface, not another routing or policy authority.
-
----
-
-# 17. Configuration
-
-Locus uses declarative configuration with validated schemas.
-
-A fully configured installation remains understandable without editing source code.
-
-Illustrative target-state configuration:
-
-```toml
-[gateway]
-name = "locus"
-bind = "127.0.0.1"
-port = 18769
-profile = "production"
-
-[security]
-require_client_identity = true
-allow_public_bind = false
-allow_credential_passthrough = false
-require_operator_auth = true
-outbound_destinations = "allowlisted"
-
-[execution]
-max_active_requests = 128
-max_queue_wait_seconds = 30
-default_timeout_seconds = 120
-retry_unknown_execution = false
-
-[concurrency]
-isolation = "provider_account_model"
-fair_scheduling = true
-allow_capacity_borrowing = true
-protect_provider_reservations = true
-
-[streaming]
-enabled = true
-incremental_framing = true
-backpressure = true
-precommit_verification = true
-max_buffered_bytes_per_stream = 1048576
-
-[accounting]
-enabled = true
-durable = true
-uncertain_spend_policy = "retain"
-
-[observability]
-enabled = true
-content_logging = false
-metrics = true
-traces = true
-
-[[providers]]
-id = "meta"
-adapter = "meta"
-credential_ref = "credentials/meta/main"
-
-[[providers]]
-id = "freeinference"
-adapter = "freeinference"
-credential_ref = "credentials/fi/production"
-
-[[providers]]
-id = "openrouter"
-adapter = "openrouter"
-credential_ref = "credentials/openrouter/main"
-
-[[models]]
-alias = "coding/default"
-provider = "meta"
-model = "model-a"
-
-[[models]]
-alias = "reasoning/strong"
-provider = "freeinference"
-model = "model-b"
-
-[routes.coding]
-strategy = "priority"
-targets = [
-  "coding/default",
-  "reasoning/strong"
-]
-
-[orchestration.review]
-strategy = "ensemble"
-minimum_completed = 2
-verification = "independent"
-merge_policy = "evidence_weighted"
-```
-
-This configuration is a proposed full-product interface, not a claim that existing versions support the illustrated TOML schema.
-
-### Configuration lifecycle
-
-Locus supports:
-
-- Schema validation.
-- Dry-run planning.
-- Effective-policy previews.
-- Configuration generation IDs.
-- Atomic publication.
-- Rollback of rejected candidates.
-- In-flight generation pinning.
-- Nonsecret configuration fingerprints.
-- Administrative audit trails.
-
-Configuration changes cannot silently alter an already executing attempt's provider, credential, or accounting authority.
-
----
-
-# 18. Observability and Diagnostics
-
-Locus treats observability as part of correctness.
-
-A gateway must be able to explain **where time was spent and why a request succeeded, failed, or waited**.
-
-### Request trace
-
-```text
-Request: req-01982
-Client: muse-code
-Model: coding/default
-Target: meta/main/model-a
-
-Authentication       0.2 ms
-Routing              0.4 ms
-Budget preflight     0.6 ms
-Admission wait       1.8 ms
-Credential binding   0.3 ms
-Upstream connection  8.2 ms
-Upstream first event  312 ms
-Generation           1,240 ms
-Delivery             3.1 ms
-Settlement           0.8 ms
-
-Outcome: COMPLETED
-Attempts: 1
-Downstream: COMMITTED_COMPLETE
-Usage: PROVIDER_REPORTED
-```
-
-Metrics distinguish:
+Administrative operations use authenticated local control mechanisms.
 
-- Gateway queue delay.
-- HTTP worker contention.
-- Upstream connection establishment.
-- Provider first-byte and semantic-first-event delay.
-- Provider service time.
-- Stream processing overhead.
-- Downstream write blocking.
-- Retry/backoff delay.
-- Accounting settlement delay.
-
-### Attribution
-
-An error or slowdown can be attributed to a bounded scope:
-
-```text
-host
-gateway
-client
-provider
-account
-model
-credential
-route
-transport
-delivery
-accounting
-```
+Pausing a route prevents new dispatches to that route without requiring a second gateway instance.
 
-A model governor's contraction is accompanied by the exact observation basis, sample window, prior limit, new limit, and recovery policy.
+## 18. Security Boundaries
 
-### Privacy
+Locus is localhost-first and restricts gateway binding to loopback addresses in the documented deployment model.
 
-Prompts, secrets, and response contents are excluded from default operational logs.
+Its security responsibilities include:
 
-Metrics, timings, counts, policy identities, and provenance remain available in safe, structured forms.
+- Authenticating clients when enforceable identity is required.
+- Authorizing requested destinations before upstream contact.
+- Restricting which request headers may cross upstream.
+- Keeping gateway control credentials out of provider requests.
+- Keeping managed provider credentials isolated from client credentials.
+- Redacting known secret values from provider responses and diagnostic output.
+- Avoiding raw prompt and credential logging.
+- Bounding client-controlled request, event, identifier, and telemetry state.
+- Restricting credential handoffs through local operating-system authorization.
+- Refusing unsupported provider capabilities instead of silently degrading them.
+- Preserving request and credential ownership across rotation and reload.
+- Using secure transport for upstream credential delivery unless an explicit exception is configured.
 
----
+Locus is not intended to operate as an unrestricted public reverse proxy.
 
-# 19. Operational Lifecycle
+Its cooperative identity mode is appropriate only within the documented local trust boundary.
 
-Locus is a managed service with explicit operating states.
+## 19. Reliability and Resource Management
 
-```text
-STOPPED
-STARTING
-READY
-DEGRADED
-DRAINING
-STOPPING
-BLOCKED
-```
+Locus is designed for sustained, potentially concurrent AI workloads.
 
-Readiness represents the ability to serve configured core workloads safely, not merely the existence of an HTTP listener.
+It includes bounded inbound connections, request deadlines, streaming event limits, queue budgets, managed concurrency, circuit breakers, and cleanup of abandoned requests.
 
-### Startup
+Internal client and model tracking must remain bounded even when request identifiers are caller-controlled.
 
-Before accepting traffic, Locus verifies:
+Requests and reservations must be cleaned up reliably through cancellation, failure, timeout, and ordinary completion.
 
-- Executable artifact integrity.
-- Configuration validity.
-- Credential binding policy.
-- Required dependencies.
-- Accounting ownership.
-- Persistent state compatibility.
-- Provider adapter installation.
-- Control channel availability when required.
-- Required security and health policy state.
+The gateway also supports configurable upstream HTTP connection reuse for eligible provider adapters, avoiding unnecessary connection setup where compatibility has been established.
 
-### Graceful drain
+Operational correctness takes precedence over falsely reporting a request as completed or retrying a request with uncertain execution status.
 
-Drain stops new execution admission while permitting existing requests to finish within the configured policy.
+## 20. Deployment and Packaging
 
-Queued and retrying requests receive explicit cancellation or continuation decisions.
+Locus is a self-hosted Python application with a lightweight standard-library gateway core.
 
-### Shutdown
+Optional packages provide functionality such as encrypted credential storage and keyring integration.
 
-Shutdown follows one authoritative sequence:
+The project documents pinned dependencies, reproducible packaging, explicit provider adapters, and focused test suites.
 
-1. Mark the service draining.
-2. Stop admission of new work.
-3. Signal cancellable waits and pending background operations.
-4. Stop accepting HTTP requests.
-5. Wait for active executions within a bounded grace period.
-6. Persist execution outcomes and uncertain liabilities.
-7. Close owned resources and settle claims when safe.
-8. Report the actual shutdown result.
+The shared runaway guard is pinned to a verified source revision and packaged reproducibly for deployment.
 
-An incomplete drain is never reported as completed shutdown.
+Locus is operated as a local gateway service with an optional dashboard, durable state directory, and authenticated administrative controls.
 
-### Recovery
+## 21. Scope and Limitations
 
-After interruption, Locus reconstructs durable execution state and reconciles unresolved provider attempts.
+Locus coordinates inference traffic within its own process and machine.
 
-It never assumes an interrupted outbound request was not executed.
+It does not provide distributed admission coordination across multiple independent installations.
 
----
+It does not perform model inference itself.
 
-# 20. Deployment and Release Integrity
+It does not guarantee that an upstream provider will respond quickly.
 
-Locus releases are immutable, qualified artifacts.
+It does not arbitrarily replace requested models or ignore unsupported model capabilities.
 
-Each release records:
+It does not treat caller-declared labels as authenticated identities.
 
-- Product version.
-- Git source revision.
-- Source-tree digest.
-- Artifact digest.
-- Dependency-lock digest.
-- Configuration fingerprint.
-- Runtime policy generation.
-- Interpreter/runtime version.
-- Compatible state-schema versions.
-- Release qualification evidence.
+It does not automatically replay inference work when upstream execution may already have occurred.
 
-### Deployment models
+It does not make incomplete provider usage or pricing information appear authoritative.
 
-**Local workstation**
+It does not convert optional adapter, accounting, or monitoring components into enforced capabilities merely because their modules exist.
 
-A single local service serving desktop agents and applications.
+The scope of Locus is the responsible coordination of inference traffic, credentials, destinations, resources, and execution outcomes.
 
-**Dedicated server**
+## 22. Intended Result
 
-A managed host serving multiple authenticated clients.
+When fully realized, Locus provides one dependable local inference access layer shared by the applications on a machine.
 
-**Private remote access**
+Applications should be able to use their supported provider protocols while Locus transparently handles the operational responsibilities surrounding those requests.
 
-A single gateway accessed through explicitly secured private networking or authenticated tunneling.
+The system should:
 
-**Distributed execution**
+- Use available provider capacity effectively.
+- Keep independent clients from interfering unnecessarily with each other.
+- Avoid preventable rate limits and uncontrolled retry storms.
+- Maintain strong credential and account separation.
+- Preserve explicit model selection and requested capabilities.
+- Handle streaming and uncertain execution correctly.
+- Expose enough operational evidence to diagnose failures and capacity problems.
+- Enforce configured access and resource policies where supported.
+- Remain understandable, maintainable, and practical to operate.
 
-Multiple execution nodes controlled by one authoritative policy/accounting domain, with durable coordination and fencing where shared spending or admission state requires it.
+**Locus is the local control plane for AI inference traffic: one place to coordinate access, capacity, routing, credentials, reliability, and accountability across supported clients and providers.**
 
-### Rollback
+## Important distinctions from the current README
 
-Rollback restores an earlier executable artifact without pretending durable state has reverted.
+The idealization above consolidates capabilities the existing document explicitly describes. It does not mean the implementation already satisfies all of them.
 
-Schema compatibility, credential-health state, spending liabilities, and in-flight ownership are validated independently.
+The most material qualifications in the supplied README are:
 
-An older binary cannot take ownership of newer state it does not understand.
+| Capability                                | What the current README actually establishes                                   |
+| ----------------------------------------- | ------------------------------------------------------------------------------ |
+| Multi-provider adapters and model routing | Available and described as live-path integrated, but parts are opt-in          |
+| Hierarchical admission                    | Live integration exists, but not every tracked level is independently enforced |
+| Credential management                     | Live-path integration exists, opt-in, with pass-through fallback behavior      |
+| Per-client quotas                         | Requests-per-minute and daily input-token caps are enforced conditionally; concurrency and spend also depend on their documented opt-in paths |
+| Usage and cost budgets                    | Spend enforcement is live only in durable `enforce` mode with valid pricing and limits; usage remains observed in `observe` mode |
+| Request lifecycle                         | A newer deterministic lifecycle exists behind an opt-in switch                 |
+| Operational health and views              | Live integration described, but startup configuration is required              |
+| Configuration reload                      | Supported through optional authenticated hot reload                            |
+| Multi-machine coordination                | Not supported by the documented architecture                                   |
 
----
+There are also several documentation inconsistencies worth correcting: the README's older security summary claims Locus stores no credentials even though it now has a durable credential manager; its opening description emphasizes FreeInference despite the documented multi-provider infrastructure; and its language about complete observability and quotas overstates what is enabled or enforced by default.
 
-# 21. Runtime and Performance
+### My assessment of the intended product
 
-Locus uses Python as its primary policy, orchestration, and control implementation.
+I would characterize Locus as having six core responsibilities:
 
-Its execution architecture is designed around explicit thread ownership, bounded state, and minimal shared mutable hot-path work.
+1\. Gateway and routing
 
-The supported runtime matrix may include qualified conventional CPython and free-threaded CPython builds.
+Receive compatible inference requests and resolve them to explicitly permitted providers, accounts, credentials, and models.
 
-Free-threading is not assumed to provide correctness or faster networking by itself.
+2\. Capacity and scheduling
 
-### Performance objectives
+Coordinate shared inference resources, control concurrency, prioritize work, and adapt to provider capacity.
 
-- Independent provider scheduling.
-- Low-overhead request routing.
-- Bounded per-stream memory.
-- Minimal SSE parsing overhead.
-- Controlled upstream connection reuse.
-- Cancellation-aware I/O.
-- Predictable behavior under load.
-- Measurable tail-latency and throughput performance.
+3\. Identity and credential isolation
 
-A native data-plane implementation, including Go or Rust, may be introduced if controlled benchmarks demonstrate a worthwhile improvement.
+Authenticate clients where needed, enforce permissions, and protect provider/account credential boundaries.
 
-Such a data plane remains subordinate to the existing authoritative policy, credentials, lifecycle, and accounting contracts.
+4\. Request lifecycle and resilience
 
-**Locus does not become a multi-language platform merely for architectural novelty.**
+Handle streaming, failures, cancellation, safe retries, cooldowns, circuit breakers, and uncertain execution.
 
----
+5\. Accounting and observability
 
-# 22. Extensibility
+Measure traffic, utilization, token usage, costs, health, and errors; enforce supported resource budgets.
 
-Locus exposes stable interfaces for providers, policies, tools, and orchestration.
+6\. Operations and configuration
 
-### Provider adapter SDK
+Make the gateway straightforward to start, monitor, diagnose, configure, and administer locally.
 
-Implement a new provider without modifying the central request coordinator.
+That is the product boundary I would preserve. None of those six requires an additional orchestration framework, generalized agent system, distributed coordinator, or elaborate new abstraction hierarchy.
 
-Adapters expose capabilities, serialization, response parsing, terminal semantics, usage evidence, and error classification.
-
-### Routing policies
-
-Custom routing logic can select among already-authorized targets but cannot bypass the authorization engine.
-
-### Verification plugins
-
-Independent verifiers can attach structured evidence to an orchestration result.
-
-### Client SDKs
-
-Applications can integrate using standard API-compatible clients or a native Locus SDK for advanced features such as multiplexed streaming, parallel execution, and rich result provenance.
-
-### Events
-
-Locus emits typed operational events for routing, credential health, admission, attempts, settlement, governor changes, and orchestration completion.
-
-Events are structured, bounded, sanitized, and versioned.
-
-Extensions are sandboxed or explicitly trusted according to their privileges.
-
----
-
-# 23. Reliability Invariants
-
-The fully implemented product must satisfy these invariants.
-
-1. **No unauthorized dispatch.** No upstream operation occurs before required identity, policy, credential, and budget authorization.
-
-2. **No credential substitution.** A missing or exhausted credential cannot silently fall back to a different account or client's key.
-
-3. **No false independence.** Routes sharing actual upstream quotas or spending authority share the relevant account state.
-
-4. **No hidden cross-provider capacity theft.** A provider cannot consume another provider's reserved admission resources.
-
-5. **No unsupported capability translation.** Required semantics are preserved or the request is rejected.
-
-6. **No unsafe replay.** Potentially executed or committed operations are not retried without verified safety.
-
-7. **No fabricated completion.** EOF, HTTP 200, or partial content alone do not establish terminal success.
-
-8. **No double settlement.** Attempts, reservations, and spending are reconciled exactly once under durable ownership.
-
-9. **No silent uncertainty resolution.** Missing evidence remains unknown or explicitly conservatively accounted for.
-
-10. **No secret exposure.** Sensitive credentials and content do not enter ordinary diagnostics or unauthorized downstream output.
-
-11. **No unbounded stream memory.** Every stream has defined buffering and cancellation limits.
-
-12. **No misleading operational success.** Readiness, shutdown, deployment, and recovery report their actual state.
-
-13. **No unqualified governor feedback.** Model capacity decisions use attributable, compatible observations.
-
-14. **No mixed-generation execution.** An in-flight execution remains bound to the generation that authorized its work.
-
-15. **No unverified release activation.** The running artifact must match the qualified release evidence.
-
----
-
-# 24. Testing and Verification
-
-Locus uses multiple independent assurance layers.
-
-### Unit verification
-
-Pure policy functions, parsers, state machines, and accounting calculations.
-
-### Integration verification
-
-Full request lifecycles against deterministic mock upstreams.
-
-### Adversarial verification
-
-Malformed framing, oversized requests, credential confusion, concurrency races, partial execution, and corrupted durable state.
-
-### Concurrency verification
-
-Provider saturation, model isolation, slow readers, cancellation storms, simultaneous reloads, and mixed request types.
-
-### Failure injection
-
-Connection resets, partial sends, timeouts, quota failures, storage errors, process termination, and restart recovery.
-
-### Artifact qualification
-
-Tests run against the installed release artifact, not solely a development checkout.
-
-### Performance qualification
-
-Benchmark results include p50/p95/p99 latency, throughput, CPU, memory, contention, and the effect of saturated providers on unrelated workloads.
-
-### Live qualification
-
-Limited, controlled tests establish real provider interoperability without treating mock behavior as proof of upstream production behavior.
-
-A successful test run is necessary but not sufficient.
-
-A release is ready when its specified invariants are supported by executed evidence on the artifact being deployed.
-
----
-
-# 25. Explicit Non-Goals
-
-Locus does **not** attempt to become:
-
-- An AI model itself.
-- A foundation-model training platform.
-- A replacement for every native provider API.
-- A general-purpose container orchestrator.
-- A social network, marketplace, or hosted prompt-sharing service.
-- A full autonomous coding agent.
-- A universal truth engine that can guarantee the correctness of model output.
-- An unrestricted arbitrary HTTP proxy.
-- A credentials broker that silently substitutes access between users.
-- A system that sacrifices security or accounting correctness to maximize throughput.
-- A multi-language rewrite project without measured technical justification.
-
-Its purpose is to provide reliable, secure execution infrastructure and optional intelligence orchestration.
-
-It does not need to absorb the applications that depend on it.
-
----
-
-# 26. Product Success Criteria
-
-The finished Locus product is judged by externally observable results.
-
-**For developers:** existing clients can connect through one endpoint with minimal configuration, without losing required capabilities.
-
-**For operators:** provider health, capacity, cost, routing, and failures are visible and controllable.
-
-**For security:** clients and upstream credentials remain isolated under adversarial conditions.
-
-**For reliability:** partial execution, timeouts, retries, and shutdown never silently produce false completion or incorrect spending state.
-
-**For performance:** independent providers deliver their expected service levels even when another provider is saturated, within declared shared-host resource constraints.
-
-**For orchestration:** parallel inference and synthesis produce traceable, verifiable decisions rather than unsupported agreement scores.
-
-**For maintenance:** changes to providers, policies, interfaces, or runtime engines do not require rewriting the execution lifecycle.
-
-**For deployment:** one frozen artifact can be qualified, deployed, inspected, and rolled back without ambiguity about what is running.
-
----
-
-# 27. The End State
-
-Locus should eventually make the following entirely ordinary:
-
-```bash
-locus serve
-```
-
-Five providers become available through one local endpoint.
-
-Muse uses Meta as its preferred coding model.
-
-Hermes uses its configured inference profiles.
-
-Jeverb uses a separate, explicitly authorized credential and spending policy.
-
-Other agents can route to FreeInference, OpenRouter, or local models.
-
-Every model maintains its own concurrency and health domain.
-
-Every client has independent authorization and accounting.
-
-A slow provider does not silently damage another provider's service.
-
-A failed stream does not masquerade as completed output.
-
-A quota-exhausted key stops being dispatched until its actual recovery condition is satisfied.
-
-An operator can see what is happening, understand why, and safely change it.
-
-And when several models are useful, Locus can execute them concurrently, preserve their independent evidence, identify contradictions, verify what can be verified, and return a synthesized result whose provenance is inspectable.
-
-All without requiring applications to manage five different sets of APIs, credentials, queues, transports, and failure semantics.
-
----
-
-## LOCUS
-
-**One endpoint. Independent providers. Explicit authority. Verifiable execution.**
-
-*Infrastructure for intelligence, without surrendering control of it.*
-
+The primary path to realizing the ideal version of Locus is completing and unifying the capabilities already described—not adding another layer of functionality. In particular, the difference between implemented, enabled, tracked, and enforced needs to disappear wherever the specification actually requires enforcement.

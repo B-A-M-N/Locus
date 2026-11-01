@@ -8,13 +8,31 @@ import signal
 import sys
 import threading
 
-from gateway.config import ConfigFileError, GatewayConfig, build_config_from_file
+from gateway.config import (
+    ConfigFileError, GatewayConfig, active_generation_config,
+    build_config_from_file,
+)
+from gateway.environment import gateway_env
 from gateway.runtime.composition import (
     RuntimePublicationError,
     record_startup_source,
 )
 from gateway.runtime.serve import serve_gateway
 from gateway.runtime.startup import initialize_gateway_runtime
+
+
+def _credential_rotation_requires_validation(handler) -> bool:
+    """Read the active generation's managed-credential rotation policy."""
+    active_config = active_generation_config(handler)
+    return (
+        getattr(active_config, "security_profile", "compatibility")
+        == "hardened"
+        and not getattr(
+            active_config,
+            "allow_unverified_credential_rotation",
+            False,
+        )
+    )
 
 
 def run_gateway_cli(
@@ -25,19 +43,24 @@ def run_gateway_cli(
     log_file_factory,
     stop_receipt,
     log_path_factory,
+    argv=None,
 ):
     """Parse process options, initialize runtime, then start serving."""
-    parser = argparse.ArgumentParser(description="FreeInference local gateway")
-    parser.add_argument("--port", type=int, default=None)
-    parser.add_argument("--bind", default=None)
-    parser.add_argument("--upstream", default=None)
-    parser.add_argument("--log-file", default=None)
+    parser = argparse.ArgumentParser(description="Locus local inference gateway")
+    parser.add_argument("--port", type=int, default=None,
+                        help="port to listen on (default: 18769)")
+    parser.add_argument("--bind", default=None,
+                        help="local address to listen on (default: 127.0.0.1)")
+    parser.add_argument("--upstream", default=None,
+                        help="inference service URL")
+    parser.add_argument("--log-file", default=None,
+                        help="where to save request diagnostics")
     parser.add_argument(
         "--config", default=None,
-        help="TOML configuration file; keys present in the file override "
-        "FI_GW_* environment variables, and explicit CLI flags override it",
+        help="TOML settings file; values override LOCUS_* environment "
+        "settings, and command-line options override the file",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.config is not None:
         try:
@@ -67,13 +90,13 @@ def run_gateway_cli(
 
     initialize_gateway_runtime(config, handler, parser)
     credential_receiver = None
-    credential_socket = os.environ.get("FI_GW_CREDENTIAL_SOCKET", "").strip()
+    credential_socket = (gateway_env("CREDENTIAL_SOCKET", "") or "").strip()
     if credential_socket:
         if handler.credential_manager is None:
             parser.error(
                 "FI_GW_CREDENTIAL_SOCKET requires FI_GW_CREDENTIAL_MANAGER=1"
             )
-        raw_uids = os.environ.get("FI_GW_CREDENTIAL_UIDS", "").strip()
+        raw_uids = (gateway_env("CREDENTIAL_UIDS", "") or "").strip()
         try:
             allowed_uids = {
                 int(item.strip(), 10) for item in raw_uids.split(",")
@@ -83,8 +106,12 @@ def run_gateway_cli(
                 raise ValueError("empty or negative UID list")
             from gateway.credentials.recipient import CredentialRecipient
 
+            def _require_provider_validation():
+                return _credential_rotation_requires_validation(handler)
+
             credential_receiver = CredentialRecipient(
                 handler.credential_manager, credential_socket, allowed_uids,
+                require_provider_validation=_require_provider_validation,
             )
         except Exception as exc:
             parser.error(

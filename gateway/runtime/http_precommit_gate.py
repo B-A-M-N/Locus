@@ -31,7 +31,8 @@ def _precommit_best_effort_enabled() -> bool:
     Read live so tests can pin/unpin per case. Default fail-closed.
     """
     try:
-        return os.environ.get("FI_GW_PRECOMMIT_BEST_EFFORT", "0") == "1"
+        from gateway.environment import gateway_env
+        return gateway_env("PRECOMMIT_BEST_EFFORT", "0") == "1"
     except Exception:
         return False
 

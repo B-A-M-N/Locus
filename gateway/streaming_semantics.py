@@ -4,13 +4,27 @@ from __future__ import annotations
 from typing import Any, List, Optional, Tuple
 
 from gateway.guard import _RG
-from gateway.streaming_sse import _parse_sse_event
+from gateway.streaming_sse import (
+    _parse_sse_event, _sse_data_has_structured_json_error,
+)
 
 
 def _sse_terminal_result(event: bytes, endpoint: str) -> Tuple[Optional[str], Optional[str]]:
     parsed = _parse_sse_event(event)
     names = {parsed["event"]} if parsed["event"] else set()
     payload = parsed["json"]
+    data = parsed["data"]
+    # These provider endpoints use JSON objects for every SSE data event;
+    # chat completions additionally allow the literal [DONE] sentinel.
+    # Preserve framing of valid event-only/comment frames, but classify
+    # malformed JSON and scalar/array JSON as protocol failure so a later
+    # terminal marker cannot turn a corrupt stream into clean completion.
+    structured_sse = any(path in endpoint for path in (
+        "/v1/messages", "/v1/chat/completions", "/v1/responses",
+    ))
+    malformed_data = bool(
+        structured_sse and _sse_data_has_structured_json_error(data, payload)
+    )
     if isinstance(payload, dict):
         kind = payload.get("type") or payload.get("event")
         if kind:
@@ -19,7 +33,7 @@ def _sse_terminal_result(event: bytes, endpoint: str) -> Tuple[Optional[str], Op
         if isinstance(response, dict) and (response.get("status") or response.get("type")):
             names.add(str(response.get("status") or response.get("type")))
     short = {name.split(".", 1)[-1] for name in names}
-    failed = bool({"failed", "error"} & short)
+    failed = bool({"failed", "error"} & short) or malformed_data
     completed = bool({"completed", "complete"} & short)
     if "/v1/messages" in endpoint:
         completed = completed or "message_stop" in names
@@ -164,13 +178,16 @@ def _payload_has_tool(payload: Any) -> bool:
             return any(has_tool(item, depth + 1) for item in node)
         if not isinstance(node, dict):
             return False
-        if node.get("type") in {"tool_use", "function_call", "tool_call", "custom_tool_call"}:
+        if node.get("type") in {
+                "tool_use", "function_call", "tool_call", "custom_tool_call",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done"}:
             return True
         if node.get("tool_calls"):
             return True
         return any(has_tool(value, depth + 1) for key, value in node.items()
                    if key in {"content", "content_block", "delta", "message",
-                              "output", "response", "choices"})
+                              "item", "output", "response", "choices"})
 
     try:
         return bool(has_tool(payload))

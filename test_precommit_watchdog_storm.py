@@ -11,6 +11,7 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from gateway.runtime import http as runtime_http
@@ -59,6 +60,41 @@ def make_state(generation=7, window=1 << 20):
 
 
 class WatchdogOwnershipTests(unittest.TestCase):
+    def test_failed_precommit_records_elapsed_hold_for_diagnostics(self):
+        from gateway.runtime.http_precommit import PrecommitController
+
+        state = {
+            "gate_lock": threading.Lock(),
+            "precommit_gate": None,
+            "first_upstream_byte_monotonic": 10.0,
+            "precommit_hold_ms": None,
+        }
+        controller = PrecommitController(SimpleNamespace(
+            state=state, grace_seconds=15.0))
+        with mock.patch(
+                "gateway.runtime.http_precommit.time.monotonic",
+                return_value=13.25):
+            self.assertFalse(controller.fail_gate_closed("stall"))
+        self.assertEqual(state["precommit_hold_ms"], 3250.0)
+        self.assertEqual(state["precommit_error"], "stall")
+
+    def test_idle_pump_deadline_records_precommit_hold_duration(self):
+        from gateway.runtime.http_precommit import PrecommitController
+
+        state, gate = make_state()
+        state["first_upstream_byte_monotonic"] = 10.0
+        state["precommit_hold_ms"] = None
+        gate.append_chunk(b"withheld", grace_s=15.0)
+        gate.deadline = 10.0
+        handler = SimpleNamespace(_client_is_disconnected=lambda: False)
+        controller = PrecommitController(SimpleNamespace(
+            state=state, handler=handler, grace_seconds=15.0))
+        with mock.patch(
+                "gateway.runtime.http_precommit.time.monotonic",
+                return_value=13.25):
+            self.assertFalse(controller.pump_wait_tick())
+        self.assertEqual(state["precommit_hold_ms"], 3250.0)
+
     def setUp(self):
         FakeTimer.created = []
 

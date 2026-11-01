@@ -24,6 +24,7 @@ dist/
 
 # Local tooling and editor scratch. None of these belong in the distribution.
 .coverage
+.qualification/
 htmlcov/
 .venv/
 .venv-smoke/

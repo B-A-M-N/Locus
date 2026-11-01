@@ -252,6 +252,15 @@ class TestAliasResolution(unittest.TestCase):
 
 
 class TestModelRegistry(unittest.TestCase):
+    def test_input_token_limits_in_model_metadata_are_validated(self) -> None:
+        caps = ModelCapabilities(metadata={
+            "input_token_hard_limit": 128_000,
+            "input_token_warn_limit": 64_000,
+        })
+        self.assertEqual(caps.metadata["input_token_hard_limit"], 128_000)
+        with self.assertRaisesRegex(ValueError, "non-negative integer"):
+            ModelCapabilities(metadata={"input_token_hard_limit": True})
+
     def test_catalog_is_sorted_and_complete(self) -> None:
         catalog = make_registry().catalog()
         self.assertEqual([entry["model_id"] for entry in catalog],
@@ -481,6 +490,18 @@ class TestRoutingFilterChain(unittest.TestCase):
 
 
 class TestRoutingDecision(unittest.TestCase):
+    def test_context_capacity_unknown_is_explicitly_recorded(self) -> None:
+        registry = ModelRegistry([ModelSpec(
+            model_id="unbounded", provider="alpha", account="prod",
+            capabilities=ModelCapabilities(context_window=None),
+            upstream_model_id="alpha/unbounded",
+        )])
+        decision = Router(
+            registry, RoutingPolicy(preferred_targets=("unbounded",)),
+        ).resolve("unbounded", permissions=full_permissions(), context_tokens=100)
+        self.assertEqual(decision.context_capacity, "unknown")
+        self.assertEqual(decision.as_dict()["context_capacity"], "unknown")
+
     # INVARIANT 9: the decision explains every rejected candidate.
     def test_decision_records_rejections_with_reasons(self) -> None:
         router = make_router(

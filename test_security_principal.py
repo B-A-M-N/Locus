@@ -186,6 +186,7 @@ class TestPrincipalQuota(unittest.TestCase):
                 "max_daily_spend_usd",
                 "max_monthly_spend_usd",
                 "max_input_tokens_per_day",
+                "max_input_tokens_per_request",
             ),
         )
 
@@ -219,6 +220,7 @@ class TestPrincipalQuota(unittest.TestCase):
                 "max_daily_spend_usd": 0.0,
                 "max_monthly_spend_usd": 0.0,
                 "max_input_tokens_per_day": 0,
+                "max_input_tokens_per_request": 0,
             },
         )
         limited = PrincipalQuota.from_mapping(empty.as_dict())

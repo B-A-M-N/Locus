@@ -129,6 +129,10 @@ class GatewayBoundaryTests(unittest.TestCase):
         self.config = GatewayConfig(
             upstream=self.url("production"),
             upstreams={"staging": self.url("staging")},
+            environment_providers={
+                "freeinference": "freeinference",
+                "staging": "freeinference_staging",
+            },
             max_retries_small=2,
             retry_base_seconds=0,
             retry_max_seconds=0,
@@ -326,7 +330,11 @@ class GatewayBoundaryTests(unittest.TestCase):
                         break
                     time.sleep(0.01)
                 self.assertIsNotNone(entry, "redirect request log was not written")
-                self.assertEqual(entry["provider_id"], "staging" if source_name == "staging" else "freeinference")
+                self.assertEqual(
+                    entry["provider_id"],
+                    "freeinference_staging" if source_name == "staging"
+                    else "freeinference",
+                )
                 self.assertEqual(entry["endpoint_id"], self.url(source_name) + "/")
                 self.assertEqual(entry["upstream_status"], redirect_status)
                 self.assertEqual(entry["downstream_status"], 502)
@@ -387,12 +395,25 @@ class GatewayBoundaryTests(unittest.TestCase):
                     target_environment = "freeinference" if target_name == "production" else "staging"
                     self.reset_controller(target_environment)
                     self.states[source_name].configure(status=status_code)
+                    before_source = len(self.states[source_name].snapshot())
                     before_target = len(self.states[target_name].snapshot())
                     prefix = "" if source_name == "production" else "/staging"
-                    gateway_status, _headers, _body = self.request(
+                    gateway_status, _headers, response_body = self.request(
                         f"{prefix}/v1/models", token=f"{source_name}-synthetic"
                     )
-                    self.assertEqual(gateway_status, status_code)
+                    # A generic upstream 429 does not prove that inference
+                    # did not execute. Preserve uncertainty and do not replay.
+                    expected_status = 504 if status_code == 429 else status_code
+                    self.assertEqual(gateway_status, expected_status)
+                    self.assertEqual(
+                        len(self.states[source_name].snapshot()),
+                        before_source + 1,
+                    )
+                    if status_code == 429:
+                        self.assertEqual(
+                            json.loads(response_body)["error_code"],
+                            "UPSTREAM_OUTCOME_UNCERTAIN",
+                        )
                     self.assertEqual(len(self.states[target_name].snapshot()), before_target)
                     self.assertEqual(
                         self.controllers[target_name if target_name == "staging" else "freeinference"]

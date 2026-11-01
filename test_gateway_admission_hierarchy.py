@@ -190,6 +190,7 @@ class TestGatewayWideSharedBudget(SharedBudgetTestBase):
         for i, t in enumerate(others):
             a.release(client=f"c{i + 1}", model="m", ticket=t)
 
+
     def test_direct_budget_double_release_recorded(self):
         budget = self.budget()
         reservation = budget.reserve("c0", "prov", "m")
@@ -223,6 +224,255 @@ class TestGatewayWideSharedBudget(SharedBudgetTestBase):
         status = controller.get_status()
         self.assertIsNone(status["shared_budget"])
         self.assertEqual(status["gateway_wide_active"], 0)
+
+
+class TestSharedReleaseFailureConsistency(SharedBudgetTestBase):
+    """A failed shared release must leave a retryable ownership state."""
+
+    def _admitted(self):
+        config = make_config(max_concurrent_global=1,
+                             max_concurrent_per_client=1,
+                             max_concurrent_per_model=1)
+        budget = self.budget(config)
+        controller = self.controller(config, budget)
+        ticket = controller.acquire(client="release-fixture", model="m")
+        self.assertIsNotNone(ticket)
+        return controller, budget, ticket
+
+    def test_shared_release_failure_before_commit_can_be_retried(self):
+        controller, budget, ticket = self._admitted()
+        original_release = budget.release
+
+        def fail_before_commit(_reservation):
+            raise RuntimeError("injected failure before shared release")
+
+        budget.release = fail_before_commit
+        try:
+            with self.assertRaisesRegex(RuntimeError, "before shared release"):
+                controller.release(client="release-fixture", model="m",
+                                   ticket=ticket)
+        finally:
+            budget.release = original_release
+
+        self.assertFalse(getattr(ticket, "_released", False))
+        self.assertFalse(ticket._shared_reservation._released)
+        self.assertEqual(controller._active_count, 1)
+        self.assertEqual(budget.gateway_active, 1)
+
+        controller.release(client="release-fixture", model="m", ticket=ticket)
+        self.assertTrue(ticket._released)
+        self.assertEqual(controller._active_count, 0)
+        self.assertEqual(budget.gateway_active, 0)
+        self.assertEqual(controller._accounting_anomalies, 0)
+        self.assertEqual(budget.accounting_anomalies, 0)
+
+    def test_peer_wakeup_exception_does_not_suppress_other_waiters(self):
+        config = make_config(max_concurrent_global=1,
+                             max_concurrent_per_client=4,
+                             max_queue_size=4)
+        budget = self.budget(config)
+        owner = self.controller(config, budget)
+        broken_peer = self.controller(config, budget)
+        healthy_peer = self.controller(config, budget)
+        active = owner.acquire(client="owner", model="m")
+        broken_wait = broken_peer.request_admission(
+            client="broken", model="m", timeout=5)
+        healthy_wait = healthy_peer.request_admission(
+            client="healthy", model="m", timeout=5)
+        self.assertFalse(broken_wait.is_set())
+        self.assertFalse(healthy_wait.is_set())
+
+        original_wake = broken_peer._wake_from_shared_release
+        broken_peer._wake_from_shared_release = lambda: (_ for _ in ()).throw(
+            RuntimeError("injected peer notification failure"))
+        try:
+            owner.release(client="owner", model="m", ticket=active)
+        finally:
+            broken_peer._wake_from_shared_release = original_wake
+
+        # The faulting peer does not abort the fanout; a healthy peer still
+        # receives and claims the one newly freed shared slot.
+        self.assertTrue(healthy_wait.is_set())
+        self.assertFalse(broken_wait.is_set())
+        self.assertEqual(budget.gateway_active, 1)
+        self.assertEqual(budget.snapshot()["wake_failures"], 1)
+
+        healthy_peer.release(
+            client="healthy", model="m", ticket=healthy_wait)
+        self.assertTrue(broken_wait.is_set())
+        broken_peer.release(client="broken", model="m", ticket=broken_wait)
+        self.assertEqual(budget.gateway_active, 0)
+
+    def test_dispatcher_exception_still_wakes_releasing_controller_queue(self):
+        config = make_config(max_concurrent_global=1,
+                             max_concurrent_per_client=4,
+                             max_queue_size=4)
+        budget = self.budget(config)
+        owner = self.controller(config, budget)
+        peer = self.controller(config, budget)
+        active = owner.acquire(client="owner", model="m")
+        own_wait = owner.request_admission(
+            client="own-wait", model="m", timeout=5)
+        peer_wait = peer.request_admission(
+            client="peer-wait", model="m", timeout=5)
+        original_dispatch = budget.wake_waiters
+
+        def fail_dispatcher(*, exclude=None):
+            raise RuntimeError("injected shared wake dispatcher failure")
+
+        budget.wake_waiters = fail_dispatcher
+        try:
+            # Release is committed, so notification failure is not reported
+            # as a failed release and cannot suppress this controller's wake.
+            owner.release(client="owner", model="m", ticket=active)
+        finally:
+            budget.wake_waiters = original_dispatch
+
+        self.assertTrue(own_wait.is_set())
+        self.assertFalse(peer_wait.is_set())
+        self.assertEqual(budget.gateway_active, 1)
+        self.assertEqual(budget.snapshot()["wake_failures"], 1)
+        owner.release(client="own-wait", model="m", ticket=own_wait)
+        self.assertTrue(peer_wait.is_set())
+        peer.release(client="peer-wait", model="m", ticket=peer_wait)
+        self.assertEqual(budget.gateway_active, 0)
+
+    def test_shared_release_post_commit_error_finishes_local_release(self):
+        controller, budget, ticket = self._admitted()
+        original_release = budget.release
+
+        def fail_after_commit(reservation):
+            original_release(reservation)
+            raise RuntimeError("injected notification failure after commit")
+
+        budget.release = fail_after_commit
+        try:
+            controller.release(client="release-fixture", model="m",
+                               ticket=ticket)
+        finally:
+            budget.release = original_release
+
+        self.assertTrue(ticket._released)
+        self.assertIsNone(ticket._shared_reservation)
+        self.assertEqual(controller._active_count, 0)
+        self.assertEqual(budget.gateway_active, 0)
+        self.assertEqual(controller._accounting_anomalies, 0)
+        self.assertEqual(budget.accounting_anomalies, 0)
+
+    def test_partial_counter_update_rolls_back_before_retry(self):
+        config = make_config(max_concurrent_global=2,
+                             max_concurrent_per_client=2,
+                             max_concurrent_per_model=2)
+        budget = self.budget(config)
+        controller = self.controller(config, budget)
+        first = controller.acquire(client="release-fixture", model="m")
+        second = controller.acquire(client="release-fixture", model="m")
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        before = budget.snapshot()
+
+        class FailOneModelDecrement(dict):
+            failed = False
+
+            def __setitem__(self, key, value):
+                if not self.failed:
+                    self.failed = True
+                    raise RuntimeError("injected mid-release counter failure")
+                return super().__setitem__(key, value)
+
+        original_models = budget._active_by_model
+        budget._active_by_model = FailOneModelDecrement(original_models)
+        with self.assertRaisesRegex(RuntimeError, "mid-release"):
+            controller.release(client="release-fixture", model="m",
+                               ticket=first)
+
+        after_fault = budget.snapshot()
+        self.assertEqual(after_fault["gateway_wide"], before["gateway_wide"])
+        self.assertEqual(after_fault["active_by_model"], before["active_by_model"])
+        self.assertFalse(getattr(first, "_released", False))
+        self.assertEqual(controller._active_count, 2)
+
+        controller.release(client="release-fixture", model="m", ticket=first)
+        controller.release(client="release-fixture", model="m", ticket=second)
+        self.assertEqual(controller._active_count, 0)
+        self.assertEqual(budget.gateway_active, 0)
+        self.assertEqual(budget.accounting_anomalies, 0)
+
+    def test_failed_release_restores_half_open_probe_ownership(self):
+        config = make_config(max_concurrent_global=2,
+                             max_concurrent_per_client=2,
+                             max_concurrent_per_model=2)
+        budget = self.budget(config)
+        controller = self.controller(config, budget)
+        route = controller._route("m")
+        route.state = "HALF_OPEN"
+        route.half_open_probes = 0
+        ticket = controller.acquire(client="probe", model="m", timeout=0)
+        self.assertIsNotNone(ticket)
+        self.assertTrue(ticket._recovery_probe)
+        self.assertEqual(route.half_open_probes, 1)
+
+        class FailOnce(dict):
+            failed = False
+
+            def __setitem__(self, key, value):
+                if not self.failed:
+                    self.failed = True
+                    raise RuntimeError("injected release update failure")
+                return super().__setitem__(key, value)
+
+        controller._active_by_priority = FailOnce(
+            controller._active_by_priority)
+        with self.assertRaisesRegex(RuntimeError, "release update failure"):
+            controller.release(client="probe", model="m", ticket=ticket)
+
+        self.assertFalse(getattr(ticket, "_released", False))
+        self.assertTrue(ticket._recovery_probe)
+        self.assertEqual(route.half_open_probes, 1)
+        self.assertEqual(controller._active_count, 1)
+        self.assertEqual(budget.gateway_active, 1)
+
+        controller.release(client="probe", model="m", ticket=ticket)
+        self.assertTrue(getattr(ticket, "_released", False))
+        self.assertFalse(ticket._recovery_probe)
+        self.assertEqual(route.half_open_probes, 0)
+        self.assertEqual(controller._active_count, 0)
+        self.assertEqual(budget.gateway_active, 0)
+
+    def test_local_counter_failure_rolls_back_before_shared_release(self):
+        config = make_config(max_concurrent_global=2,
+                             max_concurrent_per_client=2,
+                             max_concurrent_per_model=2)
+        budget = self.budget(config)
+        controller = self.controller(config, budget)
+        first = controller.acquire(client="local-fixture", model="m")
+        second = controller.acquire(client="local-fixture", model="m")
+
+        class FailOneLocalModelDecrement(dict):
+            failed = False
+
+            def __setitem__(self, key, value):
+                if not self.failed:
+                    self.failed = True
+                    raise RuntimeError("injected local counter failure")
+                return super().__setitem__(key, value)
+
+        controller._active_by_model = FailOneLocalModelDecrement(
+            controller._active_by_model)
+        with self.assertRaisesRegex(RuntimeError, "local counter failure"):
+            controller.release(client="local-fixture", model="m", ticket=first)
+
+        self.assertEqual(controller._active_count, 2)
+        self.assertEqual(budget.gateway_active, 2)
+        self.assertFalse(getattr(first, "_released", False))
+        self.assertFalse(first._shared_reservation._released)
+
+        controller.release(client="local-fixture", model="m", ticket=first)
+        controller.release(client="local-fixture", model="m", ticket=second)
+        self.assertEqual(controller._active_count, 0)
+        self.assertEqual(budget.gateway_active, 0)
+        self.assertEqual(controller._accounting_anomalies, 0)
+        self.assertEqual(budget.accounting_anomalies, 0)
 
 
 class TestPerClientSharedDimension(SharedBudgetTestBase):
@@ -1054,10 +1304,47 @@ class TestProductionLogicalRPMWiring(SharedBudgetTestBase):
         self._admit_release(host, "alice", "m", None)
         import unittest.mock
         from gateway.observability.logentry import RequestLogEntry
+        entry = RequestLogEntry()
+        diagnostic = {}
         refused = host._admit_request(
-            RequestLogEntry(), "alice", 1, "m", 5.0,
-            result_diagnostic={}, logical=None)
+            entry, "alice", 1, "m", 5.0,
+            result_diagnostic=diagnostic, logical=None)
         self.assertIsNone(refused)
+        self.assertFalse(entry.entered_queue)
+        self.assertTrue(entry.admission_denied)
+        self.assertEqual(entry.queue_wait_ms, 0.0)
+        self.assertEqual(entry.queue_rejection_reason, "client_rate_limit")
+
+    def test_queue_evidence_starts_only_after_actual_queue_insertion(self):
+        from gateway.admission import AdmissionController
+        from gateway.observability.logentry import RequestLogEntry
+
+        controller = AdmissionController(_rpm_config(max_concurrent_global=1))
+        host = _CoordinatorHost(controller)
+        held = controller.acquire("holder", model="m", timeout=1)
+        self.assertIsNotNone(held)
+        entry = RequestLogEntry()
+        result = []
+        waiter = threading.Thread(target=lambda: result.append(
+            host._admit_request(entry, "waiter", 1, "m", 2.0,
+                                result_diagnostic={})))
+        waiter.start()
+        deadline = time.monotonic() + 1
+        while not getattr(controller, "_queue", ()) and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertTrue(controller._queue)
+        time.sleep(0.02)
+        controller.release("holder", 1, "m", ticket=held)
+        waiter.join(timeout=2)
+
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(len(result), 1)
+        self.assertIsNotNone(result[0])
+        self.assertTrue(entry.entered_queue)
+        self.assertFalse(entry.admission_denied)
+        self.assertGreaterEqual(entry.queue_wait_ms, 15)
+        self.assertGreaterEqual(entry.admission_wait_ms, entry.queue_wait_ms)
+        controller.release("waiter", 1, "m", ticket=result[0])
 
     def test_client_rpm_is_global_across_providers(self):
         budget = self.budget(_rpm_config(

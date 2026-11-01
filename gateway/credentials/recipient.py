@@ -10,11 +10,14 @@ import socketserver
 import stat
 import struct
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Iterable, Mapping
 
 from gateway.credentials.manager import CredentialManager
-from gateway.credentials.store import ConflictingOperationError
+from gateway.credentials.store import (
+    ConflictingOperationError, CredentialValidationRequired,
+)
 
 MAX_REQUEST_BYTES = 24 * 1024
 _IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
@@ -25,7 +28,7 @@ _OPERATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 #: allowlist for the SeqPass recipient, as comma-separated
 #: ``provider:account`` pairs. Unset or blank means no destination
 #: restriction beyond peer-UID allowlisting.
-CREDENTIAL_TARGETS_ENV = "FI_GW_CREDENTIAL_TARGETS"
+CREDENTIAL_TARGETS_ENV = "LOCUS_CREDENTIAL_TARGETS"
 
 
 def allowed_targets_from_env(
@@ -39,7 +42,8 @@ def allowed_targets_from_env(
     material is read or returned — only provider/account identities.
     """
     source = os.environ if environ is None else environ
-    raw = (source.get(CREDENTIAL_TARGETS_ENV) or "").strip()
+    from gateway.environment import gateway_env
+    raw = (gateway_env(CREDENTIAL_TARGETS_ENV, "", environ=source) or "").strip()
     if not raw:
         return None
     targets = set()
@@ -113,6 +117,7 @@ class _CredentialHandler(socketserver.StreamRequestHandler):
     manager: CredentialManager
     allowed_uids: frozenset[int]
     allowed_targets: frozenset[tuple[str, str]] | None
+    require_provider_validation: Callable[[], bool] | bool
 
     def handle(self) -> None:
         self.connection.settimeout(5.0)
@@ -154,10 +159,14 @@ class _CredentialHandler(socketserver.StreamRequestHandler):
             return {"ok": False, "error": "unauthorized_destination"}
         try:
             if op == "apply":
+                require_validation = self.require_provider_validation
+                if callable(require_validation):
+                    require_validation = require_validation()
                 (record, applied, changed,
                  replayed) = self.manager.install_active_idempotent(
                     operation_id, provider, account, credential,
                     actor="seqpass-recipient",
+                    require_provider_validation=bool(require_validation),
                 )
                 if record is None:
                     return {"ok": True, "applied": applied,
@@ -171,6 +180,8 @@ class _CredentialHandler(socketserver.StreamRequestHandler):
             )
         except ConflictingOperationError:
             return {"ok": False, "error": "conflicting_operation"}
+        except CredentialValidationRequired:
+            return {"ok": False, "error": "provider_validation_required"}
         if record is None:
             return {"ok": True, "applied": False, "replayed": replayed}
         return _record_response(
@@ -251,6 +262,7 @@ class CredentialRecipient:
         path: str,
         allowed_uids: Iterable[int],
         allowed_targets: Iterable[tuple[str, str]] | None = None,
+        require_provider_validation: Callable[[], bool] | bool = False,
     ):
         socket_path = Path(path)
         _validate_parent(socket_path)
@@ -269,11 +281,17 @@ class CredentialRecipient:
             if allowed_targets is not None
             else None
         )
+        policy_callback = require_provider_validation
+        if callable(policy_callback):
+            # Functions stored on a dynamic handler class become bound
+            # methods; keep the zero-argument runtime policy callback static.
+            policy_callback = staticmethod(policy_callback)
 
         handler_type = type(
             "BoundCredentialHandler", (_CredentialHandler,),
             {"manager": manager, "allowed_uids": allowed,
-             "allowed_targets": targets},
+             "allowed_targets": targets,
+             "require_provider_validation": policy_callback},
         )
         parent_fd = os.open(
             socket_path.parent,

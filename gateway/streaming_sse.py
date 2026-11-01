@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Union
 
 
 class SSEFrameTooLarge(ValueError):
@@ -38,8 +38,31 @@ def _parse_sse_event(event: bytes) -> Dict[str, Any]:
     return {"event": event_type, "data": data, "json": parsed}
 
 
-def _find_sse_boundary(buf: bytes, start: int = 0, eof: bool = False) -> tuple[int, int] | None:
+def _sse_data_has_structured_json_error(data: str, payload: Any) -> bool:
+    """Whether a non-object SSE payload is malformed/invalid structured JSON.
+
+    Some legacy and provider streams carry opaque text in ``data:`` fields.
+    Keep those frames compatible. When the field is JSON-shaped (or decoded
+    as a valid JSON scalar/array), require the protocol's object payload; this
+    catches malformed objects and non-object JSON without treating ordinary
+    text such as ``data: first`` as a protocol violation.
+    """
+    if not data or data == "[DONE]" or isinstance(payload, dict):
+        return False
+    stripped = data.lstrip()
+    return (
+        stripped.startswith(("{", "[", '"'))
+        or payload != data
+    )
+
+
+def _find_sse_boundary(
+    buf: Union[bytes, bytearray], start: int = 0, eof: bool = False,
+) -> tuple[int, int] | None:
     """Locate the first blank-line SSE event boundary in ``buf``.
+
+    Bytes-like input includes ``bytearray``, allowing incremental consumers
+    to scan their pending buffer without copying it first.
 
     Recognizes CR, LF, and CRLF line endings independently per line
     (SSE allows any of the three, mixed freely), so ``\\r\\r``,
@@ -94,39 +117,54 @@ def _iter_sse_events(chunks, max_event_size: int = 1024 * 1024):
     if max_event_size <= 0:
         raise ValueError("max_event_size must be positive")
     pending = bytearray()
+    scan_from = 0
     for chunk in chunks:
         pending.extend(chunk)
-        while True:
-            found = _find_sse_boundary(bytes(pending))
+        consumed = 0
+        while scan_from < len(pending):
+            found = _find_sse_boundary(pending, scan_from)
             if found is None:
-                if len(pending) > max_event_size:
-                    raise SSEFrameTooLarge(
-                        f"upstream SSE event exceeded {max_event_size} bytes"
-                    )
                 break
             boundary, separator_size = found
-            if boundary + separator_size > max_event_size:
+            end = boundary + separator_size
+            if end - consumed > max_event_size:
                 raise SSEFrameTooLarge(
                     f"upstream SSE event exceeded {max_event_size} bytes"
                 )
-            event = bytes(pending[:boundary + separator_size])
-            del pending[:boundary + separator_size]
+            event = bytes(pending[consumed:end])
+            consumed = end
+            scan_from = end
             if event:
                 yield event
+        if consumed:
+            # Compact once per input chunk, not once per event.
+            del pending[:consumed]
+        # A CR/LF/CRLF delimiter spans at most four bytes. Only that overlap
+        # needs another scan when the next transport chunk arrives.
+        scan_from = max(0, len(pending) - 4)
+        if len(pending) > max_event_size:
+            raise SSEFrameTooLarge(
+                f"upstream SSE event exceeded {max_event_size} bytes"
+            )
     # Stream end: a trailing lone CR can no longer be half of a split
     # CRLF, so resolve it as a terminator instead of stranding the
     # complete event before it. Genuinely unterminated tail data is
     # still discarded, never yielded as an event.
-    while pending:
-        found = _find_sse_boundary(bytes(pending), eof=True)
+    consumed = 0
+    while scan_from < len(pending):
+        found = _find_sse_boundary(pending, scan_from, eof=True)
         if found is None:
             break
         boundary, separator_size = found
-        if boundary + separator_size > max_event_size:
+        end = boundary + separator_size
+        if end - consumed > max_event_size:
             raise SSEFrameTooLarge(
                 f"upstream SSE event exceeded {max_event_size} bytes"
             )
-        event = bytes(pending[:boundary + separator_size])
-        del pending[:boundary + separator_size]
+        event = bytes(pending[consumed:end])
+        consumed = end
+        scan_from = end
         if event:
             yield event
+    if consumed:
+        del pending[:consumed]

@@ -82,6 +82,10 @@ class CredentialUnavailable(CredentialError):
     (revoked/emergency-deleted or purged)."""
 
 
+class CredentialIdentityCollision(CredentialError):
+    """One secret value was assigned to unrelated provider/account keys."""
+
+
 class CredentialImmutableError(CredentialError):
     """An attempt was made to mutate an immutable credential field
     (identity, provider, account, version, lineage, creation time or
@@ -96,6 +100,10 @@ class ConflictingOperationError(CredentialError):
     the caller must use a fresh operation id for a different rotation.
     The message carries only the operation id and slot identity, never
     secret material."""
+
+
+class CredentialValidationRequired(CredentialError):
+    """A credential change was refused because policy requires validation."""
 
 
 # ===========================================================================

@@ -133,6 +133,8 @@ class AccountingSettlementMixin:
             estimate=reservation.amount,
             price_version=self.price_version or None,
             client_identity=reservation.client_identity,
+            estimated_input_tokens=(
+                getattr(reservation, "estimated_input_tokens", None)),
         )
         marker = getattr(
             self._ledger, "settle_attempt_lifecycle", None)

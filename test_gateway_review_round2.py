@@ -85,6 +85,11 @@ from fi_gateway import (
     _seed_health_providers,
 )
 
+
+def setUpModule():
+    from gateway.credentials import route_state
+    route_state.sync_known_environments(())
+
 CLIENT_SECRET = "ci-secret-review-round2"
 REQUEST_BODY = b'{"model":"code-fast","messages":[]}'
 AUTH = {"client_identity_mode": "authenticated",
@@ -150,7 +155,8 @@ class GatewayFixture:
 
     _SAVED_ATTRS = (
         "admission_controller", "admission_controllers", "config",
-        "environments", "log_file_handle", "principal_resolver",
+        "environments", "environment_adapters", "log_file_handle",
+        "principal_resolver",
         "credential_manager", "model_router", "provider_adapter",
         "adapter_terminal_detection", "lifecycle_v2", "config_manager",
         "operational_audit_log", "operational_views", "health_service",
@@ -191,6 +197,8 @@ class GatewayFixture:
             name: getattr(GatewayHandler, name) for name in self._SAVED_ATTRS
         }
         handler = GatewayHandler
+        from gateway.credentials import route_state
+        route_state.sync_known_environments(self.controllers.keys())
         handler.config = self.config
         handler.admission_controllers = self.controllers
         handler.admission_controller = self.controllers.get(
@@ -207,6 +215,7 @@ class GatewayFixture:
         handler.credential_manager = self.manager
         handler.model_router = None
         handler.provider_adapter = self.adapter
+        handler.environment_adapters = {}
         handler.adapter_terminal_detection = self.terminal_detection
         handler.lifecycle_v2 = False
         handler.config_manager = self.config_manager
@@ -244,6 +253,8 @@ class GatewayFixture:
             for name, value in self._saved.items():
                 setattr(GatewayHandler, name, value)
             self._saved = None
+        from gateway.credentials import route_state
+        route_state.sync_known_environments(())
         try:
             os.unlink(self.log_path)
         except OSError:
@@ -337,7 +348,7 @@ class ReadinessTestCase(unittest.TestCase):
                 # Drive the failure through the LIVE path: staging answers 5xx.
                 status, _h, _b = gateway.post(
                     "/staging/v1/chat/completions", REQUEST_BODY)
-                self.assertIn(status, (502, 503))
+                self.assertIn(status, (502, 503), _b)
                 # The gateway stays READY; only the staging route is degraded.
                 status, payload = gateway.get_json("/__fi_gateway_readiness")
                 self.assertEqual(status, 200, payload)
@@ -398,9 +409,15 @@ class ReadinessTestCase(unittest.TestCase):
             staging_state = _OriginState(status=429, body=b'{"err":"slow"}')
             with running_upstream(staging_state.responder()) as staging:
                 gateway = self._gateway(core.url, staging.url, health=health)
-                status, _h, _b = gateway.post(
+                status, _h, body = gateway.post(
                     "/staging/v1/chat/completions", REQUEST_BODY)
-                self.assertEqual(status, 429)
+                self.assertEqual(status, 504, body)
+                self.assertEqual(
+                    json.loads(body)["error_code"],
+                    "UPSTREAM_OUTCOME_UNCERTAIN",
+                )
+                self.assertEqual(len(staging.hits.snapshot()), 1)
+                self.assertEqual(len(core.hits.snapshot()), 0)
                 status, payload = gateway.get_json("/__fi_gateway_readiness")
                 self.assertEqual(status, 200, payload)
                 self.assertTrue(payload["ready"])

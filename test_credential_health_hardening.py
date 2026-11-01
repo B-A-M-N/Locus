@@ -357,6 +357,16 @@ class RotationDrainTests(unittest.TestCase):
         self.assertIn("timed out", detail)
         self.assertIn("2", detail)
 
+    def test_invalid_negative_lease_count_does_not_prove_drain(self):
+        tx = RotationTransaction(
+            _StubManager(-1), "openrouter", "acct",
+            "new-secret", drain_timeout_s=0.0)
+        retired = type("Retired", (), {
+            "credential_id": "cred-1", "version": 3})()
+        detail = tx._drain_retired(retired)
+        self.assertIn("invalid negative lease count", detail)
+        self.assertIn("zero leases not confirmed", detail)
+
 
 class RouteKillSwitchTests(unittest.TestCase):
     def test_disabled_jev_route_fails_before_dispatch(self):

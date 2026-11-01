@@ -225,9 +225,7 @@ from gateway.runtime.handler_muse_catalog import GatewayMuseCatalogMixin
 from gateway.runtime.handler_request import GatewayRequestMixin
 from gateway.runtime.handler_logging import GatewayLoggingMixin
 from gateway.runtime.handler_proxy import GatewayProxyMixin
-from gateway.runtime.schema import (
-    UNSUPPORTED_UNICODE_PROPERTY, sanitize_unsupported_schema_patterns,
-)
+from gateway.runtime.schema import find_unsupported_schema_patterns
 
 logger = logging.getLogger("locus")
 
@@ -295,7 +293,7 @@ def build_controllers(
             environment_config,
             route=route,
             shared_budget=shared_budget,
-            account=account,
+            account=account or name,
         )
         print(
             f"[fi-gateway] environment={name} endpoint={route.endpoint}"
@@ -712,16 +710,27 @@ from gateway.runtime.entrypoint_policies import (
 )
 
 
-def main():
+def main(argv=None):
     from gateway.runtime.cli import run_gateway_cli
-    return run_gateway_cli(
-        GatewayHandler,
-        reload_config=_reload_config_from_env,
-        server_factory=BoundedThreadingHTTPServer,
-        log_file_factory=WatchedLogFile,
-        stop_receipt=_stop_receipt,
-        log_path_factory=default_request_log_path,
-    )
+    from gateway.runtime.operator_cli import run_operator_cli
+
+    def start_gateway(args):
+        return run_gateway_cli(
+            GatewayHandler,
+            reload_config=_reload_config_from_env,
+            server_factory=BoundedThreadingHTTPServer,
+            log_file_factory=WatchedLogFile,
+            stop_receipt=_stop_receipt,
+            log_path_factory=default_request_log_path,
+            argv=args,
+        )
+
+    def start_dashboard(args):
+        from gateway.dashboard import main as dashboard_main
+        return dashboard_main(args)
+
+    return run_operator_cli(
+        argv, start_gateway=start_gateway, start_dashboard=start_dashboard)
 
 
 if __name__ == "__main__":

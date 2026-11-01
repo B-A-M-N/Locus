@@ -1,509 +1,138 @@
-# FI Gateway — Handoff
-
-**Repository:** `/home/bamn/Locus` (renamed from FI-gateway-release)
-**Branch:** `feat/security-principal`
-**Base commit:** `e16cef7` ("fix: enforce gateway environment boundaries")
-**Date:** 2026-10-28
-**Objective:** complete the decomposition of `fi_gateway.py` into the `gateway/`
-package and recompose the modules into a fully functional, independently
-maintainable gateway.
-
----
-
-## 1. Where things stand
-
-The `gateway/` package owns the gateway's behaviour; `fi_gateway.py` is the
-compatibility launcher that wires it together and re-exports the legacy
-public surface.
-
-**Extraction progress:** `fi_gateway.py` has gone **4616 → 3241 lines**
-(-1375). The full suite is **1190 passed, 132 subtests, 0 failed**
-(Waves A–D committed: `8aec91e`, `ddf069`, `9239d11`, `533282c`;
-recomposition Wave C through `6d1da0c`).
-
-### 1.5 Recomposition waves A–D (all committed, all gates green)
-
-| Wave | Commit | What landed |
-|---|---|---|
-| A — generation integrity | `8aec91e` | `gateway/runtime/` created (`context`, `composition`, `composition_helpers`, `coordinator`, `http`, `server`); `RuntimeGeneration` with frozen mappings; atomic `install_generation`; shared-budget rebind outside creation branch; adapter maps rebuilt from candidate every generation |
-| B — coordinator integration | `ddf069` | `resolve_plan`/`resolve_execution`/`acquire_credential` (target-bound provider+account, env credential policy for passthrough), `RequestResources` owns lease/admission/budget scope |
-| C — executable provider integration | `9239d11` | `gateway/providers/execution.py::execute_attempt` (capability check, `build_request`, shared transport, classify/parse/interpret, `OutcomeEvidence`); fail-closed auth-scheme (no Bearer default) |
-| D — accounting + observability | `533282c` | `build_generation` constructs/attaches `AccountingService` (disabled/memory/durable modes, fail-closed `REQUIRE_PRICING`/missing-path startup errors, previous-service reuse across reloads, fresh durable opens reconcile to `UNCERTAIN`); ledger lifecycle (`note_dispatch`/`reconcile_unsettled`/`attempt_state`, both backends, idempotent dupe attempts); coordinator `note_attempt_dispatch` + `record_attempt_result` (REPORTED provenance preserved); `observation_from_attempt` bridge in `gateway/accounting/usage.py` |
-
-Per-wave gates: `pytest -q`, `verify/run_all.py` 11/11, `git diff --check` +
-`--cached --check` clean, `python3 -m build`, clean-env wheel import.
-
-| Wave (Oct-28 re-review) | Commit | What landed |
-|---|---|---|
-| 1+4+6 module-side | `377631f` | `with_policy` policy-view sharing via shared counter cell (fixes int-rebind divergence); frozen installed config copies (`freeze_config`) at build/prepare/legacy-pin/adopt; stale-base install rejection; `RequestResources` close-guard + release-error diagnostics; typed `PreDispatchValidationError` (bare `ValueError` → UNKNOWN); finite stream/buffered byte bounds; observe/enforce budget split with validated price files + composite ambiguity fail-closed; `IdempotencyConflictError`; versioned usage-detail persistence; derived-guard cross-visibility covered by test |
-| Full suite at commit | — | **1104 passed + 132 subtests, 0 failed**; `verify/run_all.py` 11/11; build + clean-env wheel ok |
-| C slices 1–4 (coordinator stages wired) | `55fd1d0`, `f3c08fd`, `263de51`, `8e942f6` | `_proxy` delegates accept/pin/authorize, executable-target binding, target-bound credential lease into scope, and admission (`acquire_admission` + frozen `AdmissionRejection` exact legacy mapping) through `RequestCoordinator`; response serialization unchanged underneath |
-| C core (attempt loop) | `ed673e8` | `RequestCoordinator.execute_logical_request`: lifecycle-owned attempts via adapter `execute_attempt`, `decide_after_failure` every retry verdict, UNKNOWN→UNCERTAIN never replayed, truncated 200 fails, `retry_wait` spacing, budget settles on every exit; 13 injected-execute tests |
-| C proof (socket-level) | `6d1da0c` | Real local upstream + real adapter through the coordinator loop: 200 on one hit, 429→retry→200, 500 exhausts budget, 401 unretried, truncated SSE UNCERTAIN without replay, full SSE completes |
-| D bridge (gateway-only) | `727807e` + `11abbe0` | `forward_via_adapter` (adapter serialization + isolated transport, legacy 4-tuple or None) + `normalize_upstream_open` shared by both paths + FI sanitized client-header merge; byte-identical to legacy `_forward` on 200/500/401/redirect/refused-connection (9 parity tests). Monolith untouched by operator direction: the `_proxy` wire-up was reverted; bridge staged in modules only |
-| P1-01 catalog | `2831ff1` | Declared `[[providers]]` must resolve via the adapter registry (fail-closed, passthrough opt-in mirrors env rule); bindings install fresh per generation as frozen `provider_adapters`; spec account/environment refs validated. 5 tests fail first, then pass; packaging gate (`build` + clean-env wheel) ok |
-| P1-02 lease | `33aa824` | `acquire_credential` releases the live lease if scope registration raises; store-failure rollback pinned by test. 2 fault-injection tests; 126 green. Legacy `_proxy` ordering noted as monolith-side residual, untouched |
-| Full suite at `6d1da0c` | — | **1190 passed + 132 subtests, 0 failed**; `verify/run_all.py` 11/11 |
-
-Still monolith-blocked (needs operator authorization): `execute_logical_request`
-wiring behind the experiment switch in `_proxy` (implemented + socket-proven,
-not yet called), live `_proxy`/`_forward` retirement after parity, TOML
-catalog compilation, transport budget/commit wiring, quota end-to-end proofs,
-shutdown/retirement. DONE since last review: `execute_logical_request`
-implementation, `main()` composition root (Wave B), admin-body delegation.
-
-### 1.1 What has been extracted (each step kept the suite green)
-
-| # | Extracted | Now owned by | Size |
-|---|-----------|--------------|------|
-| S1 | `RequestLogEntry`, log-field bounding, body byte counter | `gateway/observability/logentry.py` | 203 |
-| S2 | Accounted upstream reader (buffered bytes visible to the readiness poll) | `gateway/transport.py` | +301 |
-| S3 | Streaming response writer + terminal classification + route-adapter resolution | `gateway/streaming.py` | +570 |
-| S4 | Admission queue/log/withdraw coordination | `gateway/admission.py` | +125 |
-| S5 | Logical-request lifecycle coordination | `gateway/lifecycle.py` | +121 |
-| S6 | Credential resolution (env path + managed path) | `gateway/credentials/resolution.py` | 90 |
-| S7 | Identity resolution + scope authorization | `gateway/security/identity.py` | +180 |
-| S8 | Provider-adapter binding, readiness seeding, provider-health reporting | `gateway/providers/binding.py`, `gateway/observability/health.py` | +120 |
-
-### 1.2 The extraction pattern
-
-Each owner module exposes a **mixin class** that the handler inherits. The
-mixin declares the host surface it needs (e.g. `config`, `headers`,
-`_ctl()`, `principal_resolver`); the handler supplies it. This keeps the
-extracted code free of any dependency on the HTTP handler, and it makes the
-move byte-for-byte verifiable.
-
-The handler's class declaration now reads:
-
-```python
-class GatewayHandler(AdmissionCoordinator, LifecycleCoordinator,
-                     StreamResponseWriter, RequestIdentity,
-                     ProviderHealthReporter, BaseHTTPRequestHandler):
-```
-
-### 1.3 Defects corrected AT THEIR OWNERS (not in the monolith)
-
-These were previously attempted inside `fi_gateway.py` and were reverted when
-the architectural correction arrived. They are now implemented in the module
-that owns the behaviour:
-
-| Defect | Owner | Status |
-|---|---|---|
-| P1-10 — a successful attempt counted twice in provider metrics | `gateway/observability/views.py` | **DONE** — `record_provider_result(..., attempt_id=..., phase=...)` is idempotent per attempt; `phase="headers"` counts an accepted-but-not-completed attempt separately from a success; `provider_health_view()` now exposes `requests` / `errors` / `accepted` |
-| P1-04 — router disagreed with the gateway's scope semantics | `gateway/security/authorization.py` + `gateway/router/resolver.py` | **DONE** — one shared policy (`authorize_scope`, `allows_*_scope`, `scope_family_present`); a scope family with no grants is unrestricted, an explicit grant is always enforced |
-| P0-02 — credential lease could leak on early returns | `gateway/credentials/manager.py` | **PARTIAL** — `CredentialLease` exists and is self-acquiring with an idempotent release, and `CredentialManager`'s public API is unchanged. **Not yet wired into the request path**: the handler still calls `acquire()`/`release()` directly, so the leak on early returns is still live |
-| Test defect — self-contradictory provider-isolation assertions | `test_locus_gateway_provider_routing.py` | **DONE** — each destination is now checked against the *opposite* provider's key |
-| Test defect — `provider_health_view()` omitted the counters it recorded | `gateway/observability/views.py` + the test | **DONE** |
-
-### 1.4 Two integration errors found and fixed during extraction
-
-1. **`RouteProviderConfigError` ownership.** It derived from `PrincipalError`
-   (a security type) but was raised by `gateway/config.py`, which must not
-   import `gateway.security`. It now exists in BOTH layers with distinct
-   roles: `gateway.config.RouteProviderConfigError` (a `ValueError`, raised by
-   config) and `gateway.security.auth.RouteProviderUnconfigured` (a
-   `PrincipalError`, the translation at the request boundary). The request
-   path catches both. The error code stays `gateway_configuration_error`.
-2. **Missing globals after a move.** Moving `_send_stream_response` into
-   `gateway/streaming.py` silently broke 44 tests because `time` and
-   `_classify_terminal` were not resolvable in the new module. Both were
-   moved with it. **Lesson for the next extraction: check the moved code's
-   global names resolve in the destination module.** `build/architecture/extract.py`
-   was written to make slices decorator-safe after this bit twice.
-
----
-
-## 2. What still lives in the monolith
-
-`fi_gateway.py` is 3241 lines. `GatewayHandler` is 2467 of them.
-
-### 2.1 Remaining monolithic responsibilities
-
-| Responsibility | Intended owner | Lines |
-|---|---|---|
-| `_proxy` — logical-request orchestration (accept/pin/authorize, target binding, credential, admission now delegated to the coordinator; retry loop + relay + settle still live) | `gateway/runtime/coordinator.py` | ~1431 |
-| physical-attempt execution (legacy `_forward` removed; `gateway/providers/execution.py` + `gateway/transport.py` via the coordinator) | `gateway/providers/` + `gateway/transport.py` | — |
-| `_read_body` | `gateway/transport.py` | 61 |
-| `_outbound_auth_scheme`, `_route_adapter` | `gateway/providers/` | 56 |
-| `_handle_reload` | `gateway/config.py` + `gateway/runtime/` | 105 |
-| `_handle_status`, `_handle_liveness`, `_handle_readiness` | `gateway/observability/` + `gateway/runtime/` | 86 |
-| `_select_route`, `_send_route_error`, `_is_proxy_path` | `gateway/config.py` + `gateway/runtime/` | 69 |
-| `handle_one_request` (request-line + header deadline) | `gateway/runtime/http.py` | 77 |
-| `main()`, `build_controllers()`, `_reload_config_from_env` | `gateway/runtime/composition.py` | 200 |
-| `BoundedThreadingHTTPServer`, `WatchedLogFile` | `gateway/runtime/server.py`, `gateway/observability/` | 51 |
-| `sanitize_unsupported_schema_patterns` | `gateway/usage.py` or a `gateway/transform.py` | 39 |
-| `_guard_budget`, `_make_guard_bridge` | `gateway/guard.py` | 49 |
-| `_validate_client_label`, `ClientIdentityError` | `gateway/security/` | 25 |
-
-### 2.2 The `gateway/runtime/` package now exists (Waves A–D)
-
-```
-gateway/runtime/
-  context.py       RuntimeGeneration (frozen mappings) + RequestPlan + RequestResources
-  composition.py   build_runtime()/build_generation()/prepare+install_generation
-  composition_helpers.py  controller construction
-  coordinator.py   resolve_plan/resolve_execution/acquire_credential/check_budget/
-                   record_attempt_usage/record_attempt_result/settle + note_attempt_dispatch
-  http.py          HTTP verbs and error responses
-  server.py        BoundedThreadingHTTPServer
-```
-
-`RequestResources` is the "one authoritative request context": it owns the
-credential lease, budget reservation, admission ticket and transport handles
-for exactly one logical request and releases each exactly once.
-
-**Deliberately not yet cut over** (operator constraint: do not destabilise
-the working monolith mid-migration): `RequestCoordinator`
-accept/pin/authorize, executable-target binding, credential acquisition and
-admission are wired into the live `_proxy()` (slices 1–4, behavior unchanged
-underneath); `execute_logical_request()` is implemented and socket-proven
-(`ed673e8`, `6d1da0c`) but not yet called by `_proxy()`. Cutover happens
-behind a compatibility switch on operator approval, and only then is old
-execution authority removed. The following residuals all require monolith
-edits and are therefore deferred to that cutover: premature
-`phase="completed"` at header receipt in `_proxy()`, `BufferedByteBudget`
-wired into the live buffering path, `ResponseCommit` consolidation,
-config-file `main()`, TOML catalog compilation, and request-driven
-credential rotation.
-
-### 2.3 Subsystems implemented but never executed by the live path
-
-| Subsystem | Evidence | Consequence |
-|---|---|---|
-| `gateway/accounting/` (budgets, ledger, pricing) | `grep -c "gateway.accounting" fi_gateway.py` → **0** | P1-08: spending quotas are not period-based, because the accounting subsystem is not on the request path |
-| `ProviderAdapter.send()` / `build_isolated_opener()` | referenced only inside `gateway/providers/base.py` | P1-02: adapters do not own live execution; the handler builds a bare `urllib.request.Request` |
-| `Router.resolve()`'s `RoutingDecision` | resolved, then **discarded** | P1-01: the router can approve a target that never becomes the execution destination |
-| `gateway/credentials/rotation.py` | not referenced from the live path | rotation exists as a package but is not driven by a request |
-
----
-
-## 3. Module dependency rules (must not be broken)
-
-* `gateway/config.py` **must not** import `gateway.security`. It duplicates
-  the permission/quota vocabularies instead, by design.
-* `gateway/security/authorization.py` is a LEAF (stdlib only). The router may
-  import it; nothing may make it depend on a higher layer.
-* `gateway/transport.py` must not import `gateway/lifecycle.py` (the
-  lifecycle now imports the transport — the direction is one-way).
-* `gateway/providers/base.py` must stay stdlib + `gateway.security.headers` +
-  `gateway.usage` only.
-* The shipped package must have **zero module-level third-party imports**.
-
----
-
-## 4. Verification rules for every further step
-
-1. The existing suite is the regression baseline: **1190 passed, 132 subtests** (at `6d1da0c`).
-2. Each extraction must keep the suite green *and* add an integration test
-   that exercises the **new** modular path, not the old monolithic one.
-3. `python3 verify/run_all.py` must stay 11/11.
-4. `git diff --check` must stay clean.
-5. Moves must be byte-for-byte: verify the moved block is identical to the
-   original (the `difflib` check used for S3).
-6. Check the moved code's **global names resolve in the destination module**
-   (the S3 lesson).
-7. Keep the legacy name as an alias when an existing test imports it from
-   `fi_gateway` (`_route_provider`, `_seed_health_providers`,
-   `_bound_provider_adapter_from_env`, `_bounded_log_field`, …).
-
----
-
-## 5. Verification command notes
-
-The sandbox blocks socket creation, so every test that starts a mock upstream
-needs the escalation:
-
-```bash
-cd /home/bamn/Locus
-python3 -m pytest -q                                    # 1190 passed, 132 subtests
-python3 verify/run_all.py                               # 11/11 acceptance checks
-git diff --check && git diff --cached --check            # clean
-python3 -m build                                        # wheel + sdist
-# clean-env wheel check: fresh venv, pip install dist/*.whl, import
-# gateway.runtime.composition + gateway.accounting.service
-```
-
----
-
-## 6. Working-tree state
-
-* Branch `feat/security-principal`, currently at `26df6ba`.
-* Waves A–D are **committed** (`8aec91e`, `ddf0696`, `9239d11`, `533282c`),
-  plus Re-review Wave 1+4+6 module-side (`377631f`), handoff refresh
-  (`e9fb647`), and settlement-outcome/audit batch (`c17a6d9`).
-  No push, merge or deployment has been performed.
-* Full gate at `c17a6d9`: **1112 passed + 132 subtests**, `verify/run_all.py`
-  11/11, diff checks clean, wheel builds, clean-env wheel import ok.
-* Durable-liability batch (`6686845`): dispatch markers persist estimate
-  + scope identities; `outstanding_liabilities()` on both ledgers;
-  `BudgetGuard._outstanding_for` counts post-recovery UNCERTAIN rows;
-  `RestartRecoveryTests` (crash retains / settled leaves none / scope
-  matching / no-overwrite / completion replay). Declarative-router batch (`26df6ba`): TOML [[providers]]/[[accounts]]/
-  [[models]] preserved as typed tuples; `declared_model_specs` fail-closed
-  translation; per-generation ModelRegistry+Router (None when undeclared,
-  never inherited). Full gate: **1122 passed
-  + 132 subtests**, `verify/run_all.py` 11/11, wheel import ok.
-Wave A corrective batch: P0-04/P0-05/P1-05/P0-03/P0-06 (bounded admin
-reader, peek non-blocking guard, Mapping limits, policy-signature
-rebuild, frozen install, no `__setattr__`). Full gate: **1140 passed
-  + 132 subtests**, `verify/run_all.py` 11/11, wheel import ok.
-* Settlement/audit batch summary: explicit `SettlementOutcome` from
-  `AccountingService.settle()` (uncertainty retains liability, never silently
-  zero); unified capacity function incl. liabilities; settlement
-  derived-guard stale snapshot + additive-add_limit fixed; conflicting
-  duplicate attempt IDs raise `IdempotencyConflictError` + audit sink;
-  versioned `usage_detail` provenance round-trips restart; typed auth
-  failures on both fail-closed paths (no UNAUTHORIZED sentinel).
-* The 768 MB `fi-gateway-log.jsonl`, `build/`, `__pycache__` and `.env` are
-  gitignored and were **not** staged.
-* `build/architecture/RECOVERY-INVENTORY.md` holds the full ownership
-  inventory, the extraction/recomposition graph, and the classification of
-  every finding from the previous review (genuine defect vs integration gap).
-  It is inside the gitignored `build/` tree, so it is a working document, not
-  a committed artefact.
-
----
-
-## 6b. Wave A corrective batch (2026-10-29, uncommitted → committed here)
-
-P0-04 recursive freeze (`freeze_config` handles mappings/tuples/lists/sets;
-installed policy is `FrozenGatewayConfig`, write-protected; caller candidate
-never mutated, generation stamped on a frozen copy). P0-05 spend limits accept
-`Mapping` with finite/nonnegative validation, zero=unlimited preserved,
-malformed enforced limits rejected; client-only daily + multi-client/monthly
-regression proofs. P1-05 accounting policy signature
-(mode/budget/ledger-path/price-digest/limits) decides reuse vs rebuild with
-hold/liability migration on the same ledger; `FI_GW_REQUIRE_PRICING` fails
-only when required-but-missing; enforce requires durable ledger and denies
-unquantified scopes until reconciled. P0-03 publication has no
-`object.__setattr__`; `prepare_generation` takes a base-generation parameter.
-P0-06: one authoritative bounded control-body reader in
-`gateway/transport.py` (admin ceiling, deadline, framing, exact length;
-negative/malformed/excessive/contradictory/stalled → typed 400/408/413);
-`gateway/runtime/http.py` only serializes; live `_handle_reload` delegates
-(mechanical, no execution-path change). Root cause fixed mid-wave:
-`BufferedReader.peek()` issues a blocking raw read on an empty buffer, so a
-stalled sender hung past the deadline — peek is now guarded by a temporary
-non-blocking fd, and `read1` (single raw read max) replaces `read(n)`.
-`test_gateway_runtime_reload_body.py`: 9 live reload-body proofs (incl.
-stalled→408, generation unchanged). Full gate: **1140 passed + 132
-subtests**, `verify/run_all.py` 11/11, diff checks clean, wheel builds and
-imports in a clean env (includes `gateway.runtime`).
-
----
-## 6c. Wave B entrypoint (P0-01/P0-03, uncommitted → committed here)
-
-`main()` delegates to `build_runtime()` and mirrors the active generation
-onto the handler via `publish_runtime_to_handler` (single boundary;
-`gateway/runtime/composition.py`). Both reload paths (`_handle_reload`,
-`_reload_config_from_env`) prepare/install through `Runtime` with the
-observed generation as precondition; on success the installed manager
-snapshot config becomes the generation config (one authoritative object,
-stamped generation). Legacy-wired handlers adopt once via
-`adopt_handler_runtime`; a swapped manager re-adopts instead of using a
-stale runtime. `RuntimeGeneration` gains `lifecycle_v2`; handler gains
-`runtime`/`accounting_service`/`uncertain_attempts` defaults (None today:
-accounting mirror only, live path untouched). Behavior proof: default
-deployments build identical bindings (parity test vs legacy builders);
-live `fi_gateway.py --port` subprocess serves `/__fi_gateway_liveness`
-200; concurrent reloads yield exactly one winner (others
-`GenerationConflict`), failed candidates change nothing.
-`test_gateway_runtime_entrypoint.py`: 7 passed. Full gate: **1147 passed
-+ 132 subtests**, `verify/run_all.py` 11/11, wheel clean-env import ok.
-
----
-
-## 6d. Wave C coordinator integration (slices 1–4 + attempt loop + live proofs)
-
-Slices 1–3 (`55fd1d0`, `f3c08fd`, `263de51`): `_proxy` delegates
-accept/pin/authorize, executable-target binding, and target-bound credential
-lease-into-scope through `RequestCoordinator`; response behavior unchanged.
-Slice 4 (`8e942f6`): admission delegated via `acquire_admission` with the
-exact legacy status/code/message mapping as frozen `AdmissionRejection`
-(+ `map_admission_rejection` pure function; 26 context tests).
-Core (`ed673e8`): `execute_logical_request` — lifecycle-owned attempt loop
-over adapter `execute_attempt`, `decide_after_failure` per retry,
-UNKNOWN→UNCERTAIN never replayed, truncated 200 fails, `retry_wait`
-spacing (FLOW Retry Discipline), budget settles on every exit, failed-only
-waste marking (a test-caught semantic fix); 13 injected-execute tests in
-`test_gateway_runtime_execute.py`. Live proof (`6d1da0c`): real local
-upstream + real adapter through the coordinator loop in
-`test_gateway_runtime_execute_live.py` (6 passed: 200/one-hit,
-429→retry→200, 500 budget exhaustion, 401 unretried, truncated SSE
-UNCERTAIN without replay, full SSE completes). NOT wired into `_proxy`:
-cutover behind the experiment switch needs operator approval. Full gate at
-`6d1da0c`: **1190 passed + 132 subtests**, `verify/run_all.py` 11/11.
-
----
-## 7. Recommended next steps, in order
-
-1. **S9** — **DONE (Wave A).** `gateway/runtime/` exists with `context.py`,
-   `composition.py`, `composition_helpers.py`, `coordinator.py`, `http.py`,
-   `server.py`. `fi_gateway.py` re-exports the runtime owners; `main()`
-   startup sequencing stays in the launcher until the cutover.
-2. **S10** — **WIRED + PROVEN (cutover live behind `FI_GW_COORDINATOR_EXECUTE`).**
-   `_proxy` delegates to `gateway/runtime/http.py::execute_coordinator_request`
-   (adapter-owned attempt loop via `execute_attempt`, lifecycle-owned retries,
-   coordinator-owned settlement); non-adapter traffic returns `"fallback"`
-   and the legacy loop runs unchanged. Proven by
-   `test_gateway_runtime_coordinator_execute.py` (12 tests: buffered 200,
-   500×5 with `report_5xx`, 429×5 with `retry-after` preserved lowercase,
-   401 unretried, SSE ok, truncated-SSE single-status close, unmapped/empty
-   fallback, budget-denial 429 with zero upstream calls, global-adapter
-   serve, refused-connection 502 synthesis, enforced-spend settlement under
-   probe/m/client-a) and `test_gateway_runtime_cutover_live.py` (real
-   `build_runtime` + `publish_runtime_to_handler` + real HTTP: coordinator
-   served 1 upstream hit; bodiless POST fell back). Legacy removal still
-   pending (S17).
-3. **S11** — **DONE (Wave B).** `acquire_credential()` leases the executable
-   target's credential and registers it with `RequestResources` immediately.
-4. **S12** — **DONE (Wave B).** `resolve_execution()` accepts the router's
-   authorized `RouteTarget` or returns a typed routing failure; spend and
-   credential both follow the executable target.
-5. **S13** — **DONE live.** Adapter execution owns the live attempt loop
-   through the S10 executor; terminal 5xx reporting matches the legacy
-   `classify_failure` rule and `Retry-After` is read case-insensitively.
-6. **S14** — **DONE live.** Preflight reserves before dispatch, every attempt
-   records with the plan's provider/account/model identity (`ProviderTarget`
-   now carries provider+account so record and preflight share one target),
-   settlement follows the authoritative outcome, denials fail closed with
-   zero upstream calls.
-7. **S15** — **DONE (Wave A).** Frozen `RuntimeGeneration`, atomic
-   `install_generation` as the only publication API.
-8. **S16** — **PARTIAL.** Durable ledger + lifecycle recovery DONE (Wave D).
-   Still deferred (all need monolith edits at cutover): buffered-byte
-   ceiling in the live path, `ResponseCommit` consolidation, bounded admin
-   body reader unification, TOML catalog compilation, config-file `main()`.
-9. **S17** — **MOSTLY DONE; launcher reduction remains.** `_forward` is
-   removed; `_proxy` is now a thin delegate (stages 1-2 via the
-   coordinator, the attempt loop via `execute_coordinator_request`,
-   cleanup via `settle_delegation`). Packaging already lists
-   `gateway.runtime` explicitly and the clean-env wheel check passes.
-   Before declaring the launcher contract finished, still unproven:
-   multi-provider routing with distinct secrets end-to-end, credential
-   isolation across accounts, cancellation/disconnect through the executor,
-   mid-request reload, and retry-time re-admission (the coordinator holds
-   the admission ticket across retries; legacy releases + re-acquires).
-   Full gate at cutover: **1252 passed + 132 subtests**, `verify/run_all.py`
-   11/11, diff clean, wheel build + clean-env import ok.
-
-## 2026-10-29 (pm) — status corrections (supersedes §1 "monolith-blocked" note, §1.1 "not yet cut over", and the 2026-10-29 residual)
-
-- Live cutover is DONE behind `FI_GW_COORDINATOR_EXECUTE`: `_proxy`
-  delegates to `gateway/runtime/http.py::execute_coordinator_request`
-  (fallback returns `"fallback"` to the legacy loop). Proven by
-  `test_gateway_runtime_coordinator_execute.py` (19 tests: buffered 200,
-  500x5, 429x5, 401, SSE, truncated-SSE, fallback, deny, global-adapter,
-  refused-502, enforced-spend, disconnect, commit-guard, 2-provider
-  isolation, account isolation, mid-flight pinning) and
-  `test_gateway_runtime_cutover_live.py` (real `build_runtime` + real
-  HTTP). Each focused test failed before its fix (stash-verified).
-- Full gate: **1274 passed + 132 subtests, 0 failed**;
-  `verify/run_all.py` 11/11; `git diff --check` clean (rows 70–76).
-- Landed since the last handoff: commit-guard + `ReplayBlocked`
-  (committed output never replays); provider-aware pricing
-  (`lookup_for_provider`; same model, per-provider rates); downstream
-  cancel split (`CLIENT_DISCONNECTED`: `pumped.outcome` NameError fix +
-  terminal-telemetry skip — cancels no longer count as provider
-  failures); `--config` TOML entrypoint (file > env, CLI > file) plus a
-  `main()` shutdown fix (`controllers` NameError → published
-  `admission_controllers`); unquantified-uncertain quarantine proofs;
-  S17 isolation/pinning proofs.
-- Corrected residuals: the "cancelled counts as UPSTREAM_OUTAGE"
-  residual is FIXED (row 72); disconnect + mid-request reload ARE
-  proven end-to-end (row 75). Remaining before legacy removal: S17
-  matrix sign-off (multi-provider secrets, credential isolation,
-  mid-request reload — all now have proofs), retry re-admission design
-  (row 76: coordinator holds ticket, legacy re-admits — operator
-  confirm required), then retire `_proxy`/`_forward`.
-
-## 2026-10-29 (pm) — Row 76 DIRECT RE-ADMIT PARITY landed
-
-- Operator decision: release physical admission between retries;
-  re-admit at retry priority 1. `AdmissionHolder.release()` before
-  backoff/cooldown, `reacquire(wait_for_cooldown=...)` after, at most
-  one ticket per logical request. `fi_gateway.py` NOT touched.
-- Fixes: `log_entry` threaded through `execute_logical_request` →
-  `_reenter_for_retry` → `reacquire` (re-admit previously could never
-  run with a real holder: `_admit_request(None)` AttributeErrors);
-  `report_success(model=...)` in `gateway/runtime/http.py` (the old
-  `route_model=/upstream_status=/stream_*` kwargs 502 every
-  coordinator success against a real controller; FakeCtl masked it).
-- Proofs: `CoordinatorReadmitAdversarialTests` (15 tests, all real
-  limit-1 controller + real sockets): 429-cooldown capacity sharing,
-  no-dispatch-without-admission, no-retry-without-readmit,
-  readmit-timeout zero-dispatch + typed 503, cancel in backoff and
-  in queue wait, reload pinning (old url/secret, new controller),
-  single-ticket/no-double-release counts, open-circuit abandon,
-  100x sequential no-leak, transport-failure/budget-denial/
-  pre-admission-disconnect variants, truncated-SSE never-completed
-  (1 req/1 err/0 accepted), 5-attempt views dedup (5 reqs, not 10).
-  Entry/log/counter reconciliation per test (attempt counts, wire
-  status, typed codes, anomalies==0).
-- P0-4 MIGRATED: `gateway/providers/passthrough.py` (verbatim
-  adapter on the shared isolated transport) serves every
-  non-translatable shape -- unmapped endpoints, missing adapters,
-  empty bodies, unparsable/non-dict payloads. The executor's
-  `"fallback"` switch is gone; 8 legacy-vs-new byte-parity proofs
-  (chat, embeddings, bodiless, garbage, non-dict, models GET,
-  500-retry, 429-cooldown-retry) in `CutoverParityTests`.
-  Monolith diff is comment-only.
-- Full gate on the final tree: **1290 passed, 1 skipped, 132
-  subtests**; `verify/run_all.py` **11/11**; wheel builds, installs,
-  and imports clean; `git diff --check` clean.
-
-## 2026-10-29 (evening) — Final convergence remediation P0-01..P1-05 + C3-01
-
-All fixes are in `gateway/` (+ tests); `fi_gateway.py` untouched (thin
-delegate only). Every fix carries failing-pre/passing-post adversarial
-proof (stash- or surgical-reversal verified).
-
-- **P0-01** passthrough `parse_usage()` (`gateway/providers/passthrough.py`)
-  + cache-evidence `_deliver` (`gateway/runtime/http.py`): 3
-  `test_cache_states_http.py` green + 8 unit tests.
-- **P0-02** dispatch marker cites `current_reservation`
-  (`gateway/runtime/coordinator.py`).
-- **P0-03** `BudgetOwnership` PRE_DISPATCH/DISPATCH_POSSIBLE/SETTLED
-  (`gateway/runtime/context.py` + coordinator hooks).
-- **P0-04** accounting recovery lock + merge-not-overwrite `recover()`
-  + cross-generation sharing (`gateway/accounting/service.py`).
-- **P1-01** event-cap EOF-vs-cap distinction
-  (`gateway/providers/execution.py::_finish_stream`).
-- **P1-02** `AdmissionHolder.release()` fail-closed: marked released
-  only on confirmed controller release; retries reuse the same ticket
-  (controller ticket-once guard: no double decrement).
-- **P1-03** delivery failure no longer finalizes `completed`
-  (coordinator success branch + http wire-truth gate);
-  `upstream_outcome`/`downstream_outcome` logged separately, no
-  provider-health double count. Note: supersedes the C1-02-era
-  "stays completed" compromise asserted by the old
-  `test_deliver_exception_after_success_preserves_upstream_truth`
-  (updated to `failed` + never `CONFIRMED_NOT_EXECUTED`).
-- **P1-04** priced output ceilings are provider-enforced: translated
-  generation intents get the cap injected
-  (`output_cap_field_for_intent` in `gateway/providers/execution.py`);
-  verbatim traffic prices only provider-enforced bounds (declared /
-  model-max), otherwise unbounded (strict denies, zero dispatch).
-- **P1-05** proven non-dispatch writes NO spend record and settles the
-  marker straight `dispatched -> confirmed_not_executed`
-  (`record_attempt_result` returns before recording); executed-unknown
-  attempts still record (unpriced) and mark completed.
-
-**C3-01 deleted-test mapping** (`test_gateway_runtime_bridge.py`,
-`test_gateway_runtime_forward_parity.py` — both tested the retired
-`forward_via_adapter`-vs-legacy parity, not live behavior):
-
-| Deleted assertion | Replacement (live path) |
-|---|---|
-| buffered_ok / 500 / 401 legacy parity | `test_gateway_runtime_coordinator_execute.py` 200/500/429/401 relay vs upstream truth; `test_gateway_runtime_cutover_live.py` buffered |
-| redirect rejected both | `test_gateway_runtime_providers.py::test_redirect_is_not_followed_and_carries_no_credential`, `::test_redirect_is_never_followed`; `test_gateway_transport_security.py::test_redirect_response_drops_location_at_transport` |
-| refused connection is not_sent | P1-05 non-dispatch tests (`test_gateway_runtime_execute.py`); `NOT_SENT` lifecycle/transport evidence |
-| unmappable path / empty payload decline | SUPERSEDED by P0-4 verbatim passthrough (deliberate behavior change): `CutoverParityTests` bodiless/empty/garbage/non-dict + `OutputExposureLiveTests::test_passthrough_unenforceable_default_denies_with_zero_dispatch` |
-| FI sanitized-header merge | `test_gateway_transport_security.py` header-hygiene tests (managed-wins, cookie/drop, `[REDACTED]`) |
-| FI plain-http refusal | `SharedTransportHygieneTests::test_send_enforces_adapter_plain_http_policy` — currently RED (pre-existing loopback carve-out vs expectation; operator call) |
-| truncated stream never success | `test_gateway_runtime_pump.py` cap/EOF tests; P1-03 truncation/close-without-second-status live tests |
-
-**Known residuals:** `test_send_enforces_adapter_plain_http_policy`
-red (pre-existing); `test_bodiless_post_runs_verbatim_passthrough`
-flakes under multi-file load (passes alone and in pairs; fails with
-and without the P1-03 change — pre-existing timing interference).
+# Handoff — Locus adversarial failure-engineering pass (2026-10-31)
+
+## Session status
+- Active goal `goal-01a1934e` resumed from this handoff.
+- Branch: `feat/security-principal`; HEAD at start: `e00628e`.
+- Worktree is dirty and uncommitted. Nothing was pushed.
+
+## Previously committed
+- `e00628e` completed retry-delay attribution and dashboard telemetry repair. Before that commit, telemetry/config tests (28), wider latency/dashboard tests (168 + 12 subtests), and `git diff --check` passed.
+
+## Completed in the resumed pass (uncommitted)
+1. **Shutdown liveness:** `shutdown_runtime()` marks health UNREADY before closing admission; tests cover explicit service, runtime generation, and missing service.
+2. **Streaming flush and timeout:** downstream chunks flush immediately. `downstream_write_timeout` / `FI_GW_DOWNSTREAM_WRITE_TIMEOUT` (30s default) bounds socket write+flush and restores the prior timeout. Timeout is classified as delivery failure, distinct from disconnect.
+3. **Authentication throttle:** authenticated requests use an environment bucket `auth-env:<env>`, count absent and rotating-secret probes, and clear the bucket on valid credentials. The tradeoff is temporary environment-wide throttling when invalid probes reach the limit; the window expires and valid authentication resets it.
+4. **Router reachability:** execution calls `resolve_with_fallback`; `[routing]` TOML now supports preferred targets, permitted fallbacks, required features, context, and cost. Generation routing checks credential health for declared credential identities, so exhausted/auth-failed alias targets are skipped before admission.
+5. **Retry routing decision:** retries remain pinned to the selected target after dispatch. Re-resolving then could change provider/account/credential during one logical request and violate lifecycle/accounting ownership. This intentional invariant is documented in README.
+6. **Disconnect disposition:** unified failed downstream-disconnect probes across streaming and pre-commit delivery paths as downstream disconnect/fail-closed, rather than sometimes classifying them as upstream timeout. Regression coverage added.
+7. **Admission retry accounting:** logical requests that already consumed RPM now carry `skip_rpm_count` through shared admission probes, including initial, queued, and timeout checks. Also imported `math` for queue timeout calculation. This prevents a retry from being misreported as a client RPM violation.
+8. **Jev credential selection:** `ops/launch_locus.py` now binds `LOCUS_JEV_API_KEY` only to the exact trailing `JevSlot` label, case-insensitively. Removed the unsafe `openrouter1` alias and substring matching that allowed the general OpenRouter row to shadow the dedicated Jev row. Inspected only the final four characters of the two key rows: OpenRouter1 ends `2a8b`; JevSlot ends `825e` (the requested `25e` suffix). The credential was not printed or copied into output. The Jeverb data-dir config already selects `jev-gateway` with `typesafe/jev-1.14`.
+9. **Bounded loopback baseline:** ran `benchmarks/benchmark_mixed_providers.py` with 2 runs, 4 requests/run, and concurrency 4. Both runs returned 4 HTTP 200 responses with no errors/rejections; observed global peak concurrency was 4 and provider caps were respected. The tiny sample is provisional and is not live-provider or production qualification.
+10. **Shared admission release recovery:** reproduced a capacity leak when `AdmissionController.release()` marked its ticket released before the delegated shared reservation completed. Pre-commit, post-commit, and local/shared mid-update faults are now covered. Local counter changes roll back before shared release; shared changes roll back on partial failure; the outer ticket commits only after both layers reconcile.
+
+## Verification completed
+- Authenticated throttle wiring: **6 passed**.
+- Identity/config/control roll-up with local sockets enabled: **97 passed, 16 subtests passed**.
+- Focused streaming/shutdown/security: **9 passed**.
+- Transport/control/keepalive/observability roll-up with local sockets enabled: **76 passed**.
+- Routing/config focused set: **50 passed**.
+- Launcher credential-isolation suite: **21 passed**; safe runtime loader check selected the JevSlot row (length 73, final four `825e`).
+- Admission deadline and hierarchy suite: **58 passed**; the two added logical-ticket RPM/timeout regressions passed.
+- Disconnect/shutdown/observability focused run with local sockets enabled: **43 passed**.
+- Final admission/deadline/hierarchy/credential/coordinator ownership group: **72 passed** before the final local-rollback expansion; the full suite below covers the final code.
+- Full repository suite on the final dirty tree: **1917 passed, 1 skipped, 179 subtests passed, 1 deprecation warning** in 471.34s.
+- `python -m compileall -q gateway fi_gateway.py ops/launch_locus.py` passed.
+- The targeted benchmark completed as described above. Results are retained at `/tmp/locus-benchmark-resumed.json`.
+- Additional actual-path loopback baseline: 3 bursts × 12 clients, global cap 4, provider caps 2, queue peak 4; 36 HTTP 200, 3/3 requested cancellations observed, zero gateway/provider errors, zero capacity rejections, and clean shutdown (active 0, queue 0, workers 0). Five idle single-request waves yielded total completion p50 86ms / p95 122ms / p99 128ms; burst queue-wait p95 reached 0.72s. These samples are small and synthetic. Artifacts: `/tmp/locus-adversarial-baseline-20261031.json`, `/tmp/locus-adversarial-idle-20261031.json`.
+- `git diff --check` passed after the latest changes.
+- The initial sandboxed roll-up had 14 socket permission failures; rerun with socket access passed. Do not count the initial run as product failures.
+- **Jev runtime probe: INCONCLUSIVE.** The historical launcher PID and exact launcher path are not running now, and no restart/live probe was performed. The repository launcher selection bug is fixed and the dedicated row is configured, but gateway routing after restart has not been demonstrated.
+
+## Remaining work, priority order
+1. **Admission conservation follow-up:** challenge queue-drain wakeup, cancellation, retry re-admission, duplicate release, controller close, and generation replacement. Current tests cover pre/post shared commit plus local/shared update faults; they do not fully qualify every lifecycle transition.
+2. **Read-only operational qualification:** identify the current service/process and effective config without printing environment secrets. Check actual liveness/readiness, health service wiring, credential-health persistence, and accounting durability. The exact historical launcher path was absent during the latest scan.
+3. **Streaming failure matrix:** test partial frame/reset, missing terminal marker, first-token timeout, simultaneous cancellation/completion, and cleanup failure with exactly one truthful terminal disposition.
+4. **Performance follow-up:** increase comparable idle/burst samples and instrument CPU, open connections, and upstream elapsed separately. Current local evidence suggests queue wait contributes to burst tails; no optimization is justified yet.
+5. **Jev live route:** run the one-shot probe only after a gateway process is available; current launcher fix is covered locally but runtime routing/quota remains INCONCLUSIVE. Changes remain uncommitted and unpublished.
+
+## Current dirty files
+Original files: `gateway/runtime/server.py`, `gateway/runtime/http_wire_delivery.py`, `gateway/security/identity.py`, `test_gateway_runtime_shutdown.py`, `test_gateway_slow_consumer.py`, `test_gateway_runtime_security.py`.
+
+Added/updated this pass: `gateway/config.py`, `gateway/config_env.py`, `gateway/config_file.py`, `gateway/router/execution.py`, `gateway/runtime/composition_helpers.py`, `gateway/runtime/generation_components.py`, `gateway/admission_shared_policy.py`, `gateway/admission_queue_request.py`, `gateway/admission_queue_wait.py`, `gateway/admission_queue_release.py`, `gateway/admission_shared_lifecycle.py`, `gateway/runtime/http_delivery_precommit.py`, `gateway/runtime/http_precommit.py`, `gateway/runtime/http_precommit_stall.py`, `gateway/runtime/http_streaming.py`, `ops/launch_locus.py`, `README.md`, `TASK-LEDGER.md`, `test_gateway_runtime_routing.py`, `test_gateway_runtime_composition.py`, `test_gateway_admission_deadlines.py`, `test_gateway_admission_hierarchy.py`, `test_credential_isolation_startup.py`, and this handoff.
+
+## Useful commands
+- `git status --short; git diff --check`
+- Focused: `python -m pytest test_gateway_runtime_security.py::AuthThrottleWiringTests test_gateway_slow_consumer.py::WriteStreamFlushTests test_gateway_runtime_shutdown.py -q`
+- Routing/config: `python -m pytest test_gateway_runtime_routing.py test_gateway_runtime_composition.py test_gateway_config_reload.py -q`
+- Transport/control: `python -m pytest test_gateway_slow_consumer.py test_gateway_runtime_shutdown.py test_gateway_observability.py test_control_interface.py test_gateway_transport_keepalive.py -q` (local sockets required).
+
+## Latest resumed qualification (2026-10-31)
+
+- **Admission generation pinning fixed:** `RuntimeGeneration` stores the controller map as `controllers`, but `RequestCoordinator.prepare_request()` tried `admission_controllers` and silently skipped the missing field. It now maps the generation's `controllers` into the handler's request-local `admission_controllers`. Regression covers initial admission, runtime install/publication, release, retry, and final release against the original controller.
+- **Malformed SSE fixed:** a local provider emitting malformed JSON `data:` followed by `[DONE]` previously returned a clean HTTP 200. Legacy terminal evidence now classifies malformed structured SSE payloads as protocol failures; framed adapters stop with a protocol error. Added a socket-level regression requiring failure and admission cleanup.
+- **Focused verification:** 62 tests passed in 19.28 s across admission lifecycle, retry/cancellation, generation publication, malformed/truncated SSE, provider execution, and stream bounds.
+- **Affected-module regression:** five complete modules passed: **173 tests, 13 subtests in 33.22 s** (`runtime_streaming`, `runtime_providers`, `runtime_composition`, `admission_deadlines`, `runtime_coordinator_execute`).
+- **Live read-only state:** `fi-gateway.service` is active at PID 653821, running `/home/bamn/.fi-gateway/launch.py --port 18769`. Liveness 200/healthy; readiness 503/unknown with no core providers and credential-health persistence unconfigured. `FI_GW_OPERATIONAL_VIEWS`, `FI_GW_CREDENTIAL_HEALTH_FILE`, and `FI_GW_ACCOUNTING_MODE` are unset; source defaults accounting to memory. No status secret, credential material, or provider endpoint was queried. No restart/config mutation performed.
+- **Next:** locally qualify readiness/health wiring and intended durability settings; expand streaming cases for partial-frame reset, first-token timeout, cancellation/completion race, and cleanup failure; then challenge admission across concurrent reload and controller shutdown. The active service is shared infrastructure; do not restart or reconfigure without explicit authorization.
+
+## Streaming matrix continuation (2026-10-31)
+
+- Implemented first-byte and read-idle timeout propagation from `HTTPAttemptSession` through `execute_attempt()` to the upstream socket reader. The prior loopback case waited past configured first-byte timeout after headers and was logged as a clean stream; it now settles as bounded `UPSTREAM_OUTCOME_UNCERTAIN`, releases admission, and records one upstream hit. Timeout socket state is restored during cleanup.
+- Passthrough empty EOF now produces an incomplete terminal. The wire writer buffers SSE until complete event boundaries; a partial frame is discarded on interruption/settlement so it cannot be concatenated with the gateway interruption event. Added first-byte timeout and reset-mid-frame socket regressions.
+- Added a barrier-driven downstream-cancel versus upstream `[DONE]` race test. It verifies one terminal log row, one upstream dispatch, and zero active admission/credential lease. Added adapter tests for stream-close exceptions and empty SSE.
+- Full affected-module run with local socket access: **250 passed, 13 subtests passed in 85.17 s** across streaming, providers, pump, execution, coordinator execution, slow consumer, runtime composition, and admission deadlines. `compileall` and `git diff --check` passed. No full repository suite was run after these changes.
+- Affected tests were run with the user's sandbox escalation authorization. No external provider was contacted; no live service was restarted or changed.
+- Remaining qualification: alternate upstream response transports do not yet have direct first-byte deadline evidence; oversized unterminated passthrough SSE has no dedicated event-size cap/test; broader repeated cancellation stress remains open. These are not claimed as qualified.
+- Added `test_read_idle_timeout_after_first_sse_event_is_incomplete`: the local production path preserves the already committed SSE prefix, sends an interruption error without `[DONE]`, settles below the configured 0.2 s idle deadline plus bounded overhead, performs one upstream dispatch, and releases active admission. Focused test: **1 passed in 3.37 s**.
+- Final affected-module regression including this case: **251 passed, 13 subtests passed in 76.26 s** across streaming, providers, pump, execution, coordinator execution, slow consumer, runtime composition, and admission deadlines.
+
+### Next pass
+
+1. Add an oversized unterminated SSE test; the stream has a configured total-byte bound, but the wire-frame buffer has no separate event-size cap. Define a safe protocol-failure outcome before adding such a cap.
+2. Exercise downstream write timeout and cleanup with consumer disconnect, then repeat the cancellation/completion race under bounded stress while checking request, admission, and credential conservation.
+3. Locally qualify the opt-in health/readiness plus credential/accounting persistence path. Keep the live service untouched absent authorization.
+4. Continue the admission challenge across concurrent generation replacement, controller close, and post-commit queue wakeup faults.
+
+## Admission lifecycle completion and live wiring recheck (2026-10-31)
+
+- Fixed release notification failure behavior. Shared waiter fanout now isolates a failed controller callback and continues; exceptions from the dispatcher or owner notification no longer turn an already committed release into a reported release failure. Shared and per-controller status expose wakeup failures. Regressions inject peer callback and dispatcher exceptions and confirm other queues claim the released capacity and ultimately drain.
+- Found and fixed half-open probe rollback loss. An injected release counter failure previously restored active counters but left the circuit probe slot free and cleared the ticket marker. Rollback now restores probe count, marker, and transition metadata; retrying the same release commits once.
+- Added controller-close coverage: queued work is rejected and dequeued, active work remains owned until its ticket releases.
+- Added concurrent generation/admission qualification: six workers each admitted/released 40 requests while 20 generations published. Each request's config and admission map matched its pinned generation; concurrency stayed within 8; all seen controllers drained with zero accounting anomalies.
+- Final admission lifecycle cohort: **87 passed in 22.49 s** (full hierarchy and deadline suites, coordinator readmission adversarial class, and generation tests). The loopback coordinator class needed the user's authorized sandbox escalation. An initial sandbox run failed to create local sockets and exposed one incorrect assertion in the new test; after correcting the assertion, the escalated run passed.
+- Read-only live recheck: `fi-gateway.service` active/running, PID 653821, `/home/bamn/.fi-gateway/launch.py --port 18769`. Process env allowlist showed only `FI_GW_SHARED_ADMISSION=1`; operational views, credential-health file, and accounting mode were absent. Health and liveness returned 200; readiness returned 503 / unknown / not ready, zero core routes, generation 1 publication ready, credential-health persistence `configured=false`. No provider request, protected status query, credential read, service restart, or configuration mutation.
+- Aggregate live readiness remains **FAIL** as wired. The active service is unchanged.
+
+### Next pass
+
+1. Continue streaming fault qualification with an oversized unterminated SSE event, downstream write timeout, repeated cancel/completion schedules, and disconnect during cleanup; preserve unknown outcomes and verify lease conservation.
+2. Locally qualify opt-in health/readiness and credential/accounting durability settings without touching the active service.
+3. Continue performance attribution only with comparable upstream-separated measurements; current loopback samples do not justify optimization.
+
+## Streaming matrix expansion (2026-10-31)
+
+- Added a real HTTP test for an unterminated SSE event larger than the parser's existing 1 MiB frame bound. It returns an error/interruption without relaying the event payload or `[DONE]`, dispatches upstream once, and releases admission. The wire pending buffer still has no separate event-size cap; it is subject to the existing total stream bound. Do not add a cap until post-commit error semantics are defined.
+- Added a real slow-reader/write-timeout test: a client reads headers and then stops draining; at the configured 0.2 s downstream write timeout the upstream producer stops, and both admission and credential inflight return to zero. One upstream dispatch, no replay.
+- Repeated the cancel versus `[DONE]` completion race across eight independent local socket runs: **8/8 passed**, each with one settlement, one dispatch, and no active reservation/lease.
+- Final combined affected-boundary gate: **308 passed, 13 subtests passed in 136.55 s** across streaming, provider execution, pump, coordinator execution, slow consumer, runtime composition, admission deadlines, and admission hierarchy. `compileall` and `git diff --check` passed. No full repository suite was run after these changes.
+- Remaining streaming limits: arbitrary cancellation interleavings remain unqualified; behavior for complete frames followed by an oversized frame needs explicit qualification; wire event buffer lacks its own cap; upstream close exceptions under simultaneous transport reset/timed write still need coverage.
+
+### Final affected-gate addendum
+
+- Added `test_precommit_withholds_prefix_before_following_oversized_frame`. With a valid frame and oversized unterminated event arriving before downstream commit, actual behavior is HTTP 504 `GATEWAY_PRECOMMIT_FAILED`; both frames are withheld, one upstream dispatch occurs, and admission drains. The first assertion assumed the valid prefix had already committed; it was corrected after the real-path observation.
+- Final affected-boundary rerun: **309 passed, 13 subtests passed in 117.17 s**. This supersedes the earlier 308-test result.
+- Source confirms unset `FI_GW_ACCOUNTING_MODE` means `memory`; the active process's allowlisted operational settings contain only `FI_GW_SHARED_ADMISSION=1`.
+
+## Single-request latency attribution (2026-10-31)
+
+- Made slow response headers, slow first body byte, slow first answer/tool output, and precommit withholding explicit per-request latency classifications. Failed precommit gates now record time held from first upstream byte through the gate decision; policy remains unchanged.
+- Dashboard overview and request details show the dominant classification and available phase timings. Existing SQLite payload projection carries these fields without a schema migration.
+- Added `python benchmarks/compare_fi_latency.py --model MODEL --prompt '...'`: one direct FI request followed by one equivalent local Locus request, with output cap defaulting to 128. It prints only timing/status data and the Locus request ID. It uses `LOCUS_API_KEY`/`LOCUS_BENCH_CLIENT_KEY` or hidden prompts; it does not read keys from `upgrade.txt`.
+- Local focused gate: **28 passed in 7.34 s** (`test_dashboard_telemetry.py`, `test_precommit_watchdog_storm.py`, `test_gateway_transport_keepalive.py`), escalated because socket creation was denied in the sandbox. Compile, CLI help, and diff checks passed.
+- After qualifying the comparison helper, idle pump deadline, and slowest-attempt request projection: **21 passed in 6.55 s** across comparison helper, dashboard telemetry, and watchdog tests, with dummy credentials and local loopback only.
+- Full affected real-path streaming module: **12 passed in 17.49 s** with escalation for local sockets. One preexisting compatibility test emitted the expected legacy-environment deprecation warning.
+- Added direct-mock versus actual in-process Locus handler coverage. An initial fixture hung because its HTTP/1.1 SSE response remained open; explicit close semantics fixed the mock. Final full streaming module: **13 passed in 17.56 s**. This is local integration evidence, not FI qualification.
+- A separate module run briefly observed one active reservation immediately after HTTP 504. Five isolated repeats passed; source confirms response delivery precedes coordinator finalization. Changed the assertion to bounded eventual release (≤1 s) and the full streaming module passed **12/12 in 17.50 s**. No reservation lifecycle code changed.
+- Canonical transport-policy recheck: **10 passed in 5.64 s** with local socket escalation. No legacy reuse setting was added to the benchmark, test, or direct transport-policy read path.
+- **Live comparison INCONCLUSIVE/BLOCKED:** the approval reviewer rejected a credentialed FI model-list request because full-key external use was not explicitly authorized. No credential was sent; no workaround attempted. Need explicit authorization and a model/prompt choice before running one direct plus one gateway inference.
+- Deprioritize batching, concurrency scaling, and connection-reuse benchmarking until a single FI request shows a measured Locus-side bottleneck. No latency improvement is claimed from this instrumentation-only change.
+
+### Legacy service and one-request recheck (2026-10-31)
+
+- Corrected the earlier process-name-only lookup: the service is active under the legacy script name at PID 653821 (`/home/bamn/.fi-gateway/launch.py`, cwd this checkout). Authenticated local status reports freeinference ready, 1 active request, 0 queued. The live request was left untouched.
+- Startup receipt: 2026-10-31 16:57:02 UTC, code identity `9bd89718…`; current worktree identity `cbb42847…`. The process predates and has not loaded current instrumentation. No restart was done.
+- Sanitized historical FI log: 5,750 FI rows, of which 5,357 have timing fields. For HTTP 200 rows, upstream service p50/p95/max = 4.58 s / 56.46 s / 888.93 s; headers = 1.54 s / 8.22 s / 16.46 s. First-event timing closely tracks headers. Old attempt records lack answer/tool, precommit, parser, and downstream-write timing, so we cannot locate the full latency split yet. This is prior runtime evidence, not a new live benchmark.
+- 2,185 successful records have positive output-token usage. Output tokens divided by whole service duration is p50/p95 64.9/165.6 tok/s; it includes setup and response start and is not a decode-speed measure. Provider-side timestamps are unavailable.
+- The running process has upstream connection reuse disabled under its inherited legacy setting; no config or environment value was changed. Do not infer that reuse would resolve multi-minute generations.
+- Strengthened `test_gateway_runtime_streaming.py` to assert timing fields and ordering on valid chat-completions SSE through the real local handler. An initial assertion used the message-style fixture on a chat route; that fixture mismatch was removed. The corrected test passed: **1 passed**.
+- No credentialed FI request, restart, or configuration mutation. Direct-versus-Locus FI latency remains **INCONCLUSIVE** until authorized; current local source is not what the active process is running.

@@ -14,6 +14,7 @@ These tests pin that contract:
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 from gateway.providers import base as _base
 from gateway.providers.base import FramedStreamAdapter
@@ -95,6 +96,33 @@ class TestFragmentation(unittest.TestCase):
     def test_incomplete_eof_yields_no_event(self) -> None:
         self.assertEqual(list(_iter_sse_events([b'data: {"half":'])) , [])
         self.assertEqual(list(_iter_sse_events([b"data: "])), [])
+
+    def test_coalesced_frames_scan_mutable_buffer_and_bound_calls(self) -> None:
+        import gateway.streaming_sse as framing
+
+        frame = b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+        wire = frame * 2000
+        real_find = framing._find_sse_boundary
+        calls = 0
+
+        def counted(buf, start=0, eof=False):
+            nonlocal calls
+            self.assertIsInstance(buf, bytearray)
+            calls += 1
+            return real_find(buf, start, eof=eof)
+
+        with mock.patch.object(framing, "_find_sse_boundary", counted):
+            events = list(framing._iter_sse_events([wire]))
+        self.assertEqual(events, [frame] * 2000)
+        self.assertLessEqual(calls, 2001)
+
+    def test_valid_event_is_yielded_before_later_oversized_frame(self) -> None:
+        valid = b"data: ok\n\n"
+        oversized = b"data: " + b"x" * 32 + b"\n\n"
+        events = iter(_iter_sse_events([valid + oversized], max_event_size=16))
+        self.assertEqual(next(events), valid)
+        with self.assertRaises(_streaming.SSEFrameTooLarge):
+            next(events)
 
 
 class TestAdapterAgreement(unittest.TestCase):

@@ -2,19 +2,24 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
 import socket
+import ssl
 import stat
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from http.cookies import SimpleCookie
 from typing import Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import Request, urlopen
 
 from gateway.environment import normalize_gateway_environment
+from gateway.environment import gateway_env
 
 normalize_gateway_environment()
 
@@ -26,7 +31,17 @@ _RELOADABLE_SETTINGS = {
     "max_queue_wait_seconds", "circuit_breaker_threshold",
     "max_retries_small", "max_retries_medium",
     "max_retries_large", "max_retries_very_large", "provider_limits",
+    "client_permissions", "client_quotas", "priority_clients",
+    "environment_providers", "routing_policy", "declared_models",
+    "declared_providers", "declared_accounts",
 }
+_SESSION_COOKIE = "locus_dashboard_session"
+_DASHBOARD_FONTS = frozenset({
+    "IBMPlexSans-Regular.woff2", "IBMPlexSans-Medium.woff2",
+    "IBMPlexSans-SemiBold.woff2", "IBMPlexSans-Bold.woff2",
+    "IBMPlexMono-Regular.woff2", "IBMPlexMono-Medium.woff2",
+    "IBMPlexMono-SemiBold.woff2",
+})
 
 
 def _unique_json_object(pairs):
@@ -112,8 +127,7 @@ def _validated_json_response(status: int, body: bytes):
 
 def _local_status_key() -> str:
     """Resolve the dashboard credential without sharing the client key."""
-    configured = (os.environ.get("LOCUS_STATUS_API_KEY") or
-                  os.environ.get("FI_GW_STATUS_API_KEY", "")).strip()
+    configured = (gateway_env("STATUS_API_KEY", "") or "").strip()
     if configured:
         return configured
     home = Path.home()
@@ -132,7 +146,87 @@ def _local_status_key() -> str:
 
 def make_handler(gateway_url: str, status_key: str, page: bytes,
                  dev_page_path: Optional[str] = None, *,
-                 telemetry=None, asset_dir: Optional[str] = None):
+                 telemetry=None, asset_dir: Optional[str] = None,
+                 admin_store=None):
+    from gateway.dashboard_auth import (
+        AdminAccountStore, LoginLimiter, SessionStore,
+    )
+    admin_store = admin_store or AdminAccountStore()
+    sessions = SessionStore()
+    login_limiter = LoginLimiter()
+
+    def _valid_session(headers) -> bool:
+        try:
+            cookies = SimpleCookie()
+            cookies.load(headers.get("Cookie", ""))
+            morsel = cookies.get(_SESSION_COOKIE)
+            token = morsel.value if morsel else ""
+            revision = admin_store.current_revision()
+            return sessions.validate(token, revision)
+        except (OSError, TypeError, ValueError):
+            return False
+
+    def _session_actor(headers) -> str:
+        try:
+            cookies = SimpleCookie()
+            cookies.load(headers.get("Cookie", ""))
+            morsel = cookies.get(_SESSION_COOKIE)
+            token = morsel.value if morsel else ""
+            revision = admin_store.current_revision()
+            return sessions.actor(token, revision)
+        except (OSError, TypeError, ValueError):
+            return ""
+
+    def _audit(action: str, *, actor: str = "anonymous",
+               outcome: str = "success", target: str = "") -> None:
+        try:
+            admin_store.record_audit(
+                action, actor=actor, outcome=outcome, target=target)
+        except Exception as exc:
+            # Audit storage failures must not expose details or credentials to
+            # an HTTP response. Report only the exception type; event fields
+            # and request data are never printed.
+            try:
+                print("[locus-dashboard] security audit write failed (%s)" %
+                      type(exc).__name__, file=sys.stderr)
+            except Exception:
+                pass
+            return
+
+    def select_telemetry_source(status):
+        nonlocal telemetry
+        from gateway.dashboard_data import DashboardData
+        from gateway.dashboard_index import (
+            SQLiteTelemetryIndex, default_index_path,
+        )
+
+        source = status.get("request_log_source") if isinstance(status, dict) else None
+        if not isinstance(source, dict) or not source.get("configured"):
+            if telemetry is not None:
+                # Older deployed gateways do not report their log source.
+                # Preserve the explicitly selected dashboard source, while
+                # reporting provenance as unknown instead of claiming a
+                # mismatch. A usable source from status below is authoritative.
+                telemetry.index.gateway_source_match = None
+            return False
+        path = source.get("path")
+        if not isinstance(path, str) or not os.path.isabs(path):
+            if telemetry is not None:
+                telemetry.index.gateway_source_match = None
+            return False
+        path = os.path.abspath(os.path.expanduser(path))
+        if telemetry is None:
+            return False
+        if os.path.abspath(telemetry.index.log_path) != path:
+            import hashlib
+            source_ref = hashlib.sha256(path.encode("utf-8")).hexdigest()[:16]
+            telemetry = DashboardData(SQLiteTelemetryIndex(
+                log_path=path,
+                database_path=default_index_path() + "." + source_ref,
+            ))
+        telemetry.index.gateway_source_match = True
+        return True
+
     class DashboardHandler(BaseHTTPRequestHandler):
         server_version = "LocusDashboard/1"
 
@@ -248,6 +342,133 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                               "status": 500}}, separators=(",", ":")).encode()
             self._send(status, body, "application/json; charset=utf-8")
 
+        def _send_local_json(self, status: int, payload, headers=None):
+            try:
+                body = json.dumps(payload, separators=(",", ":"),
+                                  ensure_ascii=True).encode("utf-8")
+            except (TypeError, ValueError):
+                status, body = _proxy_error(
+                    "dashboard_serialization_failed",
+                    "Dashboard response could not be serialized.")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; style-src 'self'; "
+                             "script-src 'self'; connect-src 'self'; "
+                             "img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'")
+            self.send_header("Connection", "close")
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _auth_error(self):
+            self._send_local_json(401, {
+                "error": {"code": "dashboard_auth_required",
+                          "message": "Sign in to the local Locus dashboard.",
+                          "status": 401}})
+
+        def _login(self):
+            if not self._same_origin():
+                _audit("authorization_failure", outcome="failure",
+                       target="login_origin")
+                self._send_local_json(403, {"error": {"code": "same_origin_required",
+                    "message": "Dashboard sign-in requires a same-origin request.", "status": 403}})
+                return
+            if not self._json_content_type():
+                _audit("authorization_failure", outcome="failure",
+                       target="login_content_type")
+                self._send_local_json(415, {"error": {"code": "application_json_required",
+                    "message": "Dashboard sign-in requires application/json.", "status": 415}})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "-1"))
+                if length < 0 or length > 4096:
+                    raise ValueError
+                data = json.loads(self.rfile.read(length),
+                                  object_pairs_hook=_unique_json_object)
+                username = data.get("username") if isinstance(data, dict) else None
+                password = data.get("password") if isinstance(data, dict) else None
+                if (set(data) != {"username", "password"}
+                        or not isinstance(username, str) or len(username) > 64
+                        or not isinstance(password, str) or len(password) > 1024):
+                    raise ValueError
+            except (ValueError, TypeError, json.JSONDecodeError):
+                _audit("login_failure", outcome="failure")
+                self._send_local_json(400, {"error": {"code": "invalid_login",
+                    "message": "Username or password was not accepted.", "status": 400}})
+                return
+            peer = str(getattr(self, "client_address", ("unknown",))[0])
+            limiter_key = peer + ":" + username.strip().casefold()
+            peer_key = peer + ":*"
+            wait = max(login_limiter.blocked_for(limiter_key),
+                       login_limiter.blocked_for(peer_key))
+            if wait > 0:
+                _audit("login_failure", outcome="failure", target="throttled")
+                self._send_local_json(429, {"error": {"code": "invalid_login",
+                    "message": "Username or password was not accepted.",
+                    "status": 429}},
+                    {"Retry-After": str(max(1, int(wait + 0.999)))})
+                return
+            try:
+                accepted, revision = admin_store.authenticate(username, password)
+            except Exception:
+                accepted, revision = False, ""
+            if not accepted:
+                login_limiter.failure(limiter_key)
+                login_limiter.failure(peer_key)
+                _audit("login_failure", outcome="failure")
+                self._send_local_json(401, {"error": {"code": "invalid_login",
+                    "message": "Username or password was not accepted.", "status": 401}})
+                return
+            login_limiter.success(limiter_key)
+            login_limiter.success(peer_key)
+            token = sessions.create(revision, username.strip())
+            _audit("login_success", actor=username.strip())
+            secure = isinstance(self.connection, ssl.SSLSocket)
+            max_age = 8 * 60 * 60
+            cookie = (f"{_SESSION_COOKIE}={token}; Path=/; HttpOnly; "
+                      f"SameSite=Strict; Max-Age={max_age}"
+                      + ("; Secure" if secure else ""))
+            self._send_local_json(200, {"authenticated": True},
+                                  {"Set-Cookie": cookie})
+
+        def _logout(self):
+            if not self._same_origin():
+                _audit("authorization_failure", actor=_session_actor(self.headers),
+                       outcome="failure", target="logout_origin")
+                self._send_local_json(403, {"error": {"code": "same_origin_required",
+                    "message": "Sign-out requires a same-origin request.", "status": 403}})
+                return
+            actor = _session_actor(self.headers)
+            try:
+                cookies = SimpleCookie()
+                cookies.load(self.headers.get("Cookie", ""))
+                morsel = cookies.get(_SESSION_COOKIE)
+                token = morsel.value if morsel else ""
+                sessions.revoke(token)
+            except (TypeError, ValueError):
+                pass
+            _audit("logout", actor=actor or "anonymous")
+            self._send_local_json(200, {"authenticated": False}, {
+                "Set-Cookie": f"{_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" +
+                ("; Secure" if isinstance(self.connection, ssl.SSLSocket) else "")})
+
+        def _require_dashboard_auth(self, path: str) -> bool:
+            if path in ("/api/auth", "/api/login", "/api/dev-version"):
+                return True
+            if not path.startswith("/api/"):
+                return True
+            if _valid_session(self.headers):
+                return True
+            self._auth_error()
+            return False
+
         def _query(self, allowed):
             parsed = urlsplit(self.path)
             values = parse_qs(parsed.query, keep_blank_values=True,
@@ -270,6 +491,14 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                 readiness = {}
             return status, status_code == 200, live_status, live_body, ready_status, readiness
 
+        def _gateway_status_only(self):
+            status_code, status_body = self._proxy("GET", "/__fi_gateway_status")
+            try:
+                status = json.loads(status_body) if status_code == 200 else {}
+            except (ValueError, TypeError):
+                status = {}
+            return status, status_code == 200
+
         def _telemetry_api(self, path):
             if telemetry is None:
                 self._local_json(503, {"error": {"code": "telemetry_unavailable",
@@ -277,12 +506,20 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                                                    "status": 503}})
                 return
             try:
-                query = self._query({"window", "provider", "model", "outcome", "limit", "cursor"})
+                query = self._query({"window", "provider", "model", "outcome",
+                                     "source_ip", "caller", "limit", "cursor"})
                 window = query.get("window", "15m")
                 provider = query.get("provider", "")
                 model = query.get("model", "")
-                if path == "/api/overview":
+                if path in ("/api/overview", "/api/providers"):
                     status, connected, live_code, live_body, ready_code, ready = self._gateway_snapshot()
+                else:
+                    status, connected = self._gateway_status_only()
+                    live_code, live_body, ready_code, ready = 0, "", 0, {}
+                select_telemetry_source(status)
+                if telemetry is None:
+                    raise OSError("dashboard telemetry source unavailable")
+                if path == "/api/overview":
                     result = telemetry.overview(window=window, gateway_status=status,
                         liveness_status=live_code, liveness_body=live_body,
                         readiness_status=ready_code, readiness=ready,
@@ -292,12 +529,15 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                 elif path == "/api/requests":
                     result = telemetry.requests(window=window, provider=provider,
                         model=model, outcome=query.get("outcome", ""),
+                        source_ip=query.get("source_ip", ""),
+                        caller=query.get("caller", ""),
                         limit=query.get("limit", 50), cursor=query.get("cursor", ""))
+                elif path == "/api/muse-activity":
+                    result = telemetry.muse_activity(window=window)
                 elif path.startswith("/api/requests/"):
                     request_id = path[len("/api/requests/"):]
                     result = telemetry.request_detail(request_id)
                 elif path == "/api/providers":
-                    status, _connected, _live_code, _live_body, ready_code, ready = self._gateway_snapshot()
                     if ready_code not in (200, 503):
                         ready = {"status": "unknown"}
                     result = telemetry.providers(window=window, provider=provider,
@@ -326,6 +566,11 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
             if not self._valid_host():
                 self._send(400, b"Invalid Host", "text/plain; charset=utf-8")
                 return
+            path = urlsplit(self.path).path
+            if not self._require_dashboard_auth(path):
+                _audit("authorization_failure", outcome="failure",
+                       target=path[:96])
+                return
             if self.path == "/":
                 document = page
                 if dev_page_path:
@@ -350,6 +595,16 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                     self._send(200, asset, content_type)
                 except OSError:
                     self._send(404, b"Not found", "text/plain; charset=utf-8")
+            elif path.startswith("/static/fonts/"):
+                filename = path.rsplit("/", 1)[-1]
+                if not asset_dir or filename not in _DASHBOARD_FONTS:
+                    self._send(404, b"Not found", "text/plain; charset=utf-8")
+                    return
+                try:
+                    asset = (Path(asset_dir) / "dashboard_fonts" / filename).read_bytes()
+                    self._send(200, asset, "font/woff2")
+                except OSError:
+                    self._send(404, b"Not found", "text/plain; charset=utf-8")
             elif self.path == "/api/dev-version" and dev_page_path:
                 try:
                     stat = os.stat(dev_page_path)
@@ -357,11 +612,38 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                 except OSError:
                     version = "unavailable"
                 self._send(200, version.encode(), "text/plain; charset=utf-8")
-            elif self.path == "/api/status":
+            elif path == "/api/auth":
+                self._send_local_json(200, {"authenticated": _valid_session(self.headers)})
+            elif path == "/api/status":
                 status, body = self._proxy("GET", "/__fi_gateway_status")
                 self._send(status, body, "application/json; charset=utf-8")
-            elif urlsplit(self.path).path.startswith("/api/"):
-                self._telemetry_api(urlsplit(self.path).path)
+            elif path == "/api/policies":
+                status, body = self._proxy("GET", "/__fi_gateway_status")
+                if status == 200:
+                    try:
+                        payload = json.loads(body)
+                        self._local_json(200, {"schema_version": 1,
+                            "generation": payload.get("generation"),
+                            "settings": payload.get("settings", {}),
+                            "routes": payload.get("route_environments", []),
+                            "disabled_routes": payload.get("disabled_routes", {}),
+                            "route_policies": payload.get("route_policies", {})})
+                    except (TypeError, ValueError):
+                        self._send(status, body, "application/json; charset=utf-8")
+                else:
+                    self._send(status, body, "application/json; charset=utf-8")
+            elif path == "/api/credentials":
+                status, body = self._proxy("GET", "/__fi_gateway_credentials")
+                if status in (200, 503):
+                    try:
+                        payload = json.loads(body)
+                        payload["schema_version"] = 1
+                        body = json.dumps(payload, separators=(",", ":")).encode()
+                    except (TypeError, ValueError):
+                        pass
+                self._send(status, body, "application/json; charset=utf-8")
+            elif path.startswith("/api/"):
+                self._telemetry_api(path)
             else:
                 self._send(404, b"Not found", "text/plain; charset=utf-8")
 
@@ -369,7 +651,20 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
             if not self._valid_host():
                 self._send(400, b"Invalid Host", "text/plain; charset=utf-8")
                 return
-            if self.path != "/api/settings":
+            path = urlsplit(self.path).path
+            if path == "/api/login":
+                self._login()
+                return
+            if path == "/api/logout":
+                if not self._require_dashboard_auth(path):
+                    return
+                self._logout()
+                return
+            if not self._require_dashboard_auth(path):
+                _audit("authorization_failure", outcome="failure",
+                       target=urlsplit(self.path).path[:96])
+                return
+            if path not in ("/api/settings", "/api/policies", "/api/credentials/rotate", "/api/routes"):
                 self._send(404, b"Not found", "text/plain; charset=utf-8")
                 return
             if not self._same_origin():
@@ -392,8 +687,38 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                     raise ValueError("request body must be between 0 and 65536 bytes")
                 data = json.loads(self.rfile.read(length),
                                   object_pairs_hook=_unique_json_object)
-                if not isinstance(data, dict) or set(data) - {"config", "expected_generation"}:
+                if not isinstance(data, dict):
                     raise ValueError("invalid settings request")
+                if path in ("/api/settings", "/api/policies"):
+                    if set(data) - {"config", "expected_generation"}:
+                        raise ValueError("invalid policy request")
+                elif path == "/api/routes":
+                    if (set(data) - {"action", "environment", "reason"}
+                            or data.get("action") not in ("enable", "disable")
+                            or not isinstance(data.get("environment"), str)
+                            or not data["environment"] or len(data["environment"]) > 96
+                            or ("reason" in data and not isinstance(data["reason"], str))):
+                        raise ValueError("invalid route action")
+                    status, body = self._proxy("POST", "/__fi_gateway_route",
+                        json.dumps(data, separators=(",", ":")).encode())
+                    _audit("route_change", actor=_session_actor(self.headers),
+                           outcome="success" if status < 400 else "failure",
+                           target=data["environment"])
+                    self._send(status, body, "application/json; charset=utf-8")
+                    return
+                else:
+                    if (set(data) != {"provider", "account", "secret"}
+                            or any(not isinstance(data[k], str) for k in data)
+                            or not data["provider"] or not data["account"] or not data["secret"]):
+                        raise ValueError("provider, account, and new key are required")
+                    status, body = self._proxy("POST", "/__fi_gateway_credentials/rotate",
+                        json.dumps(data, separators=(",", ":")).encode())
+                    _audit("credential_rotation",
+                           actor=_session_actor(self.headers),
+                           outcome="success" if status < 400 else "failure",
+                           target=(data["provider"] + ":" + data["account"]))
+                    self._send(status, body, "application/json; charset=utf-8")
+                    return
                 generation = data.get("expected_generation")
                 if isinstance(generation, bool) or not isinstance(generation, int) or generation < 0:
                     raise ValueError("expected_generation must be a non-negative integer")
@@ -433,6 +758,9 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                            "application/json; charset=utf-8")
                 return
             status, body = self._proxy("POST", "/__fi_gateway_reload", payload)
+            _audit("settings_change", actor=_session_actor(self.headers),
+                   outcome="success" if status < 400 else "failure",
+                   target=",".join(sorted(config))[:96])
             self._send(status, body, "application/json; charset=utf-8")
 
         def log_message(self, _format, *_args):
@@ -446,6 +774,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Launch the local Locus dashboard")
     parser.add_argument("--gateway", default=os.environ.get(
         "LOCUS_DASHBOARD_GATEWAY", "http://127.0.0.1:18769"))
+    parser.add_argument("--log-file", default=os.environ.get(
+        "LOCUS_DASHBOARD_LOG_FILE", ""),
+        help="request log to use when the gateway status source is unavailable")
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18800)
     parser.add_argument("--dev", action="store_true",
@@ -462,7 +793,8 @@ def main(argv=None):
     page = (Path(asset_dir) / "dashboard.html").read_bytes()
     from gateway.dashboard_data import DashboardData
     from gateway.dashboard_index import SQLiteTelemetryIndex
-    telemetry = DashboardData(SQLiteTelemetryIndex())
+    telemetry = DashboardData(SQLiteTelemetryIndex(
+        log_path=args.log_file or None))
     class DashboardServer(ThreadingHTTPServer):
         address_family = socket.AF_INET6 if ":" in args.bind else socket.AF_INET
 

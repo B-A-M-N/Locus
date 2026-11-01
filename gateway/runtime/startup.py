@@ -12,7 +12,8 @@ from gateway.guard import (
 from gateway.config import validate_gateway_config
 from gateway.providers import UnknownProviderError
 from gateway.runtime.deployment_identity import (
-    build_deployment_receipt, startup_build_identity,
+    build_deployment_receipt, runtime_credential_provenance,
+    startup_build_identity,
 )
 from gateway.runtime.composition import build_runtime, publish_runtime_to_handler
 from gateway.runtime.composition_helpers import (
@@ -29,7 +30,7 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
 
     if config.fuse_enabled and not GUARD_ENABLED:
         parser.error(
-            "FI_GW_FUSE is enabled but runaway_guard is unavailable; install it "
+            "LOCUS_FUSE is enabled but runaway_guard is unavailable; install it "
             "or explicitly disable the fuse"
         )
     try:
@@ -60,7 +61,13 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
     config_manifest = effective_config_manifest(config, controllers)
     config_manifest["runtime_generation"] = int(
         getattr(runtime.generation, "generation", 0) or 0)
+    config_manifest["lifecycle_v2"] = bool(
+        getattr(runtime.generation, "lifecycle_v2", False))
     config_fingerprint = fingerprint_manifest(config_manifest)
+    runtime_generation = int(
+        getattr(runtime.generation, "generation", 0) or 0)
+    credential_provenance = runtime_credential_provenance(
+        runtime_generation)
     receipt = build_deployment_receipt(
         commit=build_commit,
         code_identity=code_identity,
@@ -68,8 +75,31 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
         guard_source=str(guard_record.get("source") or ""),
         guard_digest=guard_record.get("digest"),
     )
+    receipt["credential_provenance"] = credential_provenance
+    from gateway.runtime.deployment_identity import operational_views_capability
+    from gateway.runtime.generation_components import _operational_views_requested
+    views_requested = bool(_operational_views_requested())
+    views_active = (
+        getattr(runtime.generation, "operational_views", None) is not None
+        and getattr(runtime.generation, "health_service", None) is not None
+    )
+    receipt["operational_views"] = operational_views_capability(
+        requested=views_requested, active=views_active)
+    from gateway.credentials.resolution import (
+        MANAGED_ONLY_ENVIRONMENTS, describe_credential_policy,
+    )
+    receipt["credential_policy"] = describe_credential_policy(
+        manager_configured=(
+            getattr(runtime.generation, "credential_manager", None) is not None
+        ),
+        legacy_allowed=bool(
+            getattr(config, "allow_legacy_credential_passthrough", False)),
+        managed_only_environments=tuple(MANAGED_ONLY_ENVIRONMENTS),
+    )
     handler.deployment_receipt = dict(receipt)
     startup_record = {
+        "operational_views": receipt["operational_views"],
+        "credential_policy": receipt["credential_policy"],
         "admission_limits": admission_limits,
         "config_manifest": config_manifest,
         "event": "gateway_startup",
@@ -82,8 +112,8 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
         "guard_digest": receipt["guard_digest"],
         "pid": receipt["pid"],
         "startup_time": receipt["startup_time"],
-        "runtime_generation": int(
-            getattr(runtime.generation, "generation", 0) or 0),
+        "runtime_generation": runtime_generation,
+        "credential_provenance": credential_provenance,
         "shared_admission": any(
             getattr(controller, "shared_budget", None) is not None
             for controller in controllers.values()

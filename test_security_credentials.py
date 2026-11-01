@@ -30,7 +30,9 @@ from gateway.credentials import (
     ACTION_ROTATE_FAILED,
     ACTION_SELECTED,
     AuditTrail,
+    CompositeCredentialStore,
     CredentialManager,
+    CredentialIdentityCollision,
     CredentialNotFound,
     CredentialRecord,
     CredentialUnavailable,
@@ -145,6 +147,17 @@ class _ValidatingAdapter(ProviderCredentialAdapter):
 def _assert_no_secrets(testcase: unittest.TestCase, text: str) -> None:
     for secret in (SECRET_A, SECRET_B, SECRET_C):
         testcase.assertNotIn(secret, text)
+
+
+def _durable_rotation_test_store(directory: str):
+    """Encrypted secrets plus SQLite metadata for restart-style tests."""
+    return CompositeCredentialStore(
+        EncryptedFileSecretStore(
+            os.path.join(directory, "secrets"),
+            master_key=_SYNTHETIC_MASTER_KEY,
+        ),
+        SqliteMetadataStore(os.path.join(directory, "credentials.sqlite3")),
+    )
 
 
 # ===========================================================================
@@ -626,6 +639,18 @@ class RotationTests(unittest.TestCase):
         self.assertEqual(len(rotated_events), 1)
         self.assertIn("provider_revocation_performed=False", rotated_events[0]["detail"])
 
+    def test_rotation_can_require_provider_validation(self):
+        outcome = self.manager.rotate(
+            "openai", "main", SECRET_B, actor="op",
+            require_provider_validation=True,
+        )
+        self.assertFalse(outcome.success)
+        self.assertFalse(outcome.validation_performed)
+        self.assertIn("requires provider-side validation", outcome.failure_reason)
+        self.assertEqual(self.manager.select("openai", "main").version, 1)
+        candidate = self.manager.get_record(self.record.credential_id, 2)
+        self.assertEqual(candidate.status, "inactive")
+
     def test_rotation_performs_provider_revocation_when_supported(self):
         adapter = _ValidatingAdapter(
             "openai", validate_ok=True, supports_revoke=True, revoke_performed=True
@@ -643,6 +668,32 @@ class RotationTests(unittest.TestCase):
         self.assertTrue(
             any("provider-side revocation performed" in e["detail"] for e in revoked_events)
         )
+
+    def test_rotation_defers_provider_revoke_when_drain_state_is_unknown(self):
+        adapter = _ValidatingAdapter(
+            "openai", validate_ok=True, supports_revoke=True,
+            revoke_performed=True,
+        )
+        registry = ProviderRegistry()
+        registry.register_adapter(adapter)
+        manager = CredentialManager(MemoryCredentialStore(), registry)
+        manager.register("openai", "main", SECRET_A, actor="op")
+
+        # A failed in-flight count is not proof that the retired key is
+        # unused. The replacement can be promoted, but provider revocation
+        # must wait for a future operation that can confirm the drain.
+        with patch.object(
+                manager, "inflight_count",
+                side_effect=RuntimeError("synthetic lease store outage")):
+            outcome = manager.rotate("openai", "main", SECRET_B, actor="op")
+
+        self.assertTrue(outcome.success)
+        self.assertEqual(outcome.promoted.version, 2)
+        self.assertEqual(outcome.retired.version, 1)
+        self.assertFalse(outcome.provider_revocation_performed)
+        self.assertIn("revocation deferred", outcome.provider_revocation_detail)
+        self.assertIn("zero leases not confirmed", outcome.provider_revocation_detail)
+        self.assertEqual(adapter.revoke_calls, [])
 
     def test_rotation_with_validation(self):
         adapter = _ValidatingAdapter("openai", validate_ok=True)
@@ -693,6 +744,242 @@ class RotationTests(unittest.TestCase):
         self.assertIs(
             self.manager.select("openai", "main"), outcome.promoted
         )
+
+    def test_overlapping_rotations_cannot_leave_older_candidate_active(self):
+        """A late validation must not roll back a newer promoted version."""
+        v2_validating = threading.Event()
+        release_v2 = threading.Event()
+
+        class OrderedAdapter(_ValidatingAdapter):
+            def validate(self, record, secret):
+                self.validate_calls.append((record, secret))
+                if record.version == 2:
+                    v2_validating.set()
+                    if not release_v2.wait(3):
+                        raise TimeoutError("test did not release version 2")
+                return ValidationOutcome(
+                    performed=True, ok=True, detail="ordered synthetic check")
+
+        adapter = OrderedAdapter("openai")
+        registry = ProviderRegistry()
+        registry.register_adapter(adapter)
+        manager = CredentialManager(MemoryCredentialStore(), registry)
+        original = manager.register("openai", "main", SECRET_A, actor="op")
+        first_result = {}
+        first_error = []
+
+        def rotate_b():
+            try:
+                first_result["outcome"] = manager.rotate(
+                    "openai", "main", SECRET_B, actor="operator-b")
+            except Exception as exc:  # surfaced by the assertions below
+                first_error.append(exc)
+
+        first = threading.Thread(target=rotate_b)
+        first.start()
+        newer = None
+        try:
+            self.assertTrue(
+                v2_validating.wait(2), "version 2 never reached validation")
+            newer = manager.rotate(
+                "openai", "main", SECRET_C, actor="operator-c")
+        finally:
+            release_v2.set()
+            first.join(3)
+
+        self.assertFalse(first.is_alive(), "older rotation did not terminate")
+        self.assertEqual(first_error, [])
+        self.assertIsNotNone(newer)
+        self.assertTrue(newer.success)
+        self.assertEqual(newer.promoted.version, 3)
+        self.assertFalse(first_result["outcome"].success)
+        active = manager.select("openai", "main")
+        self.assertIsNotNone(active)
+        self.assertEqual(active.credential_id, original.credential_id)
+        self.assertEqual(active.version, 3)
+        self.assertEqual(
+            manager.get_record(original.credential_id, 2).status, "inactive")
+        promoted_v2 = [
+            event for event in manager.audit_log()
+            if event["credential_id"] == original.credential_id
+            and event["version"] == 2
+            and event["action"] == ACTION_PROMOTED
+        ]
+        self.assertEqual(promoted_v2, [])
+
+    def test_rotation_retry_after_staged_candidate_reuses_one_version(self):
+        """A restart after durable staging must resume, not duplicate, a key."""
+        with tempfile.TemporaryDirectory() as directory:
+            store = _durable_rotation_test_store(directory)
+            registry = ProviderRegistry()
+            first_manager = CredentialManager(store, registry)
+            original = first_manager.register(
+                "openai", "main", SECRET_A, actor="op")
+
+            def interrupt_after_stage(_provider):
+                raise SystemExit("synthetic interruption after candidate stage")
+
+            first_manager.provider_adapter = interrupt_after_stage
+            with self.assertRaisesRegex(SystemExit, "synthetic interruption"):
+                first_manager.rotate("openai", "main", SECRET_B, actor="op")
+            self.assertEqual(first_manager.select("openai", "main").version, 1)
+            self.assertEqual(
+                first_manager.get_record(original.credential_id, 2).status,
+                "inactive")
+
+            # Close and reconstruct both persistent backends, modeling a new
+            # process loading the committed metadata and encrypted secret.
+            store.close()
+            recovered_store = _durable_rotation_test_store(directory)
+            adapter = _ValidatingAdapter("openai", validate_ok=True)
+            registry.register_adapter(adapter)
+            recovered = CredentialManager(recovered_store, registry)
+            outcome = recovered.rotate("openai", "main", SECRET_B, actor="op")
+
+            self.assertTrue(outcome.success)
+            self.assertEqual(
+                outcome.promoted.credential_id, original.credential_id)
+            self.assertEqual(outcome.promoted.version, 2)
+            versions = {
+                row["version"] for row in recovered.status()["credentials"]
+                if row["credential_id"] == original.credential_id
+            }
+            self.assertEqual(versions, {1, 2})
+            staged_events = [
+                event for event in recovered.audit_log()
+                if event["action"] == ACTION_REGISTERED
+                and event["credential_id"] == original.credential_id
+                and event["version"] == 2
+            ]
+            self.assertEqual(len(staged_events), 1)
+            recovered_store.close()
+
+    def test_rotation_retry_after_validation_before_promotion_reuses_candidate(self):
+        """Validation is safely repeated after manager reconstruction."""
+        with tempfile.TemporaryDirectory() as directory:
+            store = _durable_rotation_test_store(directory)
+            adapter = _ValidatingAdapter("openai", validate_ok=True)
+            registry = ProviderRegistry()
+            registry.register_adapter(adapter)
+            interrupted = CredentialManager(store, registry)
+            original = interrupted.register(
+                "openai", "main", SECRET_A, actor="op")
+
+            def stop_before_promotion(*_args, **_kwargs):
+                raise SystemExit("synthetic interruption before promotion")
+
+            interrupted.activate = stop_before_promotion
+            with self.assertRaisesRegex(SystemExit, "before promotion"):
+                interrupted.rotate("openai", "main", SECRET_B, actor="op")
+            self.assertEqual(len(adapter.validate_calls), 1)
+            self.assertEqual(interrupted.select("openai", "main").version, 1)
+            store.close()
+
+            recovered_store = _durable_rotation_test_store(directory)
+            recovered = CredentialManager(recovered_store, registry)
+            outcome = recovered.rotate("openai", "main", SECRET_B, actor="op")
+
+            self.assertTrue(outcome.success)
+            self.assertEqual(outcome.promoted.version, 2)
+            self.assertEqual(len(adapter.validate_calls), 2)
+            versions = {
+                row["version"] for row in recovered.status()["credentials"]
+                if row["credential_id"] == original.credential_id
+            }
+            self.assertEqual(versions, {1, 2})
+            recovered_store.close()
+
+    def test_simultaneous_same_secret_rotations_promote_and_audit_once(self):
+        barrier = threading.Barrier(2)
+
+        class ConcurrentAdapter(_ValidatingAdapter):
+            def validate(self, record, secret):
+                self.validate_calls.append((record, secret))
+                barrier.wait(timeout=3)
+                return ValidationOutcome(
+                    performed=True, ok=True, detail="concurrent synthetic check")
+
+        adapter = ConcurrentAdapter("openai", validate_ok=True)
+        registry = ProviderRegistry()
+        registry.register_adapter(adapter)
+        manager = CredentialManager(MemoryCredentialStore(), registry)
+        original = manager.register("openai", "main", SECRET_A, actor="op")
+        outcomes = []
+        errors = []
+
+        def rotate_same_secret():
+            try:
+                outcomes.append(manager.rotate(
+                    "openai", "main", SECRET_B, actor="same-secret-race"))
+            except Exception as exc:  # surfaced below with thread identity
+                errors.append(exc)
+
+        threads = [threading.Thread(target=rotate_same_secret) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertEqual(len(outcomes), 2)
+        self.assertTrue(all(outcome.success for outcome in outcomes))
+        self.assertEqual({outcome.promoted.version for outcome in outcomes}, {2})
+        self.assertEqual(manager.select("openai", "main").version, 2)
+        self.assertEqual(len(adapter.validate_calls), 2)
+        events = manager.audit_log()
+        promoted = [
+            event for event in events
+            if event["action"] == ACTION_PROMOTED
+            and event["credential_id"] == original.credential_id
+            and event["version"] == 2
+        ]
+        rotated = [
+            event for event in events if event["action"] == ACTION_ROTATED
+        ]
+        self.assertEqual(len(promoted), 1)
+        self.assertEqual(len(rotated), 1)
+
+    def test_retry_after_uncertain_provider_revocation_does_not_revoke_twice(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = _durable_rotation_test_store(directory)
+
+            class InterruptingRevokeAdapter(_ValidatingAdapter):
+                def revoke(self, record, secret):
+                    self.revoke_calls.append((record, secret))
+                    raise SystemExit("synthetic interruption during revoke")
+
+            adapter = InterruptingRevokeAdapter(
+                "openai", validate_ok=True, supports_revoke=True)
+            registry = ProviderRegistry()
+            registry.register_adapter(adapter)
+            interrupted = CredentialManager(store, registry)
+            original = interrupted.register(
+                "openai", "main", SECRET_A, actor="op")
+
+            with self.assertRaisesRegex(SystemExit, "during revoke"):
+                interrupted.rotate("openai", "main", SECRET_B, actor="op")
+            self.assertEqual(interrupted.select("openai", "main").version, 2)
+            self.assertEqual(len(adapter.revoke_calls), 1)
+            store.close()
+
+            recovered_store = _durable_rotation_test_store(directory)
+            recovered = CredentialManager(recovered_store, registry)
+            outcome = recovered.rotate("openai", "main", SECRET_B, actor="op")
+
+            self.assertTrue(outcome.success)
+            self.assertEqual(outcome.promoted.version, 2)
+            self.assertIsNone(outcome.retired)
+            self.assertFalse(outcome.provider_revocation_performed)
+            self.assertIn("not inferred or replayed",
+                          outcome.provider_revocation_detail)
+            self.assertEqual(len(adapter.revoke_calls), 1)
+            versions = {
+                row["version"] for row in recovered.status()["credentials"]
+                if row["credential_id"] == original.credential_id
+            }
+            self.assertEqual(versions, {1, 2})
+            recovered_store.close()
 
     def test_no_rate_limit_cycling_api_exists(self):
         """Hard constraint: no manager method rotates or switches a
@@ -896,6 +1183,97 @@ class IsolationTests(unittest.TestCase):
                 "anthropic", "acct-x", SECRET_B,
                 lineage_id=self.ax.credential_id, actor="op",
             )
+
+    def test_same_managed_secret_cannot_be_registered_to_another_identity(self):
+        with patch.dict(os.environ, {"LOCUS_SHARED_CREDENTIAL_POLICY": ""}):
+            manager = CredentialManager()
+            secret = "same-provider-key-value"
+            manager.register("freeinference", "production", secret)
+            with self.assertRaises(CredentialIdentityCollision) as caught:
+                manager.register("freeinference_staging", "staging", secret)
+        self.assertNotIn(secret, str(caught.exception))
+        self.assertIn("managed:freeinference/production", str(caught.exception))
+        self.assertIn("managed:freeinference_staging/staging", str(caught.exception))
+
+    def test_managed_secret_sharing_requires_exact_explicit_policy_pair(self):
+        policy = (
+            "managed:freeinference/production+"
+            "managed:freeinference_staging/staging")
+        with patch.dict(os.environ, {"LOCUS_SHARED_CREDENTIAL_POLICY": policy}):
+            manager = CredentialManager()
+            secret = "explicit-shared-provider-key"
+            production = manager.register(
+                "freeinference", "production", secret)
+            staging = manager.register(
+                "freeinference_staging", "staging", secret)
+        self.assertIs(manager.select("freeinference", "production"), production)
+        self.assertIs(manager.select("freeinference_staging", "staging"), staging)
+
+    def test_runtime_managed_registration_rejects_active_environment_key_alias(self):
+        with patch.dict(os.environ, {"LOCUS_SHARED_CREDENTIAL_POLICY": ""}):
+            manager = CredentialManager()
+            manager._set_external_identity_credentials({
+                "env:FI_GW_OPENROUTER_API_KEY": "env-bound-provider-key",
+            })
+            with self.assertRaises(CredentialIdentityCollision):
+                manager.register("custom-provider", "primary",
+                                 "env-bound-provider-key")
+
+    def test_runtime_candidate_promotion_rechecks_environment_key_alias(self):
+        pair = ("env:FI_GW_OPENROUTER_API_KEY+"
+                "managed:custom-provider/primary")
+        with patch.dict(os.environ, {"LOCUS_SHARED_CREDENTIAL_POLICY": pair}):
+            manager = CredentialManager()
+            manager._set_external_identity_credentials({
+                "env:FI_GW_OPENROUTER_API_KEY": "env-bound-provider-key",
+            })
+            candidate = manager.stage_candidate(
+                "custom-provider", "primary", "env-bound-provider-key")
+        with patch.dict(os.environ, {"LOCUS_SHARED_CREDENTIAL_POLICY": ""}):
+            with self.assertRaises(CredentialIdentityCollision):
+                manager.activate(candidate.credential_id, candidate.version)
+
+    def test_managed_rotation_candidate_cannot_alias_another_identity(self):
+        with patch.dict(os.environ, {"LOCUS_SHARED_CREDENTIAL_POLICY": ""}):
+            manager = CredentialManager()
+            manager.register("openai", "production", "key-for-account-a")
+            with self.assertRaises(CredentialIdentityCollision):
+                manager.stage_candidate(
+                    "openai", "staging", "key-for-account-a")
+
+    def test_promotion_rechecks_sharing_policy_after_candidate_was_staged(self):
+        policy = "managed:openai/production+managed:openai/staging"
+        with patch.dict(os.environ, {"LOCUS_SHARED_CREDENTIAL_POLICY": policy}):
+            manager = CredentialManager()
+            manager.register("openai", "production", "shared-staged-key")
+            candidate = manager.stage_candidate(
+                "openai", "staging", "shared-staged-key")
+        with patch.dict(os.environ, {"LOCUS_SHARED_CREDENTIAL_POLICY": ""}):
+            with self.assertRaises(CredentialIdentityCollision):
+                manager.activate(candidate.credential_id, candidate.version)
+        self.assertIsNone(manager.select("openai", "staging"))
+
+    def test_startup_rejects_persisted_managed_secret_aliases(self):
+        with patch.dict(os.environ, {"LOCUS_SHARED_CREDENTIAL_POLICY": ""}):
+            store = MemoryCredentialStore()
+            shared = SecretValue.wrap("persisted-shared-key")
+            records = (
+                CredentialRecord(
+                    credential_id="crd-production", provider="freeinference",
+                    account="production", version=1, status="active",
+                    created_at=1.0, fingerprint=shared.fingerprint(),
+                    secret_ref="secret/production"),
+                CredentialRecord(
+                    credential_id="crd-staging", provider="freeinference_staging",
+                    account="staging", version=1, status="active",
+                    created_at=1.0, fingerprint=shared.fingerprint(),
+                    secret_ref="secret/staging"),
+            )
+            for record in records:
+                store.put_secret(record.secret_ref, shared)
+                store.put_record(record)
+            with self.assertRaises(CredentialIdentityCollision):
+                CredentialManager(store=store)
 
     def test_provider_registry_never_falls_back_across_providers(self):
         adapter = _ValidatingAdapter("openai")

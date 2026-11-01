@@ -131,6 +131,7 @@ class AdmissionLifecycleMixin:
                 "active_by_priority": dict(self._active_by_priority),
                 "active_by_client": dict(self._client_inflight),
                 "accounting_anomalies": self._accounting_anomalies,
+                "wakeup_failures": self._wakeup_failures,
                 "active_by_model": dict(self._active_by_model),
                 "queued": len(self._queue),
                 "queued_by_client": {
@@ -264,7 +265,11 @@ class AdmissionLifecycleMixin:
                             else None
                         ),
                     }
-                    for model, limit in self._model_limits.items()
+                    for model, limit in {
+                        **{key: self._model_limit(key)
+                           for key in self._model_latency_observations},
+                        **self._model_limits,
+                    }.items()
                 },
                 "circuits": [route.snapshot() for route in self._circuits.values()],
             }

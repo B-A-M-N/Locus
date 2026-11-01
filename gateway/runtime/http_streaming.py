@@ -26,6 +26,20 @@ class StreamChunkContext:
     window_bytes: int
 
 
+def record_first_upstream_byte(state: Any) -> None:
+    """Timestamp the raw first body read before parsing or relay work."""
+    if state.get("first_upstream_byte_monotonic") is not None:
+        return
+    observed = time.monotonic()
+    state["first_upstream_byte_monotonic"] = observed
+    started = float(state.get("attempt_started_monotonic", 0.0) or 0.0)
+    if started:
+        latency = max(0.0, observed - started) * 1000
+        state["first_upstream_byte_latency_ms"] = latency
+        # Compatibility field historically described the first chunk.
+        state["first_event_latency_ms"] = latency
+
+
 def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
     H = context.handler
     _arm_precommit_watchdog = context.arm_precommit_watchdog
@@ -42,16 +56,17 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
     state = context.state
     PRECOMMIT_HOLD_GRACE_S = context.hold_grace_seconds
     PRECOMMIT_WINDOW_BYTES = context.window_bytes
-    state["last_stream_chunk_monotonic"] = time.monotonic()
-    if state.get("first_upstream_byte_monotonic") is None:
-        state["first_upstream_byte_monotonic"] = time.monotonic()
-        started = float(state.get("attempt_started_monotonic", 0.0) or 0.0)
-        if started:
-            latency = max(
-                0.0, state["first_upstream_byte_monotonic"] - started) * 1000
-            state["first_upstream_byte_latency_ms"] = latency
-            # Compatibility field historically described the first chunk.
-            state["first_event_latency_ms"] = latency
+    observed = time.monotonic()
+    previous_chunk = state.get("last_stream_chunk_monotonic")
+    if previous_chunk is None:
+        state["first_upstream_chunk_monotonic"] = observed
+    else:
+        gap_ms = max(0.0, observed - float(previous_chunk)) * 1000
+        previous_max = state.get("max_upstream_chunk_gap_ms")
+        state["max_upstream_chunk_gap_ms"] = max(
+            gap_ms, float(previous_max or 0.0))
+    state["last_stream_chunk_monotonic"] = observed
+    record_first_upstream_byte(state)
     state["stream_chunk_count"] = int(
         state.get("stream_chunk_count", 0) or 0) + 1
     state["upstream_bytes"] += len(chunk)
@@ -60,6 +75,39 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
         # Non-2xx stream bytes are classified, never relayed here;
         # the terminal error relays (or synthesizes) post-loop.
         return True
+    if state["precommit_released"] and state["upstream_is_sse"]:
+        # Precommit policy stops controlling the stream after its first
+        # commitment, but stream diagnostics still need to observe later
+        # semantic and terminal frames. The evidence collector is bounded
+        # and this observation does not change the already-made gate verdict.
+        ev = _evidence()
+        if ev is not None:
+            parse_started = time.perf_counter()
+            try:
+                ev.feed_chunk(
+                    chunk, endpoint=_gate_endpoint(),
+                    adapter=getattr(H, "_route_adapter", lambda: None)(),
+                )
+            except Exception:
+                pass
+            finally:
+                state["gateway_parse_cpu_ms"] = float(
+                    state.get("gateway_parse_cpu_ms", 0.0) or 0.0) + max(
+                        0.0, time.perf_counter() - parse_started) * 1000
+            started = float(
+                state.get("attempt_started_monotonic", 0.0) or 0.0)
+            first_reasoning = getattr(
+                ev, "first_reasoning_monotonic", None)
+            if started and first_reasoning is not None and state.get(
+                    "first_reasoning_latency_ms") is None:
+                state["first_reasoning_latency_ms"] = max(
+                    0.0, float(first_reasoning) - started) * 1000
+            first_output = getattr(
+                ev, "first_answer_or_tool_monotonic", None)
+            if started and first_output is not None and state.get(
+                    "first_answer_or_tool_latency_ms") is None:
+                state["first_answer_or_tool_latency_ms"] = max(
+                    0.0, float(first_output) - started) * 1000
     if (not state["precommit_released"]
             and state["upstream_is_sse"]):
         # Bounded fail-closed precommit window (P0-01/P0-02/P0-03):
@@ -334,7 +382,11 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
     # out, so only connection close can delimit this response.
     if out:
         state["streamed_raw"] = True
-    if H._client_is_disconnected():
+    try:
+        disconnected = H._client_is_disconnected()
+    except Exception:
+        disconnected = True
+    if disconnected:
         state["downstream_disconnected"] = True
         return False
     return True

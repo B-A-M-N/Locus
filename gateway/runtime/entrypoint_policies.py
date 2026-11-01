@@ -33,19 +33,11 @@ def _stop_receipt(already: bool, drained: bool,
 
 def default_request_log_path(home: Optional[str] = None,
                              repo_root: Optional[str] = None) -> str:
-    """Choose the Locus log path while retaining an existing FI log in place."""
+    """Choose the operator state log; never infer the source from checkout files."""
     home = os.path.expanduser("~") if home is None else home
-    repo_root = (
-        os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__))))
-        if repo_root is None else repo_root)
-    legacy_candidates = (
-        os.path.join(repo_root, "fi-gateway-log.jsonl"),
-        os.path.join(home, ".fi-gateway", "gateway-requests.jsonl"),
-    )
-    for candidate in legacy_candidates:
-        if os.path.exists(candidate):
-            return candidate
+    legacy_path = os.path.join(home, ".fi-gateway", "gateway-requests.jsonl")
+    if os.path.exists(legacy_path):
+        return legacy_path
     return os.path.join(
         home, ".local", "state", "locus", "gateway-requests.jsonl")
 

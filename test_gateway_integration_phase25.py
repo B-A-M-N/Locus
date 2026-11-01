@@ -37,12 +37,15 @@ from verify._harness import (
     pin_loopback_env,
     pinned_env,
     running_upstream,
+    start_test_server,
+    record_qualification_fixture,
 )
 
 from gateway.admission import AdmissionController, SharedAdmissionBudget
 from gateway.config import ClientCredential, GatewayConfig, RouteContext
 from gateway.credentials.manager import CredentialManager
 from gateway.credentials.store import MemoryCredentialStore
+from gateway.credentials import route_state
 from gateway.models.registry import ModelRegistry, ModelSpec
 from gateway.providers.anthropic import AnthropicAdapter
 from gateway.providers.freeinference import FreeInferenceAdapter
@@ -141,11 +144,14 @@ class GatewayFixture:
     """
 
     def __init__(self, config, *, controllers=None, manager=None, router=None,
-                 adapter=None):
+                 adapter=None, adapter_terminal_detection=False,
+                 max_workers=None):
         self.config = config
         self.manager = manager
         self.router = router
         self.adapter = adapter
+        self.adapter_terminal_detection = bool(adapter_terminal_detection)
+        self.max_workers = max_workers
         self.log_path = os.path.join(
             tempfile.mkdtemp(prefix="fi-phase25-log-"), "requests.jsonl"
         )
@@ -177,6 +183,7 @@ class GatewayFixture:
             )
         }
         environments = {name: c.route.upstream_root for name, c in self.controllers.items()}
+        route_state.sync_known_environments(environments)
         handler = GatewayHandler
         handler.config = self.config
         handler.admission_controllers = self.controllers
@@ -195,15 +202,21 @@ class GatewayFixture:
         handler.model_router = self.router
         handler.provider_adapter = self.adapter
         handler.lifecycle_v2 = False
-        handler.adapter_terminal_detection = False
+        handler.adapter_terminal_detection = self.adapter_terminal_detection
         handler.config_manager = None
         handler.operational_audit_log = None
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        if self.max_workers is None:
+            self.server = ThreadingHTTPServer(
+                ("127.0.0.1", 0), handler)
+        else:
+            from gateway.runtime.server import BoundedThreadingHTTPServer
+            self.server = BoundedThreadingHTTPServer(
+                ("127.0.0.1", 0), handler,
+                max_workers=self.max_workers,
+                header_timeout=self.config.request_header_timeout,
+            )
         self.server.daemon_threads = True
-        self._thread = threading.Thread(
-            target=self.server.serve_forever, name="phase25-gateway", daemon=True
-        )
-        self._thread.start()
+        self._thread = start_test_server(self.server, "phase25-gateway")
         return self
 
     def log_entries(self):
@@ -211,11 +224,38 @@ class GatewayFixture:
         with open(self.log_path, "r", encoding="utf-8") as stream:
             return [json.loads(l) for l in stream if l.strip()]
 
+    def wait_for_log_entries(self, count=1, timeout=10.0, where=None,
+                             settle=0.25):
+        """Wait for completed request accounting to reach a stable count."""
+        deadline = time.monotonic() + timeout
+        last_count = None
+        stable_since = time.monotonic()
+        entries = []
+        while True:
+            entries = [entry for entry in self.log_entries()
+                       if "event_type" not in entry]
+            if where is not None:
+                entries = [entry for entry in entries if where(entry)]
+            current = len(entries)
+            if current != last_count:
+                last_count = current
+                stable_since = time.monotonic()
+            elif current >= count and time.monotonic() - stable_since >= settle:
+                return entries
+            if time.monotonic() >= deadline:
+                return entries
+            time.sleep(0.01)
+
     def stop(self):
         if self.server is not None:
+            started = time.monotonic()
             self.server.shutdown()
             self.server.server_close()
             self._thread.join(timeout=5)
+            record_qualification_fixture("phase25-gateway", "teardown",
+                                         time.monotonic() - started)
+            if self._thread.is_alive():
+                raise RuntimeError("phase25 gateway thread did not stop")
             self.server = None
         for controller in self.controllers.values():
             controller.close()
@@ -227,6 +267,11 @@ class GatewayFixture:
             for name, value in self._saved.items():
                 setattr(GatewayHandler, name, value)
             self._saved = None
+        # Fixtures stand in for a temporary process. Do not leak their closed
+        # route registry into unit tests that exercise credential resolution
+        # before startup publication (where the registry is intentionally
+        # permissive).
+        route_state.sync_known_environments(())
         try:
             os.unlink(self.log_path)
         except OSError:
@@ -294,29 +339,42 @@ class Phase25IntegrationTestCase(unittest.TestCase):
             lambda: explicit_loopback.__exit__(None, None, None))
         self.states = {}
         self.origins = {}
+        self.origin_threads = {}
         self.gateways = []
+        self.addCleanup(self._stop_origins)
         for name in ("production", "staging", "dev"):
             self.states[name] = OriginState()
             server = ThreadingHTTPServer(
                 ("127.0.0.1", 0), _origin_handler(self.states[name])
             )
             server.daemon_threads = True
-            threading.Thread(
-                target=server.serve_forever,
-                name=f"origin-{name}", daemon=True,
-            ).start()
+            self.origin_threads[name] = start_test_server(
+                server, f"origin-{name}")
             self.origins[name] = server
-            self.addCleanup(server.shutdown)
-            self.addCleanup(server.server_close)
+
+    def _stop_origins(self):
+        for name, server in reversed(tuple(self.origins.items())):
+            started = time.monotonic()
+            server.shutdown()
+            server.server_close()
+            thread = self.origin_threads.get(name)
+            if thread is not None:
+                thread.join(timeout=5)
+                if thread.is_alive():
+                    raise RuntimeError(f"origin {name} server thread did not stop")
+            record_qualification_fixture(f"phase25-origin-{name}", "teardown",
+                                         time.monotonic() - started)
 
     def url(self, name):
         return "http://127.0.0.1:%d" % self.origins[name].server_port
 
     def start_gateway(self, config, *, controllers=None, manager=None,
-                      router=None, adapter=None):
+                      router=None, adapter=None,
+                      adapter_terminal_detection=False):
         gateway = GatewayFixture(
             config, controllers=controllers, manager=manager, router=router,
             adapter=adapter,
+            adapter_terminal_detection=adapter_terminal_detection,
         ).start()
         self.gateways.append(gateway)
         self.addCleanup(gateway.stop)
@@ -327,13 +385,18 @@ class Phase25IntegrationTestCase(unittest.TestCase):
     def test_managed_credential_selected_per_provider_and_account(self):
         manager = CredentialManager(store=MemoryCredentialStore())
         # The gateway selects the EXACT (provider, account) of the resolved
-        # route: provider = config.provider_id, account = the environment
-        # (the account family names the environment in this gateway).
+        # route. Staging uses its own provider identity as well as its own
+        # account, despite sharing the FreeInference protocol adapter.
         rec_prod = manager.register("freeinference", "freeinference", "prod-secret-A1")
-        manager.register("freeinference", "staging", "stag-secret-B2")
+        rec_stage = manager.register(
+            "freeinference_staging", "staging", "stag-secret-B2")
         config = _base_config(
             self.url("production"),
             upstreams={"staging": self.url("staging")},
+            environment_providers={
+                "freeinference": "freeinference",
+                "staging": "freeinference_staging",
+            },
             **_AUTH,
         )
         controllers = _controllers_for(
@@ -361,6 +424,9 @@ class Phase25IntegrationTestCase(unittest.TestCase):
         # The exact selected record is the production one, never staging's.
         record = manager.select("freeinference", "freeinference")
         self.assertEqual(record.credential_id, rec_prod.credential_id)
+        stage_record = manager.select("freeinference_staging", "staging")
+        self.assertEqual(stage_record.credential_id, rec_stage.credential_id)
+        self.assertNotEqual(record.credential_id, stage_record.credential_id)
 
     def test_missing_managed_credential_does_not_use_another_identity(self):
         manager = CredentialManager(store=MemoryCredentialStore())
@@ -741,18 +807,19 @@ class Phase25IntegrationTestCase(unittest.TestCase):
             for controller in built.values():
                 controller.close()
 
-    def test_without_shared_budget_behaviour_is_unchanged(self):
-        # build_controllers with no shared_budget: controllers are wired
-        # exactly as before (shared_budget None, account empty).
+    def test_without_shared_budget_retains_route_account_identity(self):
+        # Without a shared budget, each environment still owns its route
+        # account identity; disabling the shared counter does not collapse
+        # production and staging circuit/account state.
         config = _base_config(
             self.url("production"), upstreams={"staging": self.url("staging")},
             **_AUTH,
         )
         controllers = build_controllers(config)
         try:
-            for controller in controllers.values():
+            for name, controller in controllers.items():
                 self.assertIsNone(controller.shared_budget)
-                self.assertEqual(controller.account, "")
+                self.assertEqual(controller.account, name)
         finally:
             for controller in controllers.values():
                 controller.close()
@@ -1104,9 +1171,91 @@ class Phase25IntegrationTestCase(unittest.TestCase):
             self.assertNotIn(b"upstream_stream_interrupted", body)
             self.assertIn(b'"content":"a"', body)
 
+    def test_b2_incomplete_and_failed_responses_are_not_replayed(self):
+        for event_type in ("response.incomplete", "response.failed"):
+            with self.subTest(event_type=event_type):
+                response = {"status": event_type.removeprefix("response.")}
+                if event_type == "response.incomplete":
+                    response["incomplete_details"] = {
+                        "reason": "max_output_tokens"}
+                else:
+                    response["error"] = {
+                        "code": "server_error",
+                        "message": "synthetic provider failure",
+                    }
+                payload = json.dumps({
+                    "type": event_type, "response": response,
+                }).encode()
+                frame = (b"event: " + event_type.encode()
+                         + b"\ndata: " + payload + b"\n\n")
+
+                def responder(_hit, handler):
+                    handler.send_response(200)
+                    handler.send_header("Content-Type", "text/event-stream")
+                    handler.send_header("Transfer-Encoding", "chunked")
+                    handler.end_headers()
+                    handler.wfile.write(
+                        ("%X\r\n" % len(frame)).encode() + frame + b"\r\n")
+                    handler.wfile.write(b"0\r\n\r\n")
+                    handler.wfile.flush()
+                    return None
+
+                with running_upstream(responder) as upstream:
+                    config = _base_config(
+                        upstream.url, max_retries_small=4,
+                        retry_total_seconds=10, **_AUTH)
+                    manager = CredentialManager(store=MemoryCredentialStore())
+                    manager.register(
+                        "freeinference", "freeinference", "managed-key-b2")
+                    gateway = self.start_gateway(
+                        config,
+                        controllers=_controllers_for(
+                            config, {"freeinference": upstream.url}),
+                        manager=manager,
+                        adapter=self._fi_stream_adapter(),
+                        adapter_terminal_detection=True,
+                    )
+                    GatewayHandler.lifecycle_v2 = True
+                    self.addCleanup(setattr, GatewayHandler,
+                                    "lifecycle_v2", False)
+                    status, _headers, body = self._read_stream(gateway, frame)
+
+                if event_type == "response.incomplete":
+                    # Once streaming headers are committed, the wire status
+                    # remains 200; the appended terminal error carries the
+                    # incomplete disposition.
+                    self.assertEqual(status, 200, body[:300])
+                    self.assertIn(b"upstream_stream_interrupted", body)
+                else:
+                    self.assertEqual(status, 504, body[:300])
+                    self.assertIn(b"GATEWAY_PRECOMMIT_FAILED", body)
+                self.assertEqual(upstream.hit_count(), 1)
+                deadline = time.time() + 2
+                entries = []
+                while time.time() < deadline:
+                    entries = [entry for entry in gateway.log_entries()
+                               if "event_type" not in entry]
+                    if entries:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["physical_attempt_count"], 1)
+                expected_outcome = (
+                    "upstream_incomplete"
+                    if event_type == "response.incomplete"
+                    else "precommit_failed")
+                self.assertEqual(entries[0]["final_gateway_outcome"],
+                                 expected_outcome)
+                expected_retry = (
+                    "no_retry_incomplete"
+                    if event_type == "response.incomplete"
+                    else "precommit_unknown_no_replay")
+                self.assertEqual(entries[0]["retry_decision"], expected_retry)
+
     # -- B3: uncertain execution outcome is NOT replayed ---------------------
 
-    def _lifecycle_transport_case(self, *, v2_on, exc_kind):
+    def _lifecycle_transport_case(self, *, v2_on, exc_kind,
+                                  config_overrides=None):
         """Common rig: upstream accepts the request bytes then RSTs.
 
         exc_kind "reset": the connection is reset after the request was
@@ -1123,13 +1272,10 @@ class Phase25IntegrationTestCase(unittest.TestCase):
                     {"freeinference": dead_url}),
             )
         else:
-            reset_seen = threading.Event()
-
             def reset_responder(hit, handler):
                 # Consume the request, then hard-close the socket mid-response
                 # so the gateway sees a post-send transport failure.
                 handler.close_connection = True
-                reset_seen.set()
                 try:
                     handler.connection.shutdown(socket.SHUT_RDWR)
                 except OSError:
@@ -1138,10 +1284,11 @@ class Phase25IntegrationTestCase(unittest.TestCase):
 
             upstream_ctx = running_upstream(reset_responder)
             upstream_obj = upstream_ctx.__enter__()
+            self._reset_upstream = upstream_obj
             self.addCleanup(lambda: upstream_ctx.__exit__(None, None, None))
             config = _base_config(
                 upstream_obj.url, max_retries_small=3, retry_total_seconds=5,
-                **_AUTH,
+                **_AUTH, **(config_overrides or {}),
             )
             gateway = self.start_gateway(
                 config,
@@ -1172,7 +1319,12 @@ class Phase25IntegrationTestCase(unittest.TestCase):
             time.sleep(0.2)
         self.assertTrue(entries, "no logical log entry settled")
         self.assertEqual(entries[-1]["physical_attempt_count"], 1)
+        self.assertEqual(
+            entries[-1]["physical_attempts"][0]["execution_outcome"],
+            "unknown")
         self.assertEqual(entries[-1]["retry_decision"], "uncertain_outcome")
+        self.assertEqual(self._reset_upstream.hit_count(), 1)
+        self.assertEqual(entries[-1]["lifecycle_attempt_count"], 1)
 
     def test_b3_on_unknown_outcome_is_uncertain_and_never_replayed(self):
         # With the switch ON, a post-send transport failure is UNCERTAIN:
@@ -1198,6 +1350,160 @@ class Phase25IntegrationTestCase(unittest.TestCase):
         self.assertIsNotNone(entry, "log entry never settled")
         self.assertEqual(entry["retry_decision"], "uncertain_outcome")
         self.assertEqual(entry["final_gateway_outcome"], "uncertain_outcome")
+        self.assertEqual(entry["physical_attempt_count"], 1)
+        self.assertEqual(entry["physical_attempts"][0]["execution_outcome"],
+                         "unknown")
+        self.assertEqual(entry["lifecycle_attempt_count"], 1)
+        self.assertEqual(self._reset_upstream.hit_count(), 1)
+
+    def test_partial_request_write_reset_is_unknown_and_never_replayed(self):
+        """A reset after the provider receives a body prefix cannot replay."""
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        listener.settimeout(5)
+        observed = {"connections": 0}
+        finished = threading.Event()
+
+        def reset_after_prefix():
+            try:
+                connection, _address = listener.accept()
+                observed["connections"] += 1
+                connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                data = bytearray()
+                while b"\r\n\r\n" not in data:
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        raise AssertionError("upstream closed before request headers")
+                    data.extend(chunk)
+                header, body_prefix = bytes(data).split(b"\r\n\r\n", 1)
+                content_length = next(
+                    int(line.split(b":", 1)[1].strip())
+                    for line in header.split(b"\r\n")
+                    if line.lower().startswith(b"content-length:"))
+                while len(body_prefix) < 1024:
+                    chunk = connection.recv(1024 - len(body_prefix))
+                    if not chunk:
+                        break
+                    body_prefix += chunk
+                observed["content_length"] = content_length
+                observed["body_bytes_received"] = len(body_prefix)
+                connection.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER,
+                    struct.pack("ii", 1, 0))
+                connection.close()
+
+                # Count a second connection if an unsafe retry is attempted.
+                listener.settimeout(0.35)
+                try:
+                    duplicate, _address = listener.accept()
+                except socket.timeout:
+                    return
+                observed["connections"] += 1
+                duplicate.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER,
+                    struct.pack("ii", 1, 0))
+                duplicate.close()
+            except BaseException as exc:
+                observed["error"] = type(exc).__name__
+            finally:
+                finished.set()
+
+        server_thread = threading.Thread(
+            target=reset_after_prefix, name="partial-write-reset-upstream",
+            daemon=True)
+        server_thread.start()
+
+        def stop_reset_upstream():
+            listener.close()
+            server_thread.join(timeout=3)
+            if server_thread.is_alive():
+                raise RuntimeError("partial-write reset fixture leaked its thread")
+
+        self.addCleanup(stop_reset_upstream)
+
+        upstream_url = "http://127.0.0.1:%d" % listener.getsockname()[1]
+        config = _base_config(
+            upstream_url, max_body_size=40 * 1024 * 1024,
+            max_retries_small=3, retry_total_seconds=5, **_AUTH)
+        gateway = self.start_gateway(
+            config, controllers=_controllers_for(
+                config, {"freeinference": upstream_url}))
+        content = b"x" * (24 * 1024 * 1024)
+        body = (b'{"model":"code-fast","messages":[{"role":"user",'
+                b'"content":"' + content + b'"}]}')
+        status, _headers, response_body = gateway.post(
+            "/v1/chat/completions", body, timeout=20)
+        self.assertTrue(finished.wait(3), "reset fixture did not finish")
+        server_thread.join(timeout=1)
+
+        self.assertEqual(status, 504)
+        self.assertIn(b"UPSTREAM_OUTCOME_UNCERTAIN", response_body)
+        self.assertEqual(observed.get("error"), None)
+        self.assertGreater(observed["body_bytes_received"], 0)
+        self.assertLess(observed["body_bytes_received"],
+                        observed["content_length"])
+        self.assertEqual(observed["connections"], 1)
+
+        entries = gateway.wait_for_log_entries(1, timeout=5)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry["physical_attempt_count"], 1)
+        self.assertEqual(entry["lifecycle_attempt_count"], 1)
+        self.assertEqual(entry["retry_decision"], "uncertain_outcome")
+        self.assertEqual(entry["physical_attempts"][0]["execution_outcome"],
+                         "unknown")
+        self.assertEqual(
+            entry["physical_attempts"][0]["transport_failure_phase"],
+            "request_write")
+
+    def test_client_resubmission_after_unknown_is_distinct_from_gateway_replay(self):
+        """Ten client retries after UNKNOWN stay eleven distinct requests."""
+        gateway = self._lifecycle_transport_case(
+            v2_on=True, exc_kind="reset",
+            config_overrides={"circuit_breaker_threshold": 20,
+                              "long_failure_threshold": 20})
+        body = b'{"model":"code-fast","messages":[]}'
+        headers = {
+            "X-Request-ID": "client-reused-correlation",
+            "X-Muse-Turn-ID": "turn-reused-correlation",
+        }
+
+        # One initial submission plus the client's maximum ten retries. The
+        # identical request/turn IDs are correlation hints, not idempotency
+        # keys and cannot prove that upstream work was not performed.
+        client_submissions = 11
+        responses = [gateway.post("/v1/chat/completions", body, headers)
+                     for _ in range(client_submissions)]
+        statuses = [status for status, _h, _body in responses]
+        self.assertEqual(statuses, [504] * client_submissions)
+        for status, _headers, response_body in responses:
+            if status == 504:
+                self.assertIn(b"UPSTREAM_OUTCOME_UNCERTAIN", response_body)
+        upstream_hits = self._reset_upstream.hit_count()
+        self.assertEqual(upstream_hits, client_submissions)
+
+        entries = gateway.wait_for_log_entries(
+            client_submissions, timeout=5,
+            where=lambda entry: entry.get("incoming_request_id")
+            == "client-reused-correlation")
+        self.assertEqual(len(entries), client_submissions)
+        self.assertEqual(len({entry["logical_request_id"] for entry in entries}),
+                         client_submissions)
+        self.assertEqual({entry["incoming_request_id"] for entry in entries},
+                         {"client-reused-correlation"})
+        self.assertEqual({entry["muse_turn_id"] for entry in entries},
+                         {"turn-reused-correlation"})
+        self.assertTrue(all(entry["physical_attempt_count"] == 1
+                            for entry in entries))
+        self.assertEqual(sum(entry["physical_attempt_count"]
+                             for entry in entries), upstream_hits)
+        self.assertEqual(sum(entry.get("http_status") == 504
+                             for entry in entries), upstream_hits)
+        self.assertTrue(all(entry["retry_decision"] == "uncertain_outcome"
+                            for entry in entries
+                            if entry["physical_attempt_count"] == 1))
 
     def test_b3_on_not_sent_failure_still_retryable(self):
         # A connect-phase failure (nothing listening) never reached the
@@ -1234,6 +1540,101 @@ class Phase25IntegrationTestCase(unittest.TestCase):
         self.assertEqual(len(hits), 1,
                          "billable POST replayed after upstream response")
 
+    def test_provider_error_statuses_are_not_replayed(self):
+        for status_code in (429, 500, 502, 503, 504):
+            with self.subTest(status_code=status_code):
+                response_body = json.dumps({
+                    "error": {
+                        "type": "server_error",
+                        "message": "synthetic provider response",
+                    },
+                }).encode()
+
+                def responder(_hit, handler):
+                    handler.send_response(status_code)
+                    handler.send_header("Content-Type", "application/json")
+                    handler.send_header(
+                        "Content-Length", str(len(response_body)))
+                    handler.end_headers()
+                    handler.wfile.write(response_body)
+                    return None
+
+                with running_upstream(responder) as upstream:
+                    config = _base_config(
+                        upstream.url, max_retries_small=4,
+                        retry_total_seconds=10, **_AUTH)
+                    manager = CredentialManager(store=MemoryCredentialStore())
+                    manager.register(
+                        "freeinference", "freeinference", "managed-key-b3")
+                    gateway = self.start_gateway(
+                        config,
+                        controllers=_controllers_for(
+                            config, {"freeinference": upstream.url}),
+                        manager=manager,
+                        adapter=self._fi_stream_adapter(),
+                    )
+                    response_status, _headers, _body = gateway.post(
+                        "/v1/chat/completions", REQUEST_BODY)
+
+                self.assertGreaterEqual(response_status, 400)
+                self.assertEqual(upstream.hit_count(), 1)
+                deadline = time.time() + 2
+                entries = []
+                while time.time() < deadline:
+                    entries = [entry for entry in gateway.log_entries()
+                               if "event_type" not in entry]
+                    if entries:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["physical_attempt_count"], 1)
+                self.assertEqual(entries[0]["upstream_status"], status_code)
+                self.assertNotEqual(entries[0]["final_gateway_outcome"],
+                                    "success")
+
+    def test_pre_dispatch_route_refusal_is_not_a_physical_provider_attempt(self):
+        """Lifecycle attempts and actual provider dispatches are distinct."""
+        config = _base_config(self.url("production"), **_AUTH)
+        gateway = self.start_gateway(
+            config,
+            controllers=_controllers_for(
+                config, {"freeinference": self.url("production")}))
+
+        from gateway.runtime import coordinator_dispatch
+        original_authorize = coordinator_dispatch.authorize_dispatch
+        calls = []
+
+        def disable_before_final_check(**kwargs):
+            calls.append(True)
+            route_state.disable_route("freeinference", "integration test")
+            return original_authorize(**kwargs)
+
+        coordinator_dispatch.authorize_dispatch = disable_before_final_check
+        self.addCleanup(setattr, coordinator_dispatch,
+                        "authorize_dispatch", original_authorize)
+        self.addCleanup(route_state.enable_route, "freeinference")
+
+        status, _headers, body = gateway.post(
+            "/v1/chat/completions", REQUEST_BODY)
+        self.assertEqual(len(calls), 1,
+                         "request did not reach final dispatch authorization")
+        self.assertEqual(status, 503, body)
+        self.assertEqual(self.states["production"].snapshot(), [])
+
+        deadline = time.time() + 2
+        entries = []
+        while time.time() < deadline:
+            entries = [e for e in gateway.log_entries()
+                       if "event_type" not in e]
+            if entries:
+                break
+            time.sleep(0.05)
+        self.assertTrue(entries, "pre-dispatch denial was not logged")
+        entry = entries[-1]
+        self.assertEqual(entry["physical_attempt_count"], 0)
+        self.assertEqual(entry["physical_attempts"], [])
+        self.assertEqual(entry["lifecycle_attempt_count"], 1)
+
     # -- B4: operational views + distinct liveness/readiness -----------------
 
     def test_b4_off_status_has_no_operational_views_and_health_is_ok(self):
@@ -1257,9 +1658,18 @@ class Phase25IntegrationTestCase(unittest.TestCase):
         response = urllib.request.urlopen(request, timeout=10)
         payload = json.loads(response.read())
         self.assertNotIn("operational_views", payload)
-        self.assertEqual(payload["provider_readiness"], {
-            "status": "unknown", "ready": False, "providers": [],
+        self.assertEqual(payload["operational_health"], {
+            "schema_version": 1,
+            "liveness": {"status": "healthy", "process_alive": True},
+            "readiness": {
+                "status": "unknown", "ready": False, "configured": False,
+                "core_usable": [], "degraded_providers": [], "providers": [],
+                "unverified_providers": [],
+                "reason": "Operational health monitoring is disabled.",
+            },
         })
+        self.assertEqual(payload["provider_readiness"],
+                         payload["operational_health"]["readiness"])
         # BUT: without the status credential the endpoint stays gated 401.
         try:
             urllib.request.urlopen(
@@ -1604,23 +2014,24 @@ class Phase25IntegrationTestCase(unittest.TestCase):
                 )
                 sock.close()
                 self.assertTrue(chunk1_seen.wait(timeout=10))
-                # Wait for the gateway to observe the disconnect and settle
-                # the log entry.
-                deadline = time.time() + 15
-                entry = None
-                while time.time() < deadline:
-                    entries = gateway.log_entries()
-                    candidates = [
-                        e for e in entries
-                        if "event_type" not in e
-                        and e.get("model") == "code-fast"
-                    ]
-                    if len(candidates) > attempt_index:
-                        entry = candidates[-1]
-                        break
-                    time.sleep(0.2)
-                self.assertIsNotNone(
-                    entry, f"[{attempt_index}] log entry never settled")
+                # The server response and socket close can precede request
+                # finalization. Wait for stable completed accounting before
+                # asserting the physical dispatch and terminal disposition.
+                entries = gateway.wait_for_log_entries(
+                    count=attempt_index + 1,
+                    timeout=15,
+                    where=lambda e: e.get("model") == "code-fast",
+                )
+                self.assertEqual(
+                    len(entries), attempt_index + 1,
+                    f"[{attempt_index}] expected one settled logical request",
+                )
+                entry = entries[attempt_index]
+                self.assertEqual(
+                    upstream.hit_count(), attempt_index + 1,
+                    f"[{attempt_index}] client disconnect caused a second "
+                    "upstream dispatch",
+                )
                 self.assertGreaterEqual(
                     entry["downstream_bytes"], len(CHUNK1),
                     f"[{attempt_index}] downstream_bytes lost on RST: "
@@ -1629,6 +2040,23 @@ class Phase25IntegrationTestCase(unittest.TestCase):
                 self.assertEqual(
                     entry.get("cancellation_cause"), "client_disconnected",
                     f"[{attempt_index}] expected disconnect to be observed")
+                self.assertEqual(entry.get("physical_attempt_count"), 1)
+                self.assertEqual(len(entry.get("physical_attempts", ())), 1)
+                self.assertEqual(entry.get("downstream_outcome"), "disconnected")
+                # Depending on whether the upstream terminal is observed
+                # before or after the downstream RST, this can settle as
+                # uncertain (provider completion not observed) or as a
+                # completed upstream operation with client delivery lost.
+                # Both paths must preserve the disconnect and must not report
+                # end-to-end success.
+                final_outcome = entry.get("final_gateway_outcome")
+                self.assertIn(
+                    final_outcome, {"uncertain_outcome", "client_disconnected"})
+                expected_upstream = (
+                    "unknown" if final_outcome == "uncertain_outcome"
+                    else "success")
+                self.assertEqual(
+                    entry.get("upstream_outcome"), expected_upstream)
 
 
 if __name__ == "__main__":

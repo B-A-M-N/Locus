@@ -19,7 +19,7 @@ from gateway.streaming_guard import (
 )
 from gateway.streaming_sse import (
     SSEFrameTooLarge, _find_sse_boundary, _iter_sse_events,
-    _parse_sse_event,
+    _parse_sse_event, _sse_data_has_structured_json_error,
 )
 from gateway.streaming_semantics import (
     _extract_output_text, _payload_has_tool, _sse_has_assistant_output,

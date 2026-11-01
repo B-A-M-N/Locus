@@ -117,10 +117,15 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
                    response: ProviderResponse, execution: Any,
                    max_events: int, max_bytes: int,
                    on_stream_chunk: Any = None,
+                   on_first_byte: Any = None,
                    adapter_terminal_detection: bool = False,
                    legacy_endpoint: str = "",
                    expect_terminal: bool = True,
-                   on_wait_tick: Any = None) -> AttemptResult:
+                   on_wait_tick: Any = None,
+                   on_wait_capability: Any = None,
+                   first_byte_timeout: Optional[float] = None,
+                   read_idle_timeout: Optional[float] = None,
+                   stream_read_size: Optional[int] = None) -> AttemptResult:
     # Two intake modes share the terminal verdict below. Whole-byte
     # mode accumulates the (bounded) stream, then interprets: it serves
     # non-2xx error-body relay, which replays the whole bounded body.
@@ -144,12 +149,60 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
     try:
         from gateway.transport import (
             _install_accounted_upstream_reader as _install_reader,
+            _transport_socket as _transport_socket,
         )
         _install_reader(raw)
+        transport_socket = _transport_socket(raw)
     except Exception:
-        pass
+        transport_socket = None
+    previous_socket_timeout = None
+    first_byte_deadline_armed = False
+    first_byte_notified = False
+    if transport_socket is not None:
+        try:
+            previous_socket_timeout = transport_socket.gettimeout()
+            if first_byte_timeout is not None:
+                transport_socket.settimeout(max(
+                    0.001, float(first_byte_timeout)))
+                first_byte_deadline_armed = True
+        except Exception:
+            # Keep the adapter's existing transport timeout when the
+            # response object does not expose a mutable socket deadline.
+            transport_socket = None
+
+    def _mark_first_byte_received() -> None:
+        nonlocal first_byte_deadline_armed, first_byte_notified
+        if not first_byte_notified:
+            first_byte_notified = True
+            if on_first_byte is not None:
+                try:
+                    on_first_byte()
+                except Exception:
+                    # Telemetry must not alter stream delivery.
+                    pass
+        if first_byte_deadline_armed and transport_socket is not None:
+            try:
+                timeout = (read_idle_timeout if read_idle_timeout is not None
+                           else previous_socket_timeout)
+                transport_socket.settimeout(
+                    None if timeout is None else max(0.001, float(timeout)))
+            except Exception:
+                pass
+            first_byte_deadline_armed = False
+
+    def _restore_socket_timeout() -> None:
+        if transport_socket is None:
+            return
+        try:
+            transport_socket.settimeout(previous_socket_timeout)
+        except Exception:
+            pass
     stream_2xx = 200 <= response.status < 300
     lazy_pull = stream_2xx
+    try:
+        chunk_size = max(1, min(int(stream_read_size), 16 * 1024))
+    except (TypeError, ValueError):
+        chunk_size = 16 * 1024
     # The legacy verdict replays raw SSE frames, so it needs the whole
     # byte sequence whenever it may run (terminal expected but adapter
     # vocabulary not authoritative).
@@ -170,6 +223,10 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
                 legacy_endpoint, max_bytes)
 
         def _relay(chunk: bytes) -> Any:
+            # The pump invokes this immediately after a successful read.
+            # Timestamp/reset the first-byte deadline before parsing or
+            # downstream precommit work can add latency to the metric.
+            _mark_first_byte_received()
             # Tap a bounded diagnostic prefix while relaying: error
             # responses carry a window, never a second full copy.
             if len(retained_window) < MAX_RETAINED_STREAM_BYTES:
@@ -183,12 +240,14 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
 
         chunk_iter = _pump_chunks(
             raw, box, on_chunk=_relay, max_bytes=max_bytes,
+            chunk_size=chunk_size,
             # Legacy allowed max_events * 4 + 1 chunks before
             # breaking; keep the bound exact.
             max_chunks=max_events * 4 + 1,
             # Prompt-delivery prefix, same as the buffered path.
             initial_quantum=1, initial_quantum_bytes=1024,
-            on_wait_tick=on_wait_tick)
+            on_wait_tick=on_wait_tick,
+            on_wait_capability=on_wait_capability)
         event_stream = adapter.interpret_stream(chunk_iter)
         try:
             event_iter = iter(event_stream)
@@ -238,6 +297,7 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
                         close_gen()
                     except Exception:
                         pass
+            _restore_socket_timeout()
         pump_outcome = box.outcome
         if box.outcome != "completed":
             read_error = box.error or "stream %s" % (box.outcome,)
@@ -245,6 +305,7 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
         chunks: list[bytes] = []
 
         def _collect_and_relay(chunk: bytes) -> Any:
+            _mark_first_byte_received()
             chunks.append(chunk)
             if on_stream_chunk is not None:
                 return on_stream_chunk(chunk)
@@ -252,6 +313,7 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
 
         pumped = pump_stream(
             raw, on_chunk=_collect_and_relay, max_bytes=max_bytes,
+            chunk_size=chunk_size,
             # Legacy allowed max_events * 4 + 1 chunks before breaking;
             # keep the bound exact.
             max_chunks=max_events * 4 + 1,
@@ -261,7 +323,8 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
             # waiting for full buffers. Bounded (1024 bytes max) and
             # byte-bound as usual.
             initial_quantum=1, initial_quantum_bytes=1024,
-            on_wait_tick=on_wait_tick)
+            on_wait_tick=on_wait_tick,
+            on_wait_capability=on_wait_capability)
         pump_outcome = pumped.outcome
         if pumped.outcome != "completed":
             read_error = pumped.error or "stream %s" % (pumped.outcome,)
@@ -309,6 +372,7 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
                     close_events()
                 except Exception:
                     pass
+            _restore_socket_timeout()
     terminal_incomplete = True
     usage: Optional[ProviderUsage] = None
     error: Optional[ProviderError] = None
@@ -445,7 +509,11 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
         terminal_incomplete=terminal_incomplete,
         error=error,
         usage=usage,
-        evidence=(OutcomeEvidence.NOT_EXECUTED
+        # HTTP 429 alone is not execution evidence: an intermediary can
+        # return or relay it after the inference request has crossed the
+        # provider boundary. Do not authorize replay without an
+        # adapter-specific guarantee.
+        evidence=(OutcomeEvidence.UNKNOWN
         if response.status == 429 else OutcomeEvidence.EXECUTED
         if (explicit_incomplete_terminal
             or (not terminal_incomplete and error is None))

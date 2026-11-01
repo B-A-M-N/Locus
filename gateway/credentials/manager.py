@@ -87,3 +87,10 @@ class CredentialManager(
         # In-flight reference counts per (credential_id, version): a
         # promoted-over version keeps its secret until drained and purged.
         self._inflight: Dict[Tuple[str, int], int] = {}
+        # Updated only when a validated runtime generation is published.
+        # Runtime managed-key writes check against these environment keys.
+        self._external_identity_credentials: dict = {}
+        # Validate durable live identities before exposing this manager to
+        # runtime generation construction. A legacy store may predate the
+        # registration-time check. Retired, drained history is out of scope.
+        self._validate_identity_isolation()

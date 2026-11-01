@@ -43,6 +43,32 @@ def test_build_runtime_owns_components():
     assert gen.environments, "environment table must be resolved"
 
 
+def test_build_runtime_seeds_managed_key_environment_isolation():
+    import pytest
+    from gateway.credentials import CredentialIdentityCollision, CredentialManager
+    from unittest.mock import patch
+
+    saved = _with_env(
+        LOCUS_TEST_API_KEY="startup-environment-key",
+        LOCUS_SHARED_CREDENTIAL_POLICY="",
+        FI_GW_PROVIDER_ADAPTER=None,
+        FI_GW_REQUIRE_PRICING=None,
+        FI_GW_BUDGET_MODE=None,
+    )
+    credential_manager = CredentialManager()
+    try:
+        with patch(
+                "gateway.credentials.runtime_store.credential_manager_from_env",
+                return_value=credential_manager):
+            runtime = build_runtime(_minimal_config(), source="test-isolation")
+        assert runtime.generation.credential_manager is credential_manager
+        with pytest.raises(CredentialIdentityCollision):
+            credential_manager.register(
+                "custom-provider", "primary", "startup-environment-key")
+    finally:
+        _restore_env(saved)
+
+
 def test_prepare_invalid_candidate_leaves_active_untouched():
     config = _minimal_config()
     runtime = build_runtime(config, source="test")
@@ -97,6 +123,22 @@ def test_generation_carries_adapter_terminal_detection():
     assert bound.adapter_terminal_detection is True
 
 
+def test_generation_pins_provider_scoped_connection_reuse_policy():
+    saved = _with_env(
+        LOCUS_UPSTREAM_CONNECTION_REUSE="0",
+        LOCUS_UPSTREAM_CONNECTION_REUSE_PROVIDERS="FreeInference",
+    )
+    try:
+        generation = build_generation(
+            _minimal_config(), generation_number=1, source="test")
+    finally:
+        _restore_env(saved)
+
+    assert generation.transport_allow_connection_reuse is False
+    assert generation.transport_connection_reuse_providers == (
+        "freeinference",)
+
+
 def _with_env(**values):
     saved = {key: os.environ.get(key) for key in values}
     os.environ.update({k: v for k, v in values.items() if v is not None})
@@ -112,6 +154,20 @@ def _restore_env(saved):
             os.environ.pop(key, None)
         else:
             os.environ[key] = value
+
+
+def test_accounting_settings_use_locus_names_with_legacy_fallback(monkeypatch):
+    from gateway.runtime.generation_accounting import (
+        _accounting_mode, _budget_mode,
+    )
+
+    monkeypatch.setenv("FI_GW_ACCOUNTING_MODE", "disabled")
+    monkeypatch.setenv("LOCUS_ACCOUNTING_MODE", "durable")
+    monkeypatch.setenv("FI_GW_BUDGET_MODE", "observe")
+    monkeypatch.delenv("LOCUS_BUDGET_MODE", raising=False)
+
+    assert _accounting_mode() == "durable"
+    assert _budget_mode() == "observe"
 
 
 def test_build_generation_attaches_memory_accounting_by_default():
@@ -1060,6 +1116,33 @@ def test_declared_models_compile_to_routable_targets():
         gen.model_router.resolve("not-declared-anywhere")
 
 
+def test_routing_table_compiles_preference_and_permitted_fallbacks():
+    config = _file_config("""
+        [[providers]]
+        name = "freeinference"
+        url = "https://freeinference.org"
+
+        [[models]]
+        id = "primary"
+        provider = "freeinference"
+        aliases = ["chat"]
+        equivalent_group = "chat-family"
+
+        [[models]]
+        id = "backup"
+        provider = "freeinference"
+        aliases = ["chat"]
+        equivalent_group = "chat-family"
+
+        [routing]
+        preferred_targets = ["backup", "primary"]
+        permitted_fallbacks = { primary = ["backup"] }
+    """)
+    gen = build_generation(config, generation_number=1, source="test")
+    assert gen.model_router._policy.preferred_targets == ("backup", "primary")
+    assert gen.model_router._policy.fallbacks_for("primary") == ("backup",)
+
+
 def test_reload_rebuilds_router_without_stale_models():
     # Removing a model from the configuration must remove it from
     # routing: the new generation never inherits the old router.
@@ -1516,6 +1599,156 @@ def test_p104_old_generation_requests_settle_after_publication():
             route_id="", model="m", estimate=Decimal("0.10"),
             attempt_id="p104-new-gen-hold")
         follow.release()
+
+
+def test_admission_holder_stays_on_request_pinned_generation_after_publication():
+    from types import SimpleNamespace
+
+    from gateway.runtime.coordinator import RequestCoordinator
+    from gateway.runtime.publication import publish_runtime_to_handler
+
+    class Handler:
+        def _ctl(self):
+            route = getattr(self, "active_route", None)
+            if route is not None:
+                controller = self.admission_controllers.get(route.environment)
+                if controller is not None:
+                    return controller
+            return self.admission_controller
+
+        def _effective_queue_wait_seconds(self):
+            return 1.0
+
+        def _admit_request(self, _entry, client, priority, model, **kwargs):
+            diagnostic = kwargs.get("result_diagnostic")
+            return self._ctl().acquire(
+                client, priority=priority,
+                timeout=kwargs.get("timeout", 1.0), model=model,
+                wait_for_cooldown=kwargs.get("wait_for_cooldown", False),
+                result_diagnostic=diagnostic,
+                provider=kwargs.get("provider"),
+                account=kwargs.get("account"),
+            )
+
+    runtime = build_runtime(_minimal_config(), source="admission-pin-test")
+    old_generation = runtime.generation
+    old_controller = old_generation.controllers["test"]
+    handler = Handler()
+    handler.server = SimpleNamespace(
+        application=SimpleNamespace(runtime=runtime))
+    handler.config_manager = runtime.manager
+    handler.active_route = SimpleNamespace(environment="test")
+
+    # First publish through the production boundary, then let the request
+    # coordinator shadow those class bindings onto this in-flight handler.
+    publish_runtime_to_handler(runtime, Handler)
+    RequestCoordinator(handler).prepare_request()
+    assert handler.admission_controllers is old_generation.controllers
+    holder = RequestCoordinator.AdmissionHolder(
+        handler, client="ci", route_model="m", priority=0)
+    initial = handler._admit_request(
+        None, "ci", 0, "m", timeout=1.0, attempt=1,
+        wait_for_cooldown=False, result_diagnostic={})
+    assert initial is not None
+    holder.attach(initial)
+
+    prepared = runtime.prepare_generation(_minimal_config(), source="next")
+    installed = runtime.install_generation(
+        prepared, expected=old_generation.generation)
+    publish_runtime_to_handler(runtime, Handler)
+
+    assert runtime.generation is installed
+    assert Handler.admission_controllers is installed.controllers
+    assert handler.admission_controllers is old_generation.controllers
+    holder.release()
+    assert old_controller.get_status()["active_upstream"] == 0
+
+    retry = holder.reacquire(
+        timeout_s=1.0, wait_for_cooldown=False, attempt=2,
+        result_diagnostic={})
+    assert retry is not None
+    assert holder.ticket is retry
+    assert old_controller.get_status()["active_upstream"] == 1
+    assert installed.controllers["test"].get_status()["active_upstream"] == 0
+    holder.release()
+    assert old_controller.get_status()["active_upstream"] == 0
+    assert old_controller._accounting_anomalies == 0
+
+
+def test_concurrent_request_admission_stays_with_one_published_generation():
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from unittest import mock
+
+    from gateway.runtime.coordinator import RequestCoordinator
+
+    config = _minimal_config(max_concurrent_global=8,
+                             max_concurrent_per_client=8)
+    with mock.patch.dict(os.environ, {
+            "FI_GW_SHARED_ADMISSION": "0",
+            "FI_GW_PROVIDER_ADAPTER": "",
+            "FI_GW_ACCOUNTING_MODE": "memory",
+    }):
+        runtime = build_runtime(config, source="concurrent-admission-pin")
+        application = SimpleNamespace(runtime=runtime)
+        start = __import__("threading").Barrier(7)
+        seen_controllers = {}
+        seen_lock = __import__("threading").Lock()
+
+        def request_worker(worker_id):
+            start.wait(timeout=5)
+            completed = 0
+            for sequence in range(40):
+                handler = SimpleNamespace(
+                    server=SimpleNamespace(application=application),
+                    config_manager=runtime.manager,
+                )
+                pinned = RequestCoordinator(handler).prepare_request()
+                controller = pinned.controllers["test"]
+                with seen_lock:
+                    seen_controllers[id(controller)] = controller
+                assert handler.config is pinned.config
+                assert handler.admission_controllers is pinned.controllers
+                assert handler.admission_controller is controller
+                client = f"reload-{worker_id}-{sequence}"
+                ticket = controller.acquire(
+                    client=client, model="m", timeout=1.0)
+                assert ticket is not None
+                controller.release(client=client, model="m", ticket=ticket)
+                assert controller.get_status()["active_upstream"] <= 8
+                completed += 1
+            return completed
+
+        def publisher():
+            start.wait(timeout=5)
+            for revision in range(20):
+                while True:
+                    before = runtime.generation
+                    prepared = runtime.prepare_generation(
+                        config, source=f"concurrent-reload-{revision}")
+                    try:
+                        runtime.install_generation(
+                            prepared, expected=before.generation)
+                    except Exception as exc:
+                        from gateway.config import GenerationConflict
+                        if isinstance(exc, GenerationConflict):
+                            continue
+                        raise
+                    break
+            return 20
+
+        with ThreadPoolExecutor(max_workers=7) as pool:
+            futures = [pool.submit(request_worker, i) for i in range(6)]
+            publishing = pool.submit(publisher)
+            counts = [future.result(timeout=30) for future in futures]
+            installed = publishing.result(timeout=30)
+
+    assert counts == [40] * 6
+    assert installed == 20
+    assert runtime.generation.generation == 21
+    for controller in seen_controllers.values():
+        assert controller.get_status()["active_upstream"] == 0
+        assert controller._accounting_anomalies == 0
 
 
 def test_reload_shares_unresolved_recovery_state():

@@ -73,6 +73,7 @@ class SpendLedger:
         price_version: Optional[str] = None,
         client_identity: Optional[str] = None,
         logical_id: Optional[str] = None,
+        estimated_input_tokens: Optional[int] = None,
     ) -> None:
         """Record that an attempt was dispatched (durable intent marker).
 
@@ -104,6 +105,7 @@ class SpendLedger:
                 ("price_version", price_version),
                 ("client_identity", client_identity),
                 ("logical_id", logical_id),
+                ("estimated_input_tokens", estimated_input_tokens),
             ):
                 if value is not None and meta.get(key) is None:
                     meta[key] = value
@@ -134,6 +136,9 @@ class SpendLedger:
         self,
         *,
         states: tuple = ("uncertain",),
+        client_identity: Optional[str] = None,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
     ) -> List[Dict[str, Any]]:
         """Unsettled attempts in ``states`` with their retained estimates.
 
@@ -153,6 +158,18 @@ class SpendLedger:
                 if state not in states:
                     continue
                 meta = self._lifecycle_meta.get(attempt_id, {})
+                if (client_identity is not None
+                        and meta.get("client_identity") != client_identity):
+                    continue
+                created_at = meta.get("created_at")
+                if isinstance(created_at, datetime):
+                    stamp = created_at
+                    if stamp.tzinfo is None:
+                        stamp = stamp.replace(tzinfo=timezone.utc)
+                    if start is not None and stamp < start:
+                        continue
+                    if end is not None and stamp >= end:
+                        continue
                 estimate = meta.get("estimate_usd")
                 unquantified = estimate is None
                 out.append({
@@ -170,9 +187,79 @@ class SpendLedger:
                     "price_version": meta.get("price_version"),
                     "client_identity": meta.get("client_identity"),
                     "logical_id": meta.get("logical_id"),
+                    "estimated_input_tokens": meta.get(
+                        "estimated_input_tokens"),
                     "created_at": meta.get("created_at"),
                 })
         return out
+
+    def input_token_usage(
+        self, client_identity: str, *, start: datetime, end: datetime
+    ) -> tuple[int, bool]:
+        """Return this client's daily input usage and whether any is unknown.
+
+        Completed attempts use their observed input count, conservatively
+        raised to the dispatch estimate. Uncertain attempts retain that
+        estimate. Live dispatched attempts are excluded here because their
+        reservation is held in AccountingService; startup recovery changes
+        abandoned dispatches to uncertain before serving.
+        """
+        query = SpendQuery(client_identity=client_identity)
+        amounts: Dict[str, int] = {}
+        unknown_ids = set()
+        unknown_legacy = False
+        entries = self.entries(query)
+        with self._lock:
+            lifecycle_meta = {
+                entry.attempt_id: dict(self._lifecycle_meta.get(
+                    entry.attempt_id, {}))
+                for entry in entries if entry.attempt_id
+            }
+        for entry in entries:
+            stamp = lifecycle_meta.get(entry.attempt_id, {}).get(
+                "created_at", entry.recorded_at)
+            if not isinstance(stamp, datetime):
+                stamp = entry.recorded_at
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if stamp < start or stamp >= end:
+                continue
+            token = getattr(entry.observation, "input_tokens", None)
+            value = int(token.value) if token is not None else None
+            if entry.attempt_id:
+                amounts[entry.attempt_id] = max(
+                    amounts.get(entry.attempt_id, 0), value or 0)
+                if value is None:
+                    unknown_ids.add(entry.attempt_id)
+            elif value is None:
+                unknown_legacy = True
+            else:
+                amounts["entry:" + str(id(entry))] = value
+        liabilities = self.outstanding_liabilities(
+            states=(self._COMPLETED, self._UNCERTAIN),
+            client_identity=client_identity, start=start, end=end)
+        for item in liabilities:
+            if item.get("client_identity") != client_identity:
+                continue
+            stamp = item.get("created_at")
+            if not isinstance(stamp, datetime):
+                if str(item.get("attempt_id") or "") not in amounts:
+                    unknown_legacy = True
+                continue
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if stamp < start or stamp >= end:
+                continue
+            attempt_id = str(item.get("attempt_id") or "")
+            estimate = item.get("estimated_input_tokens")
+            if estimate is None:
+                if attempt_id not in amounts:
+                    unknown_ids.add(attempt_id)
+            else:
+                unknown_ids.discard(attempt_id)
+                amounts[attempt_id] = max(
+                    amounts.get(attempt_id, 0), int(estimate))
+        return sum(amounts.values()), bool(unknown_ids or unknown_legacy)
 
     def _mark_completed(self, attempt_id: str) -> None:
         if attempt_id:

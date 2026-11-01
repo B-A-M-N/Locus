@@ -38,6 +38,11 @@ from gateway.providers.execution import AttemptResult
 from gateway.runtime.context import RequestPlan
 from gateway.runtime.coordinator import RequestCoordinator
 from gateway.streaming import TerminalGuardVerdict
+
+
+def setUpModule():
+    from gateway.credentials import route_state
+    route_state.sync_known_environments(())
 from gateway.transport import OutcomeEvidence
 
 UTC = timezone.utc
@@ -275,6 +280,11 @@ class PrecommitAccountingTests(unittest.TestCase):
                 credential=SimpleNamespace(secret="s3cr3t"),
                 reservation=reservation,
                 stub_retry_budget=2,
+                # The fake provider models an explicit request-level replay
+                # guarantee; retrying a completed inference is otherwise
+                # refused by the coordinator defaults.
+                idempotent=True,
+                provider_supports_retry=True,
                 lifecycle_v2=True,
             )
         self.assertEqual(outcome.status, "completed")

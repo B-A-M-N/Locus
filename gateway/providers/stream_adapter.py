@@ -6,7 +6,7 @@ from typing import Any, Dict, Generator, Iterable, Iterator
 
 from gateway.streaming import (
     SSEFrameTooLarge as StreamFrameTooLarge, _iter_sse_events as iter_sse_events,
-    _parse_sse_event,
+    _parse_sse_event, _sse_data_has_structured_json_error,
 )
 from gateway.providers.types import (
     ProviderError, ProviderErrorKind, StreamEvent, StreamEventKind,
@@ -81,6 +81,22 @@ class FramedStreamMixin:
                     error=ProviderError(
                         kind=ProviderErrorKind.PROTOCOL_VIOLATION,
                         message=str(exc),
+                    ),
+                )
+                return
+            # All adapters using this framed SSE base consume structured
+            # JSON event objects. The shared parser intentionally retains
+            # non-JSON `data:` as text for compatibility, but silently
+            # ignoring such a frame lets a later [DONE] make malformed
+            # provider output look like a clean completion.
+            data = decoded.get("data")
+            payload = decoded.get("json")
+            if _sse_data_has_structured_json_error(data, payload):
+                yield StreamEvent(
+                    kind=StreamEventKind.ERROR,
+                    error=ProviderError(
+                        kind=ProviderErrorKind.PROTOCOL_VIOLATION,
+                        message="upstream SSE data is not a JSON object",
                     ),
                 )
                 return

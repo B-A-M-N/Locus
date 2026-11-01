@@ -17,7 +17,8 @@ class SharedAdmissionPolicyMixin:
     """Probe scope limits and atomically reserve/reconcile all levels."""
 
     def probe(self, client: str, provider: str = "", model: str = "",
-              account: str = "", credential: str = "") -> str:
+              account: str = "", credential: str = "",
+              skip_rpm_count: bool = False) -> str:
         """Check whether a reservation would succeed.
 
         Returns "" when a reservation would succeed, otherwise the rejection
@@ -31,6 +32,7 @@ class SharedAdmissionPolicyMixin:
         """
         with self._lock:
             reason = self._probe_locked(client, provider, model, account,
+                                       skip_rpm_count=skip_rpm_count,
                                        credential=credential)
             self._last_rejection_reason = reason
             return reason

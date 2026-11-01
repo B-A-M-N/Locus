@@ -49,7 +49,8 @@ class PumpWaitAborted(Exception):
 
 def _read_with_tick(raw: Any, read_size: int, *,
                     on_wait_tick: Any = None,
-                    cancel_check: Any = None) -> bytes:
+                    cancel_check: Any = None,
+                    on_wait_capability: Any = None) -> bytes:
     """Blocking read with 0.25s-granularity wait ticks (request thread).
 
     Used only when ``on_wait_tick`` is installed AND the raw handle
@@ -64,7 +65,16 @@ def _read_with_tick(raw: Any, read_size: int, *,
     available chunk by up to one 0.25s poll quantum; EOF/FIN surfaces
     immediately (readable) so completion is never delayed.
     """
+    def _report_wait_mode(mode: str) -> None:
+        if on_wait_capability is None:
+            return
+        try:
+            on_wait_capability(mode)
+        except Exception:
+            pass
+
     if on_wait_tick is None:
+        _report_wait_mode("disabled")
         return _read_available(raw, read_size)
     try:
         from gateway.transport import _transport_socket as _tsock
@@ -77,7 +87,9 @@ def _read_with_tick(raw: Any, read_size: int, *,
         except Exception:
             sock = None
     if sock is None:
+        _report_wait_mode("socket_unavailable")
         return _read_available(raw, read_size)
+    _report_wait_mode("selectable")
 
     def _has_pending(s: Any) -> bool:
         pending = getattr(s, "pending", None)
@@ -125,6 +137,7 @@ def _read_with_tick(raw: Any, read_size: int, *,
                 (min(0.25, remaining)
                  if remaining is not None else 0.25))
         except (OSError, ValueError):
+            _report_wait_mode("select_failed")
             return _read_available(raw, read_size)
         if readable:
             return _read_available(raw, read_size)
@@ -163,7 +176,8 @@ def _pump_chunks(raw: Any, box: _PumpBox, *, on_chunk: Any,
                  max_chunks: Any = None,
                  initial_quantum: int = 1,
                  initial_quantum_bytes: int = 0,
-                 on_wait_tick: Any = None) -> Any:
+                 on_wait_tick: Any = None,
+                 on_wait_capability: Any = None) -> Any:
     """Lazily yield upstream chunks as the consumer pulls.
 
     This is the pump_stream read loop as a generator: bounds, budget
@@ -197,7 +211,8 @@ def _pump_chunks(raw: Any, box: _PumpBox, *, on_chunk: Any,
             try:
                 chunk = _read_with_tick(
                     raw, read_size, on_wait_tick=on_wait_tick,
-                    cancel_check=cancel_check)
+                    cancel_check=cancel_check,
+                    on_wait_capability=on_wait_capability)
             except PumpWaitAborted as exc:
                 box.outcome, box.error = "cancelled", str(exc)
                 return
@@ -269,7 +284,8 @@ def pump_stream(raw: Any, *, on_chunk: Any, cancel_check: Any = None,
                 max_chunks: Any = None,
                 initial_quantum: int = 1,
                 initial_quantum_bytes: int = 0,
-                on_wait_tick: Any = None) -> StreamPumpResult:
+                on_wait_tick: Any = None,
+                on_wait_capability: Any = None) -> StreamPumpResult:
     """Relay an upstream byte stream incrementally.
 
     Reads ``raw`` chunk by chunk, acquiring each chunk from
@@ -306,7 +322,8 @@ def pump_stream(raw: Any, *, on_chunk: Any, cancel_check: Any = None,
             max_bytes=max_bytes, chunk_size=chunk_size,
             max_chunks=max_chunks, initial_quantum=initial_quantum,
             initial_quantum_bytes=initial_quantum_bytes,
-            on_wait_tick=on_wait_tick):
+            on_wait_tick=on_wait_tick,
+            on_wait_capability=on_wait_capability):
         pass
     return StreamPumpResult(outcome=box.outcome, bytes_read=box.bytes_read,
                             chunks=box.chunks, error=box.error)

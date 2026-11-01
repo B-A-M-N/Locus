@@ -30,28 +30,46 @@ class SharedAdmissionLifecycleMixin:
             if getattr(reservation, "_released", False):
                 self.accounting_anomalies += 1
                 return
+            dimensions = (
+                (self._active_by_model, reservation.model_key),
+                (self._active_by_client, reservation.client_key),
+                (self._active_by_account, reservation.account_key),
+                (self._active_by_provider, reservation.provider_key),
+                (self._active_by_credential, reservation.credential_key),
+            )
+            # Save exact pre-state so an interrupted update does not leave a
+            # partially released hierarchy that a retry would decrement twice.
+            prior = [(table, key, key in table, table.get(key))
+                     for table, key in dimensions if key]
+            gateway_active = self._gateway_active
+            logical_active = self._logical_active
+            anomalies = self.accounting_anomalies
+            try:
+                self._gateway_active = max(0, self._gateway_active - 1)
+                for table, key, _, _ in prior:
+                    count = table.get(key, 0)
+                    if count > 1:
+                        table[key] = count - 1
+                    elif count == 1:
+                        table.pop(key, None)
+                    else:
+                        # A release with no matching reservation is an
+                        # accounting error; count it rather than clamping.
+                        self.accounting_anomalies += 1
+                self._logical_active = max(0, self._logical_active - 1)
+            except Exception:
+                for table, key, existed, value in prior:
+                    if existed:
+                        table[key] = value
+                    else:
+                        table.pop(key, None)
+                self._gateway_active = gateway_active
+                self._logical_active = logical_active
+                self.accounting_anomalies = anomalies
+                raise
+            # This is the commit marker consumed by the controller when
+            # handling a post-commit notification exception.
             reservation._released = True
-            self._gateway_active = max(0, self._gateway_active - 1)
-            for index, key in enumerate((
-                    reservation.model_key, reservation.client_key,
-                    reservation.account_key, reservation.provider_key,
-                    reservation.credential_key)):
-                table = (self._active_by_model, self._active_by_client,
-                         self._active_by_account,
-                         self._active_by_provider,
-                         self._active_by_credential)[index]
-                if not key:
-                    continue
-                count = table.get(key, 0)
-                if count > 1:
-                    table[key] = count - 1
-                elif count == 1:
-                    table.pop(key, None)
-                else:
-                    # A release with no matching reservation is an
-                    # accounting error; count it rather than clamping.
-                    self.accounting_anomalies += 1
-            self._logical_active = max(0, self._logical_active - 1)
 
     def begin_logical_request(self, client: str, provider: str = "",
                               model: str = "",
@@ -158,6 +176,8 @@ class SharedAdmissionLifecycleMixin:
                 "tracked_accounts": len(self._account_lru),
                 "tracked_models": len(self._model_lru),
                 "accounting_anomalies": self.accounting_anomalies,
+                "wake_failures": int(
+                    self._shared_counters.get("wake_failures", 0)),
                 "logical_requests_total": self._logical_requests_total,
                 "logical_active": self._logical_active,
                 "physical_attempts_total": self._physical_attempts_total,

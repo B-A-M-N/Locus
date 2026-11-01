@@ -94,7 +94,6 @@ def classify_request_kind(
             )
         )
         and isinstance(req, dict)
-        and str(req.get("model", "")).strip().lower().startswith("muse-")
     ):
         return "primary"
     return "unknown"

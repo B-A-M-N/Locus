@@ -56,6 +56,14 @@ from gateway.observability.logentry import RequestLogEntry
 from gateway.observability.views import OperationalViews
 
 
+def setUpModule():
+    # Other live-runtime tests publish a closed route set process-wide.
+    # These coordinator unit/live fixtures deliberately exercise pre-startup
+    # plans, so begin them with the registry's documented permissive state.
+    from gateway.credentials import route_state
+    route_state.sync_known_environments(())
+
+
 class CoordinatorExecutionUnitTests(unittest.TestCase):
     def test_one_attempt_marks_dispatch_before_adapter_invocation(self):
         events = []
@@ -434,6 +442,7 @@ class CoordinatorExecuteTests(unittest.TestCase):
         handler.close_connection = False
         handler.operational_views = None
         handler._client_is_disconnected = lambda: False
+        handler._client_disconnect_kind = lambda: "connected"
         handler._report_provider_health_calls = []
         orig_report = fi_gateway.GatewayHandler._report_provider_health
 
@@ -593,21 +602,17 @@ class CoordinatorExecuteTests(unittest.TestCase):
         kinds = [call[0] for call in handler._fake_ctl.calls]
         self.assertEqual(kinds.count("5xx"), 1)
 
-    def test_upstream_429_relays_retry_after(self):
-        # A provider 429 is safe to retry, but this request has no retry
-        # allowance. Relay the upstream response without redispatching.
+    def test_upstream_429_is_uncertain_without_adapter_replay_evidence(self):
+        # Generic 429 status does not prove that inference did not execute;
+        # the gateway must not replay it on status alone.
         handler, outcome = self._run(
             "limited", retry_base_seconds=0.01, retry_max_seconds=0.02,
-            max_retries_small=0)
+            max_retries_small=4)
         self.assertTrue(outcome)
         status, head, downstream_body = self._downstream(handler)
-        self.assertEqual(status, 429)
-        self.assertEqual(json.loads(downstream_body),
-                         {"error": "slow down"})
-        # Legacy _forward lowercases response header names, so the
-        # relayed wire carries `retry-after` (gateway-synthesized
-        # 429s use the capitalized form instead).
-        self.assertIn(b"retry-after: 7", head.lower())
+        self.assertEqual(status, 504)
+        self.assertEqual(json.loads(downstream_body)["error_code"],
+                         "UPSTREAM_OUTCOME_UNCERTAIN")
         reports = [call for call in handler._fake_ctl.calls
                    if call[0] == "429"]
         self.assertEqual(Upstream.hits.get("limited"), 1)
@@ -889,6 +894,62 @@ class CoordinatorExecuteTests(unittest.TestCase):
         rows = ledger.entries(SpendQuery(
             client_identity="client-a", provider="probe", model="m"))
         self.assertEqual(len(rows), 1)
+
+    def test_daily_input_token_quota_denies_at_live_http_preflight(self):
+        # Exercise the configured quota through the composed HTTP executor:
+        # the first physical attempt consumes its estimated input, and the
+        # next request gets a gateway 429 before a second upstream dispatch.
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from gateway.config import GatewayConfig
+        from gateway.config_clients import ClientCredential
+        from gateway.runtime.generation_accounting import (
+            _build_accounting_service,
+        )
+
+        config = GatewayConfig(
+            client_identity_mode="authenticated",
+            client_credentials=(ClientCredential("client-a", "x" * 40),),
+            client_quotas={"client-a": {"max_input_tokens_per_day": 10}},
+        )
+        Upstream.scenario = "ok"
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {
+                    "LOCUS_ACCOUNTING_MODE": "durable",
+                    "LOCUS_BUDGET_MODE": "observe",
+                    "LOCUS_LEDGER_PATH": str(Path(tmp) / "ledger.sqlite3"),
+                    "LOCUS_PROCESS_COUNT": "1",
+            }, clear=True):
+                service, _ = _build_accounting_service(config)
+            try:
+                def run(logical_id):
+                    handler = self._handler()
+                    plan = self._plan(
+                        self._url(), service=service, logical_id=logical_id)
+                    handled = runtime_http.execute_coordinator_request(
+                        handler, self.coord, plan, RequestResources(),
+                        SimpleNamespace(secret="s", lease=None),
+                        method="POST", body=b'{"model": "m"}',
+                        route_model="m", route_model_resolved="m",
+                        downstream_secrets=[], log_entry=_log_entry(),
+                        request_id=logical_id, client="client-a",
+                        est_tokens=10, size_bucket="small")
+                    return handled, self._downstream(handler)
+
+                first_handled, first_response = run("quota-live-1")
+                self.assertTrue(first_handled)
+                self.assertEqual(first_response[0], 200)
+                self.assertEqual(Upstream.hits.get("ok"), 1)
+
+                second_handled, second_response = run("quota-live-2")
+                self.assertTrue(second_handled)
+                self.assertEqual(second_response[0], 429)
+                self.assertIn(b"input token", second_response[2].lower())
+                self.assertEqual(Upstream.hits.get("ok"), 1)
+            finally:
+                service.ledger.close()
 
     def test_budget_denial_sends_429_with_zero_upstream_calls(self):
         from decimal import Decimal
@@ -1452,6 +1513,9 @@ class CoordinatorReadmitAdversarialTests(unittest.TestCase):
         thread2.daemon = True
         thread2.start()
         cls.adapter = CutoverAdapter()
+        # These scheduler tests explicitly model an adapter that supports
+        # replay of their idempotent synthetic operations.
+        cls.adapter.supports_retry = True
 
     @classmethod
     def tearDownClass(cls):
@@ -1488,6 +1552,7 @@ class CoordinatorReadmitAdversarialTests(unittest.TestCase):
         ctl = AdmissionController(handler.config)
         handler._ctl = lambda: ctl
         handler._client_is_disconnected = lambda: False
+        handler._client_disconnect_kind = lambda: "connected"
         return handler, ctl
 
     @staticmethod
@@ -1617,11 +1682,11 @@ class CoordinatorReadmitAdversarialTests(unittest.TestCase):
     def _active(self, ctl):
         return ctl.get_status().get("active_upstream", -1)
 
-    # -- T1: 429 releases capacity without replaying ------------------
+    # -- T1: ambiguous 429 releases capacity without replaying --------
     def test_429_releases_capacity_and_other_model_can_proceed(self):
         Upstream.scenario = "flaky429"
-        # The upstream's one-second Retry-After exceeds this logical
-        # request budget, so A settles at 429 after releasing its slot.
+        # A's 429 does not prove non-execution. It settles uncertain after
+        # releasing its slot, and an unrelated model can use that capacity.
         handler, ctl = self._live(retry_total_seconds=0.05)
         url = self._url()
         results = {}
@@ -1655,7 +1720,7 @@ class CoordinatorReadmitAdversarialTests(unittest.TestCase):
         handled_a, holder_a, entry_a = results["a"]
         self.assertTrue(handled_a)
         self.assertTrue(outcome_b)
-        self.assertEqual(self._downstream(handler)[0], 429)
+        self.assertEqual(self._downstream(handler)[0], 504)
         self.assertEqual(self._downstream(handler_b)[0], 200)
         # One 429 plus B's success; there was no hidden second A dispatch.
         self.assertEqual(Upstream.hits.get("flaky429"), 2)
@@ -2519,6 +2584,7 @@ class AdmissionHolderReleaseFailureTests(unittest.TestCase):
             # _plan reads self.adapter, which only exists after the
             # other class's setUpClass: supply our own instance.
             handler_ctl.adapter = CutoverAdapter()
+            handler_ctl.adapter.supports_retry = True
             plan = handler_ctl._plan(url, "p102-live")
             entry = handler_ctl._entry("p102-live")
             orig_rel = ctl.release

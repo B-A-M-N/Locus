@@ -43,6 +43,8 @@ __all__ = [
     "ManagedCredentialUnavailable",
     "SHARED_CREDENTIAL_POLICY_ENV",
     "credential_identity_for",
+    "default_credential_passthrough_policy",
+    "describe_credential_policy",
     "effective_env_credentials",
     "parse_shared_credential_policy",
     "resolve_credential_binding",
@@ -53,6 +55,35 @@ __all__ = [
     "validate_candidate_credential_isolation",
     "validate_credential_isolation",
 ]
+
+
+def default_credential_passthrough_policy(
+        *, manager_configured: bool, legacy_allowed: bool) -> bool:
+    """Explicit default for ``allow_passthrough``. Single owner.
+
+    Managed-required whenever a credential manager is configured, unless
+    the operator explicitly opted into legacy passthrough. Without a
+    manager the deployment is env-key/trusted-local operation and
+    passthrough stays allowed for backward compatibility. Managed-only
+    environments stay refused regardless; see ``MANAGED_ONLY_ENVIRONMENTS``.
+    """
+    if legacy_allowed:
+        return True
+    return not manager_configured
+
+
+def describe_credential_policy(
+        *, manager_configured: bool, legacy_allowed: bool,
+        managed_only_environments: tuple = ()) -> dict:
+    """Render the resolved credential policy for startup evidence."""
+    return {
+        "managed_only_environments": sorted(managed_only_environments),
+        "legacy_passthrough_allowed": bool(legacy_allowed),
+        "default_without_manager": "passthrough-allowed",
+        "default_with_manager": (
+            "passthrough-allowed" if legacy_allowed else "managed-required"),
+        "manager_configured": bool(manager_configured),
+    }
 
 #: Environments that must resolve an explicitly configured credential
 #: and fail closed (never passthrough, never fallback) without one.
@@ -80,7 +111,7 @@ __all__ = [
 #: Environment variable naming explicitly allowed credential-sharing
 #: pairs. Comma-separated ``identityA+identityB`` entries using the
 #: same opaque identities as health records (``env:FI_GW_X_API_KEY``),
-#: e.g. ``FI_GW_SHARED_CREDENTIAL_POLICY=
+#: e.g. ``LOCUS_SHARED_CREDENTIAL_POLICY=
 #: "env:FI_GW_A_API_KEY+env:FI_GW_B_API_KEY"``. Empty means no sharing
 #: is allowed: two identities resolving to the same upstream secret
 #: fail candidate validation unless listed here.

@@ -7,11 +7,12 @@ import unittest
 from unittest.mock import patch
 
 from gateway.config import GatewayConfig
-from gateway.environment import normalize_gateway_environment
+from gateway.environment import gateway_env, normalize_gateway_environment
+from gateway.config_routes import environment_overrides
 
 
 class LocusEnvironmentTests(unittest.TestCase):
-    def test_canonical_name_wins_and_is_visible_to_legacy_readers(self):
+    def test_canonical_name_wins_without_mutating_legacy_value(self):
         values = {
             "LOCUS_MAX_CONCURRENT": "12",
             "FI_GW_MAX_CONCURRENT": "4",
@@ -19,7 +20,8 @@ class LocusEnvironmentTests(unittest.TestCase):
         with patch("gateway.environment._WARNED", False):
             with self.assertWarns(DeprecationWarning):
                 normalize_gateway_environment(values)
-        self.assertEqual(values["FI_GW_MAX_CONCURRENT"], "12")
+        self.assertEqual(values["FI_GW_MAX_CONCURRENT"], "4")
+        self.assertEqual(gateway_env("MAX_CONCURRENT", environ=values), "12")
 
     def test_legacy_name_remains_supported_with_warning(self):
         values = {"FI_GW_MAX_CONCURRENT": "6"}
@@ -28,6 +30,14 @@ class LocusEnvironmentTests(unittest.TestCase):
                 normalize_gateway_environment(values)
         self.assertEqual(values["FI_GW_MAX_CONCURRENT"], "6")
         self.assertNotIn("LOCUS_MAX_CONCURRENT", values)
+        self.assertEqual(gateway_env("MAX_CONCURRENT", environ=values), "6")
+
+    def test_fi_gateway_alias_is_read_but_canonical_wins(self):
+        self.assertEqual(gateway_env("PORT", environ={
+            "FI_GATEWAY_PORT": "18000"}), "18000")
+        self.assertEqual(gateway_env("LOCUS_PORT", environ={
+            "LOCUS_PORT": "18001", "FI_GW_PORT": "18002",
+        }), "18001")
 
     def test_config_reads_canonical_retry_budget(self):
         with patch.dict(os.environ, {
@@ -63,6 +73,20 @@ class LocusEnvironmentTests(unittest.TestCase):
             "meta_model_api": 96,
             "openrouter": 64,
         })
+
+    def test_scoped_canonical_setting_and_legacy_alias(self):
+        config = GatewayConfig(upstreams={
+            "staging": "https://staging.freeinference.org"})
+        with patch.dict(os.environ, {"LOCUS_STAGING_MAX_CONCURRENT": "9"},
+                        clear=True):
+            self.assertEqual(
+                environment_overrides("staging", config)[
+                    "max_concurrent_global"], 9)
+        with patch.dict(os.environ, {"FI_GATEWAY_STAGING_MAX_CONCURRENT": "7"},
+                        clear=True):
+            self.assertEqual(
+                environment_overrides("staging", config)[
+                    "max_concurrent_global"], 7)
 
 
 if __name__ == "__main__":

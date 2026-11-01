@@ -15,6 +15,7 @@ class HTTPExecutionPreparation:
     credential: Any
     credential_id: str
     credential_version: str
+    credential_mode: str
     timeout: float
     max_attempts: int
     budget: Any
@@ -24,7 +25,8 @@ def prepare_http_execution(
     *, handler: Any, coordinator: Any, plan: Any, binding: Any,
     method: str, body: bytes, route_model: str,
     route_model_resolved: str, client: str, est_tokens: int,
-    request_id: str, resources: Any, size_bucket: str,
+    predicted_input_tokens: int | None = None,
+    request_id: str, resources: Any, size_bucket: str, log_entry: Any = None,
 ) -> HTTPExecutionPreparation:
     """Resolve wire shape, credential identity, and budget in legacy order.
 
@@ -113,6 +115,7 @@ def prepare_http_execution(
         spend_credential_id=spend_credential_id,
         credential_version=credential_version,
         est_tokens=est_tokens,
+        predicted_input_tokens=predicted_input_tokens,
         coordinator=coordinator,
         plan=plan,
         request_id=request_id,
@@ -120,9 +123,23 @@ def prepare_http_execution(
         default_max_output_tokens=(
             configured_output_default),
     )
+    estimated_cost = getattr(budget, "estimated_cost", None)
+    if log_entry is not None and estimated_cost is not None:
+        try:
+            numeric_cost = float(estimated_cost)
+        except (TypeError, ValueError, OverflowError):
+            numeric_cost = None
+        if numeric_cost is not None:
+            log_entry.estimated_request_cost_usd = numeric_cost
+            log_entry.request_cost_provenance = "estimated"
+            threshold = float(getattr(
+                handler.config, "request_cost_warn_usd", 0) or 0)
+            log_entry.request_cost_warning = bool(
+                threshold > 0 and numeric_cost >= threshold)
     return HTTPExecutionPreparation(
         environment=environment, shape=shape, credential=credential,
         credential_id=credential_id, credential_version=credential_version,
+        credential_mode=str(getattr(binding, "mode", "unknown") or "unknown"),
         timeout=timeout,
         max_attempts=max_attempts, budget=budget,
     )

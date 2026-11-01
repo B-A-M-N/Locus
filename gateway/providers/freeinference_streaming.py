@@ -31,7 +31,13 @@ def _reported_or_none(value: Any) -> Optional[TokenCount]:
 
 class FreeInferenceStreamingMixin:
     def stream_terminal_kinds(self) -> Tuple[str, ...]:
-        return (DONE_SENTINEL, ANTHROPIC_TERMINAL)
+        return (
+            DONE_SENTINEL,
+            ANTHROPIC_TERMINAL,
+            "response.completed",
+            "response.incomplete",
+            "response.failed",
+        )
 
     def terminal_result(
         self, chunk: bytes, endpoint: str = ""
@@ -73,13 +79,13 @@ class FreeInferenceStreamingMixin:
         failed = bool({"failed", "error"} & short) or (
             isinstance(payload, dict) and payload.get("error") is not None
         )
-        # FI terminal vocabulary: the explicit DONE sentinel, the Anthropic
-        # message_stop, and Responses-family completed statuses. A
-        # finish_reason-only frame is deliberately NOT in this set.
+        # FI terminal vocabulary: explicit DONE, Anthropic message_stop, and
+        # Responses-family terminal statuses. A finish_reason-only frame is
+        # deliberately NOT in this set.
         completed = (
             parsed["data"] == "[DONE]"
             or "message_stop" in names
-            or bool({"completed", "complete"} & short)
+            or bool({"completed", "complete", "incomplete"} & short)
         )
         return ("completed" if completed else None, "failed" if failed else None)
 
@@ -104,6 +110,33 @@ class FreeInferenceStreamingMixin:
                 kind=StreamEventKind.TERMINAL,
                 terminal_kind=ANTHROPIC_TERMINAL,
                 finish_reason=str(state.get("stop_reason") or ""),
+            )
+            return
+        # Responses-family terminal frames must be represented in the parsed
+        # event stream as well as recognized by the raw-frame classifier.
+        # This keeps AttemptResult completion evidence aligned with the wire.
+        if event_type in {
+                "response.completed", "response.incomplete",
+                "response.failed"}:
+            response = payload.get("response")
+            finish = (str(response.get("status") or "")
+                      if isinstance(response, dict) else "")
+            detail = ""
+            if event_type == "response.incomplete":
+                incomplete_details = (
+                    response.get("incomplete_details")
+                    if isinstance(response, dict) else None)
+                reason = (incomplete_details.get("reason")
+                          if isinstance(incomplete_details, dict) else "")
+                detail = (str(reason) if reason in {
+                    "max_output_tokens", "content_filter"} else "unknown")
+            yield StreamEvent(
+                kind=StreamEventKind.TERMINAL,
+                terminal_kind=event_type,
+                finish_reason=finish or event_type,
+                incomplete=event_type in {
+                    "response.incomplete", "response.failed"},
+                detail=detail,
             )
             return
         if event_type == "error" or payload.get("error") is not None:
@@ -218,6 +251,30 @@ class FreeInferenceStreamingMixin:
             if isinstance(delta, str) and delta:
                 self._observe_text(delta)
                 yield StreamEvent(kind=StreamEventKind.TEXT_DELTA, text=delta)
+            return
+        if event_type == "response.output_item.added":
+            item = payload.get("item")
+            if isinstance(item, dict) and item.get("type") in {
+                    "function_call", "custom_tool_call"}:
+                item_id = str(item.get("id") or "")
+                name = str(item.get("name") or "")
+                if item_id:
+                    state.setdefault("response_function_names", {})[
+                        item_id] = name
+                yield StreamEvent(
+                    kind=StreamEventKind.TOOL_CALL_DELTA,
+                    tool_name=name,
+                    tool_arguments=str(item.get("arguments") or ""),
+                )
+            return
+        if event_type == "response.function_call_arguments.delta":
+            item_id = str(payload.get("item_id") or "")
+            names = state.get("response_function_names") or {}
+            yield StreamEvent(
+                kind=StreamEventKind.TOOL_CALL_DELTA,
+                tool_name=str(names.get(item_id) or ""),
+                tool_arguments=str(payload.get("delta") or ""),
+            )
 
     def _observe_text(self, text: str) -> None:
         lowered = text.lower()

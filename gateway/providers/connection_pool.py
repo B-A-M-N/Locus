@@ -36,6 +36,23 @@ class _DirectHTTPConnectionPool:
         self._idle = {}
         self.connections_created = 0
         self.connections_reused = 0
+        self.connections_discarded = {}
+
+    def _record_discard_locked(self, reason):
+        self.connections_discarded[reason] = (
+            self.connections_discarded.get(reason, 0) + 1)
+
+    def stats(self):
+        """Return bounded, credential-free pool counters and occupancy."""
+        with self._lock:
+            return {
+                "connections_created": self.connections_created,
+                "connections_reused": self.connections_reused,
+                "connections_discarded": dict(self.connections_discarded),
+                "idle_connections": sum(
+                    len(items) for items in self._idle.values()),
+                "idle_origins": len(self._idle),
+            }
 
     @staticmethod
     def _key(parsed, isolation_scope=()):
@@ -48,13 +65,17 @@ class _DirectHTTPConnectionPool:
         )
 
     @staticmethod
-    def _new_connection(key, timeout):
+    def _new_connection(key, timeout, transport_timings=None):
         scheme, host, port = key[:3]
         if scheme == "https":
             return _ReusableHTTPSConnection(
-                host, port, timeout=timeout, context=ssl.create_default_context()
+                host, port, timeout=timeout,
+                context=ssl.create_default_context(),
+                transport_timings=transport_timings,
             )
-        return _ReusableHTTPConnection(host, port, timeout=timeout)
+        return _ReusableHTTPConnection(
+            host, port, timeout=timeout,
+            transport_timings=transport_timings)
 
     def _purge_locked(self, now):
         for key, items in list(self._idle.items()):
@@ -64,12 +85,13 @@ class _DirectHTTPConnectionPool:
                     retained.append((created_at, conn))
                 else:
                     conn.close()
+                    self._record_discard_locked("idle_expired_or_closed")
             if retained:
                 self._idle[key] = retained
             else:
                 self._idle.pop(key, None)
 
-    def acquire(self, key, timeout):
+    def acquire(self, key, timeout, transport_timings=None):
         now = time.monotonic()
         with self._lock:
             self._purge_locked(now)
@@ -82,11 +104,16 @@ class _DirectHTTPConnectionPool:
                 conn.timeout = timeout
                 if conn.sock is not None:
                     conn.sock.settimeout(timeout)
+                conn._transport_timings = transport_timings
+                if transport_timings is not None:
+                    transport_timings["connection_reused"] = True
                 return conn
             self.connections_created += 1
-        return self._new_connection(key, timeout)
+        if transport_timings is not None:
+            transport_timings["connection_reused"] = False
+        return self._new_connection(key, timeout, transport_timings)
 
-    def discard(self, conn, response=None):
+    def discard(self, conn, response=None, *, reason="discarded"):
         if response is not None:
             try:
                 response.close()
@@ -96,6 +123,8 @@ class _DirectHTTPConnectionPool:
             conn.close()
         except Exception:
             pass
+        with self._lock:
+            self._record_discard_locked(reason)
 
     def release(self, key, conn, response):
         reusable = (
@@ -105,7 +134,8 @@ class _DirectHTTPConnectionPool:
             and conn.sock is not None
         )
         if not reusable:
-            self.discard(conn, response)
+            self.discard(
+                conn, response, reason="response_not_reusable")
             return
         now = time.monotonic()
         with self._lock:
@@ -114,6 +144,7 @@ class _DirectHTTPConnectionPool:
             if len(items) >= self.max_idle_per_origin:
                 _old_time, old = items.pop(0)
                 old.close()
+                self._record_discard_locked("origin_idle_limit")
             total = sum(len(value) for value in self._idle.values())
             if total >= self.max_total_idle:
                 oldest_key = None
@@ -130,16 +161,23 @@ class _DirectHTTPConnectionPool:
                 if oldest_key is not None:
                     _old_time, old = self._idle[oldest_key].pop(oldest_idx)
                     old.close()
+                    self._record_discard_locked("global_idle_limit")
                     if not self._idle[oldest_key]:
                         self._idle.pop(oldest_key, None)
                     # The selected list may have been this origin's `items`.
                     items = self._idle.setdefault(key, [])
             items.append((now, conn))
 
-    def request(self, request, timeout, *, isolation_scope=()):
+    def request(self, request, timeout, *, isolation_scope=(),
+                transport_timings=None):
         parsed = urllib.request.urlsplit(request.url)
         key = self._key(parsed, isolation_scope)
-        conn = self.acquire(key, timeout)
+        if transport_timings is None:
+            # Preserve subclasses/test doubles that implement the original
+            # two-argument pool boundary.
+            conn = self.acquire(key, timeout)
+        else:
+            conn = self.acquire(key, timeout, transport_timings)
         try:
             fresh = conn.sock is None
         except Exception:
@@ -176,7 +214,7 @@ class _DirectHTTPConnectionPool:
             if 300 <= status < 400:
                 # Redirects are never followed, and the connection is
                 # discarded to match the existing refusal path exactly.
-                self.discard(conn, response)
+                self.discard(conn, response, reason="redirect")
                 headers_map.pop("location", None)
                 headers_map.pop("content-length", None)
                 headers_map.pop("transfer-encoding", None)
@@ -188,11 +226,19 @@ class _DirectHTTPConnectionPool:
             stream = _PooledHTTPResponse(self, key, conn, response, reused=reused)
             return status, headers_map, b"", stream, stream
         except (OSError, http.client.HTTPException) as exc:
-            self.discard(conn, response)
-            # Bounded phase diagnostic (content-free, no secrets);
-            # retry semantics unchanged below.
+            self.discard(
+                conn, response,
+                reason=("reused_transport_error" if reused
+                        else "new_transport_error"))
+            # Bounded phase diagnostic (content-free, no secrets); dispatch
+            # outcome classification uses this phase to prevent unsafe replay.
             try:
-                phase = "response_headers" if reused else "connect_tls"
+                phase = (transport_timings or {}).pop(
+                    "failure_phase", None)
+                if phase not in {
+                        "connect_tls", "request_write", "response_headers",
+                        "mid_body"}:
+                    phase = "unknown"
                 diagnostic = classify_transport_failure(exc, phase=phase, reused=reused)
                 exc._gw_transport_diagnostic = diagnostic
             except Exception:
@@ -208,7 +254,7 @@ class _DirectHTTPConnectionPool:
                     pass
             raise wrapper from exc
         except BaseException:
-            self.discard(conn, response)
+            self.discard(conn, response, reason="unexpected_error")
             raise
 
 
@@ -232,7 +278,7 @@ class _PooledHTTPResponse:
         try:
             data = self._response.read(amount)
         except BaseException as exc:
-            self._finish(reuse=False)
+            self._finish(reuse=False, discard_reason="response_read_error")
             try:
                 from gateway.transport import classify_transport_failure
 
@@ -249,16 +295,19 @@ class _PooledHTTPResponse:
     def close(self):
         # close() before EOF is cancellation/truncation: never drain an
         # untrusted or potentially stalled response just to retain a socket.
-        self._finish(reuse=bool(self._response.isclosed()))
+        self._finish(
+            reuse=bool(self._response.isclosed()),
+            discard_reason="response_closed_before_eof")
 
-    def _finish(self, *, reuse):
+    def _finish(self, *, reuse, discard_reason="response_not_reusable"):
         if self._finished:
             return
         self._finished = True
         if reuse:
             self._pool.release(self._key, self._conn, self._response)
         else:
-            self._pool.discard(self._conn, self._response)
+            self._pool.discard(
+                self._conn, self._response, reason=discard_reason)
 
     def __getattr__(self, name):
         return getattr(self._response, name)
@@ -277,13 +326,95 @@ def _enable_low_latency_tcp(sock):
         pass
 
 
-class _ReusableHTTPConnection(http.client.HTTPConnection):
+class _TransportTimingMixin:
+    """Collect content-free outbound phase durations for one request."""
+
+    def __init__(self, *args, transport_timings=None, **kwargs):
+        self._transport_timings = transport_timings
+        super().__init__(*args, **kwargs)
+
+    def _add_timing(self, name, started):
+        if self._transport_timings is None:
+            return
+        try:
+            elapsed = max(0.0, time.perf_counter() - started) * 1000.0
+            self._add_duration(name, elapsed)
+        except Exception:
+            pass
+
+    def _add_duration(self, name, elapsed):
+        if self._transport_timings is None:
+            return
+        try:
+            self._transport_timings[name] = float(
+                self._transport_timings.get(name, 0.0) or 0.0) + max(
+                    0.0, float(elapsed))
+        except Exception:
+            pass
+
+    def _mark_failure_phase(self, phase):
+        timings = self._transport_timings
+        if timings is None:
+            return
+        try:
+            # Consumed only by the exceptional send path; successful timing
+            # records keep their existing public shape.
+            timings.setdefault("failure_phase", phase)
+        except Exception:
+            pass
+
+    def connect(self):
+        started = time.perf_counter()
+        try:
+            return super().connect()
+        except BaseException:
+            self._mark_failure_phase("connect_tls")
+            raise
+        finally:
+            # HTTPConnection.connect performs name resolution and TCP setup;
+            # HTTPSConnection.connect also completes TLS. Keep this combined
+            # interval explicitly named instead of guessing its sub-phases.
+            self._add_timing("connect_setup_ms", started)
+
+    def send(self, data):
+        started = time.perf_counter()
+        before_connect = float((self._transport_timings or {}).get(
+            "connect_setup_ms", 0.0) or 0.0)
+        try:
+            return super().send(data)
+        except BaseException:
+            self._mark_failure_phase("request_write")
+            raise
+        finally:
+            elapsed = max(0.0, time.perf_counter() - started) * 1000.0
+            after_connect = float((self._transport_timings or {}).get(
+                "connect_setup_ms", before_connect) or 0.0)
+            # HTTPConnection.send() may lazily establish a socket. Exclude
+            # that nested interval so phase values do not double-count.
+            self._add_duration(
+                "request_write_ms", elapsed - max(
+                    0.0, after_connect - before_connect))
+
+    def getresponse(self):
+        started = time.perf_counter()
+        try:
+            return super().getresponse()
+        except BaseException:
+            self._mark_failure_phase("response_headers")
+            raise
+        finally:
+            self._add_timing("response_headers_wait_ms", started)
+
+
+class _ReusableHTTPConnection(_TransportTimingMixin,
+                              http.client.HTTPConnection):
     def connect(self):
         super().connect()
         _enable_low_latency_tcp(self.sock)
 
 
-class _ReusableHTTPSConnection(http.client.HTTPSConnection):
+class _ReusableHTTPSConnection(_TransportTimingMixin,
+                               http.client.HTTPSConnection):
     def connect(self):
         super().connect()
         _enable_low_latency_tcp(self.sock)

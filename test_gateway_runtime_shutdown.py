@@ -156,6 +156,42 @@ class ShutdownTests(unittest.TestCase):
         server = self._server()
         self.assertTrue(shutdown_runtime(server, timeout=2.0))
 
+    def test_shutdown_marks_liveness_stopping_via_explicit_health_service(self):
+        from gateway.observability.health import HealthService, HEALTHY, UNREADY
+        server = self._server()
+        health = HealthService()
+        self.assertEqual(health.liveness()["status"], HEALTHY)
+        try:
+            self.assertTrue(shutdown_runtime(
+                server, timeout=2.0, health_service=health))
+        finally:
+            server.server_close()
+        self.assertEqual(health.liveness()["status"], UNREADY)
+
+    def test_shutdown_marks_liveness_stopping_via_runtime_generation(self):
+        from gateway.observability.health import HealthService, UNREADY
+        server = self._server()
+        health = HealthService()
+        generation = unittest.mock.Mock()
+        generation.controllers = []
+        generation.accounting_service = None
+        generation.health_service = health
+        runtime = unittest.mock.Mock()
+        runtime.generation = generation
+        try:
+            self.assertTrue(shutdown_runtime(
+                server, timeout=2.0, runtime=runtime))
+        finally:
+            server.server_close()
+        self.assertEqual(health.liveness()["status"], UNREADY)
+
+    def test_shutdown_without_health_service_still_drains(self):
+        server = self._server()
+        try:
+            self.assertTrue(shutdown_runtime(server, timeout=2.0))
+        finally:
+            server.server_close()
+
 
 class _RecordingController:
     """Minimal admission-controller stand-in recording close order."""

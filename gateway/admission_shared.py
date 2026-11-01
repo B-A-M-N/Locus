@@ -91,27 +91,16 @@ class SharedAdmissionBudget(
     ``max_concurrent_global = 8`` can no longer collectively admit more than
     eight upstream requests: they both reserve from the same counter here.
 
-    Hierarchy levels implemented, and the reservation order (all-or-nothing
-    under one lock; a failed level rolls back the levels already taken in
-    reverse order):
-
-    1. gateway-wide concurrency        (enforced: ``max_concurrent_global``)
-    2. per-provider concurrency        (enforced when the provider has an
-                                       entry in ``provider_limits``
-                                       (``FI_GW_PROVIDER_LIMITS``);
-                                       otherwise tracked only)
-    3. per-client concurrency          (enforced: ``max_concurrent_per_client``,
-                                       overridden by a client quota's
-                                       ``max_concurrent_requests`` when set)
-    4. per-model/route concurrency     (tracked; the enforced per-model ceiling
-                                       remains each controller's own
-                                       ``_model_limit`` adaptive logic)
-
-    NOT represented: the per-ACCOUNT level. The current data model
-    (``GatewayConfig`` / ``RouteContext``) carries an environment (provider)
-    identity but no distinct upstream account identity, so a per-account
-    dimension would have to invent one silently. It is reserved for the
-    integration wave, which owns ``fi_gateway.py`` and the credential model.
+    Reservation order (all-or-nothing under one lock; a failed level rolls
+    back levels already taken in reverse order): gateway-wide, provider,
+    client, account, selected credential, and model/route. Gateway and client
+    limits are enforced. Provider limits are enforced when configured in
+    ``provider_limits`` and otherwise tracked. Account limits are enforced
+    when a ``max_concurrent_requests`` quota is keyed by the account identity
+    and otherwise tracked. The selected credential has an enforced limit;
+    rotated versions share its scope. Model/route activity is tracked here,
+    while the per-model ceiling is enforced by the owning
+    ``AdmissionController``.
 
     Thread safety: every reservation and release happens under one lock, so a
     reservation is atomic across the whole implemented hierarchy -- a request
@@ -175,6 +164,7 @@ class SharedAdmissionBudget(
             "output_token_reservations_total": 0,
             "estimated_spend_usd_total": 0.0,
             "accounting_anomalies": 0,
+            "wake_failures": 0,
             "last_rejection_reason": "",
             # A weak reference keeps rotating wake order consistent across
             # with_policy() views without retaining a controller after reload.
@@ -256,6 +246,13 @@ class SharedAdmissionBudget(
         with self._lock:
             self._controllers.add(controller)
 
+    def _record_wakeup_failure(self) -> None:
+        """Count a failed queue notification without changing reservations."""
+        with self._lock:
+            self._shared_counters["wake_failures"] = (
+                int(self._shared_counters.get("wake_failures", 0)) + 1
+            )
+
     def wake_waiters(self, exclude=None) -> None:
         """Notify peer controllers after a shared reservation is released.
 
@@ -285,7 +282,13 @@ class SharedAdmissionBudget(
                     controllers[0]
                 )
         for controller in controllers:
-            controller._wake_from_shared_release()
+            try:
+                controller._wake_from_shared_release()
+            except Exception:
+                # A committed release must remain a committed release even if
+                # one waiter notification fails. Continue waking peers; their
+                # timed condition waits remain the recovery backstop.
+                self._record_wakeup_failure()
 
     #: Last refusal reason observed by :meth:`decide` ("" after a success).
     #: Best-effort process-wide diagnostic only: concurrent denials for

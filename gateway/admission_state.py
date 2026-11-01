@@ -108,13 +108,15 @@ class AdmissionStateMixin(AdmissionDiagnosticsMixin):
         # twice per circuit.
         canonical = _bounded_model_state_key(canonical)
         circuit_id = build_circuit_id(
-            canonical, self._provider_id, self._endpoint_id
+            canonical, self._provider_id, self._endpoint_id,
+            self._account_id,
         )
         route = self._circuits.get(circuit_id)
         if route is None:
             route = RouteCircuit(
                 self.config, circuit_id, canonical,
-                self._provider_id, self._endpoint_id, clock=self._clock,
+                self._provider_id, self._endpoint_id,
+                account=self._account_id, clock=self._clock,
             )
             self._circuits[circuit_id] = route
             # A new circuit is per-model state the client chose; register it
@@ -169,7 +171,10 @@ class AdmissionStateMixin(AdmissionDiagnosticsMixin):
         ):
             return True
         circuit = self._circuits.get(
-            build_circuit_id(model_key, self._provider_id, self._endpoint_id)
+            build_circuit_id(
+                model_key, self._provider_id, self._endpoint_id,
+                self._account_id,
+            )
         )
         if circuit is not None and circuit.state != "CLOSED":
             # An OPEN or HALF_OPEN circuit holds cooldown/recovery state that

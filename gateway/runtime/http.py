@@ -141,7 +141,10 @@ def execute_coordinator_request(
         method=method, body=body, route_model=route_model,
         route_model_resolved=route_model_resolved, client=client,
         est_tokens=est_tokens, request_id=request_id, resources=resources,
+        predicted_input_tokens=(
+            getattr(log_entry, "estimated_actual_input_tokens", None)),
         size_bucket=size_bucket,
+        log_entry=log_entry,
     )
     generation = plan.generation
     target = getattr(plan, "target", None)
@@ -173,6 +176,17 @@ def execute_coordinator_request(
         log_entry.final_gateway_outcome = "budget_exceeded"
         H._send_client_error(429, "GATEWAY_BUDGET_EXCEEDED", message)
         return True
+    from gateway.observability.logentry import opaque_credential_reference
+    from gateway.security.secrets import credential_fingerprint
+    log_entry.upstream_credential_mode = prepared.credential_mode
+    log_entry.upstream_credential_reference = opaque_credential_reference(
+        credential_id)
+    log_entry.upstream_credential_version_reference = (
+        opaque_credential_reference(credential_id, credential_version)
+        if credential_version else "")
+    log_entry.upstream_credential_fingerprint = (
+        credential_fingerprint(credential.secret)
+        if credential.secret else "")
     reservation = budget.reservation
     budget_ownership = budget.budget_ownership
 

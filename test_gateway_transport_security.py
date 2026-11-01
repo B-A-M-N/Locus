@@ -42,6 +42,8 @@ case fails before any socket could open.
 from __future__ import annotations
 
 import unittest
+import urllib.error
+import urllib.request
 from unittest import mock
 
 from gateway.providers.base import (
@@ -464,3 +466,18 @@ class TestPassthroughParseUsage(unittest.TestCase):
         from gateway.providers.passthrough import _MAX_USAGE_SCAN_BYTES
         self.assertIsNone(self._usage(
             b'{"usage": {"input_tokens": 1}}' + b" " * _MAX_USAGE_SCAN_BYTES))
+
+
+# ---------------------------------------------------------------------------
+# Timed HTTPS opener must survive interpreter attribute removals (3.12+
+# dropped HTTPSHandler._check_hostname): only genuine transport errors may
+# surface, never an AttributeError from handler construction.
+# ---------------------------------------------------------------------------
+
+class TestTimedHttpsOpenerCompat(unittest.TestCase):
+    def test_timed_https_open_reaches_socket_layer(self):
+        from gateway.providers.transport_policy import build_isolated_opener
+        opener = build_isolated_opener(transport_timings={})
+        request = urllib.request.Request("https://127.0.0.1:9/v1")
+        with self.assertRaises(urllib.error.URLError):
+            opener.open(request, timeout=5)

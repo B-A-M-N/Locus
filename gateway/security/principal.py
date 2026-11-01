@@ -32,6 +32,7 @@ QUOTA_KEYS: Tuple[str, ...] = (
     "max_daily_spend_usd",
     "max_monthly_spend_usd",
     "max_input_tokens_per_day",
+    "max_input_tokens_per_request",
 )
 
 #: Quota keys that must be whole numbers.
@@ -39,6 +40,7 @@ INTEGER_QUOTA_KEYS: Tuple[str, ...] = (
     "max_concurrent_requests",
     "max_requests_per_minute",
     "max_input_tokens_per_day",
+    "max_input_tokens_per_request",
 )
 
 
@@ -51,6 +53,7 @@ class PrincipalQuota:
     max_daily_spend_usd: float = 0.0
     max_monthly_spend_usd: float = 0.0
     max_input_tokens_per_day: int = 0
+    max_input_tokens_per_request: int = 0
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> "PrincipalQuota":
@@ -75,13 +78,14 @@ class PrincipalQuota:
         return cls(**kwargs)
 
     def as_dict(self) -> Dict[str, Any]:
-        """Return the five canonical keys with their values (for audit logs)."""
+        """Return the canonical quota keys with their values (for audit logs)."""
         return {
             "max_concurrent_requests": self.max_concurrent_requests,
             "max_requests_per_minute": self.max_requests_per_minute,
             "max_daily_spend_usd": self.max_daily_spend_usd,
             "max_monthly_spend_usd": self.max_monthly_spend_usd,
             "max_input_tokens_per_day": self.max_input_tokens_per_day,
+            "max_input_tokens_per_request": self.max_input_tokens_per_request,
         }
 
     def unlimited(self) -> bool:

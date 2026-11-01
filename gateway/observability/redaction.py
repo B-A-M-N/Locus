@@ -89,6 +89,13 @@ CREDENTIAL_FIELD_NAMES: FrozenSet[str] = frozenset({
 #: secret registry wherever they appear.
 _FINGERPRINT_FIELD_NAMES: FrozenSet[str] = frozenset({
     "credential_id",
+    "upstream_credential_reference",
+    "upstream_credential_version_reference",
+    "upstream_credential_fingerprint",
+})
+
+_NONSECRET_CREDENTIAL_METADATA_FIELDS: FrozenSet[str] = frozenset({
+    "upstream_credential_mode",
 })
 
 #: Telemetry field names that contain the substring ``token`` but carry
@@ -107,6 +114,9 @@ _NONSECRET_TELEMETRY_FIELDS: FrozenSet[str] = frozenset({
     "output_token_reservations_total",
     "estimated_input_tokens_total",
     "precommit_timer_token",
+    "input_policy_limit",
+    "input_policy_limit_source",
+    "input_policy_estimate_basis",
 })
 
 #: Substrings that mark a key as carrying a sensitive value even when the
@@ -175,6 +185,8 @@ def _is_sensitive_name(name: str) -> bool:
     # Reviewed nonsecret telemetry first: none of these collide with
     # exact credential names, and their values are labels/counters.
     if lowered in _NONSECRET_TELEMETRY_FIELDS:
+        return False
+    if lowered in _NONSECRET_CREDENTIAL_METADATA_FIELDS:
         return False
     if lowered in _SENSITIVE_NAME_KEYS:
         return True
