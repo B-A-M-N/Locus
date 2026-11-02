@@ -36,25 +36,34 @@ from fi_gateway import (
 
 
 def _scrub_managed_credential_env():
-    """Remove the FI_GW_API_KEY / FI_GW_<NAME>_API_KEY family for one test.
+    """Remove all canonical and legacy provider keys for one test.
 
-    The gateway resolves managed upstream credentials from the environment
-    at request time (``resolve_upstream_credential``), so a host-configured
-    managed key would silently replace the client's own credential on the
-    upstream request. Tests asserting client-credential pass-through must be
-    hermetic against that. Returns a restore callable that puts back the
-    exact prior values, including deleting keys that were previously absent.
+    This prevents workstation credentials from affecting route selection or
+    pass-through assertions. The test fixture installs synthetic route keys
+    after scrubbing and restores the exact prior environment on cleanup.
     """
     managed = {
         name for name in os.environ
-        if name == "FI_GW_API_KEY"
-        or (name.startswith("FI_GW_") and name.endswith("_API_KEY"))
+        if (name == "LOCUS_API_KEY"
+            or (name.startswith("LOCUS_") and name.endswith("_API_KEY"))
+            or name == "FI_GW_API_KEY"
+            or (name.startswith("FI_GW_") and name.endswith("_API_KEY"))
+            or name == "FI_GATEWAY_API_KEY"
+            or (name.startswith("FI_GATEWAY_") and name.endswith("_API_KEY")))
     }
     saved = {name: os.environ[name] for name in managed}
     for name in managed:
         os.environ.pop(name, None)
 
     def restore():
+        for name in tuple(os.environ):
+            if (name == "LOCUS_API_KEY"
+                or (name.startswith("LOCUS_") and name.endswith("_API_KEY"))
+                or name == "FI_GW_API_KEY"
+                or (name.startswith("FI_GW_") and name.endswith("_API_KEY"))
+                or name == "FI_GATEWAY_API_KEY"
+                or (name.startswith("FI_GATEWAY_") and name.endswith("_API_KEY"))):
+                os.environ.pop(name, None)
         for name, value in saved.items():
             os.environ[name] = value
 
@@ -108,6 +117,10 @@ class SecurityIntegrationTests(unittest.TestCase):
 
     def setUp(self):
         self.addCleanup(_scrub_managed_credential_env())
+        # Normal cases exercise gateway-owned route credentials. Dedicated
+        # compatibility cases clear these values and opt in explicitly.
+        os.environ["LOCUS_API_KEY"] = "test-freeinference-route-key"
+        os.environ["LOCUS_STAGING_API_KEY"] = "test-staging-route-key"
         self.saved = {
             name: getattr(GatewayHandler, name)
             for name in (
@@ -199,7 +212,7 @@ class SecurityIntegrationTests(unittest.TestCase):
             config = replace(config, **overrides)
         return config
 
-    def authenticated_config(self, permissions=None, quotas=None):
+    def authenticated_config(self, permissions=None, quotas=None, **overrides):
         return self.base_config(
             client_identity_mode="authenticated",
             client_credentials=(
@@ -207,6 +220,7 @@ class SecurityIntegrationTests(unittest.TestCase):
             ),
             client_permissions=permissions or {},
             client_quotas=quotas or {},
+            **overrides,
         )
 
     def request(self, path, method="GET", body=None, headers=None):
@@ -352,13 +366,18 @@ class SecurityIntegrationTests(unittest.TestCase):
             "cookie", "proxy-authorization", "keep-alive", "x-custom-thing",
         ):
             self.assertNotIn(forbidden, lowered)
-        # No managed key configured: pass-through keeps the client credential.
-        self.assertEqual(received.get("Authorization"), "Bearer client-token")
+        # The synthetic gateway-owned key replaces the caller credential.
+        self.assertEqual(
+            received.get("Authorization"),
+            "Bearer test-freeinference-route-key")
 
     def test_managed_upstream_credential_replaces_the_client_authorization(self):
-        self.start_gateway(self.authenticated_config())
+        saved = {name: os.environ.get(name) for name in (
+            "LOCUS_API_KEY", "FI_GW_API_KEY")}
+        os.environ.pop("LOCUS_API_KEY", None)
         os.environ["FI_GW_API_KEY"] = "managed-key"
         try:
+            self.start_gateway(self.authenticated_config())
             status, _headers, _payload = self.request(
                 "/v1/chat/completions", method="POST",
                 body=b'{"model":"glm-5.3-flash","messages":[]}',
@@ -369,23 +388,39 @@ class SecurityIntegrationTests(unittest.TestCase):
                 },
             )
         finally:
-            os.environ.pop("FI_GW_API_KEY", None)
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
         self.assertEqual(status, 200)
         hits = self.states["production"].snapshot()
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0]["headers"].get("Authorization"), "Bearer managed-key")
 
     def test_pass_through_authorization_is_preserved_without_a_managed_key(self):
-        self.start_gateway(self.authenticated_config())
-        status, _headers, _payload = self.request(
-            "/v1/chat/completions", method="POST",
-            body=b'{"model":"glm-5.3-flash","messages":[]}',
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": "Bearer client-token",
-                "X-FI-Gateway-Credential": self.credential_secret,
-            },
-        )
+        saved = {name: os.environ.get(name) for name in (
+            "LOCUS_API_KEY", "FI_GW_API_KEY")}
+        os.environ.pop("LOCUS_API_KEY", None)
+        os.environ.pop("FI_GW_API_KEY", None)
+        try:
+            self.start_gateway(self.authenticated_config(
+                allow_legacy_credential_passthrough=True))
+            status, _headers, _payload = self.request(
+                "/v1/chat/completions", method="POST",
+                body=b'{"model":"glm-5.3-flash","messages":[]}',
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer client-token",
+                    "X-FI-Gateway-Credential": self.credential_secret,
+                },
+            )
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
         self.assertEqual(status, 200)
         hits = self.states["production"].snapshot()
         self.assertEqual(len(hits), 1)

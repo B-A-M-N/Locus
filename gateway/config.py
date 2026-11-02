@@ -507,7 +507,8 @@ from gateway.config_clients import (
 # Route topology and request-path selection are separated from the config model.
 from gateway.config_routes import (
     ENVIRONMENT_SETTING_SUFFIXES, PRIMARY_ANTHROPIC_PREFIX, PRIMARY_PREFIX,
-    PROVIDER_NAME_PATTERN, ROUTE_NAME_PATTERN, RouteContext,
+    PROVIDER_NAME_PATTERN, ROUTE_NAME_PATTERN, EnvironmentOverrideError,
+    RouteContext,
     RouteResolutionError, RouteProviderConfigError, _validate_environment_config,
     environment_overrides, parse_environment_providers, parse_upstream_spec,
     provider_for_environment, resolve_environments, resolve_route,

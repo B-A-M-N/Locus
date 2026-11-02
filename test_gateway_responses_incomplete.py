@@ -65,6 +65,10 @@ class OpenAIResponsesIncompleteTests(unittest.TestCase):
 class ResponsesHandlerIntegrationTests(unittest.TestCase):
     """Exercise response.incomplete through the real handler and relay."""
 
+    def setUp(self):
+        from test_route_credentials import isolate_test_route_credentials
+        self.addCleanup(isolate_test_route_credentials())
+
     @classmethod
     def setUpClass(cls):
         class Upstream(BaseHTTPRequestHandler):

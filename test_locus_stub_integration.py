@@ -119,6 +119,9 @@ class Gateway:
         env = dict(os.environ)
         env.update({
             "FI_GW_UPSTREAM": f"http://127.0.0.1:{upstream_port}",
+            # Isolated route-owned test credential: never inherit an ambient
+            # workstation key or rely on caller Authorization passthrough.
+            "LOCUS_API_KEY": "test-freeinference-route-key",
             "FI_GW_LOG_FILE": log_path,
             "FI_GW_LOG_ENABLED": "1",
             # Keep the tests fast: no long retry sleeps.

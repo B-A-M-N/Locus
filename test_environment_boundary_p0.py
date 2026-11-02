@@ -139,7 +139,6 @@ class TestEnvironmentIdentityPolicyEnforcement(unittest.TestCase):
                 cfg._validate_environment_config(env_config, "dev")
         finally:
             os.environ.pop("FI_GW_DEV_CLIENT_IDENTITY_MODE", None)
-
     def test_authenticated_override_accepted_with_credentials(self):
         base = GatewayConfig(
             client_identity_mode="cooperative",
@@ -190,6 +189,33 @@ class TestEnvironmentIdentityPolicyEnforcement(unittest.TestCase):
                 os.environ[key] = previous
         self.assertEqual(meta.max_concurrent_per_client, 16)
         self.assertEqual(openrouter.max_concurrent_per_client, 4)
+
+
+class TestMalformedScopedNumericOverrides(unittest.TestCase):
+    def test_invalid_integer_override_is_a_typed_error(self):
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {
+                "LOCUS_META_MAX_PER_MODEL": "eight"}):
+            with self.assertRaises(cfg.EnvironmentOverrideError) as raised:
+                environment_overrides("meta", GatewayConfig())
+        error = raised.exception
+        self.assertEqual(error.environment, "meta")
+        self.assertEqual(error.variable, "LOCUS_META_MAX_PER_MODEL")
+        self.assertEqual(error.field_name, "max_concurrent_per_model")
+        self.assertEqual(error.expected_type, "integer")
+        self.assertIn("LOCUS_META_MAX_PER_MODEL", str(error))
+        self.assertIn("environment 'meta'", str(error))
+
+    def test_non_finite_float_override_is_rejected(self):
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {
+                "LOCUS_META_MAX_QUEUE_WAIT": "inf"}):
+            with self.assertRaises(cfg.EnvironmentOverrideError) as raised:
+                environment_overrides("meta", GatewayConfig())
+        self.assertEqual(raised.exception.expected_type, "finite number")
+        self.assertIn("LOCUS_META_MAX_QUEUE_WAIT", str(raised.exception))
 
 
 if __name__ == "__main__":

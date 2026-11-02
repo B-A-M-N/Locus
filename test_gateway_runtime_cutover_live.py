@@ -183,6 +183,8 @@ class CutoverLiveHarness(unittest.TestCase):
         cls.upstream.shutdown()
 
     def setUp(self):
+        from test_route_credentials import isolate_test_route_credentials
+        self.addCleanup(isolate_test_route_credentials())
         CutoverUpstream.hits = 0
         CutoverUpstream.last_body = b""
         CutoverUpstream.last_path = ""

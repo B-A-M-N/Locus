@@ -58,6 +58,19 @@ from fi_gateway import (
 from gateway.streaming import JSONUsageCollector, SSEFrameTooLarge
 from gateway.transport import DownstreamClientDisconnected
 
+_restore_test_route_credentials = None
+
+
+def setUpModule():
+    global _restore_test_route_credentials
+    from test_route_credentials import isolate_test_route_credentials
+    _restore_test_route_credentials = isolate_test_route_credentials()
+
+
+def tearDownModule():
+    if _restore_test_route_credentials is not None:
+        _restore_test_route_credentials()
+
 
 # ---------------------------------------------------------------------------
 # Mock upstream

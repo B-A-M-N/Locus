@@ -131,10 +131,15 @@ def _client_post(gateway):
 
 
 def scenario():
-    with pinned_env({"FI_GW_API_KEY": MANAGED_KEY, "FI_GW_FREEINFERENCE_API_KEY": None}):
+    with pinned_env({"LOCUS_API_KEY": MANAGED_KEY,
+                     "LOCUS_FREEINFERENCE_API_KEY": None,
+                     "FI_GW_API_KEY": None,
+                     "FI_GW_FREEINFERENCE_API_KEY": None}):
         # -- hostile echo: header AND body ------------------------------------
         with running_upstream(_echo_responder) as upstream:
-            with running_gateway(_config(upstream.url)) as gateway:
+            with running_gateway(
+                    _config(upstream.url),
+                    route_credentials={"LOCUS_API_KEY": MANAGED_KEY}) as gateway:
                 status, headers, body = _client_post(gateway)
                 check(
                     status == 401,
@@ -187,7 +192,9 @@ def scenario():
 
         # -- clean response: byte-identical ------------------------------------
         with running_upstream(_clean_responder) as upstream:
-            with running_gateway(_config(upstream.url)) as gateway:
+            with running_gateway(
+                    _config(upstream.url),
+                    route_credentials={"LOCUS_API_KEY": MANAGED_KEY}) as gateway:
                 status, headers, body = _client_post(gateway)
                 check(status == 200, f"the clean response must be 200, got {status}")
                 check(
@@ -214,7 +221,9 @@ def scenario():
 
         # -- secret split across two stream chunks ------------------------------
         with running_upstream(_split_responder) as upstream:
-            with running_gateway(_config(upstream.url)) as gateway:
+            with running_gateway(
+                    _config(upstream.url),
+                    route_credentials={"LOCUS_API_KEY": MANAGED_KEY}) as gateway:
                 status, headers, body = _client_post(gateway)
                 check(status == 200, f"the split-secret response must be 200, got {status}")
                 check(

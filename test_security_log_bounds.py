@@ -89,6 +89,8 @@ class LogBoundsSecurityTests(unittest.TestCase):
     credential_secret = "ci-secret-9f2a"
 
     def setUp(self):
+        from test_route_credentials import isolate_test_route_credentials
+        self.addCleanup(isolate_test_route_credentials())
         self.saved = {
             name: getattr(GatewayHandler, name)
             for name in (

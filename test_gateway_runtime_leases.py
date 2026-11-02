@@ -7,6 +7,7 @@ hold in-flight references; successful requests release exactly once).
 """
 
 import json
+import os
 import threading
 import unittest
 import urllib.request
@@ -121,9 +122,15 @@ class CredentialBindingTests(unittest.TestCase):
         self.assertEqual(binding.secret, SECRET_A)
         binding.lease.release()
 
-    def test_empty_manager_falls_back_to_passthrough(self):
+    def test_empty_manager_fails_closed_by_default(self):
+        with self.assertRaises(ManagedCredentialUnavailable):
+            resolve_credential_binding(
+                self.manager, "openai", "main", "production", "production")
+
+    def test_empty_manager_allows_explicit_legacy_passthrough(self):
         binding = resolve_credential_binding(
-            self.manager, "openai", "main", "production", "production")
+            self.manager, "openai", "main", "production", "production",
+            allow_passthrough=True)
         self.assertEqual(binding.mode, "passthrough")
         self.assertIsNone(binding.lease)
 
@@ -139,9 +146,43 @@ class CredentialBindingTests(unittest.TestCase):
                 allow_passthrough=False)
 
     def test_no_manager_uses_environment_path(self):
-        binding = resolve_credential_binding(
-            None, "openai", "main", "production", "production")
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {
+                "LOCUS_PRODUCTION_API_KEY": "env-provider-secret",
+                "LOCUS_API_KEY": ""}):
+            binding = resolve_credential_binding(
+                None, "openai", "main", "production", "production")
+        self.assertEqual(binding.mode, "env")
+        self.assertEqual(binding.secret, "env-provider-secret")
+        self.assertEqual(
+            binding.credential_health_identity,
+            "env:FI_GW_PRODUCTION_API_KEY",
+        )
+        self.assertIsNone(binding.lease)
+
+    def test_no_manager_without_environment_key_fails_closed_by_default(self):
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {
+                "LOCUS_PRODUCTION_API_KEY": "",
+                "LOCUS_API_KEY": ""}):
+            with self.assertRaises(ManagedCredentialUnavailable):
+                resolve_credential_binding(
+                    None, "openai", "main", "production", "production")
+
+    def test_no_manager_passthrough_requires_explicit_opt_in(self):
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {
+                "LOCUS_PRODUCTION_API_KEY": "",
+                "LOCUS_API_KEY": ""}):
+            binding = resolve_credential_binding(
+                None, "openai", "main", "production", "production",
+                allow_passthrough=True)
         self.assertEqual(binding.mode, "passthrough")
+        self.assertEqual(binding.secret, "")
+        self.assertEqual(binding.credential_health_identity, "")
         self.assertIsNone(binding.lease)
 
 
@@ -219,7 +260,7 @@ class CoordinatorAcquireTests(unittest.TestCase):
             with RequestResources() as resources:
                 coordinator.acquire_credential(plan, resources)
 
-    def test_acquire_without_manager_keeps_passthrough(self):
+    def test_acquire_without_manager_fails_closed_without_route_key(self):
         generation = SimpleNamespace(
             credential_manager=None,
             config=SimpleNamespace(provider_id="production"),
@@ -231,10 +272,15 @@ class CoordinatorAcquireTests(unittest.TestCase):
             target_provider="",
         )
         coordinator = RequestCoordinator(SimpleNamespace())
-        with RequestResources() as resources:
-            binding = coordinator.acquire_credential(plan, resources)
-            self.assertEqual(binding.mode, "passthrough")
-            self.assertIsNone(binding.lease)
+        from unittest.mock import patch
+        with patch.dict(os.environ, {
+                "LOCUS_MAIN_API_KEY": "",
+                "LOCUS_API_KEY": "",
+                "FI_GW_MAIN_API_KEY": "",
+                "FI_GW_API_KEY": ""}):
+            with self.assertRaises(ManagedCredentialUnavailable):
+                with RequestResources() as resources:
+                    coordinator.acquire_credential(plan, resources)
 
 
 class LivePathLeaseTests(unittest.TestCase):

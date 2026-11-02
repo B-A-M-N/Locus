@@ -28,11 +28,11 @@ must not duplicate that state.
 - Promotion is monotonic within one credential lineage. A delayed validation
   of an older staged candidate must not reactivate it after a newer version
   has already become active.
-- Current compatibility behavior: when the credential manager has no active
-  record for the selected provider/account, the request path may fall back to
-  caller-provided upstream authorization. This is not fail-closed credential
-  ownership. Do not describe it as such or silently change it while making an
-  unrelated edit.
+- Caller-provided upstream authorization is disabled by default whether or
+  not the credential manager is configured. An exact route environment key
+  or exact managed provider/account key may authorize dispatch. The explicit
+  `LOCUS_ALLOW_LEGACY_CREDENTIAL_PASSTHROUGH=1` compatibility setting permits
+  caller-key forwarding and cannot prove provider/account ownership.
 - Outbound headers are deny-by-default. Gateway auth/control headers,
   hop-by-hop headers, cookies, and managed-auth replacements must not leak to
   providers. Never expose secret values in logs, exceptions, telemetry, or

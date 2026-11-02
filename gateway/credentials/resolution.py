@@ -59,17 +59,16 @@ __all__ = [
 
 def default_credential_passthrough_policy(
         *, manager_configured: bool, legacy_allowed: bool) -> bool:
-    """Explicit default for ``allow_passthrough``. Single owner.
+    """Default to gateway-owned credentials; caller-key forwarding is opt-in.
 
-    Managed-required whenever a credential manager is configured, unless
-    the operator explicitly opted into legacy passthrough. Without a
-    manager the deployment is env-key/trusted-local operation and
-    passthrough stays allowed for backward compatibility. Managed-only
-    environments stay refused regardless; see ``MANAGED_ONLY_ENVIRONMENTS``.
+    With or without a credential manager, a missing exact route credential
+    fails closed unless the operator explicitly enables compatibility
+    passthrough. Environment-owned keys remain usable without a manager.
+    Managed-only environments stay refused regardless; see
+    ``MANAGED_ONLY_ENVIRONMENTS``.
     """
-    if legacy_allowed:
-        return True
-    return not manager_configured
+    del manager_configured  # retained in the signature for callers/evidence
+    return bool(legacy_allowed)
 
 
 def describe_credential_policy(
@@ -79,7 +78,9 @@ def describe_credential_policy(
     return {
         "managed_only_environments": sorted(managed_only_environments),
         "legacy_passthrough_allowed": bool(legacy_allowed),
-        "default_without_manager": "passthrough-allowed",
+        "default_without_manager": (
+            "passthrough-allowed" if legacy_allowed else
+            "environment-key-required"),
         "default_with_manager": (
             "passthrough-allowed" if legacy_allowed else "managed-required"),
         "manager_configured": bool(manager_configured),
@@ -136,15 +137,15 @@ def resolve_managed_credential(
     EXACT ``(provider, account)`` of the resolved route is selected. The
     manager never crosses providers or accounts and never returns a revoked,
     quarantined or expired version; when it has no record for that exact
-    identity the managed secret is empty, so the request falls back to the
-    client's own credential (pass-through) instead of silently using another
-    identity's key. The record is returned so the caller can bracket the
+    identity the managed secret is empty. The binding layer then refuses the
+    request unless explicit legacy passthrough is enabled. The record is
+    returned so the caller can bracket the
     request with ``acquire()``/``release()``: an in-flight request keeps its
     assigned version even across a rotation.
 
-    With ``manager`` None (the default deployment) this returns
+    With ``manager`` None this returns
     ``(None, resolve_upstream_credential(...))``: the environment-variable
-    path keeps its exact current semantics and per-environment isolation.
+    path keeps its exact per-environment isolation.
     """
     if manager is None:
         return None, resolve_upstream_credential(environment, provider_id)
@@ -161,7 +162,7 @@ def resolve_credential_binding(
     environment: str,
     provider_id: str,
     *,
-    allow_passthrough: bool = True,
+    allow_passthrough: bool = False,
 ) -> CredentialBinding:
     """Resolve one request's upstream credential as an explicit binding.
 
@@ -173,8 +174,8 @@ def resolve_credential_binding(
 
     ``allow_passthrough=False`` marks a managed-only environment: an
     absent managed credential raises :class:`ManagedCredentialUnavailable`
-    instead of downgrading to client passthrough. The default (True)
-    preserves the historical fallback for environments without a store.
+    instead of downgrading to client passthrough. The default is fail-closed;
+    a deployment must explicitly enable legacy passthrough.
     """
     assert_route_enabled(environment)
     from gateway.credentials.health import default_registry
@@ -203,11 +204,19 @@ def resolve_credential_binding(
                 )
             return CredentialBinding(mode="env", lease=None, secret=secret,
                                        credential_health_identity=identity)
-        return CredentialBinding(
-            mode="passthrough", lease=None,
-            secret=resolve_upstream_credential(environment, provider_id),
-            credential_health_identity="",
-        )
+        # Environment-owned keys are an explicit per-route credential source,
+        # even when no rotation manager is configured. Labeling them as client
+        # passthrough made request evidence indistinguishable from forwarding a
+        # caller's Authorization header.
+        secret = resolve_upstream_credential(environment, provider_id)
+        if secret:
+            return CredentialBinding(
+                mode="env", lease=None, secret=secret,
+                credential_health_identity=credential_identity_for(
+                    environment, provider_id),
+            )
+        return CredentialBinding(mode="passthrough", lease=None, secret="",
+                                 credential_health_identity="")
     lease = manager.lease_for_target(provider, account)
     if lease is None:
         if not allow_passthrough:

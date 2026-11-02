@@ -137,6 +137,8 @@ class ProviderRoutingTestCase(unittest.TestCase):
 
     def setUp(self):
         self.addCleanup(_scrub_managed_credential_env())
+        from test_route_credentials import isolate_test_route_credentials
+        self.addCleanup(isolate_test_route_credentials())
         env = pinned_env({
             "FI_GW_PROVIDER_ADAPTER": None,
             "FI_GW_ENVIRONMENT_PROVIDERS": None,
@@ -697,10 +699,13 @@ class TestCredentialAliasIsolation(ProviderRoutingTestCase):
             config = _routing_config(
                 "production", primary.url, secondary.url,
                 {"production": "freeinference", "openrouter": "openrouter"},
+                allow_legacy_credential_passthrough=True,
             )
             # NO credential manager: the env-var path. The primary alias is
             # set; the secondary environment has NO per-environment key.
             with pinned_env({
+                "LOCUS_API_KEY": None,
+                "LOCUS_OPENROUTER_API_KEY": None,
                 "FI_GW_API_KEY": PRIMARY_ALIAS_SECRET,
                 "FI_GW_OPENROUTER_API_KEY": None,
             }):

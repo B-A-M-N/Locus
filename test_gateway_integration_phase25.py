@@ -63,25 +63,37 @@ CLIENT_SECRET = "ci-secret-phase25-integration"
 
 
 def _scrub_managed_credential_env():
-    """Remove the FI_GW_API_KEY / FI_GW_<NAME>_API_KEY family for one test.
+    """Remove every canonical/legacy provider-key setting for one test.
 
     The gateway resolves managed upstream credentials from the environment
     at request time (``resolve_upstream_credential``), so a host-configured
     managed key would silently replace the client's own credential on the
-    upstream request. Tests asserting client-credential pass-through must be
-    hermetic against that. Returns a restore callable that puts back the
-    exact prior values, including deleting keys that were previously absent.
+    upstream request. Tests must use synthetic per-route keys or explicitly
+    opt into legacy pass-through, never inherit workstation credentials.
+    Returns a restore callable that puts back exact prior values.
     """
     managed = {
         name for name in os.environ
-        if name == "FI_GW_API_KEY"
-        or (name.startswith("FI_GW_") and name.endswith("_API_KEY"))
+        if (name == "LOCUS_API_KEY"
+            or (name.startswith("LOCUS_") and name.endswith("_API_KEY"))
+            or name == "FI_GW_API_KEY"
+            or (name.startswith("FI_GW_") and name.endswith("_API_KEY"))
+            or name == "FI_GATEWAY_API_KEY"
+            or (name.startswith("FI_GATEWAY_") and name.endswith("_API_KEY")))
     }
     saved = {name: os.environ[name] for name in managed}
     for name in managed:
         os.environ.pop(name, None)
 
     def restore():
+        for name in tuple(os.environ):
+            if (name == "LOCUS_API_KEY"
+                or (name.startswith("LOCUS_") and name.endswith("_API_KEY"))
+                or name == "FI_GW_API_KEY"
+                or (name.startswith("FI_GW_") and name.endswith("_API_KEY"))
+                or name == "FI_GATEWAY_API_KEY"
+                or (name.startswith("FI_GATEWAY_") and name.endswith("_API_KEY"))):
+                os.environ.pop(name, None)
         for name, value in saved.items():
             os.environ[name] = value
 
@@ -326,6 +338,12 @@ class Phase25IntegrationTestCase(unittest.TestCase):
 
     def setUp(self):
         self.addCleanup(_scrub_managed_credential_env())
+        # Ordinary gateway integration cases use a gateway-owned route key.
+        # Pass-through tests clear it explicitly and enable the compatibility
+        # setting, so caller credentials are never the accidental default.
+        os.environ["LOCUS_API_KEY"] = "test-freeinference-route-key"
+        os.environ["LOCUS_STAGING_API_KEY"] = "test-staging-route-key"
+        os.environ["LOCUS_DEV_API_KEY"] = "test-dev-route-key"
         env = pin_loopback_env()
         env.__enter__()
         self.addCleanup(lambda: env.__exit__(None, None, None))
@@ -648,23 +666,26 @@ class Phase25IntegrationTestCase(unittest.TestCase):
     # -- backward compatibility ---------------------------------------------
 
     def test_no_credential_manager_keeps_environment_variable_behaviour(self):
-        config = _base_config(
-            self.url("production"),
-            upstreams={"staging": self.url("staging"), "dev": self.url("dev")},
-            **_AUTH,
-        )
-        controllers = _controllers_for(
-            config,
-            {"freeinference": self.url("production"),
-             "staging": self.url("staging"), "dev": self.url("dev")},
-        )
-        gateway = self.start_gateway(config, controllers=controllers)
-        saved = {k: os.environ.get(k) for k in (
-            "FI_GW_API_KEY", "FI_GW_STAGING_API_KEY", "FI_GW_DEV_API_KEY")}
-        try:
-            os.environ["FI_GW_API_KEY"] = "prod-env-key"
-            os.environ["FI_GW_STAGING_API_KEY"] = "staging-env-key"
-            os.environ.pop("FI_GW_DEV_API_KEY", None)
+        with pinned_env({
+                "LOCUS_API_KEY": "prod-env-key",
+                "LOCUS_STAGING_API_KEY": "staging-env-key",
+                "LOCUS_DEV_API_KEY": "",
+                "FI_GW_API_KEY": None,
+                "FI_GW_STAGING_API_KEY": None,
+                "FI_GW_DEV_API_KEY": None}):
+            config = _base_config(
+                self.url("production"),
+                upstreams={"staging": self.url("staging"),
+                           "dev": self.url("dev")},
+                allow_legacy_credential_passthrough=True,
+                **_AUTH,
+            )
+            controllers = _controllers_for(
+                config,
+                {"freeinference": self.url("production"),
+                 "staging": self.url("staging"), "dev": self.url("dev")},
+            )
+            gateway = self.start_gateway(config, controllers=controllers)
             body = b'{"model":"code-fast","messages":[]}'
             status, _h, _b = gateway.post("/v1/chat/completions", body)
             self.assertEqual(status, 200)
@@ -688,20 +709,15 @@ class Phase25IntegrationTestCase(unittest.TestCase):
             received = hits[0]["headers"].get("authorization", "")
             self.assertEqual(received, "Bearer dev-client-key")
             self.assertNotIn("prod-env-key", received)
-        finally:
-            for key, value in saved.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
 
     def test_resolve_upstream_credential_semantics_unchanged(self):
-        saved = {k: os.environ.get(k) for k in (
-            "FI_GW_API_KEY", "FI_GW_STAGING_API_KEY", "FI_GW_DEV_API_KEY")}
-        try:
-            os.environ["FI_GW_API_KEY"] = "primary-only"
-            os.environ["FI_GW_STAGING_API_KEY"] = "staging-own"
-            os.environ.pop("FI_GW_DEV_API_KEY", None)
+        with pinned_env({
+                "LOCUS_API_KEY": None,
+                "LOCUS_STAGING_API_KEY": None,
+                "LOCUS_DEV_API_KEY": None,
+                "FI_GW_API_KEY": "primary-only",
+                "FI_GW_STAGING_API_KEY": "staging-own",
+                "FI_GW_DEV_API_KEY": None}):
             # Primary environment gets the compat alias.
             self.assertEqual(
                 resolve_upstream_credential("freeinference", "freeinference"),
@@ -723,12 +739,6 @@ class Phase25IntegrationTestCase(unittest.TestCase):
                 "freeinference")
             self.assertIsNone(record)
             self.assertEqual(key, "primary-only")
-        finally:
-            for key, value in saved.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
 
     def test_resolve_managed_credential_falls_back_without_record(self):
         manager = CredentialManager(store=MemoryCredentialStore())
@@ -952,16 +962,19 @@ class Phase25IntegrationTestCase(unittest.TestCase):
     def test_b1_no_adapter_keeps_bearer_byte_for_byte(self):
         # OPT-IN NEGATIVE: no adapter configured -> Authorization: Bearer,
         # exactly the historical behaviour, including pass-through.
-        config = _base_config(self.url("production"), **_AUTH)
-        gateway = self.start_gateway(
-            config, controllers=_controllers_for(
-                config, {"freeinference": self.url("production")}),
-        )
-        body = b'{"model":"code-fast","messages":[]}'
-        status, _h, _b = gateway.post(
-            "/v1/chat/completions", body,
-            headers={"Authorization": "Bearer client-passthrough"},
-        )
+        with pinned_env({"LOCUS_API_KEY": "", "FI_GW_API_KEY": None}):
+            config = _base_config(
+                self.url("production"), **_AUTH,
+                allow_legacy_credential_passthrough=True)
+            gateway = self.start_gateway(
+                config, controllers=_controllers_for(
+                    config, {"freeinference": self.url("production")}),
+            )
+            body = b'{"model":"code-fast","messages":[]}'
+            status, _h, _b = gateway.post(
+                "/v1/chat/completions", body,
+                headers={"Authorization": "Bearer client-passthrough"},
+            )
         self.assertEqual(status, 200)
         hits = self.states["production"].snapshot()
         self.assertEqual(len(hits), 1)
@@ -994,18 +1007,21 @@ class Phase25IntegrationTestCase(unittest.TestCase):
     def test_b1_adapter_passthrough_client_credential_still_delivered(self):
         # With NO managed credential the client's own credential is still the
         # upstream credential — under the adapter's header, not dropped.
-        config = _base_config(self.url("production"), **_AUTH)
-        gateway = self.start_gateway(
-            config,
-            controllers=_controllers_for(
-                config, {"freeinference": self.url("production")}),
-            adapter=self._x_api_key_adapter(),
-        )
-        body = b'{"model":"code-fast","messages":[]}'
-        status, _h, _b = gateway.post(
-            "/v1/chat/completions", body,
-            headers={"X-Api-Key": "client-x-key"},
-        )
+        with pinned_env({"LOCUS_API_KEY": "", "FI_GW_API_KEY": None}):
+            config = _base_config(
+                self.url("production"), **_AUTH,
+                allow_legacy_credential_passthrough=True)
+            gateway = self.start_gateway(
+                config,
+                controllers=_controllers_for(
+                    config, {"freeinference": self.url("production")}),
+                adapter=self._x_api_key_adapter(),
+            )
+            body = b'{"model":"code-fast","messages":[]}'
+            status, _h, _b = gateway.post(
+                "/v1/chat/completions", body,
+                headers={"X-Api-Key": "client-x-key"},
+            )
         self.assertEqual(status, 200)
         hits = self.states["production"].snapshot()
         self.assertEqual(len(hits), 1)

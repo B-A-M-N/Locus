@@ -183,7 +183,7 @@ class ResolutionAuthorityTests(unittest.TestCase):
             binding = resolve_credential_binding(
                 None, "freeinference", "acct", "freeinference",
                 "freeinference", allow_passthrough=True)
-            self.assertEqual(binding.mode, "passthrough")
+            self.assertEqual(binding.mode, "env")
             self.assertEqual(binding.secret, "secret-x")
 
 

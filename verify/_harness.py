@@ -319,11 +319,13 @@ class GatewayHarness:
     from the config's grants, and a JSONL telemetry log in a temp file.
     """
 
-    def __init__(self, config, resolver=None, log_path=None):
+    def __init__(self, config, resolver=None, log_path=None,
+                 route_credentials=None):
         from fi_gateway import GatewayHandler  # imported late: needs sys.path
 
         self._GatewayHandler = GatewayHandler
         self.config = config
+        self.route_credentials = dict(route_credentials or {})
         self.resolver = resolver or PrincipalResolver(
             permissions_by_client=config.client_permissions,
             quotas_by_client=config.client_quotas,
@@ -333,6 +335,7 @@ class GatewayHarness:
         )
         self._log_file = None
         self._saved = None
+        self._restore_route_credentials = None
         self.server = None
         self._thread = None
         self.controllers = {}
@@ -347,6 +350,15 @@ class GatewayHarness:
 
     def start(self):
         from fi_gateway import AdmissionController, RouteContext
+        from test_route_credentials import isolate_test_route_credentials
+
+        # Normal acceptance scenarios use synthetic gateway-owned route keys.
+        # Explicit caller-key compatibility scenarios may opt in through the
+        # config and receive an empty route-key environment instead.
+        self._restore_route_credentials = isolate_test_route_credentials(
+            install=not bool(getattr(
+                self.config, "allow_legacy_credential_passthrough", False)),
+            route_credentials=self.route_credentials)
 
         # Scenario isolation for the process-global credential-health
         # registry: each independent gateway instance starts with no
@@ -453,6 +465,9 @@ class GatewayHarness:
             for name, value in self._saved.items():
                 setattr(self._GatewayHandler, name, value)
             self._saved = None
+        if self._restore_route_credentials is not None:
+            self._restore_route_credentials()
+            self._restore_route_credentials = None
         try:
             os.unlink(self.log_path)
         except OSError:
@@ -460,8 +475,9 @@ class GatewayHarness:
 
 
 @contextlib.contextmanager
-def running_gateway(config, resolver=None):
-    harness = GatewayHarness(config, resolver=resolver)
+def running_gateway(config, resolver=None, route_credentials=None):
+    harness = GatewayHarness(config, resolver=resolver,
+                             route_credentials=route_credentials)
     harness.start()
     try:
         yield harness

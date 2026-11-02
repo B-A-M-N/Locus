@@ -180,6 +180,7 @@ class GatewayFixture:
         )
         self._log_file = None
         self._saved = None
+        self._restore_route_credentials = None
         self.server = None
         self._thread = None
 
@@ -192,6 +193,8 @@ class GatewayFixture:
         return "http://127.0.0.1:%d" % self.port
 
     def start(self):
+        from test_route_credentials import isolate_test_route_credentials
+        self._restore_route_credentials = isolate_test_route_credentials()
         self._log_file = open(self.log_path, "a", buffering=1)
         self._saved = {
             name: getattr(GatewayHandler, name) for name in self._SAVED_ATTRS
@@ -253,6 +256,9 @@ class GatewayFixture:
             for name, value in self._saved.items():
                 setattr(GatewayHandler, name, value)
             self._saved = None
+        if self._restore_route_credentials is not None:
+            self._restore_route_credentials()
+            self._restore_route_credentials = None
         from gateway.credentials import route_state
         route_state.sync_known_environments(())
         try:

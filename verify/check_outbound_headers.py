@@ -80,7 +80,7 @@ def _assert_no_hostile_headers(hit):
         )
 
 
-def _config(upstream_url):
+def _config(upstream_url, *, allow_legacy_credential_passthrough=False):
     return GatewayConfig(
         upstream=upstream_url,
         client_identity_mode="authenticated",
@@ -90,13 +90,20 @@ def _config(upstream_url):
         retry_max_seconds=0,
         retry_jitter=0,
         retry_total_seconds=1,
+        allow_legacy_credential_passthrough=(
+            allow_legacy_credential_passthrough),
     )
 
 
 def _managed_scenario():
-    with pinned_env({"FI_GW_API_KEY": MANAGED_KEY, "FI_GW_FREEINFERENCE_API_KEY": None}):
+    with pinned_env({"LOCUS_API_KEY": MANAGED_KEY,
+                     "LOCUS_FREEINFERENCE_API_KEY": None,
+                     "FI_GW_API_KEY": None,
+                     "FI_GW_FREEINFERENCE_API_KEY": None}):
         with running_upstream() as upstream:
-            with running_gateway(_config(upstream.url)) as gateway:
+            with running_gateway(
+                    _config(upstream.url),
+                    route_credentials={"LOCUS_API_KEY": MANAGED_KEY}) as gateway:
                 status, _headers, body = http_request(
                     gateway.url + "/v1/chat/completions",
                     method="POST",
@@ -147,9 +154,14 @@ def _managed_scenario():
 
 
 def _passthrough_scenario():
-    with pinned_env({"FI_GW_API_KEY": None, "FI_GW_FREEINFERENCE_API_KEY": None}):
+    with pinned_env({"LOCUS_API_KEY": None,
+                     "LOCUS_FREEINFERENCE_API_KEY": None,
+                     "FI_GW_API_KEY": None,
+                     "FI_GW_FREEINFERENCE_API_KEY": None}):
         with running_upstream() as upstream:
-            with running_gateway(_config(upstream.url)) as gateway:
+            with running_gateway(
+                    _config(upstream.url,
+                            allow_legacy_credential_passthrough=True)) as gateway:
                 status, _headers, body = http_request(
                     gateway.url + "/v1/chat/completions",
                     method="POST",

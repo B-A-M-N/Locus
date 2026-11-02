@@ -98,6 +98,7 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_CREDENTIAL_SECRET_BACKEND` | auto | `auto`, `keyring`, or `encrypted-file`; plaintext and memory backends are refused by the live runtime |
 | `LOCUS_CREDENTIAL_SOCKET` | (unset) | Optional recipient-only Unix socket for SeqPass credential handoffs |
 | `LOCUS_CREDENTIAL_UIDS` | (unset) | Comma-separated kernel-authenticated UIDs allowed to submit local credential handoffs |
+| `LOCUS_ALLOW_LEGACY_CREDENTIAL_PASSTHROUGH` | 0 | Explicitly allow forwarding a caller-supplied provider key when no gateway-owned route key or managed credential is available |
 | `LOCUS_MAX_INBOUND_CONNECTIONS` | 128 | Bounded inbound workers; additional connections wait in a bounded listen backlog |
 | `LOCUS_REQUEST_HEADER_TIMEOUT` | 15 | Aggregate request-line and header deadline in seconds |
 | `LOCUS_REQUEST_BODY_TIMEOUT` | 120 | Aggregate upload deadline in seconds |
@@ -161,6 +162,17 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_MAX_RETRIES_VERY_LARGE` | 0 | Internal retry budget at or above 128k estimated input tokens |
 | `LOCUS_LOG_FILE` | (auto) | Reuses an existing legacy log path when present; otherwise writes under `~/.local/state/locus/` |
 | `LOCUS_LOG_ENABLED` | 1 | Enable request logging |
+
+The bundled `ops/launch_locus.py` launcher accepts provider keys from their
+canonical `LOCUS_*` variables or compatible legacy aliases. On systemd, it can
+also read distinct `LoadCredential=` files from `CREDENTIALS_DIRECTORY`:
+`jev-api-key`, `openrouter-api-key`,
+`freeinference-production-api-key`, `freeinference-staging-api-key`,
+`nvidia-nim-api-key`, `freetheai-api-key`, and `meta-api-key`. An explicit
+environment value takes precedence for that same provider identity. Keys are
+never borrowed from another provider, and the launcher does not read the old
+shared plaintext `upgrade.txt` file. The service unit must provision any
+required systemd credentials before this source can start with them.
 
 Traffic attribution records the accepted TCP peer and a separately classified
 effective source IP. `X-Forwarded-For` is ignored unless the socket peer is
@@ -506,9 +518,11 @@ Crossing the boundary, when the client sends them: `Accept`,
 `X-Stainless-*`, `X-Goog-Api-Client`), and request correlation headers
 (`X-Request-Id`, `X-Client-Request-Id`, `Idempotency-Key`).
 
-`Authorization` / `X-Api-Key` from the client are preserved ONLY when the
-gateway has no managed upstream key (pass-through mode) — there they ARE the
-upstream credential. When a managed key is configured (`LOCUS_API_KEY` or a
+`Authorization` / `X-Api-Key` from the client are preserved ONLY when
+`LOCUS_ALLOW_LEGACY_CREDENTIAL_PASSTHROUGH=1` explicitly enables compatibility
+passthrough and no gateway-owned upstream key is configured — there they ARE
+the upstream credential. Otherwise a missing gateway-owned route key fails
+closed before dispatch. When a route key is configured (`LOCUS_API_KEY` or a
 per-environment key), the gateway injects
 `Authorization: Bearer <managed key>` and the client's auth header does NOT
 reach the upstream.
@@ -700,13 +714,11 @@ events. It never holds plaintext provider keys.
 > pair is explicitly listed in `LOCUS_SHARED_CREDENTIAL_POLICY`; same-identity
 > rotation versions remain allowed.
 
-> **Credential ownership limitation:** if the manager has no active record for
-> the selected provider/account, the current request path falls back to the
-> caller-provided upstream credential. This is compatibility behavior, not
-> fail-closed managed-credential enforcement. It means the manager does not
-> guarantee that a pass-through key belongs to the configured provider
-> account. Operators requiring that guarantee must provision the matching
-> managed record and ensure clients do not supply pass-through credentials.
+> **Credential ownership:** if the manager has no active record for the
+> selected provider/account, requests fail closed unless the operator
+> explicitly enables `LOCUS_ALLOW_LEGACY_CREDENTIAL_PASSTHROUGH=1`. That
+> compatibility switch permits caller-supplied keys and cannot prove that a
+> pass-through key belongs to the configured provider account.
 
 ### SeqPass recipient
 
@@ -1378,8 +1390,8 @@ shared guard disabled.
 - Binds to loopback (`127.0.0.1`) by default
 - Never logs raw prompts or credentials
 - `X-FI-Local-*` headers are stripped before upstream forwarding
-- In pass-through deployments, provider credentials are supplied by clients
-  and are not stored by Locus. Managed-credential deployments can store
+- With the explicit legacy passthrough switch enabled, provider credentials
+  are supplied by clients and are not stored by Locus. Managed-credential deployments can store
   provider credentials in the configured keyring or encrypted-file backend;
   see [Credential manager](#credential-manager). SQLite stores credential
   metadata only.
@@ -1418,10 +1430,10 @@ probe before increasing concurrency again.
   `LOCUS_CLIENT_CREDENTIALS` is parsed by splitting on `,`, so such a secret
   fails startup with a message about "name:secret pairs" that does not
   mention the comma.
-- **A missing managed upstream credential falls back to pass-through client
-  authentication rather than failing closed** — current compatibility
-  behavior; see [Credential manager](#credential-manager). This does not prove
-  the caller's key belongs to the configured provider account.
+- **Explicit legacy credential passthrough cannot verify provider-account
+  ownership** — when `LOCUS_ALLOW_LEGACY_CREDENTIAL_PASSTHROUGH=1`, a client
+  key is forwarded if the gateway has no route key. Keep the switch off for
+  isolated provider/account credentials.
 - **Cooperative identity mode is reachable only on loopback** — a
   non-loopback bind is refused at startup, so the mode is not exposed to a
   remote network. This is the mitigation that makes the cooperative mode

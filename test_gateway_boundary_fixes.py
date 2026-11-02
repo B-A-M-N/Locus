@@ -111,6 +111,8 @@ def origin_handler(state):
 class GatewayBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(_scrub_managed_credential_env())
+        from test_route_credentials import isolate_test_route_credentials
+        self.addCleanup(isolate_test_route_credentials())
         self.saved = {
             name: getattr(GatewayHandler, name)
             for name in (
@@ -258,7 +260,11 @@ class GatewayBoundaryTests(unittest.TestCase):
                 self.assertEqual(hit["path"], expected_path)
                 self.assertEqual(hit["method"], method)
                 self.assertEqual(hit["body"], body or b"")
-                self.assertEqual(hit["headers"].get("Authorization"), f"Bearer {token}")
+                route_key = (
+                    "locus-test-staging-route-key" if origin_name == "staging"
+                    else "locus-test-production-route-key")
+                self.assertEqual(
+                    hit["headers"].get("Authorization"), f"Bearer {route_key}")
 
     def test_redirect_matrix_never_follows_or_exposes_location(self):
         cases = (
@@ -315,7 +321,12 @@ class GatewayBoundaryTests(unittest.TestCase):
                 source_hit = source.snapshot()[-1]
                 self.assertEqual(source_hit["method"], "POST")
                 self.assertEqual(source_hit["body"], payload)
-                self.assertEqual(source_hit["headers"].get("Authorization"), f"Bearer {source_name}-synthetic")
+                route_key = (
+                    "locus-test-staging-route-key" if source_name == "staging"
+                    else "locus-test-production-route-key")
+                self.assertEqual(
+                    source_hit["headers"].get("Authorization"),
+                    f"Bearer {route_key}")
                 self.assertEqual(len(source.snapshot()), source_before + 1)
                 if target_name == source_name:
                     self.assertEqual(len(target.snapshot()), target_before + 1)
@@ -454,7 +465,11 @@ class GatewayBoundaryTests(unittest.TestCase):
             hit = self.states[origin_name].snapshot()[-1]
             expected_path = path.replace("/staging/", "/", 1) if path.startswith("/staging/") else path
             self.assertEqual(hit["path"], expected_path)
-            self.assertEqual(hit["headers"].get("Authorization"), f"Bearer {token}")
+            route_key = (
+                "locus-test-staging-route-key" if origin_name == "staging"
+                else "locus-test-production-route-key")
+            self.assertEqual(
+                hit["headers"].get("Authorization"), f"Bearer {route_key}")
 
     def test_streaming_request_uses_only_staging_route(self):
         stream_body = b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'

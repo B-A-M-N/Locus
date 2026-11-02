@@ -1,6 +1,7 @@
 """Environment route topology, scoped settings, and path resolution."""
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -221,6 +222,21 @@ ENVIRONMENT_SETTING_SUFFIXES: Dict[str, str] = {
 }
 
 
+class EnvironmentOverrideError(ValueError):
+    """A malformed scoped value rejected before config publication."""
+
+    def __init__(self, environment: str, variable: str,
+                 field_name: str, expected_type: str) -> None:
+        self.environment = environment
+        self.variable = variable
+        self.field_name = field_name
+        self.expected_type = expected_type
+        super().__init__(
+            f"{variable} for environment {environment!r} must be a "
+            f"{expected_type} (setting {field_name})"
+        )
+
+
 def environment_overrides(name: str, config: GatewayConfig) -> Dict[str, Any]:
     """Overrides for one environment, read from ``LOCUS_<NAME>_<SETTING>``.
 
@@ -228,8 +244,9 @@ def environment_overrides(name: str, config: GatewayConfig) -> Dict[str, Any]:
     underscores (environment names may contain hyphens, env var names cannot).
     A variable that is unset or empty is ignored, so an environment with no
     settings inherits the shared config unchanged. The type is taken from the
-    existing field value, so an unparseable value is dropped rather than
-    crashing startup.
+    existing field value. Malformed numeric values raise
+    :class:`EnvironmentOverrideError`; silently falling back to a broader
+    inherited limit is unsafe.
     """
     prefix = f"LOCUS_{name.upper().replace('-', '_')}_"
     overrides: Dict[str, Any] = {}
@@ -240,16 +257,22 @@ def environment_overrides(name: str, config: GatewayConfig) -> Dict[str, Any]:
         current = getattr(config, field_name)
         if isinstance(current, bool):
             continue
+        variable = prefix + suffix
         if isinstance(current, int):
             try:
                 value: Any = int(raw)
             except ValueError:
-                continue
+                raise EnvironmentOverrideError(
+                    name, variable, field_name, "integer") from None
         elif isinstance(current, float):
             try:
                 value = float(raw)
             except ValueError:
-                continue
+                raise EnvironmentOverrideError(
+                    name, variable, field_name, "finite number") from None
+            if not math.isfinite(value):
+                raise EnvironmentOverrideError(
+                    name, variable, field_name, "finite number")
         else:
             value = raw
         overrides[field_name] = value

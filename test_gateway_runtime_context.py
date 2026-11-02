@@ -439,7 +439,7 @@ class TestAcquireCredentialParity:
         coord = RequestCoordinator(_stub_handler())
         plan = _cred_plan(self._generation(None))
         binding = coord.acquire_credential(plan, RequestResources())
-        assert binding.mode == "passthrough"
+        assert binding.mode == "env"
         assert binding.lease is None
         assert binding.secret == "env-key"
 

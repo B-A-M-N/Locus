@@ -85,6 +85,13 @@ class ModelScopeSecurityTests(unittest.TestCase):
     credential_secret = "ci-secret-9f2a"
 
     def setUp(self):
+        self.saved_credential_env = {
+            name: os.environ.get(name) for name in (
+                "LOCUS_API_KEY", "LOCUS_STAGING_API_KEY",
+                "FI_GW_API_KEY", "FI_GW_STAGING_API_KEY")
+        }
+        os.environ["LOCUS_API_KEY"] = "test-freeinference-route-key"
+        os.environ["LOCUS_STAGING_API_KEY"] = "test-staging-route-key"
         self.saved = {
             name: getattr(GatewayHandler, name)
             for name in (
@@ -130,6 +137,11 @@ class ModelScopeSecurityTests(unittest.TestCase):
         except FileNotFoundError:
             pass
         for name, value in self.saved_proxy_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        for name, value in self.saved_credential_env.items():
             if value is None:
                 os.environ.pop(name, None)
             else:

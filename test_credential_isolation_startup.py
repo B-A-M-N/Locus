@@ -250,6 +250,73 @@ class GenerationCandidateTests(unittest.TestCase):
 
 
 class LocusLauncherCredentialTests(unittest.TestCase):
+    def test_launcher_preserves_operator_route_topology(self):
+        from ops.launch_locus import configure_route_defaults
+
+        configured_upstreams = "meta=https://meta.example/v1"
+        configured_providers = "meta=meta_model_api"
+        with _env(LOCUS_UPSTREAMS=configured_upstreams,
+                  LOCUS_ENVIRONMENT_PROVIDERS=configured_providers,
+                  FI_GW_UPSTREAMS=None,
+                  FI_GW_ENVIRONMENT_PROVIDERS=None):
+            configure_route_defaults()
+            self.assertEqual(os.environ["LOCUS_UPSTREAMS"],
+                             configured_upstreams)
+            self.assertEqual(os.environ["LOCUS_ENVIRONMENT_PROVIDERS"],
+                             configured_providers)
+
+    def test_launcher_respects_legacy_route_topology_without_copying_it(self):
+        from ops.launch_locus import configure_route_defaults
+
+        with _env(LOCUS_UPSTREAMS=None,
+                  LOCUS_ENVIRONMENT_PROVIDERS=None,
+                  FI_GW_UPSTREAMS="stage=https://stage.example/v1",
+                  FI_GW_ENVIRONMENT_PROVIDERS="stage=freeinference_staging"):
+            configure_route_defaults()
+            self.assertNotIn("LOCUS_UPSTREAMS", os.environ)
+            self.assertNotIn("LOCUS_ENVIRONMENT_PROVIDERS", os.environ)
+
+    def test_launcher_preserves_multiple_operator_client_credentials(self):
+        import tempfile
+        from ops.launch_locus import configure_client_credential_default
+
+        supplied = "muse-code:code-placeholder-secret,hermes:hermes-placeholder-secret"
+        with tempfile.TemporaryDirectory() as state, _env(
+                LOCUS_CLIENT_CREDENTIALS=supplied,
+                FI_GW_CLIENT_CREDENTIALS=None):
+            self.assertFalse(configure_client_credential_default(state))
+            self.assertEqual(os.environ["LOCUS_CLIENT_CREDENTIALS"], supplied)
+            self.assertFalse(os.path.exists(os.path.join(state, "client_secret")))
+
+    def test_launcher_preserves_legacy_client_credentials(self):
+        import tempfile
+        from ops.launch_locus import configure_client_credential_default
+
+        supplied = "muse-code:code-placeholder-secret,hermes:hermes-placeholder-secret"
+        with tempfile.TemporaryDirectory() as state, _env(
+                LOCUS_CLIENT_CREDENTIALS=None,
+                FI_GW_CLIENT_CREDENTIALS=supplied):
+            self.assertFalse(configure_client_credential_default(state))
+            self.assertEqual(os.environ["FI_GW_CLIENT_CREDENTIALS"], supplied)
+            self.assertNotIn("LOCUS_CLIENT_CREDENTIALS", os.environ)
+            self.assertFalse(os.path.exists(os.path.join(state, "client_secret")))
+
+    def test_launcher_creates_default_client_credential_only_when_unset(self):
+        import stat
+        import tempfile
+        from ops.launch_locus import configure_client_credential_default
+
+        with tempfile.TemporaryDirectory() as state, _env(
+                LOCUS_CLIENT_CREDENTIALS=None,
+                FI_GW_CLIENT_CREDENTIALS=None,
+                FI_GATEWAY_CLIENT_CREDENTIALS=None):
+            self.assertTrue(configure_client_credential_default(state))
+            value = os.environ["LOCUS_CLIENT_CREDENTIALS"]
+            self.assertTrue(value.startswith("local:"))
+            path = os.path.join(state, "client_secret")
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            self.assertEqual(open(path, encoding="utf-8").read().strip(), value)
+
     def test_dedicated_jev_key_is_required_even_with_general_openrouter_key(self):
         from ops.launch_locus import require_dedicated_jev_credential
 
@@ -275,6 +342,77 @@ class LocusLauncherCredentialTests(unittest.TestCase):
             self.assertNotIn("LOCUS_JEV_API_KEY", os.environ)
             self.assertIsNone(os.environ.get("LOCUS_SHARED_CREDENTIAL_POLICY"))
 
+    def test_dedicated_jev_key_accepts_legacy_environment_spelling(self):
+        from ops.launch_locus import require_dedicated_jev_credential
+
+        with _env(LOCUS_JEV_API_KEY=None,
+                  FI_GW_JEV_API_KEY="legacy-jev-placeholder",
+                  LOCUS_OPENROUTER_API_KEY=None,
+                  FI_GW_OPENROUTER_API_KEY=None):
+            require_dedicated_jev_credential()
+            self.assertNotIn("LOCUS_JEV_API_KEY", os.environ)
+
+    def test_systemd_credentials_load_per_route_and_record_secret_free_provenance(self):
+        import tempfile
+        from pathlib import Path
+        import ops.launch_locus as launcher
+
+        with tempfile.TemporaryDirectory() as directory, _env(
+                LOCUS_JEV_API_KEY=None,
+                LOCUS_OPENROUTER_API_KEY=None,
+                LOCUS_API_KEY=None,
+                LOCUS_STAGING_API_KEY=None,
+                LOCUS_JEV_CREDENTIAL_SOURCE_LABEL=None,
+                LOCUS_JEV_CREDENTIAL_FINGERPRINT=None):
+            root = Path(directory)
+            (root / "jev-api-key").write_text("jev-test-key\n",
+                                              encoding="utf-8")
+            (root / "openrouter-api-key").write_text(
+                "openrouter-test-key\n", encoding="utf-8")
+            loaded = launcher.load_keys(directory)
+            self.assertEqual(set(loaded), {
+                "LOCUS_JEV_API_KEY", "LOCUS_OPENROUTER_API_KEY"})
+            self.assertEqual(os.environ["LOCUS_JEV_API_KEY"], "jev-test-key")
+            self.assertEqual(os.environ["LOCUS_OPENROUTER_API_KEY"],
+                             "openrouter-test-key")
+            self.assertEqual(os.environ["LOCUS_JEV_CREDENTIAL_SOURCE_LABEL"],
+                             "systemd:jev-api-key")
+            self.assertEqual(
+                os.environ["LOCUS_JEV_CREDENTIAL_FINGERPRINT"],
+                launcher._credential_fingerprint("jev-test-key"))
+
+    def test_explicit_legacy_environment_key_wins_over_systemd_file(self):
+        import tempfile
+        from pathlib import Path
+        import ops.launch_locus as launcher
+
+        with tempfile.TemporaryDirectory() as directory, _env(
+                LOCUS_META_API_KEY=None,
+                FI_GW_META_API_KEY="operator-meta-placeholder"):
+            (Path(directory) / "meta-api-key").write_text(
+                "different-systemd-placeholder", encoding="utf-8")
+            loaded = launcher.load_keys(directory)
+            self.assertNotIn("LOCUS_META_API_KEY", loaded)
+            self.assertEqual(os.environ["FI_GW_META_API_KEY"],
+                             "operator-meta-placeholder")
+            self.assertNotIn("LOCUS_META_API_KEY", os.environ)
+
+    def test_systemd_credential_symlink_is_rejected_without_value_leak(self):
+        import tempfile
+        from pathlib import Path
+        import ops.launch_locus as launcher
+
+        with tempfile.TemporaryDirectory() as directory, \
+                tempfile.TemporaryDirectory() as external:
+            outside = Path(external) / "secret"
+            outside.write_text("must-not-be-read", encoding="utf-8")
+            (Path(directory) / "jev-api-key").symlink_to(outside)
+            with _env(LOCUS_JEV_API_KEY=None):
+                with self.assertRaises(RuntimeError) as raised:
+                    launcher.load_keys(directory)
+            self.assertIn("systemd credential 'jev-api-key'", str(raised.exception))
+            self.assertNotIn("must-not-be-read", str(raised.exception))
+
     def test_launcher_sets_provider_caps_only_when_operator_did_not(self):
         from ops.launch_locus import (
             DEFAULT_PROVIDER_LIMITS,
@@ -299,86 +437,6 @@ class LocusLauncherCredentialTests(unittest.TestCase):
             configure_provider_limit_defaults()
             self.assertNotIn("LOCUS_PROVIDER_LIMITS", os.environ)
 
-    def test_upgrade_key_map_accepts_a_jev_specific_entry(self):
-        from ops.launch_locus import LABEL_MAP
-
-        self.assertIn(("JevSlot", "LOCUS_JEV_API_KEY"), LABEL_MAP)
-        self.assertIn(("openrouter1", "LOCUS_OPENROUTER_API_KEY"), LABEL_MAP)
-        self.assertNotIn(("openrouter2", "LOCUS_OPENROUTER_API_KEY"), LABEL_MAP)
-        self.assertNotIn(("openrouter1", "LOCUS_JEV_API_KEY"), LABEL_MAP)
-
-    def test_jev_label_wins_and_openrouter1_cannot_shadow_it(self):
-        import tempfile
-        from pathlib import Path
-        from unittest import mock
-        import ops.launch_locus as launcher
-
-        with tempfile.TemporaryDirectory() as tmp:
-            key_file = Path(tmp) / "upgrade.txt"
-            key_file.write_text(
-                "wrong-openrouter1-placeholder openrouter1\n"
-                "jev-placeholder-secret JEVSLOT\n"
-                "wrong-openrouter2-placeholder openrouter2\n",
-                encoding="utf-8")
-            with _env(LOCUS_JEV_API_KEY=None,
-                      LOCUS_OPENROUTER_API_KEY=None,
-                      LOCUS_JEV_CREDENTIAL_SOURCE_LABEL=None,
-                      LOCUS_JEV_CREDENTIAL_FINGERPRINT=None), \
-                    mock.patch.object(launcher, "KEYS_FILE", str(key_file)):
-                loaded = launcher.load_keys()
-                self.assertEqual(os.environ["LOCUS_JEV_API_KEY"],
-                                 "jev-placeholder-secret")
-                self.assertEqual(os.environ["LOCUS_OPENROUTER_API_KEY"],
-                                 "wrong-openrouter1-placeholder")
-                self.assertEqual(
-                    os.environ["LOCUS_JEV_CREDENTIAL_SOURCE_LABEL"],
-                    "JevSlot")
-                self.assertEqual(
-                    os.environ["LOCUS_JEV_CREDENTIAL_FINGERPRINT"],
-                    launcher._credential_fingerprint(
-                        "jev-placeholder-secret"))
-                self.assertEqual(set(loaded), {
-                    "LOCUS_JEV_API_KEY", "LOCUS_OPENROUTER_API_KEY"})
-
-    def test_conflicting_preexisting_jev_key_fails_without_leaking_values(self):
-        import tempfile
-        from pathlib import Path
-        from unittest import mock
-        import ops.launch_locus as launcher
-
-        source_key = "authoritative-jev-secret"
-        environment_key = "stale-openrouter-secret"
-        with tempfile.TemporaryDirectory() as tmp:
-            key_file = Path(tmp) / "upgrade.txt"
-            key_file.write_text(source_key + " JevSlot\n", encoding="utf-8")
-            with _env(LOCUS_JEV_API_KEY=environment_key,
-                      LOCUS_JEV_CREDENTIAL_SOURCE_LABEL=None,
-                      LOCUS_JEV_CREDENTIAL_FINGERPRINT=None), \
-                    mock.patch.object(launcher, "KEYS_FILE", str(key_file)):
-                with self.assertRaises(RuntimeError) as raised:
-                    launcher.load_keys()
-                message = str(raised.exception)
-                self.assertIn("conflicts with the JevSlot", message)
-                self.assertNotIn(source_key, message)
-                self.assertNotIn(environment_key, message)
-
-    def test_duplicate_conflicting_jev_source_entries_fail_closed(self):
-        import tempfile
-        from pathlib import Path
-        from unittest import mock
-        import ops.launch_locus as launcher
-
-        with tempfile.TemporaryDirectory() as tmp:
-            key_file = Path(tmp) / "upgrade.txt"
-            key_file.write_text(
-                "first-jev-secret JevSlot\n"
-                "second-jev-secret JevSlot\n", encoding="utf-8")
-            with _env(LOCUS_JEV_API_KEY=None), \
-                    mock.patch.object(launcher, "KEYS_FILE", str(key_file)):
-                with self.assertRaisesRegex(
-                        RuntimeError, "conflicting JevSlot entries"):
-                    launcher.load_keys()
-
     def test_runtime_credential_provenance_is_secret_free_and_generation_bound(self):
         from gateway.runtime.deployment_identity import (
             runtime_credential_provenance,
@@ -388,12 +446,12 @@ class LocusLauncherCredentialTests(unittest.TestCase):
         secret = "jev-placeholder-secret"
         with _env(
                 LOCUS_JEV_API_KEY=secret,
-                LOCUS_JEV_CREDENTIAL_SOURCE_LABEL="JevSlot",
+                LOCUS_JEV_CREDENTIAL_SOURCE_LABEL="systemd:jev-api-key",
                 LOCUS_JEV_CREDENTIAL_FINGERPRINT=(
                     launcher._credential_fingerprint(secret))):
             provenance = runtime_credential_provenance(17)
         self.assertEqual(provenance["environment"], "jev")
-        self.assertEqual(provenance["source_label"], "JevSlot")
+        self.assertEqual(provenance["source_label"], "systemd:jev-api-key")
         self.assertEqual(provenance["configuration_generation"], 17)
         self.assertTrue(provenance["source_fingerprint_matches"])
         self.assertEqual(len(provenance["credential_fingerprint"]), 12)
@@ -405,7 +463,7 @@ class LocusLauncherCredentialTests(unittest.TestCase):
         )
         with _env(
                 LOCUS_JEV_API_KEY="actual-key",
-                LOCUS_JEV_CREDENTIAL_SOURCE_LABEL="JevSlot",
+                LOCUS_JEV_CREDENTIAL_SOURCE_LABEL="systemd:jev-api-key",
                 LOCUS_JEV_CREDENTIAL_FINGERPRINT="not-the-fingerprint"):
             provenance = runtime_credential_provenance(2)
         self.assertEqual(provenance["source_label"], "unverified")
@@ -445,14 +503,15 @@ class DefaultPassthroughPolicyTests(unittest.TestCase):
         self.assertFalse(default_credential_passthrough_policy(
             manager_configured=True, legacy_allowed=False))
 
-    def test_no_manager_defaults_to_passthrough_allowed(self):
-        # Trusted-local back-compat: env-key operation without a store.
-        self.assertTrue(default_credential_passthrough_policy(
+    def test_no_manager_without_exact_env_key_defaults_to_fail_closed(self):
+        self.assertFalse(default_credential_passthrough_policy(
             manager_configured=False, legacy_allowed=False))
 
-    def test_explicit_legacy_opt_in_allows_passthrough_with_manager(self):
+    def test_explicit_legacy_opt_in_allows_passthrough_with_or_without_manager(self):
         self.assertTrue(default_credential_passthrough_policy(
             manager_configured=True, legacy_allowed=True))
+        self.assertTrue(default_credential_passthrough_policy(
+            manager_configured=False, legacy_allowed=True))
 
     def test_policy_description_names_managed_only_routes(self):
         policy = describe_credential_policy(
@@ -460,6 +519,8 @@ class DefaultPassthroughPolicyTests(unittest.TestCase):
             managed_only_environments=("jev",))
         self.assertEqual(policy["managed_only_environments"], ["jev"])
         self.assertEqual(policy["default_with_manager"], "managed-required")
+        self.assertEqual(policy["default_without_manager"],
+                         "environment-key-required")
         self.assertFalse(policy["legacy_passthrough_allowed"])
 
 

@@ -48,6 +48,8 @@ class _UsageUpstream(BaseHTTPRequestHandler):
 
 class TestGatewayCacheEvidenceOverHttp(unittest.TestCase):
     def _run_once(self, usage):
+        from test_route_credentials import isolate_test_route_credentials
+        self.addCleanup(isolate_test_route_credentials())
         _UsageUpstream.usage = usage
         upstream = HTTPServer(("127.0.0.1", 0), _UsageUpstream)
         threading.Thread(target=upstream.serve_forever, daemon=True).start()
@@ -133,6 +135,8 @@ class TestGatewayCacheEvidenceOverHttp(unittest.TestCase):
         self.assertEqual(entry["cache_ratio"], 0.2)
 
     def test_successful_reported_usage_calibrates_live_estimator(self):
+        from test_route_credentials import isolate_test_route_credentials
+        self.addCleanup(isolate_test_route_credentials())
         _UsageUpstream.usage = {
             "input_tokens": 5000,
             "output_tokens": 10,

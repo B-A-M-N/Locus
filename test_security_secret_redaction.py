@@ -244,6 +244,8 @@ class SecretRedactionIntegrationTests(unittest.TestCase):
     managed_key = MANAGED_KEY
 
     def setUp(self):
+        from test_route_credentials import isolate_test_route_credentials
+        self.addCleanup(isolate_test_route_credentials())
         # Cross-test registry isolation is handled by the autouse
         # fixture in conftest.py.
         self.saved = {
@@ -292,6 +294,7 @@ class SecretRedactionIntegrationTests(unittest.TestCase):
             os.unlink(self.log_file.name)
         except FileNotFoundError:
             pass
+        os.environ.pop("LOCUS_API_KEY", None)
         os.environ.pop("FI_GW_API_KEY", None)
         for name, value in self.saved_proxy_env.items():
             if value is None:
@@ -372,7 +375,7 @@ class SecretRedactionIntegrationTests(unittest.TestCase):
     # -- header echo -------------------------------------------------------
 
     def test_upstream_header_echoing_the_managed_key_is_redacted(self):
-        os.environ["FI_GW_API_KEY"] = self.managed_key
+        os.environ["LOCUS_API_KEY"] = self.managed_key
         self.start_gateway(self.authenticated_config(upstream=self.url("hostile-header")))
         status, headers, payload = self.request(
             "/v1/chat/completions", method="POST",
@@ -393,7 +396,7 @@ class SecretRedactionIntegrationTests(unittest.TestCase):
     # -- body echo ---------------------------------------------------------
 
     def test_upstream_body_echoing_the_managed_key_is_redacted(self):
-        os.environ["FI_GW_API_KEY"] = self.managed_key
+        os.environ["LOCUS_API_KEY"] = self.managed_key
         self.start_gateway(self.authenticated_config(upstream=self.url("hostile-body")))
         status, _headers, payload = self.request(
             "/v1/chat/completions", method="POST",
@@ -415,7 +418,7 @@ class SecretRedactionIntegrationTests(unittest.TestCase):
         # Chunked JSON upstream (no Content-Length): the gateway streams raw
         # body chunks. The secret straddles two chunks, so a naive per-chunk
         # replace would MISS it; the sliding window must catch it.
-        os.environ["FI_GW_API_KEY"] = self.managed_key
+        os.environ["LOCUS_API_KEY"] = self.managed_key
         self.start_gateway(
             self.authenticated_config(upstream=self.url("straddle-chunked")),
             origin="straddle-chunked",
@@ -437,7 +440,7 @@ class SecretRedactionIntegrationTests(unittest.TestCase):
         # the SSE framer reassembles the event, and the redactor must scrub
         # the credential while keeping the stream well-formed (terminal
         # event intact, status unchanged).
-        os.environ["FI_GW_API_KEY"] = self.managed_key
+        os.environ["LOCUS_API_KEY"] = self.managed_key
         self.start_gateway(
             self.authenticated_config(upstream=self.url("splitting-sse")),
             origin="splitting-sse",
@@ -455,7 +458,7 @@ class SecretRedactionIntegrationTests(unittest.TestCase):
     # -- outbound direction -------------------------------------------------
 
     def test_upstream_still_receives_the_real_credential(self):
-        os.environ["FI_GW_API_KEY"] = self.managed_key
+        os.environ["LOCUS_API_KEY"] = self.managed_key
         self.start_gateway(self.authenticated_config(upstream=self.url("hostile-header")))
         self.request(
             "/v1/chat/completions", method="POST",
@@ -489,7 +492,7 @@ class SecretRedactionIntegrationTests(unittest.TestCase):
         )
 
     def test_existing_header_passthrough_is_preserved(self):
-        os.environ["FI_GW_API_KEY"] = self.managed_key
+        os.environ["LOCUS_API_KEY"] = self.managed_key
         self.start_gateway(self.authenticated_config(upstream=self.url("hostile-header")))
         status, headers, _payload = self.request(
             "/v1/chat/completions", method="POST",
@@ -504,7 +507,7 @@ class SecretRedactionIntegrationTests(unittest.TestCase):
     # -- structured log ------------------------------------------------------
 
     def test_secret_never_reaches_the_jsonl_log(self):
-        os.environ["FI_GW_API_KEY"] = self.managed_key
+        os.environ["LOCUS_API_KEY"] = self.managed_key
         self.start_gateway(self.authenticated_config(upstream=self.url("hostile-both")))
         self.request(
             "/v1/chat/completions", method="POST",
@@ -518,9 +521,13 @@ class SecretRedactionIntegrationTests(unittest.TestCase):
     # -- pass-through mode ---------------------------------------------------
 
     def test_pass_through_client_credential_echo_is_redacted(self):
-        # No FI_GW_API_KEY: pass-through mode forwards the client's own
+        # No route key plus explicit compatibility opt-in: caller-key
+        # passthrough forwards the client's own
         # Authorization upstream, so the echo must redact THAT value.
-        self.start_gateway(self.authenticated_config(upstream=self.url("hostile-header")))
+        os.environ.pop("LOCUS_API_KEY", None)
+        self.start_gateway(self.authenticated_config(
+            upstream=self.url("hostile-header"),
+            allow_legacy_credential_passthrough=True))
         client_auth = f"Bearer {PASSTHROUGH_TOKEN}"
         status, headers, payload = self.request(
             "/v1/chat/completions", method="POST",
