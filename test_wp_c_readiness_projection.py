@@ -173,49 +173,38 @@ class TestReadinessProjectionMappingShape(unittest.TestCase):
 
 
 class TestReadinessSnapshotKeyAbsence(unittest.TestCase):
-    """A status snapshot that merely lacks a key is NOT a dispatch failure."""
+    """An INCOMPLETE admission snapshot is a genuine serving-gate failure."""
 
-    def test_mapping_status_without_draining_key_is_not_unavailable(self):
+    def test_mapping_status_without_draining_key_is_unavailable(self):
         """FAILING-FIRST: a controller whose get_status returns a Mapping that
-        omits the optional ``draining`` key (an embedded/reporting controller)
-        must NOT be reported 'unavailable'. Only a genuine drain, shutdown, or
-        unassessable controller withdraws serving readiness.
+        omits the drain keys is an INCOMPLETE admission snapshot.
 
-        Before the fix, health.py treated ``'draining' not in status`` as
-        unavailable, false-positiving any snapshot that does not reproduce the
-        full AdmissionController schema.
+        The binding contract (gateway/AGENTS.md) says "an unavailable admission
+        snapshot makes serving readiness false". A snapshot that cannot state
+        whether the route is draining cannot be assessed, so it must fail
+        closed -- the route is reported unavailable.
+
+        This does NOT reintroduce the live false-503: the live defect was the
+        enumerate() branch (a MappingProxyType controller map iterated as a
+        sequence), which is fixed independently, and AdmissionController.
+        get_status() always returns "draining".
         """
 
         class _SparseStatusController:
-            def __init__(self, shutting_down=False):
-                self._shutting_down = shutting_down
-
             def get_status(self):
                 # Mapping but no 'draining' key at all.
-                return {"queued": 1, "active_upstream": 0,
-                        "shutting_down": self._shutting_down}
+                return {"queued": 1, "active_upstream": 0}
 
         out = operational_health_snapshot(
             None, {"core-a": _SparseStatusController()})
         admission = out["readiness"]["admission"]
-        self.assertEqual(admission["state"], "ready")
-        self.assertEqual(admission["unavailable_routes"], [])
-        self.assertNotIn(
+        self.assertEqual(admission["state"], "unavailable")
+        self.assertEqual(admission["unavailable_routes"], ["core-a"])
+        self.assertIn(
             "admission_state_unavailable",
-            out["readiness"].get("degraded_reasons", []))
-
-        # But explicit shutdown from the sparse status is still a withdrawal.
-        out_shut = operational_health_snapshot(
-            None, {"core-a": _SparseStatusController(shutting_down=True)})
-        self.assertEqual(out_shut["readiness"]["admission"]["state"],
-                         "shutting_down")
-        self.assertEqual(out_shut["readiness"]["admission"]
-                         ["shutting_down_routes"], ["core-a"])
-
-
-class TestReadinessCollectionShapes(unittest.TestCase):
-    """Other collection shapes the projection must tolerate without lying."""
-
+            out["readiness"]["degraded_reasons"],
+        )
+        self.assertFalse(out["readiness"]["ready"])
     def test_bare_list_of_healthy_controllers_is_not_unavailable(self):
         """Guard: a plain (non-Mapping) sequence of healthy controllers is
         indexed by position and must NOT be reported unavailable. This is the
