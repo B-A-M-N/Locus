@@ -19,6 +19,7 @@ from test_gateway_integration_phase25 import (
     GatewayFixture,
     _AUTH,
     _base_config,
+    _scrub_managed_credential_env,
 )
 
 from fi_gateway import GatewayHandler
@@ -33,6 +34,241 @@ from gateway.admission import SharedAdmissionBudget
 
 
 class CrossProviderStreamingTests(unittest.TestCase):
+    def test_same_provider_model_streams_keep_client_account_and_response_isolation(self):
+        """Exercise interleaved same-model streams at several burst sizes.
+
+        Both route environments use one provider adapter and the same model,
+        while the authenticated clients are restricted to different accounts
+        with different managed keys. Each batch holds every upstream response
+        until all requests have dispatched, making overlap deterministic.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        from gateway.observability.logentry import opaque_credential_reference
+
+        restore_keys = _scrub_managed_credential_env()
+        self.addCleanup(restore_keys)
+
+        batch_state = {"batch_id": "", "entered": [],
+                       "all_entered": threading.Event(),
+                       "release": threading.Event(), "expected": 0}
+        state_lock = threading.Lock()
+        upstream_hits = []
+
+        def correlated_provider(hit, handler):
+            authorization = hit["headers"].get("authorization", "")
+            body = hit["body"]
+            try:
+                request_content = json.loads(body)["messages"][0]["content"]
+            except (ValueError, KeyError, IndexError, TypeError):
+                request_content = ""
+            request_id = request_content.removeprefix("request-")
+            batch_id = request_id.rsplit("-", 1)[0]
+            route_account = {
+                "Bearer route-key-prod-test": "freeinference",
+                "Bearer route-key-stage-test": "account-b",
+            }.get(authorization, "unknown")
+            with state_lock:
+                upstream_hits.append({
+                    "request_id": request_id,
+                    "batch_id": batch_id,
+                    "authorization": authorization,
+                    "path": handler.path,
+                    "body": body,
+                    "account": route_account,
+                    "gateway_credential": hit["headers"].get(
+                        "x-fi-gateway-credential"),
+                })
+                if batch_id == batch_state["batch_id"] and request_id:
+                    batch_state["entered"].append(request_id)
+                    if len(batch_state["entered"]) == batch_state["expected"]:
+                        batch_state["all_entered"].set()
+            if not batch_state["release"].wait(timeout=30):
+                return (504, {"Content-Type": "application/json"},
+                        b'{"error":"test barrier timed out"}')
+            answer = "answer-" + request_id
+            events = (
+                b'data: {"choices":[{"delta":{"content":"'
+                + answer.encode()
+                + b'"},"finish_reason":null}]}'
+                b'\n\n'
+                b'data: {"choices":[],"usage":{"prompt_tokens":1,'
+                b'"completion_tokens":1}}\n\n'
+                b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}'
+                b'\n\n'
+                b'data: [DONE]\n\n'
+            )
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Connection", "close")
+            handler.end_headers()
+            handler.wfile.write(events)
+            handler.wfile.flush()
+            return None
+
+        secrets_by_client = {
+            "client-a": "client-a-test-credential",
+            "client-b": "client-b-test-credential",
+        }
+        permissions = {
+            "client-a": (
+                "traffic:use", "provider:freeinference",
+                "account:freeinference", "model:m"),
+            "client-b": (
+                "traffic:use", "provider:freeinference",
+                "account:account-b", "model:m"),
+        }
+        credentials_config = tuple(
+            ClientCredential(name, secret)
+            for name, secret in secrets_by_client.items())
+        with running_upstream(correlated_provider) as upstream, \
+                mock.patch.dict(os.environ, {
+                    "FI_GW_PROVIDER_ADAPTER": "",
+                    "FI_GW_SHARED_ADMISSION": "1",
+                    "FI_GW_PRECOMMIT_BEST_EFFORT": "1",
+                    "FI_GW_ALLOW_LOOPBACK_HTTP": "1",
+                }):
+            config = _base_config(
+                upstream.url,
+                upstreams={"account-b": upstream.url},
+                provider_id="freeinference",
+                environment_providers={
+                    "freeinference": "freeinference",
+                    "account-b": "freeinference",
+                },
+                client_identity_mode="authenticated",
+                security_profile="hardened",
+                client_credentials=credentials_config,
+                client_permissions=permissions,
+                max_concurrent_global=24,
+                max_concurrent_per_client=24,
+                max_concurrent_per_model=24,
+                model_max_concurrent=24,
+                max_queue_size=24,
+                max_queued_per_client=24,
+                provider_limits={"freeinference": 24},
+            )
+            controllers = build_controllers_for_config(config)
+            budget = SharedAdmissionBudget.from_config(
+                shared_admission_policy_config(config))
+            for controller in controllers.values():
+                controller.shared_budget = budget
+                budget.register_controller(controller)
+
+            manager = CredentialManager(store=MemoryCredentialStore())
+            account_records = {
+                "freeinference": manager.register(
+                    "freeinference", "freeinference", "route-key-prod-test"),
+                "account-b": manager.register(
+                    "freeinference", "account-b", "route-key-stage-test"),
+            }
+            gateway = GatewayFixture(
+                config, controllers=controllers, manager=manager,
+                max_workers=128).start()
+            self.addCleanup(gateway.stop)
+            bind_provider_adapters(GatewayHandler, config)
+
+            for count in (2, 8, 12):
+                with self.subTest(concurrent_requests=count):
+                    batch_id = "batch-%d" % count
+                    batch_state.update({
+                        "batch_id": batch_id,
+                        "entered": [],
+                        "expected": count,
+                        "all_entered": threading.Event(),
+                        "release": threading.Event(),
+                    })
+
+                    def send(index):
+                        request_id = "%s-%02d" % (batch_id, index)
+                        client = "client-a" if index % 2 == 0 else "client-b"
+                        account = (
+                            "freeinference" if client == "client-a"
+                            else "account-b")
+                        path_prefix = "" if account == "freeinference" else "/account-b"
+                        payload = json.dumps({
+                            "model": "m",
+                            "messages": [{"role": "user",
+                                          "content": "request-" + request_id}],
+                            "stream": True,
+                        }).encode()
+                        response = gateway.post(
+                            path_prefix + "/v1/chat/completions", payload,
+                            {
+                                "X-FI-Gateway-Credential":
+                                    secrets_by_client[client],
+                                "X-Request-ID": request_id,
+                                "Accept": "text/event-stream",
+                            }, timeout=20)
+                        return request_id, client, account, response
+
+                    with ThreadPoolExecutor(max_workers=count) as pool:
+                        futures = [pool.submit(send, index)
+                                   for index in range(count)]
+                        self.assertTrue(
+                            batch_state["all_entered"].wait(timeout=8),
+                            "not every same-provider request reached upstream "
+                            "concurrently (%d/%d)" % (
+                                len(batch_state["entered"]), count))
+                        self.assertEqual(len(set(batch_state["entered"])), count)
+                        batch_state["release"].set()
+                        results = [future.result(timeout=20)
+                                   for future in futures]
+
+                    response_ids = {item[0] for item in results}
+                    for request_id, client, account, response in results:
+                        status, _headers, body = response
+                        self.assertEqual(status, 200, body[:300])
+                        self.assertIn(
+                            ("answer-" + request_id).encode(), body)
+                        for other_id in response_ids - {request_id}:
+                            self.assertNotIn(
+                                ("answer-" + other_id).encode(), body)
+
+                    with state_lock:
+                        hits = [hit for hit in upstream_hits
+                                if hit["batch_id"] == batch_id]
+                    self.assertEqual(len(hits), count)
+                    for hit in hits:
+                        request_id = hit["request_id"]
+                        index = int(request_id.rsplit("-", 1)[1])
+                        client = "client-a" if index % 2 == 0 else "client-b"
+                        account = (
+                            "freeinference" if client == "client-a"
+                            else "account-b")
+                        expected_key = (
+                            "route-key-prod-test" if account == "freeinference"
+                            else "route-key-stage-test")
+                        self.assertEqual(hit["account"], account)
+                        self.assertEqual(hit["authorization"],
+                                         "Bearer " + expected_key)
+                        self.assertIsNone(hit["gateway_credential"])
+                        self.assertIn(("request-" + request_id).encode(),
+                                      hit["body"])
+
+                    log_rows = {
+                        row.get("incoming_request_id"): row
+                        for row in gateway.log_entries()
+                        if row.get("incoming_request_id", "").startswith(
+                            batch_id + "-")
+                    }
+                    self.assertEqual(len(log_rows), count)
+                    for request_id, client, account, _response in results:
+                        row = log_rows[request_id]
+                        self.assertEqual(row.get("client"), client)
+                        attempt = row["physical_attempts"][0]
+                        self.assertEqual(
+                            attempt.get("upstream_credential_reference"),
+                            opaque_credential_reference(
+                                account_records[account].credential_id))
+                    self.assertEqual(
+                        budget.snapshot()["gateway_wide"]["active"], 0)
+                    for controller in controllers.values():
+                        self.assertEqual(
+                            controller.get_status()["active_upstream"], 0)
+                    for record in account_records.values():
+                        self.assertEqual(manager.inflight_count(
+                            record.credential_id, record.version), 0)
+
     def test_slow_stream_does_not_block_other_provider_and_disconnect_drains(self):
         slow_started = threading.Event()
         slow_observed_close = threading.Event()
