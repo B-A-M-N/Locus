@@ -177,3 +177,71 @@ The operational views and HealthService remain opt-in with
 `LOCUS_OPERATIONAL_VIEWS=1`; no service environment change or restart was
 performed as part of this observation. This evidence does not certify
 credential health, idle-provider reachability, or the active dashboard change.
+
+## 2026-11-01 hardening campaign addendum
+
+The qualified source above is `ec473e6`. This addendum records a later, separately
+qualified state of the same branch: `feat/security-principal` at `68c99b7`
+(48 commits after the campaign base `b6573f1`). The earlier sections are left
+unchanged; they describe the state that was rolled out and observed on
+2026-10-31 and are not restated here.
+
+### Scope of the change
+
+Code repair across eleven delegated work packages, each with failing-first
+regressions. P0: accounting failed closed on negative money (a negative cost
+previously netted against real spend), one physical attempt now charges exactly
+once on both ledger backends, and durable dispatch markers and attempt rows now
+carry the logical request id so a crash-recovered UNCERTAIN liability stays
+attributable to its originating request. P1: the HTTP worker pool was split into
+separate bounded ingress and execution pools, so a request waiting for admission
+no longer consumes the execution capacity another provider needs; the wire-level
+SSE pending buffer is now bounded and fails truthfully as an incomplete stream;
+serving readiness distinguishes "operational views not configured" from a
+genuine withdrawal; a dangling model alias now raises the typed routing error;
+and a latent `AttributeError` in client-history eviction was closed.
+
+Seven P0 replay-safety properties that previously rested on a source grep are
+now enforced regression tests, each proven non-vacuous by mutation: no adapter
+declares `supports_retry=True`; `OutcomeEvidence.NOT_EXECUTED` is never assigned;
+the `authorize_fallback` and `replay_authorized=True` escape hatches have zero
+production callers; the live HTTP path cannot replay an UNKNOWN outcome even
+with the legacy compatibility switch enabled; the 429-UNKNOWN classification
+holds on the pooled connection-reuse transport; deadline expiry never dispatches
+a retry; and the selected provider/account/model/credential target stays pinned
+across attempts.
+
+### Verification evidence (checkout, not deployment)
+
+- Full repository suite: **2416 passed, 1 skipped, 242 subtests, 0 failures**.
+- Standalone acceptance harness: **12/12 checks PASS**.
+- `ops/qualify.py --profile candidate`: **12 gates passed, 0 failed,
+  `blocking_gate: None`** — including the installed-wheel smoke at 11/11 cases
+  and the headless browser smoke. The pre-campaign base `b6573f1` scores 8
+  passed / 3 failed on the same profile.
+- `ops/qualify.py --profile endurance --endurance-check mixed-provider-soak
+  --endurance-check cancellation --endurance-check resource-leak`:
+  **3/3 gates PASS**, `QUALIFICATION_LEVEL: locally release-qualified`,
+  `MISSING_GATES: none`. The five-minute soak reports `rss_peak_bytes`
+  168,992,768.
+- All sixteen `ops/test_impact.py` risk groups pass `--check`.
+
+Two prior candidates were investigated and found NOT to be product defects, with
+the evidence recorded in `TASK-LEDGER.md`: the intermittent 502 in the
+precommit/RST path was produced by the measurement itself (a bisect that checked
+out commits inside a worktree running a live test suite — its own baseline row
+showed 3 failures in 8 runs on unmodified code), and the dashboard source-IP
+projection test built future-dated records that the window filter correctly
+excludes.
+
+### External boundary
+
+This evidence qualifies the checkout only. The running service continues to
+execute the immutable `e41b70d` release snapshot; none of this work is
+deployed, and no service was restarted, reconfigured, or probed with live
+provider traffic. `deployment_qualified` is hardcoded `False` in
+`ops/qualify.py`; deployment readiness remains an operator decision and needs a
+startup receipt, a bounded canary, and a rollback plan. The live instance's
+readiness still reports not-configured for provider health because
+`LOCUS_OPERATIONAL_VIEWS` is off there, which is an operator configuration
+choice rather than a fault.
