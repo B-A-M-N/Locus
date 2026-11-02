@@ -14,11 +14,31 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import urlopen
+
+# The `gateway` package name is generic enough that an unrelated installed
+# distribution can claim it. If that happens, this smoke would either fail
+# with a confusing ImportError or -- worse -- exercise the WRONG package and
+# report a pass.
+#
+# Prefer an ALREADY-IMPORTABLE Locus gateway (the installed wheel, or the
+# snapshot the qualification harness put on PYTHONPATH). Only when none of
+# them provides Locus's own submodules do we fall back to the tree that
+# owns this script.
+try:
+    import gateway.dashboard  # noqa: F401  (probe only)
+except ImportError:
+    for _stale in ("gateway", "gateway.dashboard"):
+        sys.modules.pop(_stale, None)
+    _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+    while _REPO_ROOT in sys.path:
+        sys.path.remove(_REPO_ROOT)
+    sys.path.insert(0, _REPO_ROOT)
 
 import gateway
 from gateway.dashboard import make_handler
