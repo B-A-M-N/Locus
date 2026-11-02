@@ -87,6 +87,40 @@ class TestLivenessReadiness(unittest.TestCase):
         })
         self.assertIn("controller_shutdown", readiness["degraded_reasons"])
 
+    def test_missing_admission_snapshot_fails_readiness_but_not_liveness(self) -> None:
+        from gateway.observability.health import operational_health_snapshot
+
+        health = HealthService()
+        health.report_provider("core-a", ROLE_CORE, usable=True)
+
+        for controllers in (None, {}):
+            with self.subTest(controllers=controllers):
+                snapshot = operational_health_snapshot(health, controllers)
+                readiness = snapshot["readiness"]
+                self.assertFalse(readiness["ready"])
+                self.assertEqual(readiness["status"], UNREADY)
+                self.assertEqual(readiness["admission"]["state"], "unavailable")
+                self.assertEqual(readiness["admission"]["unavailable_routes"], ["*"])
+                self.assertIn(
+                    "admission_state_unavailable",
+                    readiness["degraded_reasons"],
+                )
+                self.assertEqual(snapshot["liveness"]["status"], HEALTHY)
+
+    def test_incomplete_admission_controller_snapshot_fails_readiness(self) -> None:
+        from gateway.observability.health import operational_health_snapshot
+
+        class Controller:
+            def get_status(self):
+                return {}
+
+        snapshot = operational_health_snapshot(None, {"core-a": Controller()})
+        self.assertFalse(snapshot["readiness"]["ready"])
+        self.assertEqual(snapshot["readiness"]["admission"]["state"],
+                         "unavailable")
+        self.assertEqual(snapshot["readiness"]["admission"]["unavailable_routes"],
+                         ["core-a"])
+
     def test_liveness_stays_healthy_while_provider_fails(self) -> None:
         health = HealthService()
         health.report_provider("openai", ROLE_OPTIONAL, usable=False)

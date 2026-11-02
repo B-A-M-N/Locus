@@ -100,9 +100,6 @@ def operational_health_snapshot(
     result = dict(base)
     result["liveness"] = dict(base.get("liveness") or {})
     result["readiness"] = dict(base.get("readiness") or {})
-    if admission_controllers is None:
-        return result
-
     if isinstance(admission_controllers, dict):
         entries = admission_controllers.items()
     else:
@@ -113,12 +110,22 @@ def operational_health_snapshot(
     for name, controller in entries:
         try:
             status = controller.get_status()
+            if not isinstance(status, Mapping) or "draining" not in status:
+                unavailable_routes.append(str(name))
+                continue
             if bool(status.get("shutting_down", False)):
                 shutting_down_routes.append(str(name))
             if bool(status.get("draining", False)):
                 draining_routes.append(str(name))
         except Exception:
             unavailable_routes.append(str(name))
+
+    if not draining_routes and not shutting_down_routes and not unavailable_routes:
+        # An empty or absent controller snapshot is not evidence that the
+        # gateway can dispatch. Fail closed instead of presenting provider
+        # health as serving readiness when admission ownership is missing.
+        if not admission_controllers:
+            unavailable_routes.append("*")
 
     if unavailable_routes or draining_routes or shutting_down_routes:
         admission_state = (
@@ -142,7 +149,7 @@ def operational_health_snapshot(
         readiness["degraded_reasons"] = reasons
     else:
         result["readiness"]["admission"] = {
-            "state": "ready" if admission_controllers else "unconfigured",
+            "state": "ready",
             "draining_routes": [],
             "shutting_down_routes": [],
             "unavailable_routes": [],
