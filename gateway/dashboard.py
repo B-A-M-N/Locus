@@ -471,8 +471,20 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
 
         def _query(self, allowed):
             parsed = urlsplit(self.path)
-            values = parse_qs(parsed.query, keep_blank_values=True,
-                              max_num_fields=16, strict_parsing=True)
+            query = parsed.query
+            # An empty query string is a valid empty parameter set (a request
+            # with no '?query' at all) on every supported interpreter. The
+            # stdlib's parse_qs only became strict about it in Python >= 3.11;
+            # on 3.9/3.10, strict_parsing raises ValueError("bad query field:
+            # ''") for an empty query, turning every query-less dashboard
+            # request into an HTTP 400. Handle the empty case explicitly so
+            # parsing is version-independent, while still delegating all
+            # non-empty queries to parse_qs unchanged (so strict_parsing,
+            # max_num_fields, and the allowlist/repeated checks below keep
+            # their existing meaning on every interpreter).
+            values = ({} if not query else parse_qs(
+                query, keep_blank_values=True, max_num_fields=16,
+                strict_parsing=True))
             if set(values) - set(allowed) or any(len(v) != 1 for v in values.values()):
                 raise ValueError("unsupported or repeated query parameter")
             return {key: items[0] for key, items in values.items()}
