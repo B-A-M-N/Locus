@@ -141,6 +141,17 @@ def git_head_parent() -> str | None:
     return sha if completed.returncode == 0 and sha else None
 
 
+def git_head() -> str:
+    try:
+        completed = subprocess.run(
+            ["git", "-C", REPO, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10)
+    except Exception:
+        return ""
+    sha = (completed.stdout or "").strip()
+    return sha if completed.returncode == 0 else ""
+
+
 def test_healthy_serving_gated_receipt(fake_gateway):
     fake_gateway.mode = healthy_mode()
     completed = run_probe(base_url(fake_gateway))
@@ -231,3 +242,35 @@ def test_unparseable_readiness_is_unknown(fake_gateway):
     assert completed.returncode == 4, completed.stdout
     assert doc["verdict"] == "UNKNOWN"
     assert doc["exit_code"] == 4
+
+
+def test_source_commit_ignores_a_build_commit_environment_override():
+    """The probe compares the running release against the SOURCE TREE.
+
+    The runtime's own identity helper honours a `LOCUS_BUILD_COMMIT`
+    environment override, which is right for a deployed runtime but wrong
+    for this comparison: an operator's leftover override would make the
+    probe compare the running release against a fabricated commit and
+    could report a false STALE_RELEASE (or mask a real one).
+    """
+    import os
+    import subprocess
+    import sys
+
+    repo = str(REPO)
+    fake_commit = "deadbeef" * 10
+    env = dict(os.environ)
+    env["LOCUS_BUILD_COMMIT"] = fake_commit
+    env["FI_GW_BUILD_COMMIT"] = fake_commit
+    env["FI_GATEWAY_BUILD_COMMIT"] = fake_commit
+    probe = os.path.join(repo, "ops", "probe_production_state.py")
+    completed = subprocess.run(
+        [sys.executable, probe, "--json"],
+        capture_output=True, text=True, env=env, timeout=180)
+    assert completed.returncode in (0, 1, 2, 3, 4), completed.stderr
+    doc = json.loads(completed.stdout)
+    assert doc["source"]["commit"] != fake_commit, (
+        "the probe must not adopt an environment-supplied commit as the "
+        "source identity")
+    assert doc["source"]["commit"] == git_head()
+    assert doc["source"]["code_identity"] != "unknown"

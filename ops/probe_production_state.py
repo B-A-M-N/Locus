@@ -101,22 +101,44 @@ def parse_json_object(body: str):
 
 
 def source_identity(repo: str) -> dict:
-    """Current-source commit + tree identity (no credentials involved)."""
-    sys.path.insert(0, repo)
+    """Current-source commit + tree identity (no credentials involved).
+
+    The commit comes from Git directly, not from the runtime's
+    ``startup_build_identity()``. That helper honours a
+    ``LOCUS_BUILD_COMMIT`` environment override, which is correct for a
+    deployed runtime but wrong here: the probe compares the RUNNING
+    release against the SOURCE TREE, and an operator's leftover
+    ``LOCUS_BUILD_COMMIT`` would make the probe compare against a
+    fabricated commit. The tree digest is still taken from the shared
+    owner, so the two identities stay comparable.
+    """
+    commit = "unknown"
     try:
-        from gateway.runtime.deployment_identity import (  # noqa: E402
-            startup_build_identity)
-        commit, code_identity = startup_build_identity()
-    except Exception as exc:
-        return {"commit": "unknown", "code_identity": "unknown",
-                "error": "%s: %s" % (type(exc).__name__, exc)}
-    finally:
-        try:
-            sys.path.remove(repo)
-        except ValueError:
-            pass
-    return {"commit": commit or "unknown",
-            "code_identity": code_identity or "unknown"}
+        completed = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10)
+        if completed.returncode == 0:
+            commit = completed.stdout.strip() or "unknown"
+    except Exception:
+        commit = "unknown"
+
+    code_identity = "unknown"
+    script = (
+        "import sys; sys.path.insert(0, %r);"
+        "from gateway.runtime.deployment_identity import startup_build_identity;"
+        "print(startup_build_identity()[1])" % repo)
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True,
+            timeout=120, env={**os.environ, "PYTHONPATH": repo,
+                              "LOCUS_BUILD_COMMIT": "", "FI_GW_BUILD_COMMIT": "",
+                              "FI_GATEWAY_BUILD_COMMIT": ""})
+        if completed.returncode == 0:
+            code_identity = completed.stdout.strip() or "unknown"
+    except Exception:
+        code_identity = "unknown"
+
+    return {"commit": commit, "code_identity": code_identity}
 
 
 def git_count(repo: str, rev_range: str) -> int | None:
