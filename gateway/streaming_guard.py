@@ -249,6 +249,50 @@ def classify_terminal_guard(event: bytes, *, endpoint: str = "",
                         guard_reason="suspected_stub_phrase_released",
                         suspect_reason=(
                             "warmup phrase in substantive content"))
+        # A text-free terminal is judged on the ACCUMULATION when the
+        # attempt's incremental evidence is available, because the
+        # terminal frame alone cannot show the work that preceded it.
+        #
+        # The legacy event-only rule below asks "does THIS frame carry
+        # output text or usage?". For a Responses-style terminal
+        # (``response.completed`` with an empty ``output`` array and no
+        # usage block) the answer is always no -- the answer text was
+        # already delivered in earlier delta frames. Applying that
+        # event-only rule to such a terminal withholds a COMPLETE,
+        # genuine stream and turns it into a 502, even though the
+        # attempt evidence shows real output text was produced.
+        #
+        # So when the attempt evidence positively records genuine output
+        # (answer text or tool calls), the accumulated result is
+        # authoritative and the event-only fallback must not re-withhold
+        # it. The stub judgment above still runs FIRST: a confirmed stub
+        # phrase in the accumulation still withholds, and a suspected one
+        # still releases with telemetry. This only changes the case where
+        # the accumulation is neither confirmed nor suspected.
+        try:
+            accumulated_output = bool(
+                evidence is not None
+                and int(getattr(evidence, "text_chars_total", 0) or 0) > 0)
+        except Exception:
+            accumulated_output = False
+        try:
+            accumulated_tools = bool(
+                evidence is not None
+                and int(getattr(evidence, "tool_calls", 0) or 0) > 0)
+        except Exception:
+            accumulated_tools = False
+        if accumulated_output or accumulated_tools:
+            # The attempt evidence observed genuine output. The terminal
+            # frame's own emptiness says nothing about that output, so
+            # the event-only no-progress fallback must not apply.
+            if bridge_error is not None:
+                return TerminalGuardVerdict(
+                    no_progress=False,
+                    detector="stream_evidence",
+                    guard_reason=(
+                        "accumulated output precedes a text-free terminal"),
+                    suspect_reason=bridge_error)
+            return None
         try:
             non_progressing = bool(_legacy_non_progressing(event, config))
         except Exception as exc:
