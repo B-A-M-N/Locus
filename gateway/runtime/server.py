@@ -149,28 +149,78 @@ def runtime_capacity_snapshot(server: Any, controllers: Any) -> dict:
         workers = {"available": False}
 
     if isinstance(controllers, dict):
-        entries = controllers.items()
+        entries = list(controllers.items())
     else:
-        entries = enumerate(controllers or ())
+        entries = list(enumerate(controllers or ()))
     active = 0
     queued = 0
     rejection_by_route = {}
+    rejection_scope_by_route = {}
     limits_by_route = {}
+    active_by_client_by_route = {}
+    queued_by_client_by_route = {}
+    model_capacity_by_route = {}
+    admission_state_by_route = {}
+    shared_budgets = {}
+    available_routes = 0
     for name, controller in entries:
         try:
             snapshot = controller.get_status()
         except Exception:
             continue
+        available_routes += 1
         active += max(0, int(snapshot.get("active_upstream", 0) or 0))
         queued += max(0, int(snapshot.get("queued", 0) or 0))
         reason = str(snapshot.get("last_rejection_reason", "") or "")
         if reason:
             rejection_by_route[str(name)] = reason[:96]
+            rejection_scope_by_route[str(name)] = {
+                "gateway_capacity": "gateway",
+                "provider_capacity": "provider",
+                "client_capacity": "client",
+                "client_rate_limit": "client",
+                "client_spend_limit": "client",
+                "account_capacity": "account",
+                "credential_capacity": "credential",
+                "model_capacity": "model",
+                "gateway_queue_full": "queue",
+                "client_queue_full": "client_queue",
+                "gateway_draining": "lifecycle",
+                "controller_shutdown": "lifecycle",
+            }.get(reason, "unknown")
+        active_by_client_by_route[str(name)] = dict(
+            snapshot.get("active_by_client", {}))
+        queued_by_client_by_route[str(name)] = dict(
+            snapshot.get("queued_by_client", {}))
+        model_capacity_by_route[str(name)] = dict(
+            snapshot.get("model_capacity", {}))
+        admission_state_by_route[str(name)] = {
+            "draining": bool(snapshot.get("draining", False)),
+            "shutting_down": bool(snapshot.get("shutting_down", False)),
+        }
         config = getattr(controller, "config", None)
         budget = getattr(controller, "shared_budget", None)
+        if budget is not None:
+            shared_budgets[id(budget)] = budget
         budget_config = getattr(budget, "config", None)
         if config is not None:
+            provider = (getattr(controller, "shared_provider_id", "")
+                        or getattr(controller, "_provider_id", ""))
+            account = getattr(controller, "account", str(name))
+            provider_limit_effective = (
+                budget.effective_provider_limit(provider)
+                if budget is not None else None)
+            configured_provider_limits = {
+                key: value for key, value in
+                (getattr(config, "provider_limits", {}) or {}).items()
+                if key.casefold() in {provider.casefold(), str(name).casefold()}
+            }
+            account_limit_effective = (
+                budget.effective_account_limit(account)
+                if budget is not None else None)
             limits_by_route[str(name)] = {
+                "provider_identity": provider,
+                "account_identity": account,
                 "route_global": getattr(config, "max_concurrent_global", None),
                 "route_client": getattr(config, "max_concurrent_per_client", None),
                 "route_credential": getattr(
@@ -179,6 +229,17 @@ def runtime_capacity_snapshot(server: Any, controllers: Any) -> dict:
                 "model_ceiling": getattr(config, "model_max_concurrent", None),
                 "provider_limits": dict(
                     getattr(config, "provider_limits", {}) or {}),
+                "configured_provider_limits": configured_provider_limits,
+                "effective_provider_limit": provider_limit_effective,
+                "provider_limit_enforced": bool(
+                    provider_limit_effective is not None
+                    and provider_limit_effective > 0),
+                "configured_account_limit": int(
+                    (getattr(config, "client_quotas", {}) or {})
+                    .get(account, {}).get("max_concurrent_requests", 0) or 0),
+                "effective_account_limit": account_limit_effective,
+                "client_quotas": dict(
+                    getattr(config, "client_quotas", {}) or {}),
                 "queue_size": getattr(config, "max_queue_size", None),
                 "queued_per_client": getattr(
                     config, "max_queued_per_client", None),
@@ -191,12 +252,29 @@ def runtime_capacity_snapshot(server: Any, controllers: Any) -> dict:
                 "shared_credential": getattr(
                     budget_config, "max_concurrent_per_credential", None),
             }
+    shared_admission = None
+    if len(shared_budgets) == 1:
+        shared_admission = next(iter(shared_budgets.values())).snapshot()
+    elif shared_budgets:
+        shared_admission = {
+            "available": False,
+            "reason": "multiple independent shared budgets are installed",
+        }
     return {
         "worker_pool": workers,
+        "admission_snapshot_available": bool(entries)
+        and available_routes == len(entries),
+        "available_admission_routes": available_routes,
         "admitted_inflight_streams": active,
         "workers_waiting_for_admission": queued,
         "admission_queue_depth": queued,
         "last_rejection_by_route": rejection_by_route,
+        "last_rejection_scope_by_route": rejection_scope_by_route,
+        "admission_state_by_route": admission_state_by_route,
+        "active_by_client_by_route": active_by_client_by_route,
+        "queued_by_client_by_route": queued_by_client_by_route,
+        "model_capacity_by_route": model_capacity_by_route,
+        "shared_admission": shared_admission,
         "admission_limits_by_route": limits_by_route,
     }
 

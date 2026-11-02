@@ -280,23 +280,56 @@ def fingerprint_manifest(manifest: Dict[str, Any]) -> str:
 
 
 def admission_policy_snapshot(controllers: Dict[str, AdmissionController]) -> dict:
-    """Serialize only installed numeric quota scopes for deployment receipts."""
-    return {
-        name: {
+    """Serialize installed route/provider/account quota scopes.
+
+    Configured provider values and the cap actually installed in the shared
+    budget are deliberately separate: multi-provider fairness may tighten the
+    latter below the former. No credential values or credential identifiers
+    are included.
+    """
+    result = {}
+    for name, controller in controllers.items():
+        config = controller.config
+        budget = controller.shared_budget
+        provider = (getattr(controller, "shared_provider_id", "")
+                    or getattr(controller, "_provider_id", ""))
+        account = getattr(controller, "account", name)
+        raw_provider_limits = dict(getattr(config, "provider_limits", {}) or {})
+        applicable_provider_limits = {
+            key: value for key, value in raw_provider_limits.items()
+            if key.casefold() in {provider.casefold(), name.casefold()}
+        }
+        result[name] = {
+            "provider_identity": provider,
+            "account_identity": account,
             "environment_global": controller.config.max_concurrent_global,
             "environment_client": controller.config.max_concurrent_per_client,
             "environment_credential": getattr(
                 controller.config, "max_concurrent_per_credential", None),
             "model_initial": controller.config.max_concurrent_per_model,
             "model_ceiling": controller.config.model_max_concurrent,
-            "shared_global": (controller.shared_budget.config.max_concurrent_global
-                              if controller.shared_budget is not None else None),
-            "shared_client": (controller.shared_budget.config.max_concurrent_per_client
-                              if controller.shared_budget is not None else None),
+            "configured_provider_limits": applicable_provider_limits,
+            "effective_provider_limit": (
+                budget.effective_provider_limit(provider)
+                if budget is not None else None),
+            "provider_limit_enforced": bool(
+                budget is not None
+                and budget.effective_provider_limit(provider) > 0),
+            "configured_account_limit": int(
+                (getattr(config, "client_quotas", {}) or {})
+                .get(account, {}).get("max_concurrent_requests", 0) or 0),
+            "effective_account_limit": (
+                budget.effective_account_limit(account)
+                if budget is not None else None),
+            "client_quotas": dict(
+                getattr(config, "client_quotas", {}) or {}),
+            "shared_global": (budget.config.max_concurrent_global
+                              if budget is not None else None),
+            "shared_client": (budget.config.max_concurrent_per_client
+                              if budget is not None else None),
             "shared_credential": (getattr(
-                controller.shared_budget.config,
+                budget.config,
                 "max_concurrent_per_credential", None)
-                if controller.shared_budget is not None else None),
+                if budget is not None else None),
         }
-        for name, controller in controllers.items()
-    }
+    return result

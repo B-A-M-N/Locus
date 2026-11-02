@@ -12,6 +12,15 @@ def test_installed_scopes_survive_environment_changes_and_exclude_secrets():
     config = GatewayConfig(
         upstream='http://127.0.0.1:9',
         upstreams={'meta': 'http://127.0.0.1:10', 'staging': 'http://127.0.0.1:11'},
+        environment_providers={
+            'meta': 'meta_model_api',
+            'staging': 'freeinference_staging',
+        },
+        provider_limits={
+            'freeinference': 96,
+            'meta_model_api': 96,
+            'freeinference_staging': 96,
+        },
         max_concurrent_global=24, max_concurrent_per_client=4,
         max_concurrent_per_model=8, model_max_concurrent=8,
         status_api_key='private-receipt-secret',
@@ -28,6 +37,17 @@ def test_installed_scopes_survive_environment_changes_and_exclude_secrets():
     assert all(row['shared_global'] == 24 for row in receipt.values())
     assert all(row['shared_client'] == 16 for row in receipt.values())
     assert all(row['model_ceiling'] == 8 for row in receipt.values())
+    assert receipt['meta']['provider_identity'] == 'meta_model_api'
+    assert receipt['meta']['account_identity'] == 'meta'
+    assert receipt['meta']['configured_provider_limits'] == {
+        'meta_model_api': 96,
+    }
+    # Three provider identities share 24 slots. The fairness policy installs
+    # a 22-slot cap per provider despite the raw configured value of 96.
+    assert receipt['meta']['effective_provider_limit'] == 22
+    assert receipt['meta']['provider_limit_enforced'] is True
+    assert receipt['meta']['configured_account_limit'] == 0
+    assert receipt['meta']['effective_account_limit'] == 0
     assert 'private-receipt-secret' not in json.dumps(receipt)
 
 
@@ -37,3 +57,31 @@ def test_unshared_budget_is_explicitly_absent():
     row = admission_policy_snapshot({'standalone': controller})['standalone']
     assert row['shared_global'] is None
     assert row['shared_client'] is None
+    assert row['effective_provider_limit'] is None
+    assert row['effective_account_limit'] is None
+
+
+def test_runtime_capacity_reports_installed_policy_and_unavailable_routes():
+    from gateway.runtime.server import runtime_capacity_snapshot
+    from gateway.admission import AdmissionController
+
+    controller = AdmissionController(GatewayConfig(
+        provider_id='provider-a',
+        provider_limits={'provider-a': 3},
+    ))
+    controller.shared_provider_id = 'provider-a'
+    controller.account = 'account-a'
+    capacity = runtime_capacity_snapshot(None, {'route-a': controller})
+    assert capacity['admission_snapshot_available'] is True
+    assert capacity['available_admission_routes'] == 1
+    assert capacity['admission_limits_by_route']['route-a'][
+        'provider_identity'] == 'provider-a'
+    assert capacity['admission_limits_by_route']['route-a'][
+        'provider_limit_enforced'] is False
+    assert capacity['admission_state_by_route']['route-a'] == {
+        'draining': False,
+        'shutting_down': False,
+    }
+    unavailable = runtime_capacity_snapshot(None, {})
+    assert unavailable['admission_snapshot_available'] is False
+    assert unavailable['available_admission_routes'] == 0

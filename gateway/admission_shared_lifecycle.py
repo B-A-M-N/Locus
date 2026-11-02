@@ -191,7 +191,10 @@ class SharedAdmissionLifecycleMixin:
                 "last_rejection_reason": self._last_rejection_reason,
                 "hierarchy_levels": {
                     "gateway_wide": "enforced",
-                    "provider": "tracked",
+                    "provider": (
+                        "enforced for configured provider_limits; tracked "
+                        "otherwise"
+                    ),
                     "client": "enforced",
                     "account": (
                         "represented: enforced when a max_concurrent_requests "
@@ -212,6 +215,12 @@ class SharedAdmissionLifecycleMixin:
                     "max_tracked_accounts": MAX_BUDGET_TRACKED_ACCOUNTS,
                     "max_tracked_models": MAX_BUDGET_TRACKED_MODELS,
                     "max_client_key_length": MAX_BUDGET_CLIENT_KEY_LENGTH,
+                    "provider_limits_effective": dict(
+                        self.config.provider_limits or {}),
+                    "client_quotas": dict(
+                        self.config.client_quotas or {}),
+                    "credential_concurrency": getattr(
+                        self.config, "max_concurrent_per_credential", None),
                 },
             }
 

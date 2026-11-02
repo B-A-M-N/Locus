@@ -105,14 +105,15 @@ def test_control_status_uses_published_generation_transport_policy(monkeypatch):
         "connection_reuse_enabled_globally": False,
         "connection_reuse_providers": ["freeinference"],
     }
-    assert status["runtime_capacity"] == {
-        "worker_pool": {"available": False},
-        "admitted_inflight_streams": 0,
-        "workers_waiting_for_admission": 0,
-        "admission_queue_depth": 0,
-        "last_rejection_by_route": {},
-        "admission_limits_by_route": {},
-    }
+    runtime_capacity = status["runtime_capacity"]
+    assert runtime_capacity["worker_pool"] == {"available": False}
+    assert runtime_capacity["admitted_inflight_streams"] == 0
+    assert runtime_capacity["workers_waiting_for_admission"] == 0
+    assert runtime_capacity["admission_queue_depth"] == 0
+    assert runtime_capacity["last_rejection_by_route"] == {}
+    assert runtime_capacity["admission_limits_by_route"] == {}
+    assert runtime_capacity["admission_snapshot_available"] is False
+    assert runtime_capacity["available_admission_routes"] == 0
 
 
 def test_concurrent_stop_requests_run_shutdown_once(monkeypatch):

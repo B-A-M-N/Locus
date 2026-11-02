@@ -105,6 +105,21 @@ class SharedAdmissionPolicyMixin:
                 return max(0, int(limit))
         return 0
 
+    def effective_provider_limit(self, provider: str) -> int:
+        """Return the installed shared provider cap; zero means tracked-only."""
+        with self._lock:
+            return self._provider_limit_locked(self._provider_key(provider))
+
+    def effective_account_limit(self, account: str) -> int:
+        """Return the installed account cap; zero means tracked-only."""
+        with self._lock:
+            return self._account_limit_locked(self._account_key(account))
+
+    def effective_client_limit(self, client: str) -> int:
+        """Return the installed gateway-wide client concurrency cap."""
+        with self._lock:
+            return self._client_limit_locked(self._client_key(client))
+
     def _account_limit_locked(self, account_key: str) -> int:
         """Per-account concurrency limit, or 0 when TRACKED-only.
 
