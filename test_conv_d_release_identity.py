@@ -63,6 +63,18 @@ class ReleaseManifestTests(unittest.TestCase):
         path.write_text(json.dumps(payload), encoding="utf-8")
         return path
 
+    def _write_verified_manifest(self, payload):
+        """Write a manifest that passes the code-identity verification.
+
+        The launcher refuses to publish an identity it cannot verify
+        against the running source, so a manifest under test must either
+        carry the real running identity or deliberately not match it.
+        """
+        payload = dict(payload)
+        payload.setdefault(
+            "code_identity", self.launcher._running_code_identity())
+        return self._write_manifest(payload)
+
     def _with_repo(self, path):
         """Point the launcher's REPO at a temporary tree."""
         original = self.launcher.REPO
@@ -70,7 +82,7 @@ class ReleaseManifestTests(unittest.TestCase):
         self.addCleanup(lambda: setattr(self.launcher, "REPO", original))
 
     def test_manifest_identity_is_published_to_the_environment(self):
-        self._write_manifest({
+        self._write_verified_manifest({
             "source_commit": "a" * 40,
             "release_id": "locus-candidate-aaaaaaaaaaaa",
         })
@@ -84,7 +96,7 @@ class ReleaseManifestTests(unittest.TestCase):
     def test_operator_override_wins_over_the_manifest(self):
         os.environ["LOCUS_BUILD_COMMIT"] = "operator-chosen"
         os.environ["LOCUS_RELEASE_ID"] = "operator-release"
-        self._write_manifest({
+        self._write_verified_manifest({
             "source_commit": "b" * 40,
             "release_id": "manifest-release",
         })
@@ -112,6 +124,52 @@ class ReleaseManifestTests(unittest.TestCase):
         self._with_repo(self.state)
         self.assertEqual(self.launcher.publish_release_identity(), {})
 
+    def test_manifest_claiming_a_different_code_identity_is_withheld(self):
+        """A manifest must not be able to assert an identity it does not have.
+
+        The manifest is a plain file in the release directory. If its
+        claimed code identity does not match the running source, publishing
+        its commit would make the startup receipt assert an identity the
+        release does not have -- the exact property the deployment cutover
+        gate exists to establish. Withholding is the fail-closed
+        direction: the receipt reports "unknown" and the gate fails.
+        """
+        self._write_manifest({
+            "source_commit": "c" * 40,
+            "release_id": "locus-candidate-mismatched",
+            "code_identity": "not-the-running-source-identity",
+        })
+        self._with_repo(self.state)
+        self.assertEqual(self.launcher.publish_release_identity(), {})
+        self.assertNotIn("LOCUS_BUILD_COMMIT", os.environ)
+        self.assertNotIn("LOCUS_RELEASE_ID", os.environ)
+
+    def test_manifest_without_a_code_identity_is_withheld(self):
+        """An unverifiable manifest cannot assert an identity either."""
+        self._write_manifest({
+            "source_commit": "d" * 40,
+            "release_id": "locus-candidate-unverified",
+        })
+        self._with_repo(self.state)
+        self.assertEqual(self.launcher.publish_release_identity(), {})
+        self.assertNotIn("LOCUS_BUILD_COMMIT", os.environ)
+
+    def test_manifest_with_the_matching_code_identity_is_published(self):
+        """The positive case: a genuine manifest still publishes."""
+        actual = self.launcher._running_code_identity()
+        self.assertTrue(actual, "could not compute the running identity")
+        self._write_manifest({
+            "source_commit": "e" * 40,
+            "release_id": "locus-candidate-verified",
+            "code_identity": actual,
+        })
+        self._with_repo(self.state)
+        manifest = self.launcher.publish_release_identity()
+        self.assertEqual(manifest.get("source_commit"), "e" * 40)
+        self.assertEqual(os.environ["LOCUS_BUILD_COMMIT"], "e" * 40)
+        self.assertEqual(os.environ["LOCUS_RELEASE_ID"],
+                         "locus-candidate-verified")
+
     def test_published_identity_reaches_the_startup_receipt(self):
         """The end-to-end consequence: the receipt is no longer 'unknown'.
 
@@ -133,9 +191,19 @@ class ReleaseManifestTests(unittest.TestCase):
         commit = subprocess.run(
             ["git", "-C", str(REPO), "rev-parse", "HEAD"],
             check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+        # The manifest must carry the identity of the code it describes, or
+        # the launcher withholds it (fail-closed).
+        identity = subprocess.run(
+            [sys.executable, "-c",
+             "import sys; sys.path.insert(0, %r);"
+             "from gateway.runtime.deployment_identity import"
+             " startup_build_identity;"
+             "print(startup_build_identity()[1])" % str(snapshot)],
+            check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
         (snapshot / "release_manifest.json").write_text(json.dumps({
             "source_commit": commit,
             "release_id": "locus-candidate-test",
+            "code_identity": identity,
         }), encoding="utf-8")
 
         # The snapshot has no .git, so the gateway cannot resolve its own

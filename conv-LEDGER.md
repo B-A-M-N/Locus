@@ -24,13 +24,21 @@ work packages: `9f2dfde` (clean tree).
 
 | ID | Scope | Worktree | Branch | Base | Status |
 |---|---|---|---|---|---|
-| WP-A | Identity, credentials, configuration | `/home/bamn/locus-wt/conv-A-identity` | `conv/A-identity` | `9f2dfde` | dispatched |
-| WP-B | Admission, execution, accounting | `/home/bamn/locus-wt/conv-B-admission` | `conv/B-admission` | `9f2dfde` | dispatched |
-| WP-C | Streaming, transport, provider adapters | `/home/bamn/locus-wt/conv-C-streaming` | `conv/C-streaming` | `9f2dfde` | dispatched |
-| WP-D | Operational readiness and release | (lead-owned; dedicated worker after A/B/C land) | — | — | pending capacity |
+| WP-A | Identity, credentials, configuration | `/home/bamn/locus-wt/conv-A-identity` | `conv/A-identity` | `9f2dfde` | integrated (`67620f2`) |
+| WP-B | Admission, execution, accounting | `/home/bamn/locus-wt/conv-B-admission` | `conv/B-admission` | `9f2dfde` | integrated (`a65fddf`) |
+| WP-C | Streaming, transport, provider adapters | `/home/bamn/locus-wt/conv-C-streaming` | `conv/C-streaming` | `9f2dfde` | integrated (`9e2c926`) |
+| WP-D | Operational readiness and release | lead-owned (integration checkout) | `feat/security-principal` | `9f2dfde` | integrated (`cb79a90`, `bf71e65`, `16aa44f`, `01889e2`) |
 
-WP-D files remain lead-owned until a dedicated worker is dispatched, so no two
-agents can claim the same path.
+WP-D was executed by the lead in the integration checkout because it owns
+`ops/**` and the deployment contracts, which are the artifacts the release
+procedure itself depends on. No two agents were given the same path.
+
+The delegation harness additionally created its own per-agent git worktrees
+under `.worktrees/` (gitignored). Worker A and Worker B moved into the
+registered `conv-*` worktrees; Worker C was steered there after it initially
+used the harness worktree. Every worker verified its own absolute git root
+and branch before mutating, and the lead confirmed each commit's provenance
+from the worktree before integrating.
 
 ## Exclusive file scope per package
 

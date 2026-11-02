@@ -46,17 +46,58 @@ def load_release_manifest():
     return data
 
 
+def _running_code_identity():
+    """Deterministic identity of the source tree that is actually running."""
+    try:
+        from gateway.runtime.deployment_identity import startup_build_identity
+        _commit, digest = startup_build_identity()
+        return digest
+    except Exception:
+        return ""
+
+
 def publish_release_identity():
     """Publish the staged release identity into the environment.
 
     Only fills in values that are not already set, so an operator's
     explicit ``LOCUS_BUILD_COMMIT`` / ``LOCUS_RELEASE_ID`` always wins.
+
+    The manifest's claimed commit is NOT trusted on its own: a manifest is
+    a plain file in the release directory, so it could claim a commit that
+    does not match the code actually running. Publishing it unchecked would
+    make the startup receipt assert an identity the release does not have,
+    which is exactly the property the cutover gate exists to establish.
+
+    So the manifest's recorded code identity is compared against the
+    identity computed from the running source. They must match, or the
+    identity is withheld and the mismatch is reported. Withholding is the
+    fail-closed direction: the receipt then reports "unknown" and the
+    cutover gate fails loudly instead of passing on a false identity.
     """
     manifest = load_release_manifest()
     if not manifest:
         return {}
     commit = str(manifest.get("source_commit") or "").strip()
     release_id = str(manifest.get("release_id") or "").strip()
+    claimed_identity = str(manifest.get("code_identity") or "").strip()
+
+    if claimed_identity:
+        actual_identity = _running_code_identity()
+        if not actual_identity:
+            print("release identity: UNVERIFIED (could not compute the "
+                  "running source identity); withholding the manifest "
+                  "identity", flush=True)
+            return {}
+        if actual_identity != claimed_identity:
+            print("release identity: MISMATCH (manifest claims %s, running "
+                  "source is %s); withholding the manifest identity"
+                  % (claimed_identity[:16], actual_identity[:16]), flush=True)
+            return {}
+    else:
+        print("release identity: UNVERIFIED (manifest records no code "
+              "identity); withholding the manifest identity", flush=True)
+        return {}
+
     if commit and not os.environ.get("LOCUS_BUILD_COMMIT"):
         os.environ["LOCUS_BUILD_COMMIT"] = commit
     if release_id and not os.environ.get("LOCUS_RELEASE_ID"):
