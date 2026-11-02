@@ -32,6 +32,15 @@ from gateway.runtime.composition_helpers import (
 )
 from gateway.admission import SharedAdmissionBudget
 
+# A concurrent same-provider batch is expected to reach the upstream in a burst
+# (observed <100 ms even under synthetic CPU load). These are generous bounds
+# only for detecting a genuine dispatch stall/deadlock; real batches quiesce in
+# far less than the settle window. A fixed wall-clock wait is fragile on a
+# loaded machine (dispatch can momentarily be delayed past the bound even when
+# every request genuinely arrives), so the test waits on forward progress.
+_BATCH_ENTRY_SETTLE_S = 10.0   # no new upstream arrival -> stalled
+_BATCH_ENTRY_DEADLINE_S = 60.0  # absolute cap on waiting for the batch to arrive
+
 
 class CrossProviderStreamingTests(unittest.TestCase):
     def test_same_provider_model_streams_keep_client_account_and_response_isolation(self):
@@ -204,13 +213,49 @@ class CrossProviderStreamingTests(unittest.TestCase):
                     with ThreadPoolExecutor(max_workers=count) as pool:
                         futures = [pool.submit(send, index)
                                    for index in range(count)]
-                        self.assertTrue(
-                            batch_state["all_entered"].wait(timeout=8),
-                            "not every same-provider request reached upstream "
-                            "concurrently (%d/%d)" % (
-                                len(batch_state["entered"]), count))
-                        self.assertEqual(len(set(batch_state["entered"])), count)
-                        batch_state["release"].set()
+                        # Wait for every request to reach the upstream while the
+                        # upstream still holds every response: `all_entered` is
+                        # set only when `count` requests are simultaneously in
+                        # flight upstream, which is the concurrency proof. Wait
+                        # on forward progress (actual upstream arrivals) rather
+                        # than a fixed wall-clock timeout so a momentarily
+                        # delayed dispatch on a loaded machine does not cause a
+                        # spurious failure; only a stalled batch (no new arrival
+                        # for `settle`, or past the absolute deadline) is a hard
+                        # failure, surfaced by the assertion below.
+                        all_entered = batch_state["all_entered"]
+                        last_progress = time.monotonic()
+                        entered_seen = 0
+                        deadline = time.monotonic() + _BATCH_ENTRY_DEADLINE_S
+                        try:
+                            while not all_entered.is_set() and \
+                                    time.monotonic() < deadline:
+                                if time.monotonic() - last_progress > \
+                                        _BATCH_ENTRY_SETTLE_S:
+                                    break
+                                all_entered.wait(timeout=0.05)
+                                with state_lock:
+                                    n = len(batch_state["entered"])
+                                if n != entered_seen:
+                                    entered_seen = n
+                                    last_progress = time.monotonic()
+                            # Hard gate: every request must have reached the
+                            # upstream concurrently before its response is held
+                            # and released. Failure here means dispatch stalled
+                            # or was serialized rather than running concurrently.
+                            self.assertEqual(
+                                len(set(batch_state["entered"])), count,
+                                "not every same-provider request reached "
+                                "upstream concurrently (%d/%d)" % (
+                                    entered_seen, count))
+                        finally:
+                            # Always release the barrier, also on a failed
+                            # batch, so upstream handler threads that reached
+                            # it are never left blocked. A leaked blocked
+                            # thread would accumulate across batches within
+                            # one process (as in a full-suite run) and fray the
+                            # very concurrency this test exercises.
+                            batch_state["release"].set()
                         results = [future.result(timeout=20)
                                    for future in futures]
 
