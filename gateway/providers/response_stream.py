@@ -45,20 +45,17 @@ class _IncrementalLegacyVerdict:
         if self._dead:
             return
         try:
+            from gateway.streaming_sse import _find_sse_boundary
             self._pending.extend(chunk or b"")
             while True:
-                boundary = self._pending.find(b"\n\n")
-                crlf = self._pending.find(b"\r\n\r\n")
-                if crlf >= 0 and (boundary < 0 or crlf < boundary):
-                    boundary, separator = crlf, 4
-                elif boundary >= 0:
-                    separator = 2
-                else:
+                found = _find_sse_boundary(self._pending, 0)
+                if found is None:
                     if len(self._pending) > self._max_event_size:
                         raise StreamFrameTooLarge(
                             "upstream SSE event exceeded %d bytes"
                             % (self._max_event_size,))
                     return
+                boundary, separator = found
                 if boundary + separator > self._max_event_size:
                     raise StreamFrameTooLarge(
                         "upstream SSE event exceeded %d bytes"
@@ -80,6 +77,50 @@ class _IncrementalLegacyVerdict:
             # Whole-byte parity: a transport framing failure here never
             # fails the attempt by itself; the verdict so far stands and
             # the adapter verdict below still applies.
+            self._dead = True
+
+    def finalize(self) -> None:
+        """End-of-stream flush mirroring the whole-byte oracle's EOF scan.
+
+        Applies the shared boundary rule with ``eof=True`` to the
+        bytes already read but never framed (a trailing lone CR can no
+        longer be half of a split CRLF): a terminal marker completed
+        only by the final boundary counts, exactly like the replay.
+        Genuinely unterminated tail data is discarded, never an event.
+        Never raises; on any fault the verdict so far stands.
+        """
+        if self._dead:
+            return
+        try:
+            from gateway.streaming_sse import _find_sse_boundary
+            pending = self._pending
+            consumed = 0
+            scan_from = 0
+            while scan_from < len(pending):
+                found = _find_sse_boundary(pending, scan_from, eof=True)
+                if found is None:
+                    break
+                boundary, separator = found
+                end = boundary + separator
+                if end - consumed > self._max_event_size:
+                    self._dead = True
+                    return
+                event = bytes(pending[consumed:end])
+                consumed = end
+                scan_from = end
+                if not event:
+                    continue
+                try:
+                    done, bad = self._terminal_result(
+                        event, self._endpoint)
+                except Exception:
+                    continue
+                if done:
+                    self.done = True
+                if bad:
+                    self.bad = True
+            del pending[:]
+        except Exception:
             self._dead = True
 
 
@@ -279,6 +320,17 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
                         break
                     events.append(extra)
                     break
+            else:
+                # The pull ran to upstream EOF without a terminal break
+                # or a cap stop: flush the incremental legacy verdict
+                # through the same end-of-stream scan the whole-byte
+                # oracle applies, so a terminal marker completed only by
+                # the final boundary (e.g. a trailing lone CR) agrees
+                # with a replay. Skipped on any early stop or read
+                # fault: the verdict so far stands there, as before.
+                if (box.outcome == "completed"
+                        and legacy_verdict is not None):
+                    legacy_verdict.finalize()
         except StreamFrameTooLarge as exc:
             events.append(
                 StreamEvent(
