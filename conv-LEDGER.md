@@ -108,3 +108,32 @@ Writable (exclusive to WP-C):
 5. Test load is limited to focused groups and declared impact groups. The
    lead runs the single full suite and endurance profile once, at the end,
    against a frozen source identity.
+
+## Findings and dispositions
+
+| # | Finding | Package | Disposition |
+|---|---|---|---|
+| F-1 | A `shared_budget.release()` fault raised during TERMINAL settlement rolled the local counters back but left the gateway-wide slot charged, with its only handle on the holder the caller then dropped. No drain could reclaim it: a permanent concurrency-slot leak. | WP-B | **FIXED** (`a65fddf`). The fix reuses the controller's EXISTING stranded-reservation stash — a reachable owner holding no capacity accounting — so the next admission drain or an explicit reconcile re-releases the slot exactly once through the budget's own `_released` guard. No new policy owner; the fail-closed propagation contract is unchanged. Regression: `test_conv_b_settlement_stranded.py`. |
+| F-2 | The passthrough adapter's `interpret_stream` used its own SSE boundary scan, which did not recognize all SSE line terminators, so a CRLF-framed `[DONE]` did not complete the stream. | WP-C | **FIXED** (`9e2c926`). It now uses the shared SSE boundary owner `gateway/streaming_sse.py::_find_sse_boundary` — the single framing authority — rather than a second scan. |
+| F-3 | A heartbeat-only SSE keepalive on the passthrough route was classified as a complete result. | WP-C | **FIXED** (`9e2c926`). A keepalive is not an inference result; it is now incomplete, never success. Raw non-SSE bodies still complete on a clean EOF. |
+| F-4 | The incremental legacy verdict scan disagreed with the whole-byte oracle at EOF. | WP-C | **FIXED** (`9e2c926`). The incremental scan now uses the shared boundary rule and gains an EOF flush, so it agrees with the oracle exactly. |
+| F-5 | Caller authentication, principal scopes, provider/account binding, key lifecycle, effective configuration and operator authorization. | WP-A | **VERIFIED NON-ISSUE.** The worker probed stale promotion, revoked/quarantined/expired binding, secret-free identity snapshots, 401/403 before body read, and secret-free error text: all were already enforced. It added 10 negative-case regressions (`test_conv_a_identity_negatives.py`) to lock those properties so a later change cannot silently reopen them. Zero source edits. |
+| F-6 | An immutable release snapshot has no Git metadata, so the gateway resolved its commit as `unknown` and its release ID as `unknown`. The deployment plan's own cutover gate requires the receipt to carry the expected source identity and release ID, so a staged candidate could never satisfy the gate it is required to pass. | WP-D | **FIXED** (`cb79a90`). `ops/stage_release.py` stages an immutable release and writes `release_manifest.json`; `ops/launch_locus.py` publishes that identity at startup. |
+| F-7 | A `release_manifest.json` is a plain file, so it could claim a commit that does not describe the running code. The launcher published that claim unchecked. | WP-D, reviewer-confirmed (P2) | **FIXED** (`289e117`). The launcher compares the manifest's recorded code identity against the identity computed from the running source; on a mismatch (or a missing recorded identity) it withholds the identity and reports it. Withholding is fail-closed: the receipt reports `unknown` and the cutover gate fails loudly. |
+| F-8 | The browser-smoke gate imported `gateway` from `sys.path`. An unrelated installed distribution can claim that name, so the gate either died with a confusing ImportError or could exercise the wrong package and report a pass. | WP-D | **FIXED** (`01889e2`). The gate prefers an already-importable Locus gateway (the installed wheel, or the snapshot on `PYTHONPATH`) and falls back to its own tree only when nothing else provides Locus's submodules. |
+| F-9 | `ops/test_impact.py` only PRINTS each group's pytest command; it does not execute it. `--check` validates that the manifest paths exist, so a printed command is not evidence that a suite passed. | WP-D | **FIXED** (`289e117`, `ops/run_impact_groups.py`). A new runner executes each declared group's command and reports the real counts. |
+| F-10 | A text-free terminal (`response.completed` with an empty `output` array and no usage block) carries no text of its own — the answer was already delivered in earlier delta frames. The legacy event-only no-progress rule asks "does THIS frame carry output text or usage?", which is always "no" for such a terminal, so it withheld a COMPLETE and genuine stream and the gateway answered 502 instead of relaying it. | Lead (found by the independent reviewer) | **FIXED** (`08e5927`). The attempt's incremental evidence positively records genuine output (answer text or tool calls); when it does, the accumulation is authoritative and the event-only fallback must not re-withhold the terminal. The stub judgment still runs FIRST: a confirmed stub phrase still withholds, a suspected one still releases with telemetry, and a terminal with NO preceding output still withholds (fail closed). |
+| F-11 | The live service's readiness 503 (numeric admission routes `"0".."6"`). | Lead | **FIXED in source, not deployed.** Root cause was a `MappingProxyType` admission map mis-read as a non-`dict`, so route names were reported as integer indices. Fixed at HEAD; the live instance still runs the pre-fix release `e41b70da` and needs an authorized deployment. |
+| F-12 | The operator control plane (drain/resume) had never been exercised against a real gateway process. | WP-D | **VERIFIED by construction.** `ops/probe_operator_control_plane.py` starts a real gateway on a separate port with separate state and synthetic credentials, then drives `locus status` / `pause` / `resume` over the authenticated local control socket: all three exit 0. |
+
+### Dispositions that are explicitly NOT fixes
+
+- **The precommit stub protection was not weakened.** The 91-test precommit
+  group stays green, and the new regression pins that a confirmed stub
+  phrase in the accumulation still withholds while a suspected one still
+  releases with telemetry.
+- **No limit was weakened and no replay was added.** The stranded-slot fix
+  only makes an existing reclaim path reachable.
+- **The live service was not touched.** No restart, no configuration
+  change, no live provider traffic, no push.
+
