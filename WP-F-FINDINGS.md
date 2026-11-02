@@ -2,7 +2,7 @@
 
 ## Executive Summary
 
-**Determination: NOT A PRODUCT DEFECT**  
+**Determination: NOT A PRODUCT DEFECT**
 The intermittent HTTP 502 errors in `test_sse_terminal_seen_then_downstream_rst_is_not_end_to_end_success` are **TEST HARNESS ARTIFACTS** from the confounded bisect measurement, not genuine gateway defects.
 
 ## Investigation Methodology
@@ -25,7 +25,7 @@ for i in {1..6}; do pytest ... & done; wait
 ```
 **Result:** 18/18 PASS across 3 runs. No 502 errors observed.
 
-**CPU contention tests:**  
+**CPU contention tests:**
 Cannot reproduce the 502 error even under deliberate concurrent load that should trigger timing races if they existed.
 
 ### 2. Mechanism Analysis
@@ -44,7 +44,7 @@ Cannot reproduce the 502 error even under deliberate concurrent load that should
 
 Per `gateway/runtime/http_response.py:436-502`:
 - Line 453: Upstream redirect rejected → 502
-- Line 485: Incomplete/transport error → 502  
+- Line 485: Incomplete/transport error → 502
 - Line 496/502: `wire = status if status > 0 else 502` (fallback when status ≤ 0)
 
 **Analysis:** The test's loopback upstream successfully sends 200 and complete SSE frames. For the gateway to return 502, one of these must occur:
@@ -73,19 +73,19 @@ When `git checkout` runs while Python tests are executing:
 
 Created `test_wp_f_precommit_race.py` with three focused regression tests:
 
-1. **`test_terminal_immediate_then_hold_commits_200`** (line 25)  
-   Upstream sends complete terminal immediately, then holds connection.  
-   **Assertion:** `response.status == 200` (never 502)  
+1. **`test_terminal_immediate_then_hold_commits_200`** (line 25)
+   Upstream sends complete terminal immediately, then holds connection.
+   **Assertion:** `response.status == 200` (never 502)
    **Result:** 20/20 PASS
 
-2. **`test_rst_before_precommit_completes_does_not_report_success`** (line 117)  
-   Client RSTs before precommit gate commits headers (no terminal sent).  
-   **Assertion:** Gateway records as non-success (client_disconnected/uncertain/incomplete)  
+2. **`test_rst_before_precommit_completes_does_not_report_success`** (line 117)
+   Client RSTs before precommit gate commits headers (no terminal sent).
+   **Assertion:** Gateway records as non-success (client_disconnected/uncertain/incomplete)
    **Result:** PASS - confirmed fail-closed behavior
 
-3. **`test_terminal_then_rst_during_read_records_terminal_evidence`** (line 195)  
-   Terminal delivered, client reads it, then RSTs (mirrors original test).  
-   **Assertion:** Gateway records terminal_event_present=true, appropriate outcome  
+3. **`test_terminal_then_rst_during_read_records_terminal_evidence`** (line 195)
+   Terminal delivered, client reads it, then RSTs (mirrors original test).
+   **Assertion:** Gateway records terminal_event_present=true, appropriate outcome
    **Result:** PASS - evidence correctly preserved
 
 **All tests pass consistently.** The precommit gate's behavior is correct and deterministic.
@@ -98,7 +98,7 @@ Created `test_wp_f_precommit_race.py` with three focused regression tests:
 - **Verification:** test_precommit_failclosed.py, test_precommit_watchdog_storm.py all pass
 
 ### Streaming Classification (gateway/runtime/http_streaming.py)
-- **Status:** No defects found  
+- **Status:** No defects found
 - **Evidence:** Lines 249-301 correctly classify terminal events and commit on legitimate terminals
 - **Verification:** Created tests verify classification under held connections
 
@@ -126,7 +126,7 @@ Created `test_wp_f_precommit_race.py` with three focused regression tests:
 
 ### Evidence Summary
 - **0/38 test runs failed** in isolation
-- **0/18 concurrent test runs failed** under deliberate CPU load  
+- **0/18 concurrent test runs failed** under deliberate CPU load
 - **All precommit/delivery/streaming tests pass** consistently
 - **All edge cases verified** with deterministic regressions
 
@@ -143,7 +143,7 @@ Verified no regressions:
 python3 ops/test_impact.py precommit --check
 # PASS: all 4 test paths exist
 
-# HTTP delivery group (3 paths)  
+# HTTP delivery group (3 paths)
 python3 ops/test_impact.py http_delivery --check
 # PASS: all 3 test paths exist
 

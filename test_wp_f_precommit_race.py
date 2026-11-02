@@ -38,26 +38,26 @@ CLIENT_SECRET = _streaming.CLIENT_SECRET
 
 class PrecommitRaceTests(unittest.TestCase):
     """Precommit gate behavior under held-open upstream and downstream RST."""
-    
+
     def setUp(self):
         self.parent = _streaming.LiveStreamingTests()
         self.parent.setUp()
-    
+
     def tearDown(self):
         if hasattr(self, 'parent'):
             self.parent.tearDown()
-    
+
     def test_terminal_immediate_then_hold_commits_200(self):
         """Upstream terminal sent immediately, then held open: headers commit 200.
-        
+
         This is the EXPECTED behavior: when a legitimate terminal event
         arrives, the precommit gate should commit headers immediately,
         even if the upstream then holds the connection open.
-        
+
         Failure mode: If this produces 502, there's a genuine defect.
         """
         release_upstream = threading.Event()
-        
+
         def completed_then_hold(_hit, handler):
             events = [
                 ("response.created", {"type": "response.created",
@@ -81,32 +81,32 @@ class PrecommitRaceTests(unittest.TestCase):
             # Hold connection open for 2s after sending terminal
             release_upstream.wait(timeout=2.0)
             return None
-        
+
         with mock.patch.dict(os.environ, {"FI_GW_ALLOW_LOOPBACK_HTTP": "1"}):
             with running_upstream(completed_then_hold) as upstream:
                 from gateway.providers.freeinference import FreeInferenceAdapter
                 gateway = self.parent._start(
                     upstream, adapter=FreeInferenceAdapter(),
                     adapter_terminal_detection=True)
-                
+
                 conn = http.client.HTTPConnection("127.0.0.1", gateway.port, timeout=5)
                 body = json.dumps({
                     "model": "MiniMax-M3.1-Flash", "input": "Reply OK.",
                     "stream": True,
                 }).encode()
-                
+
                 conn.request("POST", "/v1/responses", body=body, headers={
                     "Content-Type": "application/json",
                     "Accept": "text/event-stream",
                     "X-FI-Gateway-Credential": CLIENT_SECRET,
                     "X-Request-ID": "wp-f-terminal-immediate",
                 })
-                
+
                 response = conn.getresponse()
                 # CRITICAL ASSERTION: Must be 200, never 502
                 self.assertEqual(response.status, 200,
                                 "Terminal sent immediately must commit 200, not 502")
-                
+
                 # Read the terminal event
                 received = b""
                 deadline = time.monotonic() + 3
@@ -117,7 +117,7 @@ class PrecommitRaceTests(unittest.TestCase):
                     if not chunk:
                         break
                     received += chunk
-                
+
                 self.assertIn(b"event: response.completed", received)
                 conn.close()
                 release_upstream.set()
@@ -126,17 +126,17 @@ class PrecommitRaceTests(unittest.TestCase):
 
     def test_rst_before_precommit_completes_does_not_report_success(self):
         """Downstream RST arriving before precommit commits: fail closed, not success.
-        
+
         If the client disconnects (RST) BEFORE the precommit gate commits
         headers, the gateway must NOT report this as a successful delivery.
         It should be recorded as client_disconnected, and admission/credential
         lease must be released exactly once.
-        
+
         This test deliberately sends NO terminal event so the gate holds,
         then RSTs before the hold expires.
         """
         client_sent_rst = threading.Event()
-        
+
         def no_terminal_hold(_hit, handler):
             # Send only partial events, no terminal
             events = [
@@ -155,30 +155,30 @@ class PrecommitRaceTests(unittest.TestCase):
             # Wait for client RST
             client_sent_rst.wait(timeout=5.0)
             return None
-        
+
         with mock.patch.dict(os.environ, {"FI_GW_ALLOW_LOOPBACK_HTTP": "1"}):
             with running_upstream(no_terminal_hold) as upstream:
                 from gateway.providers.freeinference import FreeInferenceAdapter
                 gateway = self.parent._start(
                     upstream, adapter=FreeInferenceAdapter(),
                     adapter_terminal_detection=True)
-                
+
                 conn = http.client.HTTPConnection("127.0.0.1", gateway.port, timeout=5)
                 body = json.dumps({
                     "model": "MiniMax-M3.1-Flash", "input": "Send incomplete.",
                     "stream": True,
                 }).encode()
-                
+
                 conn.request("POST", "/v1/responses", body=body, headers={
                     "Content-Type": "application/json",
                     "Accept": "text/event-stream",
                     "X-FI-Gateway-Credential": CLIENT_SECRET,
                     "X-Request-ID": "wp-f-rst-before-commit",
                 })
-                
+
                 # Give the upstream a moment to send its incomplete data
                 time.sleep(0.1)
-                
+
                 # RST immediately - before precommit can commit
                 sock = conn.sock
                 if sock:
@@ -187,12 +187,12 @@ class PrecommitRaceTests(unittest.TestCase):
                     sock.close()
                 client_sent_rst.set()
                 conn.close()
-                
+
                 # Check the gateway's recorded outcome
                 time.sleep(0.3)
                 entries = [x for x in gateway.log_entries()
                            if x.get("incoming_request_id") == "wp-f-rst-before-commit"]
-                
+
                 self.assertEqual(len(entries), 1, "Exactly one request record")
                 row = entries[0]
                 # Must NOT be reported as success
@@ -204,22 +204,22 @@ class PrecommitRaceTests(unittest.TestCase):
                              {"client_disconnected", "upstream_response_incomplete",
                               "uncertain_outcome"},
                              f"RST before commit outcome: {outcome}")
-                
+
                 gateway.stop()
-    
+
     def test_terminal_then_rst_during_read_records_terminal_evidence(self):
         """Terminal delivered, then RST during read: evidence shows terminal seen.
-        
+
         This mirrors the original failing test scenario:
         - Upstream sends complete terminal
         - Client reads until it sees the terminal
         - Client sends RST
-        
+
         The gateway must record that the terminal was observed, and the
         final outcome should reflect this (not falsely report as incomplete).
         """
         release_upstream = threading.Event()
-        
+
         def completed_then_hold(_hit, handler):
             events = [
                 ("response.created", {"type": "response.created",
@@ -242,34 +242,34 @@ class PrecommitRaceTests(unittest.TestCase):
             handler.wfile.flush()
             release_upstream.wait(timeout=3.0)
             return None
-        
+
         with mock.patch.dict(os.environ, {"FI_GW_ALLOW_LOOPBACK_HTTP": "1"}):
             with running_upstream(completed_then_hold) as upstream:
                 from gateway.providers.freeinference import FreeInferenceAdapter
                 gateway = self.parent._start(
                     upstream, adapter=FreeInferenceAdapter(),
                     adapter_terminal_detection=True)
-                
+
                 conn = http.client.HTTPConnection("127.0.0.1", gateway.port, timeout=5)
                 body = json.dumps({
                     "model": "MiniMax-M3.1-Flash", "input": "Reply OK.",
                     "stream": True,
                 }).encode()
-                
+
                 conn.request("POST", "/v1/responses", body=body, headers={
                     "Content-Type": "application/json",
                     "Accept": "text/event-stream",
                     "X-FI-Gateway-Credential": CLIENT_SECRET,
                     "X-Request-ID": "wp-f-terminal-then-rst",
                 })
-                
+
                 sock = conn.sock
                 response = conn.getresponse()
-                
+
                 # Must get 200, never 502
                 self.assertEqual(response.status, 200,
                                 "Must commit 200 when terminal is present")
-                
+
                 # Read until terminal seen
                 received = b""
                 deadline = time.monotonic() + 5
@@ -280,9 +280,9 @@ class PrecommitRaceTests(unittest.TestCase):
                     if not chunk:
                         break
                     received += chunk
-                
+
                 self.assertIn(b"event: response.completed", received)
-                
+
                 # Now RST
                 if sock:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
@@ -290,12 +290,12 @@ class PrecommitRaceTests(unittest.TestCase):
                     sock.close()
                 conn.close()
                 release_upstream.set()
-                
+
                 # Check evidence
                 time.sleep(0.3)
                 entries = [x for x in gateway.log_entries()
                            if x.get("incoming_request_id") == "wp-f-terminal-then-rst"]
-                
+
                 self.assertEqual(len(entries), 1)
                 row = entries[0]
                 self.assertTrue(row.get("terminal_event_present"),
@@ -308,7 +308,7 @@ class PrecommitRaceTests(unittest.TestCase):
                     # If recorded as disconnect, evidence must show terminal was seen
                     self.assertEqual(row.get("delivery_evidence"),
                                    "upstream_terminal_seen_downstream_disconnected")
-                
+
                 gateway.stop()
 
 
