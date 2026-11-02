@@ -40,10 +40,10 @@ The `/responses` canonicalization happens at the edge (`handler_request.py`),
 so every existing authorization, model routing, session, accounting, and
 receipt stage stays shared with the `/v1` surface.
 
-The gateway's default bind is loopback (`LOCUS_BIND` defaults to
-`127.0.0.1`). `LOCUS_BIND` is a configuration value, so a deployment that
-widens it is a deliberate operator choice, not a property of the client
-contract.
+The gateway binds loopback only. `gateway/config_validation.py` rejects any
+bind outside `127.0.0.1`, `::1`, and `localhost` before the listener opens,
+so a non-loopback deployment requires an explicitly authenticated
+deployment rather than a configuration value alone.
 
 ## 2. How a client obtains and supplies its gateway credential
 
@@ -185,6 +185,24 @@ so they are not mistaken for verified interface facts.
 - A model id appearing in a client's own configuration is not evidence of a
   configured Locus target. The routable catalog comes from
   `GET /v1/models`.
+- **Claude Sonnet 4.5 is not a configured Locus target in this deployment.**
+  The Anthropic-compatible surface is present at `/anthropic` (base path
+  `http://127.0.0.1:18769/anthropic`) and serves the Anthropic dialect, but
+  the model catalog it returns is the same one the primary environment
+  serves. As observed against the running gateway, `GET /v1/models` and
+  `GET /anthropic/v1/models` both return the same 10 models
+  (`glm-5.1`, `glm-5.2`, `glm-5.3`, `glm-5.3-flash`, `kimi-k2.7-code`,
+  `kimi-k2.7-code-highspeed`, `qwen3.6-35b`, `deepseek-v4-flash`,
+  `minimax-m3.1-flash`, `bge-m3`), and none of them is a Claude model.
+  `claude-sonnet-4-5` and `claude-sonnet-4-5-20250929` are both absent.
+  A request naming an unconfigured model fails loudly: the router raises
+  `UnknownRequestModelError`, which `gateway/router/execution.py` maps to
+  HTTP 404 `model_not_routed`. It is never silently replaced by a
+  catalogued model.
+  Consequently, a client configured with a Claude model id against Locus
+  will get a 404, not a different model. Exposing a Claude target requires
+  an operator to configure a provider that actually serves it; Locus does
+  not synthesize one.
 - An unauthenticated status GET cannot prove dashboard integration; the
   status API returns 401 without the operator credential.
 - A successful HTTP response without valid terminal evidence is not a
