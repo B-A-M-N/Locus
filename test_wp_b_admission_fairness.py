@@ -100,35 +100,31 @@ def tearDownModule():
 # ===========================================================================
 # Genuine defect (failing-first) locality note.
 # ===========================================================================
-# The one gap found on the current code is a mid-``_admit`` local-bookkeeping
-# exception (inside ``AdmissionReservationMixin._admit``) that strands the
+# The one gap found on the current code was a mid-``_admit`` local-bookkeeping
+# exception (inside ``AdmissionReservationMixin._admit``) that stranded the
 # already-committed shared reservation and partially-applied local counters:
-# ``entry._shared_reservation`` is only bound AFTER the local-mutation block,
-# so nothing can ever release the slot and the controller is left permanently
-# at capacity. Reproduced failing-first on current code:
+# ``entry._shared_reservation`` was only bound AFTER the local-mutation block,
+# so nothing could ever release the slot and the controller was left
+# permanently at capacity. Reproduced failing-first on the pre-fix code:
 #
 #   injected fault in _record_client_total -> gateway_active=1, active_count=1
-#   (both leak permanently; a fresh acquire is poisoned)
+#   (both leaked permanently; a fresh acquire was poisoned)
 #
-# ``_admit`` lives in ``gateway/admission_reservation.py``, which is OUTSIDE
-# this worker's writable set. Per the task contract ("editing anything else
-# will be REJECTED at integration"), the fix is NOT patched here; it is filed
-# as an INTERFACE-CHANGE REQUEST in the final report. The regression test
-# below is committed SKIPPED so the defect stays visible and verified without
-# breaking the green suite; the instant ``_admit`` gains the conservation
-# wrap, removing the skip must turn the test green.
+# The fix lands in ``gateway/admission_reservation.py``: the shared reservation
+# is bound to the ticket BEFORE any local bookkeeping and the post-reservation
+# window is transactional -- a failure rolls back all local counters/state and
+# releases the shared slot exactly once, so an admission that fails holds
+# neither a shared reservation nor a local slot. These conservation tests
+# verify the fix and fail deterministically against the pre-fix file.
 # ===========================================================================
-@unittest.skip(
-    "Fix requires editing gateway/admission_reservation.py (outside WP-B "
-    "ownership). Interface-change request filed; on merge, remove this skip "
-    "and the conservation assertions must pass.")
 class TestAdmitExceptionConservation(unittest.TestCase):
     """Fault during ``_admit``'s local bookkeeping must conserve capacity.
 
-    On the CURRENT code a failure inside ``AdmissionReservationMixin._admit``'s
-    local-mutation block strands the already-committed shared reservation and
-    the partially-applied local counters (``entry._shared_reservation`` is only
-    bound AFTER the block), leaving the controller permanently at capacity.
+    A failure inside ``AdmissionReservationMixin._admit``'s local-mutation
+    block must strand neither the already-committed shared reservation nor the
+    partially-applied local counters (``entry._shared_reservation`` is bound
+    BEFORE the block so the failure path can release it exactly once), leaving
+    the controller usable and at zero capacity.
     """
 
     def _fresh(self, shared: bool = True):
