@@ -186,6 +186,7 @@ Final candidate and endurance runs are against the SAME frozen source identity.
 |---|---|---|
 | `candidate` | `876b01381b7b6e4d` (HEAD `60467da`) | **11/11 gates PASS** — `packaging-manifest`, `runaway-guard-source`, `runaway-guard-wheel`, `pytest-full` (**PASS_WITH_OPTIONAL_SKIPS**), `standalone-acceptance` (13/13), `candidate-wheel`, `wheel-reproducibility`, `installed-wheel-environment`, `installed-wheel-install`, `installed-wheel-smoke`, `browser-smoke`, `snapshot-integrity`. **2,539 passed, 0 failed, 0 timed out, 1 optional skip** (the cross-repository SeqPass integration, `SEQPASS_REPO` unset), **0 required skips**. `missing_or_unqualified_gates: []`. Level: `locally release-qualified-with-skips`. |
 | `candidate` (post-review-fix) | `321840b9a8bca24e73faf27f` (HEAD `98ee6e8`) | **11/11 gates PASS** on the same 11 gates, including `pytest-full` (**PASS_WITH_OPTIONAL_SKIPS**) and `standalone-acceptance` (13/13). **2,545 passed, 0 failed, 0 timed out, 1 optional skip**, **0 required skips**. `missing_or_unqualified_gates: []`. Level: `locally release-qualified-with-skips`. |
+| `candidate` (**FINAL**, delivered source) | `9ad4e565aceedf3271b66eb6` (HEAD `bafc2e7`) | **11/11 gates PASS** — `packaging-manifest`, `runaway-guard-source`, `runaway-guard-wheel`, `pytest-full` (**PASS_WITH_OPTIONAL_SKIPS**), `standalone-acceptance` (13/13), `candidate-wheel`, `wheel-reproducibility`, `installed-wheel-environment`, `installed-wheel-install`, `installed-wheel-smoke`, `browser-smoke`, `snapshot-integrity`. **2,546 passed, 0 failed, 0 timed out, 1 optional skip** (cross-repository SeqPass, `SEQPASS_REPO` unset), **0 required skips**. `missing_or_unqualified_gates: []`. Level: `locally release-qualified-with-skips`. |
 | `endurance` | same source | **3/3 gates PASS** — `mixed-provider-soak` (five-minute 128-caller soak against loopback mocks), `cancellation-regressions`, `resource-leak-regressions`. `missing_or_unqualified_gates: []`. Level: `locally release-qualified`. |
 | `endurance` (post-review-fix) | `321840b9a8bca24e73faf27f` | **3/3 gates PASS** — `mixed-provider-soak` (305.11 s), `cancellation-regressions`, `resource-leak-regressions`. `missing_or_unqualified_gates: []`. Level: `locally release-qualified`. |
 
@@ -205,6 +206,14 @@ What was established:
 `deployment_qualified` is `false` in both reports by design: it records that no authorized production deployment has occurred, not that the source failed a gate.
 
 The endurance soak uses `benchmarks/benchmark_mixed_providers.py`, which binds mock upstreams to `127.0.0.1` with synthetic keys. It sends no live provider traffic and consumes no inference quota. Its results are **synthetic** and do not qualify live-provider latency.
+
+### Staged release identity — verified at the final source
+
+A release was staged from the final commit with `ops/stage_release.py` and its identity was verified end to end:
+
+- The staged manifest records `source_commit = bafc2e79e57ad34eefc814d0f9e8f04d01323365`, `release_id = locus-bafc2e79e57a`, and `code_identity = 244a2af69db98bb7bf94a9816cf19e7a9feaaeba979634671ac47ec0f3aac7dc`.
+- The source tree's own digest, computed by `gateway.runtime.deployment_identity.startup_build_identity()`, is the **same** `244a2af69db98bb7bf94a981...`. The staged release therefore describes the code it actually contains.
+- The launcher's fail-closed behavior was exercised against the real staged directory, not a mock: an honest manifest publishes the identity; a manifest whose `code_identity` is altered is **withheld** ("MISMATCH ... withholding the manifest identity"); a manifest with no `code_identity` is **withheld** ("UNVERIFIED ... withholding the manifest identity"); restoring the original manifest re-publishes. All four cases behaved as specified, so the cutover gate cannot pass on a false identity.
 
 ### Live service note (2026-11-02 11:12 and 14:18)
 
