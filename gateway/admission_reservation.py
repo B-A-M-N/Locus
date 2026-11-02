@@ -37,45 +37,131 @@ class AdmissionReservationMixin:
                 raise _SharedReservationDenied(
                     decision.rejection_reason or "gateway_capacity"
                 )
-        self._active_count += 1
-        self._active_by_priority[priority] += 1
-        self._client_inflight[client] += 1
-        self._record_client_total(client)
-        canonical = self._model_key(model)
-        self._active_by_model[canonical] += 1
-        # A live reservation materialises the model's limit entry: the
-        # read-only _model_limit() default must not grow state for models
-        # never admitted, but an admitted model must appear in
-        # get_status()["model_capacity"] and must be pinned against eviction.
-        self._model_limits.setdefault(
-            canonical,
-            max(
-                1,
-                self.config.max_concurrent_per_model
-                or self.config.max_concurrent_global,
-            ),
-        )
-        self._touch_model(canonical)
-        # The shared reservation is now committed: bind it to the ticket so
-        # release() frees it exactly once, in the same place the controller
-        # frees its own capacity (an exception path that releases the
-        # controller's slot also releases the shared slot; they cannot
-        # diverge because the ticket is the single release authority).
-        if shared_reservation is not None and entry is not None:
-            entry._shared_reservation = shared_reservation
-        elif shared_reservation is not None:
-            # No ticket to carry it (should not happen); release immediately
-            # so the shared slot never leaks.
-            self.shared_budget.release(shared_reservation)
-        recovery_probe = self._route(model).begin_attempt(self._clock())
-        if entry is not None:
-            entry._recovery_probe = recovery_probe
-        self._total_requests += 1
-        self._recent_request_times.append(self._clock())
-        if entry is not None:
-            entry._admission_state = "admitted"
-            entry._admitted_monotonic = self._clock()
-            entry._client = client
-            entry._priority = priority
-            entry._model = model
+            # Bind the reservation to its ticket BEFORE any local bookkeeping,
+            # so every failure path below can release it exactly once. This is
+            # the same single release authority release() uses; binding first
+            # means a mid-admission exception can never strand the slot.
+            if entry is not None:
+                entry._shared_reservation = shared_reservation
 
+        # ----- Transaction boundary -----
+        # The shared reservation is now committed. Everything below can raise
+        # (local counter bookkeeping, LRU/circuit maintenance, route probe
+        # acquisition, ticket finalisation). Snapshot the local state so a
+        # failure rolls it all back AND releases the shared slot: an admission
+        # that fails must hold NEITHER a shared reservation NOR a local slot,
+        # and must leave no partially-applied counter behind.
+        canonical = self._model_key(model)
+        active_count_before = self._active_count
+        prio_before = self._active_by_priority.get(priority)
+        inflight_before = self._client_inflight.get(client)
+        total_before = self._client_total.get(client)
+        other_total_before = self._client_total.get(self.OTHER_CLIENT)
+        active_model_before = self._active_by_model.get(canonical)
+        model_limit_before = self._model_limits.get(canonical)
+        circuits_before = dict(self._circuits)
+        lru_before = list(self._model_lru)
+        total_requests_before = self._total_requests
+        recent_len_before = len(self._recent_request_times)
+
+        route = None
+        probes_before = None
+
+        def _rollback_local_state() -> None:
+            self._active_count = active_count_before
+            if prio_before is None:
+                self._active_by_priority.pop(priority, None)
+            else:
+                self._active_by_priority[priority] = prio_before
+            if inflight_before is None:
+                self._client_inflight.pop(client, None)
+            else:
+                self._client_inflight[client] = inflight_before
+            if total_before is None:
+                self._client_total.pop(client, None)
+            else:
+                self._client_total[client] = total_before
+            if other_total_before is None:
+                self._client_total.pop(self.OTHER_CLIENT, None)
+            else:
+                self._client_total[self.OTHER_CLIENT] = other_total_before
+            if active_model_before is None:
+                self._active_by_model.pop(canonical, None)
+            else:
+                self._active_by_model[canonical] = active_model_before
+            if model_limit_before is None:
+                self._model_limits.pop(canonical, None)
+            else:
+                self._model_limits[canonical] = model_limit_before
+            # Restore the circuit table and LRU index to their pre-admit
+            # shape in case route acquisition or _touch_model created/evicted
+            # model state for an admission that never completes.
+            self._circuits.clear()
+            self._circuits.update(circuits_before)
+            self._model_lru.clear()
+            for key in lru_before:
+                self._model_lru[key] = None
+            self._total_requests = total_requests_before
+            del self._recent_request_times[recent_len_before:]
+            if route is not None and probes_before is not None:
+                route.half_open_probes = probes_before
+
+        try:
+            self._active_count += 1
+            self._active_by_priority[priority] += 1
+            self._client_inflight[client] += 1
+            self._record_client_total(client)
+            self._active_by_model[canonical] += 1
+            # A live reservation materialises the model's limit entry: the
+            # read-only _model_limit() default must not grow state for models
+            # never admitted, but an admitted model must appear in
+            # get_status()["model_capacity"] and must be pinned against eviction.
+            self._model_limits.setdefault(
+                canonical,
+                max(
+                    1,
+                    self.config.max_concurrent_per_model
+                    or self.config.max_concurrent_global,
+                ),
+            )
+            self._touch_model(canonical)
+            if shared_reservation is not None and entry is None:
+                # No ticket to carry it (should not happen); release immediately
+                # so the shared slot never leaks.
+                self.shared_budget.release(shared_reservation)
+            route = self._route(model)
+            probes_before = getattr(route, "half_open_probes", None)
+            recovery_probe = route.begin_attempt(self._clock())
+            if entry is not None:
+                entry._recovery_probe = recovery_probe
+            self._total_requests += 1
+            self._recent_request_times.append(self._clock())
+            if entry is not None:
+                entry._admission_state = "admitted"
+                entry._admitted_monotonic = self._clock()
+                entry._client = client
+                entry._priority = priority
+                entry._model = model
+        except Exception:
+            # An admission that fails must hold neither the shared reservation
+            # nor a local slot. Roll the local counters/state back and release
+            # the committed shared reservation exactly once.
+            _rollback_local_state()
+            if (
+                shared_reservation is not None
+                and not getattr(shared_reservation, "_released", False)
+            ):
+                try:
+                    self.shared_budget.release(shared_reservation)
+                except Exception:
+                    # A release fault during rollback must not mask the
+                    # admission fault; the budget's own release is
+                    # transactional for its counters.
+                    pass
+            if (
+                entry is not None
+                and getattr(entry, "_shared_reservation", None)
+                is shared_reservation
+            ):
+                entry._shared_reservation = None
+            raise
