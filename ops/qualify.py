@@ -132,6 +132,27 @@ def _dump_worker_stacks(process: subprocess.Popen) -> None:
             pass
 
 
+def _trusted_temp_root() -> str:
+    """A temp root whose whole ancestor chain is owned and not writable by
+    anyone but the owner.
+
+    The credential receiver socket refuses to bind under a parent whose
+    ownership or mode is untrusted (a group- or world-writable ancestor
+    lets another principal replace the socket path between the check and
+    the bind). The default TMPDIR on some hosts sits under such a
+    directory, which makes the socket tests fail for an environment
+    reason rather than a product defect. Give the suite a private temp
+    root so a trusted chain is always available.
+
+    The root is created with mode 0700 under /tmp, which is sticky and
+    root-owned, so every ancestor satisfies the receiver's trust rule.
+    """
+    import tempfile
+    base = tempfile.mkdtemp(prefix="locus-trusted-tmp-", dir="/tmp")
+    os.chmod(base, 0o700)
+    return base
+
+
 def _clean_test_environment(base: dict | None = None) -> dict:
     env = dict(os.environ if base is None else base)
     for name in tuple(env):
@@ -142,6 +163,10 @@ def _clean_test_environment(base: dict | None = None) -> dict:
     for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
                  "ALL_PROXY", "all_proxy"):
         env.pop(name, None)
+    # Use a temp root whose ancestor chain is trusted, so the credential
+    # receiver socket's parent-trust rule is satisfied by construction
+    # rather than by the accident of the host's TMPDIR.
+    env["TMPDIR"] = _trusted_temp_root()
     return env
 
 

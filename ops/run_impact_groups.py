@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import os
 import pathlib
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -54,8 +56,17 @@ for name in groups:
             print("=== %s: PASS %s" % (name, summary or command))
     if tests:
         cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"] + tests
+        env = dict(os.environ)
+        # The credential receiver socket refuses to bind under a parent
+        # whose ownership or mode is untrusted. The host's TMPDIR can sit
+        # under such a directory, which fails those tests for an
+        # environment reason rather than a product defect. Use a private
+        # temp root so the ancestor chain is trusted by construction.
+        trusted = tempfile.mkdtemp(prefix="locus-trusted-tmp-", dir="/tmp")
+        os.chmod(trusted, 0o700)
+        env["TMPDIR"] = trusted
         proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
-                              text=True, timeout=1800)
+                              text=True, timeout=1800, env=env)
         summary = ""
         for line in (proc.stdout or "").splitlines():
             if "passed" in line or "failed" in line or "error" in line.lower():
