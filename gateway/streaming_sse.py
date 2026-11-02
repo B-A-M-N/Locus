@@ -38,6 +38,35 @@ def _parse_sse_event(event: bytes) -> Dict[str, Any]:
     return {"event": event_type, "data": data, "json": parsed}
 
 
+def _sse_field_names(buffer: bytes) -> tuple[List[bytes], bool]:
+    """Declared field names of a buffer, under the shared SSE line grammar.
+
+    Normalizes CRLF/CR/LF and parses each line exactly like
+    ``_parse_sse_event``. SSE's no-colon rule: a line WITHOUT a colon is
+    still a field whose value is empty, so the whole trimmed line is its
+    field name. Comment lines (leading ``:``) and blank lines declare no
+    field. Returns ``(names, has_lines)`` where ``names`` holds the
+    lowercased field names of non-comment lines and ``has_lines`` is True
+    when the buffer holds any non-blank line (comment or field) -- this
+    tells a comments-only keepalive (names empty, has_lines True) apart
+    from a blank body (has_lines False). Names are lowercased so reserved
+    name matching is case-insensitive.
+    """
+    names: List[bytes] = []
+    has_lines = False
+    normalized = buffer.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    for raw_line in normalized.split(b"\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        has_lines = True
+        if line.startswith(b":"):
+            continue
+        field, _, _ = line.partition(b":")
+        names.append(field.strip().lower())
+    return names, has_lines
+
+
 def _sse_data_has_structured_json_error(data: str, payload: Any) -> bool:
     """Whether a non-object SSE payload is malformed/invalid structured JSON.
 

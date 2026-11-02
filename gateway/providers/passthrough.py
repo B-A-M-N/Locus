@@ -62,38 +62,39 @@ def _is_heartbeat_only(buffer: bytes) -> bool:
     """Whether data-less bytes are SSE keepalive rather than a raw body.
 
     True when every non-blank line is an SSE frame that carries NO
-    payload: a comment (``:``) or a field whose value is not content.
-    The SSE fields that carry data are ``data`` and the ``data:`` field
-    itself; ``event``, ``id`` and ``retry`` are metadata, so a stream of
-    only those fields is keepalive, not a completed body.
+    payload: a comment (``:``) or a reserved metadata field. ``event``,
+    ``id`` and ``retry`` are metadata, so a stream of only those fields is
+    keepalive, not a completed body. ``data`` is the payload field: any
+    data field means a body, never a keepalive.
 
-    Anything with a ``data`` field -- JSON, text, binary -- is a raw body
-    whose clean EOF completes it. Never raises.
+    Uses the shared SSE line grammar, including its no-colon rule -- a bare
+    reserved field name (line like ``event`` with no ``:``) is still a field
+    whose value is empty, hence framing evidence just like the ``event:``
+    form. A body line that is not a reserved field name (JSON, text, binary)
+    stays a raw body whose clean EOF completes it. Never raises.
     """
     try:
-        normalized = buffer.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-        lines = normalized.split(b"\n")
-        non_blank = [line for line in lines if line.strip()]
-        if not non_blank:
+        from gateway.streaming_sse import _sse_field_names
+        names, has_lines = _sse_field_names(buffer)
+        if not has_lines:
             return False
-        for line in non_blank:
-            stripped = line.strip()
-            if stripped.startswith(b":"):
-                continue
-            field, separator, _ = stripped.partition(b":")
-            if not separator:
-                return False
-            name = field.strip().lower()
-            if name == b"data":
+        for name in names:
+            if name in _SSE_PAYLOAD_FIELDS:
                 # A data field carries content: this is a body, not a
                 # keepalive.
                 return False
-            if name in (b"event", b"id", b"retry"):
-                continue
-            return False
+            if name not in _SSE_METADATA_FIELDS:
+                # A non-reserved field name is not SSE framing: a raw
+                # body whose clean EOF completes it.
+                return False
         return True
     except Exception:
         return False
+
+#: Reserved SSE field names that carry no inference output (keepalive).
+_SSE_METADATA_FIELDS: frozenset[bytes] = frozenset((b"event", b"id", b"retry"))
+#: Reserved SSE field name that carries payload.
+_SSE_PAYLOAD_FIELDS: frozenset[bytes] = frozenset((b"data",))
 
 #: ``CanonicalRequest.extra`` keys carrying the verbatim wire image.
 EXTRA_METHOD = "passthrough_method"
@@ -334,7 +335,9 @@ class PassthroughAdapter(ProviderAdapter):
         # owner (CR, LF, and CRLF line endings, mixed freely) so a
         # CRLF-framed upstream [DONE] is not missed; an unterminated
         # trailing [DONE] still counts, matching the historical verdict.
-        from gateway.streaming_sse import _find_sse_boundary, _parse_sse_event
+        from gateway.streaming_sse import (
+            _find_sse_boundary, _parse_sse_event, _sse_field_names,
+        )
         buffer = b"".join(chunks)
         if not buffer:
             yield StreamEvent(
@@ -346,15 +349,24 @@ class PassthroughAdapter(ProviderAdapter):
             return
         if b"data:" not in buffer:
             # No data lines: either raw bytes (a clean EOF completes the
-            # body) or a heartbeat-only SSE stream (comment/event frames
-            # with no content), which is keepalive, never a complete
-            # inference result. A bare-colon or event-only line start is
-            # unambiguous SSE syntax; raw bodies do not start lines
-            # that way.
+            # body) or a metadata-only SSE stream (comment/reserved-field
+            # frames with no content), which is keepalive, never a complete
+            # inference result. Under the SSE line grammar a bare no-colon
+            # reserved field name is still SSE framing, not a raw body.
             if _is_heartbeat_only(buffer):
                 yield StreamEvent(
                     kind=StreamEventKind.TERMINAL, terminal_kind="",
                     incomplete=True, detail="heartbeat_only",
+                )
+                return
+            if not _SSE_PAYLOAD_FIELDS.isdisjoint(
+                    _sse_field_names(buffer)[0]):
+                # A bare ``data`` field (no colon) is payload framing, yet
+                # this branch has no ``data:`` terminal: missing semantic
+                # output must never become a fabricated success.
+                yield StreamEvent(
+                    kind=StreamEventKind.TERMINAL, terminal_kind="",
+                    incomplete=True,
                 )
                 return
             yield StreamEvent(kind=StreamEventKind.TERMINAL, terminal_kind="done")
