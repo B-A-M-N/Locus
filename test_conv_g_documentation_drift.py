@@ -134,6 +134,36 @@ class RealTreeTests(unittest.TestCase):
             "gateway settings are read but never documented: %s"
             % sorted(undocumented_gateway))
 
+    def test_documented_default_matches_the_code_default(self):
+        """A documented default must be the default the code applies.
+
+        The drift check only proves a setting is MENTIONED. It cannot
+        tell that the documented default is the real one. A README that
+        claims `LOCUS_PROVIDER_LIMITS` defaults to
+        `freeinference=96,...` while the code reads it with a default of
+        "" is a false claim that misleads an operator sizing their
+        provider ceilings.
+        """
+        module = _load_checker()
+        readme = (REPO / "README.md").read_text(errors="replace")
+        code_defaults = module.code_defaults()
+
+        checked = 0
+        mismatches = []
+        for name, code_default in sorted(code_defaults.items()):
+            documented = module.documented_default(readme, name)
+            if documented is None:
+                continue
+            checked += 1
+            if not module.defaults_agree(documented, code_default):
+                mismatches.append((name, documented, code_default))
+
+        self.assertGreater(checked, 40, "too few settings checked to be useful")
+        self.assertEqual(
+            mismatches, [],
+            "README documents a default the code does not apply: %s"
+            % mismatches)
+
 
 if __name__ == "__main__":
     unittest.main()

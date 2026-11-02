@@ -41,7 +41,9 @@ _GETENV_RE = re.compile(r"os\.getenv\(\s*[\"']" + _NAME + r"[\"']")
 # raw os.environ reads would miss the large majority of settings the
 # gateway actually reads.
 _GATEWAY_ENV_RE = re.compile(
-    r"gateway_env\(\s*[\"'](" + _NAME + r"|[A-Z][A-Z0-9_]*)[\"']")
+    r"gateway_env\(\s*(?:[\"'](?P<quoted>" + _NAME + r"|[A-Z][A-Z0-9_]*)[\"']"
+    r"|(?P<bare>[A-Z][A-Z0-9_]*))"
+    r"(?:\s*,\s*(?P<default>[^(),]*?))?(?:\s*,[^()]*)?\s*\)")
 _DOCUMENTED_RE = re.compile(r"\b" + _NAME + r"\b")
 
 
@@ -67,12 +69,31 @@ def _canonical_from_resolver(suffix: str) -> str:
     return "LOCUS_" + name
 
 
+def _module_constants():
+    """Map every module constant that holds a setting name to that name.
+
+    ``ENABLE_ENV = "LOCUS_CREDENTIAL_MANAGER"`` means a reader that
+    passes ``ENABLE_ENV`` reads ``LOCUS_CREDENTIAL_MANAGER``. Resolving
+    the constant is what keeps the checker from reporting a
+    non-existent ``LOCUS_ENABLE_ENV``.
+    """
+    constants: dict[str, str] = {}
+    for path in sorted((REPO / "gateway").rglob("*.py")):
+        text = _read(path)
+        for match in re.finditer(
+                r"^([A-Z_][A-Z0-9_]*)\s*=\s*[\"']([A-Z][A-Z0-9_]*)[\"']",
+                text, re.M):
+            constants.setdefault(match.group(1), match.group(2))
+    return constants
+
+
 def _settings_in(directory: str):
     """Settings read by Python files under ``directory``, with their readers."""
     found: dict[str, set[str]] = {}
     base = REPO / directory
     if not base.is_dir():
         return found
+    constants = _module_constants()
     for path in sorted(base.rglob("*.py")):
         rel = path.relative_to(REPO)
         if path.name.startswith("test_"):
@@ -82,9 +103,135 @@ def _settings_in(directory: str):
             for match in pattern.finditer(text):
                 found.setdefault(match.group(1), set()).add(str(rel))
         for match in _GATEWAY_ENV_RE.finditer(text):
-            found.setdefault(
-                _canonical_from_resolver(match.group(1)), set()).add(str(rel))
+            quoted = match.group("quoted")
+            bare = match.group("bare")
+            if quoted:
+                name = _canonical_from_resolver(quoted)
+            else:
+                name = constants.get(bare, "")
+                if not name:
+                    continue
+            found.setdefault(name, set()).add(str(rel))
     return found
+
+
+def code_defaults():
+    """Map each gateway setting to the LITERAL default the code applies.
+
+    Only literal defaults are collected: a setting read as
+    ``gateway_env("X", "value")`` has a default an operator can rely on.
+    A setting whose default is a computed expression has no single
+    literal default and is deliberately skipped rather than guessed.
+
+    The setting NAME may be a literal or a module constant
+    (``gateway_env(PASSTHROUGH_ENV_VAR, "")``), so constant assignments
+    are resolved first.
+    """
+    constants = _module_constants()
+
+    defaults: dict[str, str] = {}
+    conflicting: set[str] = set()
+    for path in sorted((REPO / "gateway").rglob("*.py")):
+        if path.name.startswith("test_"):
+            continue
+        text = _read(path)
+        for match in _GATEWAY_ENV_RE.finditer(text):
+            quoted = match.group("quoted")
+            bare = match.group("bare")
+            if quoted:
+                name = _canonical_from_resolver(quoted)
+            else:
+                # A module constant holds the FULL setting name.
+                name = constants.get(bare, "")
+                if not name:
+                    continue
+            default = (match.group("default") or "").strip()
+            if not (default.startswith('"') or default.startswith("'")):
+                continue
+            value = default[1:-1]
+            if name in defaults and defaults[name] != value:
+                conflicting.add(name)
+            defaults.setdefault(name, value)
+    for name in conflicting:
+        defaults.pop(name, None)
+    return defaults
+
+
+#: A README table row: | `LOCUS_X` | default | description |
+_DOCUMENTED_DEFAULT_RE = re.compile(
+    r"^\|\s*`(?P<name>" + _NAME + r")`\s*\|(?P<default>[^|]*)\|",
+    re.M)
+
+
+def documented_default(readme_text, name):
+    """The default the README states for ``name``, or None if not stated."""
+    for match in _DOCUMENTED_DEFAULT_RE.finditer(readme_text):
+        if match.group("name") != name:
+            continue
+        value = match.group("default").strip()
+        if value.startswith("`") and value.endswith("`"):
+            value = value[1:-1]
+        return value.strip()
+    return None
+
+
+#: README annotations for "the code's default is the empty string".
+_EMPTY_DEFAULT_ANNOTATIONS = {
+    "", "(unset)", "(empty)", "unset", "''", '""', "(auto)",
+}
+
+#: README annotations for a numeric default of zero that the README
+#: qualifies with "(unset)": the code's literal default IS "0", and the
+#: README says so in words.
+_ZERO_UNSET_ANNOTATIONS = {
+    "0 (unset)",
+}
+
+#: README annotations that DESCRIBE a derived default rather than state a
+#: literal one. A derived default has no single literal to compare
+#: against, so the check asserts only that the code's default is empty
+#: (the derivation happens on top of an unset value).
+_DERIVED_DEFAULT_ANNOTATIONS = {
+    "state-directory default",
+    "~/.local/state/locus/credentials",
+    "bundled launcher sets `1` unless an explicit compatibility override is set",
+}
+
+#: README annotations for a boolean that is OFF unless the operator sets it.
+#: The code's literal default is the empty string; the README states the
+#: effective value ("0", meaning disabled).
+_OFF_BY_DEFAULT_ANNOTATIONS = {
+    "0",
+}
+
+
+def defaults_agree(documented, code_default):
+    """Does the documented default describe the code's default?
+
+    ``(unset)``/``(empty)``/``0 (unset)`` all describe an empty code
+    default. Anything else must match the code's literal exactly, so a
+    documented value can never drift away from the real one.
+    """
+    documented = str(documented).strip()
+    code_default = "" if code_default is None else str(code_default)
+    if documented.lower() in _DERIVED_DEFAULT_ANNOTATIONS:
+        # A derived default must still start from an unset value.
+        return not code_default
+    if not code_default:
+        if documented.lower() in _EMPTY_DEFAULT_ANNOTATIONS:
+            return True
+        if documented.lower() in _OFF_BY_DEFAULT_ANNOTATIONS:
+            # A flag that is off by default: the code default is unset
+            # and the effective value is disabled.
+            return True
+        return False
+    if documented.lower() in _EMPTY_DEFAULT_ANNOTATIONS:
+        return False
+    if documented.lower() in _ZERO_UNSET_ANNOTATIONS:
+        return code_default == "0"
+    if documented.lower() in _OFF_BY_DEFAULT_ANNOTATIONS:
+        return code_default in ("0", "false", "False")
+    return documented == code_default
 
 
 def _documented_names():

@@ -97,9 +97,12 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_CREDENTIAL_STORE_DIR` | `~/.local/state/locus/credentials` | Private durable credential metadata and encrypted-file store directory |
 | `LOCUS_CREDENTIAL_SECRET_BACKEND` | auto | `auto`, `keyring`, or `encrypted-file`; plaintext and memory backends are refused by the live runtime |
 | `LOCUS_CREDENTIAL_SOCKET` | (unset) | Optional recipient-only Unix socket for SeqPass credential handoffs |
+| `LOCUS_CREDENTIAL_TARGETS` | (unset) | Comma-separated `provider:account` pairs naming the credential targets the managed credential store may bind; an unset value binds no target, and a malformed pair fails at startup |
 | `LOCUS_CREDENTIAL_UIDS` | (unset) | Comma-separated kernel-authenticated UIDs allowed to submit local credential handoffs |
 | `LOCUS_ALLOW_LEGACY_CREDENTIAL_PASSTHROUGH` | 0 | Explicitly allow forwarding a caller-supplied provider key when no gateway-owned route key or managed credential is available |
 | `LOCUS_MAX_INBOUND_CONNECTIONS` | 128 | Bounded inbound workers; additional connections wait in a bounded listen backlog |
+| `LOCUS_REQUIRE_GUARD` | 0 | Require the shared runaway guard to be loadable; when it is required and cannot be loaded, startup refuses to run |
+| `LOCUS_GUARD_DIGEST` | (unset) | sha256 hex digest pin for the qualified guard artifact; when set, startup refuses to run unless the loaded guard's artifact file hashes to exactly this value |
 | `LOCUS_REQUEST_HEADER_TIMEOUT` | 15 | Aggregate request-line and header deadline in seconds |
 | `LOCUS_REQUEST_BODY_TIMEOUT` | 120 | Aggregate upload deadline in seconds |
 | `LOCUS_MAX_SSE_EVENT_SIZE` | 1048576 | Maximum buffered SSE event size in bytes |
@@ -139,7 +142,7 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_MAX_PER_CLIENT` | 64 | Max concurrent per client |
 | `LOCUS_MAX_PER_CREDENTIAL` | 64 | Max concurrent requests using one upstream credential |
 | `LOCUS_MAX_PER_MODEL` | 32 | Initial concurrent requests per model |
-| `LOCUS_PROVIDER_LIMITS` | `freeinference=96,meta_model_api=96,openrouter=64` | Independent per-provider ceilings; 0 disables that provider-specific cap while the global ceiling still applies |
+| `LOCUS_PROVIDER_LIMITS` | (empty) | Independent per-provider ceilings as `name=int,name=int` (for example `meta=8,openrouter=4`); 0 disables that provider-specific cap while the global ceiling still applies. Empty means no provider-specific cap is configured: the global `LOCUS_MAX_CONCURRENT` ceiling applies, and when more than one provider is configured each also receives a derived fair ceiling of `max(1, global - (providers - 1))` so a saturated provider cannot consume every gateway slot |
 | `LOCUS_MAX_QUEUE_WAIT` | 25 | Queue wait seconds; values above 25 are capped |
 | `LOCUS_MODEL_CEILING` | 128 | Adaptive per-model ceiling; bounded by provider and gateway capacity |
 | `LOCUS_CB_THRESHOLD` | 3 | qualifying failures in the sliding window to open a route |
