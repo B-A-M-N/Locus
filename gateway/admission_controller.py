@@ -52,6 +52,12 @@ from gateway.admission_outcomes import AdmissionOutcomesMixin
 from gateway.admission_lifecycle import AdmissionLifecycleMixin
 
 class AdmissionController(AdmissionStateMixin, AdmissionQueueMixin, AdmissionOutcomesMixin, AdmissionLifecycleMixin):
+    #: Aggregate bucket for evicted client-history totals.  When
+    #: ``_client_total`` reaches ``max_client_history``, the oldest
+    #: non-aggregate client's count is folded into this key so totals
+    #: reconcile rather than being silently dropped.
+    OTHER_CLIENT = "__other__"
+
     def __init__(self, config: GatewayConfig, clock=None, route: Optional[RouteContext] = None,
                  shared_budget: Optional["SharedAdmissionBudget"] = None,
                  account: str = ""):
