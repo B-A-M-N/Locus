@@ -103,6 +103,34 @@ class IdempotencyConflictError(Exception):
         self.incoming = incoming
 
 
+def _reject_negative_cost(entry: Any) -> None:
+    """Fail closed on a negative (or non-finite) ledger cost.
+
+    All production costs come from :func:`compute_cost` over validated
+    non-negative rates and counts, so a negative cost here is caller
+    corruption — persisting it would silently erase a real liability.
+    ``None`` (unpriced) is honest absence and stays allowed.
+    """
+    cost = getattr(entry, "cost", None)
+    if cost is None:
+        return
+    if isinstance(cost, bool):
+        raise ValueError(
+            "ledger cost must be a non-negative Decimal, got %r" % (cost,))
+    try:
+        negative = bool(cost < 0)
+    except Exception as exc:
+        raise ValueError(
+            "ledger cost must be a non-negative Decimal, got %r" % (cost,)
+        ) from exc
+    if negative:
+        raise ValueError(
+            "ledger cost must be non-negative, got %r" % (cost,))
+    if isinstance(cost, Decimal) and not cost.is_finite():
+        raise ValueError(
+            "ledger cost must be finite, got %r" % (cost,))
+
+
 def _audit_conflict(audit_log: Any, attempt_id: str,
                     existing, incoming) -> None:
     """Record an idempotency conflict on the audit sink, if any.

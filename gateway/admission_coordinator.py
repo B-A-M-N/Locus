@@ -169,5 +169,27 @@ class AdmissionCoordinator:
 
         if attempt <= 1:
             entry.admission_state = "admitted"
+
+        # Transition from the ingress pool to the execution pool.
+        # The server wraps the handler class with _on_admission_granted;
+        # when admission succeeds, the thread acquires an execution
+        # slot so an admission WAIT on one provider does not consume
+        # a scarce execution worker needed by an eligible request on
+        # another provider.  If the execution pool is exhausted (server
+        # shutting down), release the admission and reject.
+        grant_hook = getattr(self, "_on_admission_granted", None)
+        if callable(grant_hook):
+            try:
+                grant_hook()
+            except Exception:
+                controller.release(
+                    client, priority, model, ticket=ticket)
+                if result_diagnostic is not None:
+                    result_diagnostic["rejection_reason"] = (
+                        "execution_capacity")
+                if attempt <= 1:
+                    entry.admission_state = "rejected"
+                return None
+
         return ticket
 
