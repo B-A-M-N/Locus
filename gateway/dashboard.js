@@ -9,6 +9,7 @@
     provider: "", model: "", outcome: "", sourceIp: "", caller: "",
     busy: false, latest: null,
     panelLoadedAt: {}, gatewayStatusConnected: null, resourceSucceeded: false,
+    refreshAgain: false,
     refreshSuccesses: 0,
     evidenceNotices: {},
     authenticated: false, policyGeneration: null,
@@ -1205,7 +1206,14 @@
   }
   async function refresh(poll = false) {
     if (!state.authenticated) return;
-    if (state.refreshing) return;
+    if (state.refreshing) {
+      // User-driven changes (time range, filters, view navigation, or the
+      // Refresh button) must not disappear behind an in-flight poll. Remember
+      // one fresh load using the latest state; background polls remain
+      // coalesced and do not add work.
+      if (!poll) state.refreshAgain = true;
+      return;
+    }
     state.refreshing = true;
     state.refreshSuccesses = 0;
     state.resourceSucceeded = false;
@@ -1220,6 +1228,10 @@
       setNotice(error.message);
     } finally {
       state.refreshing = false;
+      if (state.refreshAgain) {
+        state.refreshAgain = false;
+        setTimeout(() => refresh(false), 0);
+      }
     }
   }
   function changeView(name) {

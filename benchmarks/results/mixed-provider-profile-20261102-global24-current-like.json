@@ -1,0 +1,1605 @@
+{
+  "schema": "locus.mixed-provider-qualification.v1",
+  "configuration": {
+    "concurrency": 48,
+    "runs": 3,
+    "duration_seconds": 10.0,
+    "global_limit": 24,
+    "provider_caps": {
+      "freeinference": 24,
+      "freeinference_staging": 24,
+      "meta": 24,
+      "openrouter": 24
+    },
+    "provider_mix_weights": {
+      "freeinference": 0.25,
+      "freeinference_staging": 0.2,
+      "meta": 0.4,
+      "openrouter": 0.15
+    },
+    "runtime_sample_interval_seconds": 0.05,
+    "workers": 128,
+    "client_limit": 4,
+    "credential_limit": 64,
+    "model_initial": 8,
+    "model_ceiling": 8,
+    "queue_size": 64,
+    "client_queue_size": 16,
+    "queue_wait_seconds": 25.0,
+    "cancel_rate": 0.0,
+    "direct_baseline": false,
+    "mock_delay_ms": 35.0,
+    "upstreams": "isolated loopback only"
+  },
+  "runs": [
+    {
+      "run": 1,
+      "elapsed_seconds": 7.294,
+      "attempted": 48,
+      "client_threads_still_running": 0,
+      "providers": {
+        "freeinference": {
+          "attempted": 8,
+          "completed": 8,
+          "errors": 0,
+          "rejected": 0,
+          "throughput_rps": 1.097,
+          "completion_seconds": {
+            "p50": 6.271,
+            "p95": 6.767,
+            "p99": 6.794
+          },
+          "ttft_seconds": {
+            "p50": 2.402,
+            "p95": 4.064,
+            "p99": 4.104
+          },
+          "admission_wait_seconds": {
+            "p50": 0.006,
+            "p95": 1.366,
+            "p99": 1.543
+          },
+          "gateway_service_seconds": {
+            "p50": 1.366,
+            "p95": 1.878,
+            "p99": 1.891
+          },
+          "gateway_phases_ms": {
+            "upstream_service_ms": {
+              "p50": 1366.356,
+              "p95": 1878.431,
+              "p99": 1891.341
+            },
+            "header_latency_ms": {
+              "p50": 352.528,
+              "p95": 567.511,
+              "p99": 601.158
+            },
+            "first_upstream_byte_latency_ms": {
+              "p50": 460.935,
+              "p95": 616.931,
+              "p99": 619.783
+            },
+            "first_answer_or_tool_latency_ms": {
+              "p50": 930.169,
+              "p95": 1066.915,
+              "p99": 1095.969
+            },
+            "precommit_hold_ms": {
+              "p50": 394.117,
+              "p95": 1002.124,
+              "p99": 1052.745
+            },
+            "first_downstream_commit_latency_ms": {
+              "p50": 975.791,
+              "p95": 1114.837,
+              "p99": 1137.55
+            },
+            "semantic_output_to_commit_ms": {
+              "p50": 43.2,
+              "p95": 157.289,
+              "p99": 176.671
+            },
+            "gateway_parse_cpu_ms": {
+              "p50": 247.758,
+              "p95": 840.975,
+              "p99": 880.464
+            },
+            "downstream_write_block_ms": {
+              "p50": 5.732,
+              "p95": 63.994,
+              "p99": 72.677
+            },
+            "transport_connect_setup_ms": {
+              "p50": 45.649,
+              "p95": 159.496,
+              "p99": 163.521
+            },
+            "transport_request_write_ms": {
+              "p50": 0.445,
+              "p95": 34.266,
+              "p99": 39.262
+            },
+            "transport_response_headers_wait_ms": {
+              "p50": 240.64,
+              "p95": 463.057,
+              "p99": 546.356
+            }
+          },
+          "cancellation_requested": 0,
+          "cancellation_observed": 0,
+          "error_kinds": {}
+        },
+        "freeinference_staging": {
+          "attempted": 9,
+          "completed": 9,
+          "errors": 0,
+          "rejected": 0,
+          "throughput_rps": 1.234,
+          "completion_seconds": {
+            "p50": 6.66,
+            "p95": 7.005,
+            "p99": 7.029
+          },
+          "ttft_seconds": {
+            "p50": 3.993,
+            "p95": 4.648,
+            "p99": 4.699
+          },
+          "admission_wait_seconds": {
+            "p50": 0.538,
+            "p95": 1.86,
+            "p99": 1.895
+          },
+          "gateway_service_seconds": {
+            "p50": 1.303,
+            "p95": 1.815,
+            "p99": 1.827
+          },
+          "gateway_phases_ms": {
+            "upstream_service_ms": {
+              "p50": 1302.956,
+              "p95": 1815.28,
+              "p99": 1827.379
+            },
+            "header_latency_ms": {
+              "p50": 190.252,
+              "p95": 512.975,
+              "p99": 516.405
+            },
+            "first_upstream_byte_latency_ms": {
+              "p50": 297.306,
+              "p95": 513.979,
+              "p99": 517.348
+            },
+            "first_answer_or_tool_latency_ms": {
+              "p50": 639.964,
+              "p95": 1399.704,
+              "p99": 1404.384
+            },
+            "precommit_hold_ms": {
+              "p50": 660.693,
+              "p95": 1562.585,
+              "p99": 1611.316
+            },
+            "first_downstream_commit_latency_ms": {
+              "p50": 976.295,
+              "p95": 1769.095,
+              "p99": 1771.328
+            },
+            "semantic_output_to_commit_ms": {
+              "p50": 264.814,
+              "p95": 482.445,
+              "p99": 525.742
+            },
+            "gateway_parse_cpu_ms": {
+              "p50": 45.185,
+              "p95": 1179.987,
+              "p99": 1184.733
+            },
+            "downstream_write_block_ms": {
+              "p50": 0.537,
+              "p95": 132.325,
+              "p99": 165.398
+            },
+            "transport_connect_setup_ms": {
+              "p50": 26.283,
+              "p95": 86.354,
+              "p99": 92.427
+            },
+            "transport_request_write_ms": {
+              "p50": 0.343,
+              "p95": 53.951,
+              "p99": 59.059
+            },
+            "transport_response_headers_wait_ms": {
+              "p50": 129.353,
+              "p95": 413.495,
+              "p99": 435.014
+            }
+          },
+          "cancellation_requested": 0,
+          "cancellation_observed": 0,
+          "error_kinds": {}
+        },
+        "meta": {
+          "attempted": 17,
+          "completed": 17,
+          "errors": 0,
+          "rejected": 0,
+          "throughput_rps": 2.331,
+          "completion_seconds": {
+            "p50": 6.906,
+            "p95": 7.051,
+            "p99": 7.074
+          },
+          "ttft_seconds": {
+            "p50": 5.101,
+            "p95": 6.695,
+            "p99": 6.698
+          },
+          "admission_wait_seconds": {
+            "p50": 0.884,
+            "p95": 2.87,
+            "p99": 3.29
+          },
+          "gateway_service_seconds": {
+            "p50": 1.438,
+            "p95": 2.016,
+            "p99": 2.104
+          },
+          "gateway_phases_ms": {
+            "upstream_service_ms": {
+              "p50": 1438.431,
+              "p95": 2016.39,
+              "p99": 2103.918
+            },
+            "header_latency_ms": {
+              "p50": 496.673,
+              "p95": 826.443,
+              "p99": 840.724
+            },
+            "first_upstream_byte_latency_ms": {
+              "p50": 527.039,
+              "p95": 878.408,
+              "p99": 977.314
+            },
+            "first_answer_or_tool_latency_ms": {
+              "p50": 1133.368,
+              "p95": 1664.493,
+              "p99": 1831.558
+            },
+            "precommit_hold_ms": {
+              "p50": 742.849,
+              "p95": 1378.808,
+              "p99": 1664.773
+            },
+            "first_downstream_commit_latency_ms": {
+              "p50": 1380.592,
+              "p95": 1894.603,
+              "p99": 1967.751
+            },
+            "semantic_output_to_commit_ms": {
+              "p50": 669.617,
+              "p95": 1109.368,
+              "p99": 1148.457
+            },
+            "gateway_parse_cpu_ms": {
+              "p50": 2.446,
+              "p95": 639.391,
+              "p99": 685.315
+            },
+            "downstream_write_block_ms": {
+              "p50": 14.183,
+              "p95": 256.442,
+              "p99": 652.533
+            },
+            "transport_connect_setup_ms": {
+              "p50": 40.772,
+              "p95": 161.764,
+              "p99": 199.179
+            },
+            "transport_request_write_ms": {
+              "p50": 25.789,
+              "p95": 95.246,
+              "p99": 101.172
+            },
+            "transport_response_headers_wait_ms": {
+              "p50": 352.392,
+              "p95": 710.174,
+              "p99": 766.362
+            }
+          },
+          "cancellation_requested": 0,
+          "cancellation_observed": 0,
+          "error_kinds": {}
+        },
+        "openrouter": {
+          "attempted": 14,
+          "completed": 14,
+          "errors": 0,
+          "rejected": 0,
+          "throughput_rps": 1.919,
+          "completion_seconds": {
+            "p50": 6.584,
+            "p95": 7.088,
+            "p99": 7.119
+          },
+          "ttft_seconds": {
+            "p50": 3.79,
+            "p95": 5.921,
+            "p99": 5.985
+          },
+          "admission_wait_seconds": {
+            "p50": 0.445,
+            "p95": 2.242,
+            "p99": 2.284
+          },
+          "gateway_service_seconds": {
+            "p50": 1.444,
+            "p95": 2.01,
+            "p99": 2.355
+          },
+          "gateway_phases_ms": {
+            "upstream_service_ms": {
+              "p50": 1444.079,
+              "p95": 2010.346,
+              "p99": 2355.304
+            },
+            "header_latency_ms": {
+              "p50": 283.575,
+              "p95": 504.714,
+              "p99": 534.481
+            },
+            "first_upstream_byte_latency_ms": {
+              "p50": 299.845,
+              "p95": 585.241,
+              "p99": 648.244
+            },
+            "first_answer_or_tool_latency_ms": {
+              "p50": 673.858,
+              "p95": 1199.247,
+              "p99": 1216.146
+            },
+            "precommit_hold_ms": {
+              "p50": 995.117,
+              "p95": 1440.295,
+              "p99": 1547.774
+            },
+            "first_downstream_commit_latency_ms": {
+              "p50": 1307.452,
+              "p95": 1789.484,
+              "p99": 1974.312
+            },
+            "semantic_output_to_commit_ms": {
+              "p50": 472.115,
+              "p95": 1227.879,
+              "p99": 1412.066
+            },
+            "gateway_parse_cpu_ms": {
+              "p50": 69.236,
+              "p95": 812.967,
+              "p99": 828.624
+            },
+            "downstream_write_block_ms": {
+              "p50": 1.08,
+              "p95": 230.225,
+              "p99": 349.513
+            },
+            "transport_connect_setup_ms": {
+              "p50": 79.36,
+              "p95": 195.508,
+              "p99": 234.63
+            },
+            "transport_request_write_ms": {
+              "p50": 0.654,
+              "p95": 175.043,
+              "p99": 182.631
+            },
+            "transport_response_headers_wait_ms": {
+              "p50": 109.797,
+              "p95": 222.431,
+              "p99": 225.097
+            }
+          },
+          "cancellation_requested": 0,
+          "cancellation_observed": 0,
+          "error_kinds": {}
+        }
+      },
+      "result_count": 48,
+      "status_counts": {
+        "200": 48
+      }
+    },
+    {
+      "run": 2,
+      "elapsed_seconds": 6.04,
+      "attempted": 48,
+      "client_threads_still_running": 0,
+      "providers": {
+        "freeinference": {
+          "attempted": 13,
+          "completed": 13,
+          "errors": 0,
+          "rejected": 0,
+          "throughput_rps": 2.152,
+          "completion_seconds": {
+            "p50": 5.0,
+            "p95": 5.664,
+            "p99": 5.675
+          },
+          "ttft_seconds": {
+            "p50": 3.592,
+            "p95": 4.861,
+            "p99": 4.924
+          },
+          "admission_wait_seconds": {
+            "p50": 0.1,
+            "p95": 0.996,
+            "p99": 1.172
+          },
+          "gateway_service_seconds": {
+            "p50": 1.132,
+            "p95": 1.471,
+            "p99": 1.548
+          },
+          "gateway_phases_ms": {
+            "upstream_service_ms": {
+              "p50": 1131.666,
+              "p95": 1471.088,
+              "p99": 1547.987
+            },
+            "header_latency_ms": {
+              "p50": 189.838,
+              "p95": 539.102,
+              "p99": 608.764
+            },
+            "first_upstream_byte_latency_ms": {
+              "p50": 226.607,
+              "p95": 648.122,
+              "p99": 673.604
+            },
+            "first_answer_or_tool_latency_ms": {
+              "p50": 338.024,
+              "p95": 866.13,
+              "p99": 960.867
+            },
+            "precommit_hold_ms": {
+              "p50": 514.602,
+              "p95": 1130.341,
+              "p99": 1137.476
+            },
+            "first_downstream_commit_latency_ms": {
+              "p50": 1064.327,
+              "p95": 1468.732,
+              "p99": 1543.401
+            },
+            "semantic_output_to_commit_ms": {
+              "p50": 438.564,
+              "p95": 976.068,
+              "p99": 1050.002
+            },
+            "gateway_parse_cpu_ms": {
+              "p50": 2.279,
+              "p95": 17.513,
+              "p99": 33.766
+            },
+            "downstream_write_block_ms": {
+              "p50": 0.251,
+              "p95": 13.231,
+              "p99": 15.632
+            },
+            "transport_connect_setup_ms": {
+              "p50": 16.921,
+              "p95": 226.576,
+              "p99": 281.905
+            },
+            "transport_request_write_ms": {
+              "p50": 0.378,
+              "p95": 206.933,
+              "p99": 219.204
+            },
+            "transport_response_headers_wait_ms": {
+              "p50": 103.377,
+              "p95": 293.262,
+              "p99": 295.521
+            }
+          },
+          "cancellation_requested": 0,
+          "cancellation_observed": 0,
+          "error_kinds": {}
+        },
+        "freeinference_staging": {
+          "attempted": 10,
+          "completed": 10,
+          "errors": 0,
+          "rejected": 0,
+          "throughput_rps": 1.656,
+          "completion_seconds": {
+            "p50": 4.544,
+            "p95": 5.601,
+            "p99": 5.644
+          },
+          "ttft_seconds": {
+            "p50": 2.966,
+            "p95": 4.593,
+            "p99": 4.655
+          },
+          "admission_wait_seconds": {
+            "p50": 0.12,
+            "p95": 0.521,
+            "p99": 0.669
+          },
+          "gateway_service_seconds": {
+            "p50": 0.872,
+            "p95": 1.289,
+            "p99": 1.378
+          },
+          "gateway_phases_ms": {
+            "upstream_service_ms": {
+              "p50": 871.973,
+              "p95": 1288.517,
+              "p99": 1377.515
+            },
+            "header_latency_ms": {
+              "p50": 239.018,
+              "p95": 610.827,
+              "p99": 660.733
+            },
+            "first_upstream_byte_latency_ms": {
+              "p50": 255.064,
+              "p95": 719.51,
+              "p99": 749.39
+            },
+            "first_answer_or_tool_latency_ms": {
+              "p50": 404.111,
+              "p95": 955.574,
+              "p99": 1112.644
+            },
+            "precommit_hold_ms": {
+              "p50": 476.784,
+              "p95": 751.899,
+              "p99": 774.787
+            },
+            "first_downstream_commit_latency_ms": {
+              "p50": 779.408,
+              "p95": 1238.571,
+              "p99": 1366.783
+            },
+            "semantic_output_to_commit_ms": {
+              "p50": 280.99,
+              "p95": 645.813,
+              "p99": 690.48
+            },
+            "gateway_parse_cpu_ms": {
+              "p50": 1.914,
+              "p95": 18.877,
+              "p99": 29.381
+            },
+            "downstream_write_block_ms": {
+              "p50": 0.242,
+              "p95": 53.161,
+              "p99": 67.988
+            },
+            "transport_connect_setup_ms": {
+              "p50": 42.828,
+              "p95": 388.218,
+              "p99": 404.036
+            },
+            "transport_request_write_ms": {
+              "p50": 0.457,
+              "p95": 97.89,
+              "p99": 108.541
+            },
+            "transport_response_headers_wait_ms": {
+              "p50": 46.143,
+              "p95": 180.261,
+              "p99": 194.765
+            }
+          },
+          "cancellation_requested": 0,
+          "cancellation_observed": 0,
+          "error_kinds": {}
+        },
+        "meta": {
+          "attempted": 20,
+          "completed": 20,
+          "errors": 0,
+          "rejected": 0,
+          "throughput_rps": 3.311,
+          "completion_seconds": {
+            "p50": 5.681,
+            "p95": 5.84,
+            "p99": 5.889
+          },
+          "ttft_seconds": {
+            "p50": 5.397,
+            "p95": 5.764,
+            "p99": 5.85
+          },
+          "admission_wait_seconds": {
+            "p50": 0.529,
+            "p95": 1.944,
+            "p99": 2.044
+          },
+          "gateway_service_seconds": {
+            "p50": 0.786,
+            "p95": 1.329,
+            "p99": 1.369
+          },
+          "gateway_phases_ms": {
+            "upstream_service_ms": {
+              "p50": 785.904,
+              "p95": 1329.459,
+              "p99": 1368.866
+            },
+            "header_latency_ms": {
+              "p50": 172.16,
+              "p95": 361.473,
+              "p99": 365.027
+            },
+            "first_upstream_byte_latency_ms": {
+              "p50": 172.78,
+              "p95": 367.808,
+              "p99": 390.352
+            },
+            "first_answer_or_tool_latency_ms": {
+              "p50": 658.903,
+              "p95": 1166.993,
+              "p99": 1250.195
+            },
+            "precommit_hold_ms": {
+              "p50": 461.483,
+              "p95": 972.423,
+              "p99": 1075.372
+            },
+            "first_downstream_commit_latency_ms": {
+              "p50": 648.823,
+              "p95": 1154.058,
+              "p99": 1174.486
+            },
+            "semantic_output_to_commit_ms": {
+              "p50": 431.385,
+              "p95": 708.518,
+              "p99": 733.152
+            },
+            "gateway_parse_cpu_ms": {
+              "p50": 1.309,
+              "p95": 3.896,
+              "p99": 13.417
+            },
+            "downstream_write_block_ms": {
+              "p50": 14.059,
+              "p95": 206.099,
+              "p99": 253.626
+            },
+            "transport_connect_setup_ms": {
+              "p50": 20.681,
+              "p95": 214.521,
+              "p99": 298.343
+            },
+            "transport_request_write_ms": {
+              "p50": 0.321,
+              "p95": 20.469,
+              "p99": 109.669
+            },
+            "transport_response_headers_wait_ms": {
+              "p50": 44.829,
+              "p95": 188.007,
+              "p99": 273.718
+            }
+          },
+          "cancellation_requested": 0,
+          "cancellation_observed": 0,
+          "error_kinds": {}
+        },
+        "openrouter": {
+          "attempted": 5,
+          "completed": 5,
+          "errors": 0,
+          "rejected": 0,
+          "throughput_rps": 0.828,
+          "completion_seconds": {
+            "p50": 4.521,
+            "p95": 5.474,
+            "p99": 5.562
+          },
+          "ttft_seconds": {
+            "p50": 2.038,
+            "p95": 3.435,
+            "p99": 3.46
+          },
+          "admission_wait_seconds": {
+            "p50": 0.019,
+            "p95": 0.25,
+            "p99": 0.293
+          },
+          "gateway_service_seconds": {
+            "p50": 0.657,
+            "p95": 1.128,
+            "p99": 1.155
+          },
+          "gateway_phases_ms": {
+            "upstream_service_ms": {
+              "p50": 657.05,
+              "p95": 1128.021,
+              "p99": 1154.62
+            },
+            "header_latency_ms": {
+              "p50": 257.566,
+              "p95": 480.435,
+              "p99": 511.742
+            },
+            "first_upstream_byte_latency_ms": {
+              "p50": 258.922,
+              "p95": 482.626,
+              "p99": 512.395
+            },
+            "first_answer_or_tool_latency_ms": {
+              "p50": 325.607,
+              "p95": 572.015,
+              "p99": 597.913
+            },
+            "precommit_hold_ms": {
+              "p50": 354.056,
+              "p95": 722.054,
+              "p99": 743.076
+            },
+            "first_downstream_commit_latency_ms": {
+              "p50": 612.621,
+              "p95": 1105.998,
+              "p99": 1130.623
+            },
+            "semantic_output_to_commit_ms": {
+              "p50": 287.014,
+              "p95": 637.465,
+              "p99": 658.48
+            },
+            "gateway_parse_cpu_ms": {
+              "p50": 1.328,
+              "p95": 8.16,
+              "p99": 9.309
+            },
+            "downstream_write_block_ms": {
+              "p50": 3.598,
+              "p95": 20.996,
+              "p99": 23.025
+            },
+            "transport_connect_setup_ms": {
+              "p50": 117.51,
+              "p95": 310.355,
+              "p99": 322.772
+            },
+            "transport_request_write_ms": {
+              "p50": 0.221,
+              "p95": 37.26,
+              "p99": 44.651
+            },
+            "transport_response_headers_wait_ms": {
+              "p50": 115.951,
+              "p95": 154.03,
+              "p99": 155.543
+            }
+          },
+          "cancellation_requested": 0,
+          "cancellation_observed": 0,
+          "error_kinds": {}
+        }
+      },
+      "result_count": 48,
+      "status_counts": {
+        "200": 48
+      }
+    }
+  ],
+  "cancellation_cleanup": {
+    "shared_active_before_shutdown": 0,
+    "shared_active_after_cleanup": 0,
+    "queue_after_cleanup": 0,
+    "shutdown_drained": true,
+    "cleanup_seconds": 0.414,
+    "worker_threads_remaining": 0
+  },
+  "provider_upstreams": {
+    "freeinference": {
+      "active": 0,
+      "peak_active": 3,
+      "requests": 21,
+      "completed": 21,
+      "errors": 0,
+      "connections": 21
+    },
+    "freeinference_staging": {
+      "active": 0,
+      "peak_active": 3,
+      "requests": 19,
+      "completed": 19,
+      "errors": 0,
+      "connections": 19
+    },
+    "meta": {
+      "active": 0,
+      "peak_active": 4,
+      "requests": 37,
+      "completed": 37,
+      "errors": 0,
+      "connections": 37
+    },
+    "openrouter": {
+      "active": 0,
+      "peak_active": 4,
+      "requests": 19,
+      "completed": 19,
+      "errors": 0,
+      "connections": 19
+    }
+  },
+  "single_request_summary": {
+    "freeinference": {
+      "requests": 21,
+      "completed": 21,
+      "client_completion_ms": {
+        "samples": 21,
+        "p50": 5403.558,
+        "p95": 6702.338,
+        "p99": 6781.503
+      },
+      "client_ttft_ms": {
+        "samples": 21,
+        "p50": 3581.85,
+        "p95": 4808.601,
+        "p99": 4913.721
+      },
+      "admission_wait_ms": {
+        "samples": 21,
+        "p50": 26.405,
+        "p95": 1215.87,
+        "p99": 1513.182
+      },
+      "proxy_entry_to_first_attempt_start_ms": {
+        "samples": 21,
+        "p50": 740.677,
+        "p95": 2475.371,
+        "p99": 2844.889
+      },
+      "proxy_entry_to_admission_ms": {
+        "samples": 21,
+        "p50": 67.954,
+        "p95": 1106.153,
+        "p99": 1262.325
+      },
+      "admission_return_to_first_attempt_start_ms": {
+        "samples": 21,
+        "p50": 149.423,
+        "p95": 614.977,
+        "p99": 805.339
+      },
+      "gateway_service_ms": {
+        "samples": 21,
+        "p50": 1167.894,
+        "p95": 1848.462,
+        "p99": 1885.347
+      },
+      "gateway_phases_ms": {
+        "upstream_service_ms": {
+          "samples": 21,
+          "p50": 1167.894,
+          "p95": 1848.462,
+          "p99": 1885.347
+        },
+        "header_latency_ms": {
+          "samples": 21,
+          "p50": 299.649,
+          "p95": 609.57,
+          "p99": 622.857
+        },
+        "first_upstream_byte_latency_ms": {
+          "samples": 21,
+          "p50": 311.599,
+          "p95": 626.887,
+          "p99": 669.357
+        },
+        "first_answer_or_tool_latency_ms": {
+          "samples": 21,
+          "p50": 630.55,
+          "p95": 999.469,
+          "p99": 1082.48
+        },
+        "precommit_hold_ms": {
+          "samples": 21,
+          "p50": 504.394,
+          "p95": 1124.395,
+          "p99": 1136.287
+        },
+        "first_downstream_commit_latency_ms": {
+          "samples": 21,
+          "p50": 994.205,
+          "p95": 1406.509,
+          "p99": 1530.956
+        },
+        "semantic_output_to_commit_ms": {
+          "samples": 21,
+          "p50": 182.363,
+          "p95": 914.457,
+          "p99": 1037.679
+        },
+        "gateway_parse_cpu_ms": {
+          "samples": 21,
+          "p50": 2.843,
+          "p95": 749.304,
+          "p99": 862.13
+        },
+        "downstream_write_block_ms": {
+          "samples": 21,
+          "p50": 0.274,
+          "p95": 43.838,
+          "p99": 68.646
+        },
+        "transport_connect_setup_ms": {
+          "samples": 21,
+          "p50": 23.257,
+          "p95": 180.468,
+          "p99": 272.684
+        },
+        "transport_request_write_ms": {
+          "samples": 21,
+          "p50": 0.434,
+          "p95": 196.708,
+          "p99": 217.159
+        },
+        "transport_response_headers_wait_ms": {
+          "samples": 21,
+          "p50": 126.512,
+          "p95": 296.085,
+          "p99": 512.962
+        }
+      }
+    },
+    "freeinference_staging": {
+      "requests": 19,
+      "completed": 19,
+      "client_completion_ms": {
+        "samples": 19,
+        "p50": 5365.054,
+        "p95": 6968.593,
+        "p99": 7021.482
+      },
+      "client_ttft_ms": {
+        "samples": 19,
+        "p50": 3154.442,
+        "p95": 4674.771,
+        "p99": 4704.625
+      },
+      "admission_wait_ms": {
+        "samples": 19,
+        "p50": 179.934,
+        "p95": 1804.644,
+        "p99": 1884.103
+      },
+      "proxy_entry_to_first_attempt_start_ms": {
+        "samples": 19,
+        "p50": 922.377,
+        "p95": 1945.824,
+        "p99": 2096.838
+      },
+      "proxy_entry_to_admission_ms": {
+        "samples": 19,
+        "p50": 148.866,
+        "p95": 739.552,
+        "p99": 827.821
+      },
+      "admission_return_to_first_attempt_start_ms": {
+        "samples": 19,
+        "p50": 86.334,
+        "p95": 944.85,
+        "p99": 1010.859
+      },
+      "gateway_service_ms": {
+        "samples": 19,
+        "p50": 1043.053,
+        "p95": 1796.376,
+        "p99": 1823.598
+      },
+      "gateway_phases_ms": {
+        "upstream_service_ms": {
+          "samples": 19,
+          "p50": 1043.053,
+          "p95": 1796.376,
+          "p99": 1823.598
+        },
+        "header_latency_ms": {
+          "samples": 19,
+          "p50": 207.814,
+          "p95": 548.444,
+          "p99": 648.257
+        },
+        "first_upstream_byte_latency_ms": {
+          "samples": 19,
+          "p50": 262.184,
+          "p95": 682.161,
+          "p99": 741.92
+        },
+        "first_answer_or_tool_latency_ms": {
+          "samples": 19,
+          "p50": 591.446,
+          "p95": 1392.392,
+          "p99": 1402.922
+        },
+        "precommit_hold_ms": {
+          "samples": 19,
+          "p50": 478.679,
+          "p95": 1486.443,
+          "p99": 1596.087
+        },
+        "first_downstream_commit_latency_ms": {
+          "samples": 19,
+          "p50": 876.276,
+          "p95": 1765.606,
+          "p99": 1770.631
+        },
+        "semantic_output_to_commit_ms": {
+          "samples": 19,
+          "p50": 271.446,
+          "p95": 589.98,
+          "p99": 679.313
+        },
+        "gateway_parse_cpu_ms": {
+          "samples": 19,
+          "p50": 2.42,
+          "p95": 1172.571,
+          "p99": 1183.25
+        },
+        "downstream_write_block_ms": {
+          "samples": 19,
+          "p50": 0.422,
+          "p95": 81.892,
+          "p99": 155.312
+        },
+        "transport_connect_setup_ms": {
+          "samples": 19,
+          "p50": 30.284,
+          "p95": 368.446,
+          "p99": 400.081
+        },
+        "transport_request_write_ms": {
+          "samples": 19,
+          "p50": 0.425,
+          "p95": 84.576,
+          "p99": 105.878
+        },
+        "transport_response_headers_wait_ms": {
+          "samples": 19,
+          "p50": 121.739,
+          "p95": 379.872,
+          "p99": 428.289
+        }
+      }
+    },
+    "meta": {
+      "requests": 37,
+      "completed": 37,
+      "client_completion_ms": {
+        "samples": 37,
+        "p50": 5746.478,
+        "p95": 7018.075,
+        "p99": 7066.504
+      },
+      "client_ttft_ms": {
+        "samples": 37,
+        "p50": 5102.759,
+        "p95": 6670.711,
+        "p99": 6697.121
+      },
+      "admission_wait_ms": {
+        "samples": 37,
+        "p50": 597.065,
+        "p95": 2222.162,
+        "p99": 3158.684
+      },
+      "proxy_entry_to_first_attempt_start_ms": {
+        "samples": 37,
+        "p50": 1650.894,
+        "p95": 2976.976,
+        "p99": 3492.348
+      },
+      "proxy_entry_to_admission_ms": {
+        "samples": 37,
+        "p50": 222.353,
+        "p95": 830.511,
+        "p99": 1606.477
+      },
+      "admission_return_to_first_attempt_start_ms": {
+        "samples": 37,
+        "p50": 112.57,
+        "p95": 894.835,
+        "p99": 930.391
+      },
+      "gateway_service_ms": {
+        "samples": 37,
+        "p50": 1159.049,
+        "p95": 1926.52,
+        "p99": 2076.565
+      },
+      "gateway_phases_ms": {
+        "upstream_service_ms": {
+          "samples": 37,
+          "p50": 1159.049,
+          "p95": 1926.52,
+          "p99": 2076.565
+        },
+        "header_latency_ms": {
+          "samples": 37,
+          "p50": 244.156,
+          "p95": 762.354,
+          "p99": 836.261
+        },
+        "first_upstream_byte_latency_ms": {
+          "samples": 37,
+          "p50": 271.225,
+          "p95": 771.68,
+          "p99": 946.406
+        },
+        "first_answer_or_tool_latency_ms": {
+          "samples": 37,
+          "p50": 1024.344,
+          "p95": 1538.468,
+          "p99": 1779.35
+        },
+        "precommit_hold_ms": {
+          "samples": 37,
+          "p50": 625.778,
+          "p95": 1243.763,
+          "p99": 1575.408
+        },
+        "first_downstream_commit_latency_ms": {
+          "samples": 37,
+          "p50": 1026.525,
+          "p95": 1729.518,
+          "p99": 1944.892
+        },
+        "semantic_output_to_commit_ms": {
+          "samples": 5,
+          "p50": 669.617,
+          "p95": 1074.445,
+          "p99": 1141.472
+        },
+        "gateway_parse_cpu_ms": {
+          "samples": 37,
+          "p50": 1.888,
+          "p95": 589.973,
+          "p99": 670.964
+        },
+        "downstream_write_block_ms": {
+          "samples": 37,
+          "p50": 14.183,
+          "p95": 215.479,
+          "p99": 576.579
+        },
+        "transport_connect_setup_ms": {
+          "samples": 37,
+          "p50": 31.629,
+          "p95": 208.627,
+          "p99": 279.593
+        },
+        "transport_request_write_ms": {
+          "samples": 37,
+          "p50": 0.57,
+          "p95": 95.246,
+          "p99": 121.415
+        },
+        "transport_response_headers_wait_ms": {
+          "samples": 37,
+          "p50": 116.597,
+          "p95": 643.795,
+          "p99": 748.803
+        }
+      }
+    },
+    "openrouter": {
+      "requests": 19,
+      "completed": 19,
+      "client_completion_ms": {
+        "samples": 19,
+        "p50": 6225.527,
+        "p95": 7072.748,
+        "p99": 7115.6
+      },
+      "client_ttft_ms": {
+        "samples": 19,
+        "p50": 2823.789,
+        "p95": 5890.325,
+        "p99": 5978.833
+      },
+      "admission_wait_ms": {
+        "samples": 19,
+        "p50": 112.643,
+        "p95": 2221.977,
+        "p99": 2279.912
+      },
+      "proxy_entry_to_first_attempt_start_ms": {
+        "samples": 19,
+        "p50": 832.954,
+        "p95": 2504.663,
+        "p99": 2636.731
+      },
+      "proxy_entry_to_admission_ms": {
+        "samples": 19,
+        "p50": 136.453,
+        "p95": 548.597,
+        "p99": 591.987
+      },
+      "admission_return_to_first_attempt_start_ms": {
+        "samples": 19,
+        "p50": 156.976,
+        "p95": 1088.668,
+        "p99": 1127.027
+      },
+      "gateway_service_ms": {
+        "samples": 19,
+        "p50": 1365.842,
+        "p95": 1844.501,
+        "p99": 2322.135
+      },
+      "gateway_phases_ms": {
+        "upstream_service_ms": {
+          "samples": 19,
+          "p50": 1365.842,
+          "p95": 1844.501,
+          "p99": 2322.135
+        },
+        "header_latency_ms": {
+          "samples": 19,
+          "p50": 271.171,
+          "p95": 521.804,
+          "p99": 537.899
+        },
+        "first_upstream_byte_latency_ms": {
+          "samples": 19,
+          "p50": 280.616,
+          "p95": 554.951,
+          "p99": 642.186
+        },
+        "first_answer_or_tool_latency_ms": {
+          "samples": 19,
+          "p50": 587.97,
+          "p95": 1191.122,
+          "p99": 1214.521
+        },
+        "precommit_hold_ms": {
+          "samples": 19,
+          "p50": 797.795,
+          "p95": 1388.623,
+          "p99": 1537.44
+        },
+        "first_downstream_commit_latency_ms": {
+          "samples": 19,
+          "p50": 1236.703,
+          "p95": 1700.624,
+          "p99": 1956.54
+        },
+        "semantic_output_to_commit_ms": {
+          "samples": 19,
+          "p50": 467.023,
+          "p95": 1139.327,
+          "p99": 1394.356
+        },
+        "gateway_parse_cpu_ms": {
+          "samples": 19,
+          "p50": 3.076,
+          "p95": 805.44,
+          "p99": 827.119
+        },
+        "downstream_write_block_ms": {
+          "samples": 19,
+          "p50": 1.847,
+          "p95": 172.874,
+          "p99": 338.043
+        },
+        "transport_connect_setup_ms": {
+          "samples": 19,
+          "p50": 87.193,
+          "p95": 256.032,
+          "p99": 311.907
+        },
+        "transport_request_write_ms": {
+          "samples": 19,
+          "p50": 0.485,
+          "p95": 171.395,
+          "p99": 181.901
+        },
+        "transport_response_headers_wait_ms": {
+          "samples": 19,
+          "p50": 115.951,
+          "p95": 221.149,
+          "p99": 224.84
+        }
+      }
+    }
+  },
+  "single_client_summary": {
+    "clients": {
+      "muse": {
+        "attempted": 8,
+        "completed": 8,
+        "cancelled": 0,
+        "rejected": 0,
+        "errors": 0,
+        "completion_rate_excluding_cancelled": 1.0,
+        "completion_ms": {
+          "samples": 8,
+          "p50": 5869.261,
+          "p95": 6780.547,
+          "p99": 6804.614
+        },
+        "admission_wait_ms": {
+          "samples": 8,
+          "p50": 459.358,
+          "p95": 1183.977,
+          "p99": 1320.904
+        }
+      },
+      "hermes": {
+        "attempted": 8,
+        "completed": 8,
+        "cancelled": 0,
+        "rejected": 0,
+        "errors": 0,
+        "completion_rate_excluding_cancelled": 1.0,
+        "completion_ms": {
+          "samples": 8,
+          "p50": 5850.344,
+          "p95": 7105.482,
+          "p99": 7122.147
+        },
+        "admission_wait_ms": {
+          "samples": 8,
+          "p50": 148.234,
+          "p95": 2177.5,
+          "p99": 2271.017
+        }
+      },
+      "harvardcodex": {
+        "attempted": 8,
+        "completed": 8,
+        "cancelled": 0,
+        "rejected": 0,
+        "errors": 0,
+        "completion_rate_excluding_cancelled": 1.0,
+        "completion_ms": {
+          "samples": 8,
+          "p50": 5666.342,
+          "p95": 6726.041,
+          "p99": 6941.647
+        },
+        "admission_wait_ms": {
+          "samples": 8,
+          "p50": 116.418,
+          "p95": 1099.843,
+          "p99": 1192.665
+        }
+      },
+      "codex": {
+        "attempted": 8,
+        "completed": 8,
+        "cancelled": 0,
+        "rejected": 0,
+        "errors": 0,
+        "completion_rate_excluding_cancelled": 1.0,
+        "completion_ms": {
+          "samples": 8,
+          "p50": 6233.213,
+          "p95": 6911.246,
+          "p99": 6913.642
+        },
+        "admission_wait_ms": {
+          "samples": 8,
+          "p50": 1239.905,
+          "p95": 2874.44,
+          "p99": 3291.037
+        }
+      },
+      "agent-05": {
+        "attempted": 8,
+        "completed": 8,
+        "cancelled": 0,
+        "rejected": 0,
+        "errors": 0,
+        "completion_rate_excluding_cancelled": 1.0,
+        "completion_ms": {
+          "samples": 8,
+          "p50": 5443.616,
+          "p95": 6746.251,
+          "p99": 6977.014
+        },
+        "admission_wait_ms": {
+          "samples": 8,
+          "p50": 34.241,
+          "p95": 1413.004,
+          "p99": 1717.487
+        }
+      },
+      "agent-06": {
+        "attempted": 8,
+        "completed": 8,
+        "cancelled": 0,
+        "rejected": 0,
+        "errors": 0,
+        "completion_rate_excluding_cancelled": 1.0,
+        "completion_ms": {
+          "samples": 8,
+          "p50": 5789.935,
+          "p95": 6992.542,
+          "p99": 7006.023
+        },
+        "admission_wait_ms": {
+          "samples": 8,
+          "p50": 1123.351,
+          "p95": 1988.733,
+          "p99": 2010.895
+        }
+      },
+      "agent-07": {
+        "attempted": 8,
+        "completed": 8,
+        "cancelled": 0,
+        "rejected": 0,
+        "errors": 0,
+        "completion_rate_excluding_cancelled": 1.0,
+        "completion_ms": {
+          "samples": 8,
+          "p50": 5196.621,
+          "p95": 6792.974,
+          "p99": 6832.017
+        },
+        "admission_wait_ms": {
+          "samples": 8,
+          "p50": 30.883,
+          "p95": 1397.071,
+          "p99": 1549.422
+        }
+      },
+      "agent-08": {
+        "attempted": 8,
+        "completed": 8,
+        "cancelled": 0,
+        "rejected": 0,
+        "errors": 0,
+        "completion_rate_excluding_cancelled": 1.0,
+        "completion_ms": {
+          "samples": 8,
+          "p50": 5724.759,
+          "p95": 6813.481,
+          "p99": 6879.787
+        },
+        "admission_wait_ms": {
+          "samples": 8,
+          "p50": 457.698,
+          "p95": 1554.65,
+          "p99": 1689.84
+        }
+      },
+      "agent-09": {
+        "attempted": 8,
+        "completed": 8,
+        "cancelled": 0,
+        "rejected": 0,
+        "errors": 0,
+        "completion_rate_excluding_cancelled": 1.0,
+        "completion_ms": {
+          "samples": 8,
+          "p50": 5638.443,
+          "p95": 7027.114,
+          "p99": 7040.189
+        },
+        "admission_wait_ms": {
+          "samples": 8,
+          "p50": 17.094,
+          "p95": 2084.357,
+          "p99": 2607.46
+        }
+      },
+      "agent-10": {
+        "attempted": 8,
+        "completed": 8,
+        "cancelled": 0,
+        "rejected": 0,
+        "errors": 0,
+        "completion_rate_excluding_cancelled": 1.0,
+        "completion_ms": {
+          "samples": 8,
+          "p50": 4947.491,
+          "p95": 6922.789,
+          "p99": 6942.444
+        },
+        "admission_wait_ms": {
+          "samples": 8,
+          "p50": 56.541,
+          "p95": 2163.146,
+          "p99": 2203.773
+        }
+      },
+      "agent-11": {
+        "attempted": 8,
+        "completed": 8,
+        "cancelled": 0,
+        "rejected": 0,
+        "errors": 0,
+        "completion_rate_excluding_cancelled": 1.0,
+        "completion_ms": {
+          "samples": 8,
+          "p50": 5782.434,
+          "p95": 6791.686,
+          "p99": 6799.373
+        },
+        "admission_wait_ms": {
+          "samples": 8,
+          "p50": 226.392,
+          "p95": 966.003,
+          "p99": 1134.31
+        }
+      },
+      "agent-12": {
+        "attempted": 8,
+        "completed": 8,
+        "cancelled": 0,
+        "rejected": 0,
+        "errors": 0,
+        "completion_rate_excluding_cancelled": 1.0,
+        "completion_ms": {
+          "samples": 8,
+          "p50": 6001.351,
+          "p95": 7050.657,
+          "p99": 7073.705
+        },
+        "admission_wait_ms": {
+          "samples": 8,
+          "p50": 298.807,
+          "p95": 1866.698,
+          "p99": 2047.855
+        }
+      }
+    },
+    "jain_completion_rate": 1.0
+  },
+  "observed": {
+    "global_active_peak": 24,
+    "active_by_provider_peak": {
+      "freeinference": 8,
+      "freeinference_staging": 6,
+      "meta": 8,
+      "openrouter": 7
+    },
+    "queue_depth_peak": 11,
+    "provider_queue_depth_peak": {
+      "freeinference": 3,
+      "freeinference_staging": 3,
+      "meta": 5,
+      "openrouter": 3
+    },
+    "model_capacity_peak": {
+      "freeinference:fi-production-qualification": {
+        "active_peak": 8,
+        "concurrency_limit_peak": 8,
+        "ceiling": 8
+      },
+      "freeinference_staging:fi-staging-qualification": {
+        "active_peak": 6,
+        "concurrency_limit_peak": 8,
+        "ceiling": 8
+      },
+      "meta:muse-spark-1.3": {
+        "active_peak": 8,
+        "concurrency_limit_peak": 8,
+        "ceiling": 8
+      },
+      "openrouter:openrouter-qualification": {
+        "active_peak": 7,
+        "concurrency_limit_peak": 8,
+        "ceiling": 8
+      }
+    },
+    "rss_peak_bytes": 48488448,
+    "sample_count": 53
+  }
+}

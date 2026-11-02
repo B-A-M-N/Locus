@@ -462,6 +462,54 @@ class ControlServerTests(unittest.TestCase):
             # Idempotent: stopping twice is safe.
             server.stop()
 
+    def test_stop_waits_for_active_command_to_send_final_reply(self):
+        import tempfile
+        import threading
+        import time as _time
+
+        entered = threading.Event()
+        finish = threading.Event()
+
+        def stop(grace_s):
+            entered.set()
+            self.assertTrue(finish.wait(2.0))
+            return {"shutdown_complete": True, "grace_seconds": grace_s}
+
+        handlers = ControlHandlers(
+            status_fn=lambda: {}, drain_fn=lambda: {}, undrain_fn=lambda: {},
+            stop_fn=stop)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "control.sock")
+            server = ControlServer(path, "opaque-token", handlers)
+            server.start()
+            received = []
+
+            def request_stop():
+                received.append(_send(path, {
+                    "token": "opaque-token", "command": "stop",
+                    "arguments": {"grace_seconds": 1},
+                }))
+
+            client = threading.Thread(target=request_stop)
+            client.start()
+            self.assertTrue(entered.wait(1.0))
+            stopped = threading.Event()
+            closer = threading.Thread(
+                target=lambda: (server.stop(), stopped.set()))
+            closer.start()
+            _time.sleep(0.05)
+            self.assertFalse(stopped.is_set())
+            finish.set()
+            client.join(2.0)
+            closer.join(2.0)
+            self.assertFalse(client.is_alive())
+            self.assertFalse(closer.is_alive())
+            self.assertTrue(stopped.is_set())
+            self.assertEqual(len(received), 1)
+            self.assertTrue(received[0]["ok"])
+            self.assertTrue(received[0]["shutdown_complete"])
+            self.assertEqual(received[0]["grace_seconds"], 1.0)
+
     def test_oversize_and_trailing_rejected(self):
         import tempfile
         record = []

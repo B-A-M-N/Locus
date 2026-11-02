@@ -58,6 +58,10 @@ from fi_gateway import (
     resolve_managed_credential,
     resolve_upstream_credential,
 )
+from gateway_test_support import (
+    bind_gateway_handler,
+    restore_gateway_handler,
+)
 
 CLIENT_SECRET = "ci-secret-phase25-integration"
 
@@ -182,41 +186,15 @@ class GatewayFixture:
 
     def start(self):
         self._log_file = open(self.log_path, "a", buffering=1)
-        self._saved = {
-            name: getattr(GatewayHandler, name)
-            for name in (
-                "admission_controller", "admission_controllers", "config",
-                "environments", "log_file_handle", "principal_resolver",
-                "environment_adapters",
-                "credential_manager", "model_router", "provider_adapter",
-                "adapter_terminal_detection", "lifecycle_v2",
-                "config_manager", "operational_audit_log",
-                "runtime", "accounting_service", "uncertain_attempts",
-            )
-        }
         environments = {name: c.route.upstream_root for name, c in self.controllers.items()}
         route_state.sync_known_environments(environments)
         handler = GatewayHandler
-        handler.config = self.config
-        handler.admission_controllers = self.controllers
-        handler.admission_controller = self.controllers.get(
-            self.config.provider_id
-        ) or (next(iter(self.controllers.values())) if self.controllers else None)
-        handler.environments = dict(environments)
-        handler.principal_resolver = __import__(
-            "gateway.security", fromlist=["PrincipalResolver"]
-        ).PrincipalResolver(
-            permissions_by_client=self.config.client_permissions,
-            quotas_by_client=self.config.client_quotas,
+        self._saved = bind_gateway_handler(
+            handler, config=self.config, controllers=self.controllers,
+            log_file=self._log_file, manager=self.manager, router=self.router,
+            adapter=self.adapter,
+            terminal_detection=self.adapter_terminal_detection,
         )
-        handler.log_file_handle = self._log_file
-        handler.credential_manager = self.manager
-        handler.model_router = self.router
-        handler.provider_adapter = self.adapter
-        handler.lifecycle_v2 = False
-        handler.adapter_terminal_detection = self.adapter_terminal_detection
-        handler.config_manager = None
-        handler.operational_audit_log = None
         if self.max_workers is None:
             self.server = ThreadingHTTPServer(
                 ("127.0.0.1", 0), handler)
@@ -276,8 +254,7 @@ class GatewayFixture:
             self._log_file.close()
             self._log_file = None
         if self._saved is not None:
-            for name, value in self._saved.items():
-                setattr(GatewayHandler, name, value)
+            restore_gateway_handler(GatewayHandler, self._saved)
             self._saved = None
         # Fixtures stand in for a temporary process. Do not leak their closed
         # route registry into unit tests that exercise credential resolution

@@ -34,7 +34,9 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import sysconfig
 import tempfile
@@ -110,6 +112,91 @@ def check(name):
             return detail
         return run
     return deco
+
+
+@check("10-installed-console-launcher")
+def check_installed_console_launcher():
+    """Start and stop the installed console script on isolated resources."""
+    scripts_dir = sysconfig.get_path("scripts")
+    launcher = shutil.which("locus", path=scripts_dir)
+    if not launcher:
+        raise AssertionError("installed locus console script is missing")
+
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    with tempfile.TemporaryDirectory(prefix="locus-launcher-smoke-") as td:
+        socket_path = os.path.join(td, "control.sock")
+        log_path = os.path.join(td, "gateway.jsonl")
+        env = dict(os.environ)
+        for name in tuple(env):
+            if name.startswith(("LOCUS_", "FI_GW_", "FI_GATEWAY_")):
+                env.pop(name, None)
+        env.update({
+            "LOCUS_FUSE": "0",
+            "LOCUS_LOG_ENABLED": "0",
+            "LOCUS_STATUS_API_KEY": "installed-launcher-smoke-key",
+            "LOCUS_CONTROL_SOCKET": socket_path,
+        })
+        process = subprocess.Popen(
+            [launcher, "start", "--port", str(port), "--bind", "127.0.0.1",
+             "--log-file", log_path],
+            cwd=td, env=env, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            body = None
+            for _ in range(100):
+                if process.poll() is not None:
+                    raise AssertionError("installed launcher exited during startup")
+                try:
+                    with urllib.request.urlopen(
+                            "http://127.0.0.1:%d/__fi_gateway_liveness" % port,
+                            timeout=0.3) as response:
+                        if response.status == 200:
+                            body = response.read()
+                            break
+                except Exception:
+                    time.sleep(0.1)
+            if body != b"healthy":
+                raise AssertionError("installed launcher did not serve liveness")
+
+            status = subprocess.run(
+                [launcher, "status", "--json"], cwd=td, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=8,
+            )
+            if status.returncode != 0:
+                raise AssertionError("installed CLI status failed")
+            try:
+                payload = json.loads(status.stdout)
+            except ValueError as exc:
+                raise AssertionError("installed CLI status was not JSON") from exc
+            receipt = payload.get("deployment_receipt") or payload.get("deployment") or {}
+            if receipt.get("pid") != process.pid:
+                raise AssertionError("installed launcher receipt PID did not match")
+
+            stopped = subprocess.run(
+                [launcher, "stop", "--grace", "5"], cwd=td, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            if stopped.returncode != 0:
+                raise AssertionError("installed CLI stop failed")
+            process.wait(timeout=10)
+            if process.returncode != 0:
+                raise AssertionError("installed launcher did not exit cleanly")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+    return "installed console script served liveness, reported its PID, and stopped cleanly"
 
 
 def _guard_tree_digest(package_dir):
@@ -989,6 +1076,7 @@ def main():
         check_disconnect()
         check_pinning()
         check_control_route_kill_switch()
+        check_installed_console_launcher()
     finally:
         for name, value in saved_managed.items():
             os.environ[name] = value

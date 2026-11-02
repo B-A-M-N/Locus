@@ -17,6 +17,7 @@ implementation; this is a move, not a rewrite.
 from __future__ import annotations
 
 import hmac
+from collections.abc import Mapping
 from typing import Optional
 
 from gateway.config import (
@@ -49,6 +50,55 @@ from gateway.security.client_labels import (
 from gateway.security.secrets import credential_fingerprint
 
 __all__ = ["RequestIdentity"]
+
+
+def client_identity_snapshot(config, controllers=None):
+    """Return secret-free, effective caller-authentication configuration.
+
+    Only the configured mode and number of client credentials are exposed;
+    credential names and values are intentionally omitted. Per-environment
+    controller configs are authoritative when present because identity mode
+    may be overridden by route.
+    """
+    def policy(source):
+        if source is None:
+            return {
+                "mode": "unknown",
+                "configured_credential_count": None,
+                "independently_authenticated": False,
+            }
+        mode = str(getattr(source, "client_identity_mode", "unknown")
+                   or "unknown")
+        credentials = getattr(source, "client_credentials", None)
+        try:
+            count = len(credentials) if credentials is not None else None
+        except (TypeError, ValueError):
+            count = None
+        return {
+            "mode": mode,
+            "configured_credential_count": count,
+            "independently_authenticated": (
+                mode == "authenticated" and count is not None and count > 0
+            ),
+        }
+
+    try:
+        items = (controllers or {}).items() if isinstance(controllers, Mapping) \
+            else dict(controllers or {}).items()
+        effective = {
+            str(name): policy(getattr(controller, "config", None))
+            for name, controller in items
+        }
+    except Exception:
+        effective = {}
+    return {
+        "base_config": policy(config),
+        "environments": effective,
+        "all_environments_independently_authenticated": (
+            all(item["independently_authenticated"]
+                for item in effective.values()) if effective else None
+        ),
+    }
 
 
 class RequestIdentity:

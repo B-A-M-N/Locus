@@ -68,6 +68,8 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
         getattr(runtime.generation, "generation", 0) or 0)
     credential_provenance = runtime_credential_provenance(
         runtime_generation)
+    from gateway.security.identity import client_identity_snapshot
+    client_identity = client_identity_snapshot(config, controllers)
     receipt = build_deployment_receipt(
         commit=build_commit,
         code_identity=code_identity,
@@ -76,6 +78,7 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
         guard_digest=guard_record.get("digest"),
     )
     receipt["credential_provenance"] = credential_provenance
+    receipt["client_identity"] = client_identity
     from gateway.runtime.deployment_identity import operational_views_capability
     from gateway.runtime.generation_components import _operational_views_requested
     views_requested = bool(_operational_views_requested())
@@ -114,6 +117,7 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
         "startup_time": receipt["startup_time"],
         "runtime_generation": runtime_generation,
         "credential_provenance": credential_provenance,
+        "client_identity": client_identity,
         "shared_admission": any(
             getattr(controller, "shared_budget", None) is not None
             for controller in controllers.values()

@@ -59,6 +59,9 @@ class GatewayControlMixin:
             return
         status = dict(self.admission_controller.get_status())
         active_config = self._active_config()
+        from gateway.security.identity import client_identity_snapshot
+        status["client_identity"] = client_identity_snapshot(
+            active_config, self.admission_controllers or {})
         # The dashboard needs an editable view of operational settings. Keep
         # this an explicit allowlist so credentials never enter status. The
         # authenticated local dashboard also needs the actual request-log

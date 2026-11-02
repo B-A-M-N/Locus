@@ -1017,7 +1017,9 @@ class TestGatewayOperationalBoundaries(unittest.TestCase):
 
     def test_authenticated_status_uses_a_separate_status_credential(self):
         config = GatewayConfig(
-            client_identity_mode="authenticated", status_api_key="status-secret"
+            client_identity_mode="authenticated", status_api_key="status-secret",
+            client_credentials=(SimpleNamespace(
+                name="test-client", secret="caller-secret-value"),),
         )
         controller = type("Controller", (), {
             "config": config,
@@ -1062,7 +1064,13 @@ class TestGatewayOperationalBoundaries(unittest.TestCase):
         handler.headers = {"X-FI-Gateway-Status-Key": "status-secret"}
         GatewayHandler._handle_status(handler)
         self.assertIn((200, "response"), handler.responses)
-        self.assertIn(b"healthy", handler.wfile.getvalue())
+        body = json.loads(handler.wfile.getvalue())
+        self.assertEqual(body["client_identity"]["environments"]["production"], {
+            "mode": "authenticated", "configured_credential_count": 1,
+            "independently_authenticated": True,
+        })
+        self.assertIn("healthy", handler.wfile.getvalue().decode())
+        self.assertNotIn(b"caller-secret-value", handler.wfile.getvalue())
 
     def test_request_line_aggregate_deadline_returns_timeout(self):
         saved_config = GatewayHandler.config

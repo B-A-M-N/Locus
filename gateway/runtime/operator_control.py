@@ -64,11 +64,19 @@ def start_operator_control(config: Any, handler: Any, server: Any,
                     generation, "transport_connection_reuse_providers", ())
                     or ()),
             }
+        from gateway.security.identity import client_identity_snapshot
+        generation_config = getattr(generation, "config", None)
+        identity_controllers = getattr(generation, "controllers", None)
+        if generation is None:
+            generation_config = getattr(handler, "config", config)
+            identity_controllers = controllers()
         from gateway.runtime.server import runtime_capacity_snapshot
         return {
             "deployment_receipt": receipt,
             "uptime_seconds": round(uptime, 3),
             "upstream_transport_policy": transport_policy,
+            "client_identity": client_identity_snapshot(
+                generation_config, identity_controllers),
             "runtime_capacity": runtime_capacity_snapshot(
                 server, controllers()),
             "controllers": {

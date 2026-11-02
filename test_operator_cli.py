@@ -53,6 +53,10 @@ def test_status_has_human_and_json_views(monkeypatch, capsys):
             "connection_reuse_enabled_globally": False,
             "connection_reuse_providers": ["freeinference"],
         },
+        "client_identity": {"environments": {"freeinference": {
+            "mode": "authenticated", "configured_credential_count": 2,
+            "independently_authenticated": True,
+        }}},
     }
     monkeypatch.setattr(operator_cli, "_control_request", lambda *_args: response)
     assert operator_cli.run_operator_cli(
@@ -61,6 +65,7 @@ def test_status_has_human_and_json_views(monkeypatch, capsys):
     human = capsys.readouterr().out
     assert "Locus is running (up 65 seconds)" in human
     assert "Upstream connection reuse: freeinference" in human
+    assert "Caller identity (freeinference): authenticated, 2 credentials, authenticated" in human
 
     assert operator_cli.run_operator_cli(
         ["status", "--json"], start_gateway=lambda _args: 0,
@@ -86,6 +91,14 @@ def test_control_status_uses_published_generation_transport_policy(monkeypatch):
     monkeypatch.setattr(
         route_state, "sync_known_environments", lambda _routes: None)
     generation = SimpleNamespace(
+        config=SimpleNamespace(
+            client_identity_mode="authenticated",
+            client_credentials=(SimpleNamespace(secret="private-value"),),
+        ),
+        controllers={"freeinference": SimpleNamespace(config=SimpleNamespace(
+            client_identity_mode="authenticated",
+            client_credentials=(SimpleNamespace(secret="private-value"),),
+        ))},
         transport_allow_connection_reuse=False,
         transport_connection_reuse_providers=("freeinference",),
     )
@@ -105,6 +118,11 @@ def test_control_status_uses_published_generation_transport_policy(monkeypatch):
         "connection_reuse_enabled_globally": False,
         "connection_reuse_providers": ["freeinference"],
     }
+    assert status["client_identity"]["environments"]["freeinference"] == {
+        "mode": "authenticated", "configured_credential_count": 1,
+        "independently_authenticated": True,
+    }
+    assert "private-value" not in json.dumps(status)
     runtime_capacity = status["runtime_capacity"]
     assert runtime_capacity["worker_pool"] == {"available": False}
     assert runtime_capacity["admitted_inflight_streams"] == 0

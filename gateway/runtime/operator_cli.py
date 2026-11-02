@@ -94,6 +94,15 @@ def _print_status(result: dict, *, as_json: bool = False) -> None:
     print("Locus is running" + (f" (up {int(uptime)} seconds)" if isinstance(uptime, (int, float)) else ""))
     if version is not None:
         print(f"Configuration: generation {version}")
+    identity = result.get("client_identity") or {}
+    for name, policy in sorted(
+            (identity.get("environments") or {}).items()):
+        mode = policy.get("mode", "unknown")
+        count = policy.get("configured_credential_count")
+        count_text = "unknown" if count is None else str(count)
+        assurance = ("authenticated" if policy.get(
+            "independently_authenticated") else "not independently authenticated")
+        print(f"Caller identity ({name}): {mode}, {count_text} credentials, {assurance}")
     routes = result.get("controllers") or {}
     if not routes:
         print("No route status is available.")

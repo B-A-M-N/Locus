@@ -48,6 +48,7 @@ MODEL = {
     "openrouter": "openrouter-qualification",
 }
 PROVIDER_WEIGHTS = (0.25, 0.20, 0.40, 0.15)
+RUNTIME_SAMPLE_INTERVAL_SECONDS = 0.05
 TEST_ENV_KEYS = (
     "LOCUS_API_KEY", "LOCUS_STAGING_API_KEY", "LOCUS_META_API_KEY",
     "LOCUS_OPENROUTER_API_KEY",
@@ -781,6 +782,7 @@ def run(args):
                   "provider_caps": dict(zip(PROVIDERS, (args.freeinference_cap,
                       args.staging_cap, args.meta_cap, args.openrouter_cap))),
                   "provider_mix_weights": dict(zip(PROVIDERS, PROVIDER_WEIGHTS)),
+                  "runtime_sample_interval_seconds": RUNTIME_SAMPLE_INTERVAL_SECONDS,
                   "workers": args.workers, "client_limit": args.client_limit,
                   "credential_limit": args.credential_limit,
                   "model_initial": args.model_initial,
@@ -851,7 +853,7 @@ def run(args):
                     snap["rss_bytes"] = rss_bytes()
                     snap["timestamp"] = time.monotonic()
                     samples.append(snap)
-                    sample_stop.wait(0.01)
+                    sample_stop.wait(RUNTIME_SAMPLE_INTERVAL_SECONDS)
 
             sampler = threading.Thread(target=sample_runtime, daemon=True)
             sampler.start()

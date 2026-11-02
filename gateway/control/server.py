@@ -32,7 +32,9 @@ module owns transport and auth only):
   settle, then shut the listener down. The reply carries the true
   outcome AFTER the bounded transaction (``shutdown_complete`` is
   true only when every admitted request drained; otherwise
-  ``incomplete_drain`` is true and ledger ownership is retained).
+  ``incomplete_drain`` is true and ledger ownership is retained). The
+  process shutdown path waits for this command worker to send its reply
+  before it closes process-owned resources and exits.
 - ``start`` is intentionally absent: starting the process is the
   operator launcher's job; a control plane cannot start itself.
 """
@@ -106,6 +108,9 @@ class ControlServer:
         self._sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._workers_lock = threading.Lock()
+        self._workers: set[threading.Thread] = set()
+        self._stop_command_seen = False
         self._running = False
         # Bounded connection workers: a slow client can occupy at
         # most one slot and never stall other control clients behind
@@ -192,8 +197,11 @@ class ControlServer:
 
         Shuts the listener down before closing so a thread parked in
         accept() wakes promptly instead of lingering to the join
-        timeout. Unlinks the path only when its filesystem identity
-        still matches this instance's own bound socket.
+        timeout. A process-stop callback is allowed to finish its bounded
+        drain and send its final reply before this method returns, so the
+        embedding runtime can safely close process-owned resources. Unlinks
+        the path only when its filesystem identity still matches this
+        instance's own bound socket.
         """
         with self._lock:
             self._running = False
@@ -214,6 +222,19 @@ class ControlServer:
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5.0)
+        # A stop handler shuts down the public HTTP server before this
+        # control worker can serialize its final drain receipt. The main
+        # server thread calls stop() as part of process cleanup, so wait
+        # for that worker before closing credentials/ledger state and
+        # exiting. Other control commands remain bounded by the normal
+        # shutdown join; the stop callback itself is bounded by its grace.
+        with self._workers_lock:
+            workers = tuple(self._workers)
+            wait_for_stop = self._stop_command_seen
+        for worker in workers:
+            if worker is threading.current_thread():
+                continue
+            worker.join(timeout=None if wait_for_stop else 5.0)
         if owns:
             try:
                 info = os.lstat(self.socket_path)
@@ -261,6 +282,8 @@ class ControlServer:
             worker = threading.Thread(
                 target=self._serve_one, args=(conn,),
                 name="control-worker", daemon=True)
+            with self._workers_lock:
+                self._workers.add(worker)
             worker.start()
 
     def _serve_one(self, conn: socket.socket) -> None:
@@ -277,6 +300,8 @@ class ControlServer:
                 self._slots.release()
             except Exception:
                 pass
+            with self._workers_lock:
+                self._workers.discard(threading.current_thread())
 
     def _read_frame(self, conn: socket.socket) -> bytes:
         """Read one command frame: up to the first newline, bounded.
@@ -416,6 +441,8 @@ class ControlServer:
                     grace_s = max(0.0, float(grace))
                 except (TypeError, ValueError):
                     return _error("bad_request", "grace_seconds must be a number")
+                with self._workers_lock:
+                    self._stop_command_seen = True
                 return self._ok(handlers.stop(grace_s))
             if command == "start":
                 return _error("unsupported", "start is launcher-owned")

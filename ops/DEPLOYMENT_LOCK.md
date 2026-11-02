@@ -35,6 +35,22 @@ to test its changes.
 - The installed launcher now targets `/home/bamn/Locus` and explicitly
   allows the intended Jev/OpenRouter shared credential identity pair.
 
+## Active rollback (2026-11-01)
+
+- `fi-gateway.service` now runs the immutable source snapshot from commit
+  `e41b70da298f7098768b413f24343fe386ec65e8`, the parent of the launcher
+  change that introduced the observed startup import cycle. It runs from
+  `/home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8`
+  with the pinned `runaway_guard` 0.1.0 dependency.
+- Startup on isolated port 18770 returned HTTP 200 from the health endpoint.
+  The production listener is active on 127.0.0.1:18769 (PID 19770) and its
+  health endpoint returned `ok`. No live provider request was sent.
+- Deployment evidence is recorded in the release directory's
+  `deployment_receipt.json`. The runtime startup log reported commit and
+  release ID as `unknown` because the immutable snapshot has no Git metadata;
+  the receipt maps its source and artifact IDs to the exact Git commit above.
+- This is a recovery rollback, not a newly full-suite-qualified release.
+
 ## Current Locus candidate
 
 The `locus-rc-20261031-2` artifact below is a frozen snapshot of the earlier

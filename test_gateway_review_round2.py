@@ -75,7 +75,6 @@ from gateway.observability.views import (
 )
 from gateway.providers.base import UnknownProviderError
 from gateway.providers.registry import get as registry_get
-from gateway.security import PrincipalResolver
 from fi_gateway import (
     GatewayHandler,
     _AccountedRawShim,
@@ -83,6 +82,10 @@ from fi_gateway import (
     _bind_provider_adapter_from_env,
     _reload_config_from_env,
     _seed_health_providers,
+)
+from gateway_test_support import (
+    bind_gateway_handler,
+    restore_gateway_handler,
 )
 
 
@@ -153,16 +156,6 @@ class GatewayFixture:
     audit log / adapter attributes are bound exactly as main() binds them.
     """
 
-    _SAVED_ATTRS = (
-        "admission_controller", "admission_controllers", "config",
-        "environments", "environment_adapters", "log_file_handle",
-        "principal_resolver",
-        "credential_manager", "model_router", "provider_adapter",
-        "adapter_terminal_detection", "lifecycle_v2", "config_manager",
-        "operational_audit_log", "operational_views", "health_service",
-        "runtime", "accounting_service", "uncertain_attempts",
-    )
-
     def __init__(self, config, *, controllers, manager=None, adapter=None,
                  terminal_detection=False, health_service=None,
                  operational_views=None, config_manager=None, audit_log=None):
@@ -196,35 +189,17 @@ class GatewayFixture:
         from test_route_credentials import isolate_test_route_credentials
         self._restore_route_credentials = isolate_test_route_credentials()
         self._log_file = open(self.log_path, "a", buffering=1)
-        self._saved = {
-            name: getattr(GatewayHandler, name) for name in self._SAVED_ATTRS
-        }
         handler = GatewayHandler
         from gateway.credentials import route_state
         route_state.sync_known_environments(self.controllers.keys())
-        handler.config = self.config
-        handler.admission_controllers = self.controllers
-        handler.admission_controller = self.controllers.get(
-            self.config.provider_id
-        ) or (next(iter(self.controllers.values())) if self.controllers else None)
-        handler.environments = {
-            name: c.route.upstream_root for name, c in self.controllers.items()
-        }
-        handler.principal_resolver = PrincipalResolver(
-            permissions_by_client=self.config.client_permissions,
-            quotas_by_client=self.config.client_quotas,
+        self._saved = bind_gateway_handler(
+            handler, config=self.config, controllers=self.controllers,
+            log_file=self._log_file, manager=self.manager, adapter=self.adapter,
+            terminal_detection=self.terminal_detection,
+            config_manager=self.config_manager, audit_log=self.audit_log,
+            operational_views=self.operational_views,
+            health_service=self.health_service,
         )
-        handler.log_file_handle = self._log_file
-        handler.credential_manager = self.manager
-        handler.model_router = None
-        handler.provider_adapter = self.adapter
-        handler.environment_adapters = {}
-        handler.adapter_terminal_detection = self.terminal_detection
-        handler.lifecycle_v2 = False
-        handler.config_manager = self.config_manager
-        handler.operational_audit_log = self.audit_log
-        handler.operational_views = self.operational_views
-        handler.health_service = self.health_service
         if self.health_service is not None:
             # The same seeding main() performs at startup.
             _seed_health_providers(
@@ -253,8 +228,7 @@ class GatewayFixture:
             self._log_file.close()
             self._log_file = None
         if self._saved is not None:
-            for name, value in self._saved.items():
-                setattr(GatewayHandler, name, value)
+            restore_gateway_handler(GatewayHandler, self._saved)
             self._saved = None
         if self._restore_route_credentials is not None:
             self._restore_route_credentials()
