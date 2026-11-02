@@ -1076,3 +1076,38 @@ live credential isolation, or live upstream behavior.
 The running gateway was not restarted, reconfigured, or otherwise
 disrupted; it serves 127.0.0.1:18769 from an immutable release snapshot
 separate from this checkout, and no live provider request was sent.
+
+### 2026-11-02 follow-up: live readiness root cause, circuit-breaker probe bound, retry park and stranded-slot reclaim
+
+Follow-up to the P0/P1 remediation campaign above, on top of commit
+`c81fb17`.
+
+| Finding | Evidence and disposition |
+|---|---|
+| The live gateway reported serving readiness HTTP 503 with seven numerically-named unavailable admission routes. | **FIXED in code; the live service still runs the pre-fix build.** Reproduced read-only against the running instance: `GET /__fi_gateway_readiness` returns 503 with `admission.unavailable_routes` = `["0".."6"]`. Root cause confirmed in the live release tree (`e41b70da`): `gateway/observability/health.py` used `isinstance(admission_controllers, dict)`, but `gateway/runtime/entrypoint.py:492` publishes the map as a `MappingProxyType`, which is a `Mapping` but NOT a `dict`. The map therefore fell into the `enumerate()` branch, iterating the environment-name KEYS as if they were controllers, so `controller.get_status()` raised for each and every route was recorded unavailable under its integer index. The fix tests `isinstance(..., Mapping)`, so route names are the configured environment identities. Verified: the same live-shaped input (a `MappingProxyType` of real controllers) now projects `admission.state == "ready"` with no numeric routes, and the readiness status selection returns HTTP 200 instead of 503. The live instance was NOT restarted, so it still reports 503 until an authorized deployment. |
+| The retry worker transition's ingress park observed only server shutdown, not client cancellation or the request's retry deadline, so a disconnected client's retry thread stayed parked until an ingress slot freed. | **FIXED.** The park is now cancellation- and deadline-aware. The cancellation signal was reachable without an interface change: the transition hook runs on the retry worker thread, which IS the handler, so its own disconnect probe is directly callable. The park still observes shutdown, still takes a slot only when granted (a parked thread holds no ingress slot), and a request-level abort degrades into its own counters (`_retry_ingress_cancelled`, `_retry_ingress_deadline_exceeded`) without changing the shutdown bucket's meaning, the exactly-once execution release, or the authoritative inflight counter. Failing-first: the new test fails against the pre-fix file with `AssertionError: True is not false : retry park ignored client disconnect and stayed parked`. |
+| A pre-commit fault of `shared_budget.release()` during the `_admit` rollback left the shared gateway-wide slot charged with no reachable owner: the retained handle lived on an `entry` that becomes unreachable once `_admit` raises. | **FIXED.** Such orphans are kept on the controller as a reachable owner of the TICKETS only -- never of capacity accounting, which remains solely with the shared budget -- and are re-released through the budget's own release path, opportunistically at the next `_admit` or explicitly via `reconcile_shared_reservations()`. The budget's `_released` exactly-once guard still holds: a second reconcile is a no-op and records no anomaly. The stash lock is never held across a budget call, so the lock ordering is unchanged. Failing-first: the new test fails against the pre-fix file with `AttributeError: 'AdmissionController' object has no attribute 'stranded_shared_reservations'` and `AssertionError: 1 != 0 : stranded shared slot was not reclaimed`. |
+| Concurrent HALF_OPEN circuit probes could storm a recovering provider. | **VERIFIED NON-ISSUE.** Racing eight concurrent `RouteCircuit.begin_attempt` calls directly on the circuit admits all eight, but that bypasses the controller's lock. Through the real admission path the controller's condition lock serializes the transition: `half_open_probes` stays at 1 and `active_upstream` at 1. The circuit-breaker recovery bound holds in production. |
+| The supported Python runtime was not explicit. | **VERIFIED NON-ISSUE.** `pyproject.toml` declares `requires-python = ">=3.9"` and classifiers for 3.9 through 3.13. Both 3.10.12 (the interpreter the live gateway runs) and 3.11.15 pass every affected group. |
+
+#### Open interface-change request (for the integrator)
+
+`AdmissionHolder.release()` in `gateway/runtime/coordinator_admission.py`
+does not forward the retry context to the server's transition hook, so the
+park currently learns cancellation from the handler's own disconnect probe
+but receives no explicit `retry_deadline_s`. The server side is ready and
+backward-compatible (optional keyword arguments). Plumbing the already
+computed `retry_deadline_s` and `cancel_check` through
+`admission.release(...)` would make the park's deadline bound explicit on
+the live path. Not applied here because that file was outside this work
+package's ownership.
+
+#### Verification
+
+Affected groups under BOTH /usr/bin/python3 (3.10.12) and python3
+(3.11.15): 202 passed including the four new WP-R regressions. The
+`admission` impact group passed 71 and the `coordinator` impact group
+passed 170 with 20 subtests, both interpreters. All three endurance gates
+pass on the updated branch (five-minute mixed-provider soak, cancellation
+regressions, resource-leak regressions), with no missing gates. The live
+gateway was not restarted, reconfigured, or probed with live traffic.
