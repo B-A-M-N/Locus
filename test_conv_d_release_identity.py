@@ -22,6 +22,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -297,6 +298,12 @@ class StagedReleaseIdentityTests(unittest.TestCase):
         DIFFERENT tree, an in-process import would silently reuse that
         cached module and report the wrong tree's digest. The staged
         digest must always describe the staged tree.
+
+        The trees are built by copying the source the identity function
+        actually reads, rather than by archiving a Git commit. The
+        qualification harness's frozen snapshot has a synthetic EMPTY
+        commit at HEAD, so `git archive HEAD` there yields an empty tree
+        and the test would measure nothing.
         """
         sys.path.insert(0, str(REPO / "ops"))
         try:
@@ -304,14 +311,18 @@ class StagedReleaseIdentityTests(unittest.TestCase):
         finally:
             sys.path.pop(0)
 
-        with tempfile.TemporaryDirectory() as tmp:
-            destination = pathlib.Path(tmp) / "release"
-            stage_release.stage_source("HEAD", destination)
+        def build_tree(root: pathlib.Path, marker: str) -> pathlib.Path:
+            root.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO / "fi_gateway.py", root / "fi_gateway.py")
+            shutil.copytree(REPO / "gateway", root / "gateway",
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            (root / "gateway" / "_identity_probe_marker.py").write_text(
+                "# %s\n" % marker)
+            return root
 
-            # Make the staged tree genuinely DIFFERENT from the checkout,
-            # so the digest of one can never be mistaken for the other.
-            marker = destination / "gateway" / "_drift_probe_marker.py"
-            marker.write_text("# staged-tree-only marker\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = build_tree(pathlib.Path(tmp) / "staged", "staged")
+            other = build_tree(pathlib.Path(tmp) / "other", "other")
 
             # Simulate the hazard: a `gateway` package already imported
             # from the repository checkout (a different tree) is present in
@@ -321,7 +332,7 @@ class StagedReleaseIdentityTests(unittest.TestCase):
                 "import gateway.runtime.deployment_identity as d;"
                 "import stage_release;"
                 "print(stage_release.code_identity(%r))"
-                % (str(REPO), str(destination)))
+                % (str(REPO), str(staged)))
             env = dict(os.environ)
             env["PYTHONPATH"] = str(REPO / "ops")
             reported = subprocess.run(
@@ -333,23 +344,23 @@ class StagedReleaseIdentityTests(unittest.TestCase):
                 "import sys; sys.path.insert(0, %r);"
                 "from gateway.runtime.deployment_identity import"
                 " startup_build_identity;"
-                "print(startup_build_identity()[1])" % str(destination))
-            staged = subprocess.run(
+                "print(startup_build_identity()[1])" % str(staged))
+            staged_digest = subprocess.run(
                 [sys.executable, "-c", staged_probe], check=True,
                 stdout=subprocess.PIPE, text=True).stdout.strip()
-            self.assertEqual(reported, staged)
+            self.assertEqual(reported, staged_digest)
 
-            # And it must differ from the checkout's own digest, otherwise
-            # the test would not distinguish the two trees.
-            checkout_probe = (
+            # And it must differ from the OTHER tree's digest, otherwise
+            # the test would not distinguish the two.
+            other_probe = (
                 "import sys; sys.path.insert(0, %r);"
                 "from gateway.runtime.deployment_identity import"
                 " startup_build_identity;"
-                "print(startup_build_identity()[1])" % str(REPO))
-            checkout = subprocess.run(
-                [sys.executable, "-c", checkout_probe], check=True,
+                "print(startup_build_identity()[1])" % str(other))
+            other_digest = subprocess.run(
+                [sys.executable, "-c", other_probe], check=True,
                 stdout=subprocess.PIPE, text=True).stdout.strip()
-            self.assertNotEqual(reported, checkout)
+            self.assertNotEqual(reported, other_digest)
 
 
 if __name__ == "__main__":
