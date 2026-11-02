@@ -66,12 +66,42 @@ identity, so the running receipt reports the qualified artifact. An
 explicit `LOCUS_BUILD_COMMIT` / `LOCUS_RELEASE_ID` in the unit environment
 still overrides the manifest.
 
+The manifest's identity is not trusted on its own. `ops/launch_locus.py`
+compares the manifest's `code_identity` against the identity computed
+from the source that is actually running. A mismatch withholds the
+identity, so the receipt reports `unknown` and the cutover gate fails
+closed rather than certifying a release whose provenance cannot be
+established. A deliberately tampered manifest was verified to produce
+exactly that outcome.
+
 Verified on an isolated staged release (separate port, separate state,
 synthetic credentials, no live provider traffic): the startup receipt
 reported the staged commit and release ID, and readiness returned HTTP 200
 with `admission.state == "ready"` and route names as environment
 identities. The live rollback release `e41b70da...` was not modified and
 still reports `unknown`; only a newly staged release carries the manifest.
+
+## Observing the live service (2026-11-02)
+
+The live release has been serving readiness 503 with
+`admission_state_unavailable` since it started, and that was noticed by
+manual audit rather than by any check. `ops/probe_production_state.py`
+closes that gap: it is a READ-ONLY observation probe that GETs the
+liveness and readiness endpoints, compares the running release identity
+against the current source, and classifies the result as `HEALTHY`,
+`DEGRADED_READINESS`, `STALE_RELEASE`, `UNREACHABLE`, or `UNKNOWN`. It
+exits non-zero for anything but `HEALTHY`, so it can gate a cutover.
+
+It sends no inference traffic, mutates nothing, reads no credential
+value, and bounds every network call. The running release identity is
+behind the authenticated status credential; without that credential the
+probe reports the identity as unavailable rather than guessing, so
+staleness is never inferred from absent evidence.
+
+Observed against the live service: `DEGRADED_READINESS` (liveness 200,
+readiness 503, `admission.state` unavailable, route identities `"0"`–`"6"`),
+exit 1. That is the expected state for the stale rollback release — the
+current source reaches readiness 200 in isolation.
 
 ## Current Locus candidate
 
