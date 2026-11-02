@@ -1111,3 +1111,22 @@ passed 170 with 20 subtests, both interpreters. All three endurance gates
 pass on the updated branch (five-minute mixed-provider soak, cancellation
 regressions, resource-leak regressions), with no missing gates. The live
 gateway was not restarted, reconfigured, or probed with live traffic.
+
+### 2026-11-02 closure: the retry-park interface-change request is resolved
+
+The follow-up audit left one open item: the server's retry-park
+transition hook accepted `cancel_check` and `retry_deadline_s`, but the
+live retry path never passed either, so the deadline-aware behaviour was
+reachable only from tests. The request was addressed to the coordinator,
+and the coordinator is this session, so it was implemented here rather
+than left open.
+
+| Finding | Evidence and disposition |
+|---|---|
+| The live retry path did not plumb the retry park's cancellation signal or retry deadline. | **FIXED.** `coordinator_credentials` -- the retry caller, which already owns both bounds -- now passes them into `admission.release()`, and `AdmissionHolder.release()` forwards them to the server's transition hook. The hook is duck-typed, so a handler may define a no-argument `_on_admission_released`: the release path inspects the hook signature and passes the bounds only to a hook that can take them, so an existing no-argument hook keeps working. Final settlement (`transition=False`) still runs no transition, so it never parks and never acquires ingress capacity. Failing-first: all four new tests in `test_wp_r_retry_park_plumbing.py` fail against the pre-plumbing code (`TypeError: AdmissionHolder.release() got an unexpected keyword argument 'cancel_check'`). Post-fix: 189 passed in the affected group under both interpreters; the `coordinator` impact group passes 170 with 20 subtests under both; compileall, `git diff --check` and the duplicate-authority check are clean. |
+
+#### Open items after this closure
+
+None that this session can close without operator authorization. The
+remaining work is deployment, the explicit runtime pin, and reconciling
+the concurrent agent's uncommitted working-tree changes.
