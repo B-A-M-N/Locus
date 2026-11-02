@@ -101,6 +101,15 @@ class LiveTelemetryTests(unittest.TestCase):
                 {"model": "m", "messages": [{"role": "user",
                                              "content": "hi"}]})
             self.assertEqual(status, 200, body[:300])
+            # The provider row's "accepted" bucket is decremented by
+            # observe_delivery_completion, which runs after the downstream
+            # writes settle -- that is, after the client has already
+            # received the response. The completed request record is emitted
+            # after that cleanup, so wait on it before reading the provider
+            # row, or the read races the write. Same convention as
+            # test_unknown_dispatch_is_recorded_once_without_replay and
+            # test_request_log_has_provenance_without_secrets.
+            gateway.wait_for_log_entries(count=1, timeout=1.0, settle=0.0)
             row = self._provider_row()
             # Headers (accepted) + completion collapsed into one attempt:
             # exactly one request, no error, nothing left "accepted".

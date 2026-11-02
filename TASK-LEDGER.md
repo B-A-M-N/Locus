@@ -1186,3 +1186,21 @@ one failure:
 Note on scope: `test_gateway_runtime_streaming.py` was unclaimed in the
 fleet ownership registry and was not among the concurrent agent's
 uncommitted paths, so this edit did not collide with other work.
+
+### 2026-11-02 finding: telemetry settlement-race flake (pre-existing)
+
+After the streaming settlement race was fixed, the next candidate
+qualification reported `pytest-full: FAIL` with a different failure:
+`test_gateway_runtime_observability.py::LiveTelemetryTests::test_success_counts_once_not_twice`
+(`AssertionError: 1 != 0` on `row["accepted"]`).
+
+| Finding | Evidence and disposition |
+|---|---|
+| The test reads the provider-health row immediately after the client response, and asserts nothing remains in the "accepted-but-incomplete" bucket. | **FIXED** (test-harness race, not a product defect). The `accepted` bucket is decremented by `observe_delivery_completion` (`gateway/runtime/http_observability.py`), which runs after the downstream writes settle -- that is, after the client has already received the response. The completed request record is emitted after that cleanup, so reading the provider row before it races the write. The fix waits on the completed request record first, which is the convention already documented and used in the two sibling tests in the same file (`test_unknown_dispatch_is_recorded_once_without_replay` and `test_request_log_has_provenance_without_secrets`). |
+| The failure is not a regression introduced by this campaign. | **VERIFIED NON-ISSUE (pre-existing).** Reproduced at the pre-campaign baseline `68c99b7` in an isolated worktree: 1/20 failures under 16-way CPU contention, same `AssertionError: 1 != 0`. The assertion's blame is `8aec91e8` (2026-10-28). This campaign's only observability commits (`daaf29f`, `3e19b01`) touched `gateway/observability/health.py`, not `gateway/observability/views.py`, which owns the `accepted` counter. |
+| Stability after the fix. | **0/20 failures** under the same contention that produced 1/20 at baseline. The two sibling provider-row tests in the same file were measured at 0/12 each before the change, so they were left alone. The three `accepted` assertions in `test_gateway_runtime_coordinator_execute.py` use the synchronous in-process path (no HTTP client) and measured 0/12 each under the same contention, so they are not race-exposed and were left alone. |
+| Affected groups after both settlement-race fixes. | **176 passed** under both `/usr/bin/python3` (3.10.12) and `python3` (3.11.15) across `test_gateway_runtime_observability.py`, `test_gateway_runtime_streaming.py`, `test_gateway_observability.py`, `test_gateway_runtime_coordinator_execute.py`, `test_dashboard_telemetry.py`, `test_gateway_review_fixes.py`. |
+
+Scope: `test_gateway_runtime_observability.py` was unclaimed in the fleet
+ownership registry and was not among the concurrent agent's uncommitted
+paths, so this edit did not collide with other work.
