@@ -100,9 +100,21 @@ def operational_health_snapshot(
     result = dict(base)
     result["liveness"] = dict(base.get("liveness") or {})
     result["readiness"] = dict(base.get("readiness") or {})
-    if isinstance(admission_controllers, dict):
+    if isinstance(admission_controllers, Mapping):
+        # Any name-keyed mapping -- a plain dict, or the MappingProxyType the
+        # runtime publishes (RuntimeGeneration wraps its binding maps in
+        # MappingProxyType; publication assigns it to the handler, and a
+        # MappingProxyType is a Mapping but NOT a dict). Treat every Mapping as
+        # name-keyed so route names are the configured environment identities,
+        # never integer indices. A too-narrow `isinstance(..., dict)` check put
+        # MappingProxyType into the enumerate() branch below, which iterated
+        # the environment-name KEYS as controllers and recorded every route
+        # unavailable under its integer index (the live 503 with routes
+        # "0".."6").
         entries = admission_controllers.items()
     else:
+        # A bare sequence of controllers (test/embedding fixtures): the
+        # controller object carries no name, so index it by position.
         entries = enumerate(admission_controllers or ())
     draining_routes = []
     shutting_down_routes = []
@@ -110,15 +122,23 @@ def operational_health_snapshot(
     for name, controller in entries:
         try:
             status = controller.get_status()
-            if not isinstance(status, Mapping) or "draining" not in status:
-                unavailable_routes.append(str(name))
-                continue
-            if bool(status.get("shutting_down", False)):
-                shutting_down_routes.append(str(name))
-            if bool(status.get("draining", False)):
-                draining_routes.append(str(name))
         except Exception:
+            # A controller we cannot ask about cannot be confirmed dispatchable:
+            # fail closed on this genuine serving gate.
             unavailable_routes.append(str(name))
+            continue
+        if not isinstance(status, Mapping):
+            # Non-Mapping status is unassessable. We cannot confirm the route is
+            # dispatchable, so fail closed rather than declare it ready.
+            unavailable_routes.append(str(name))
+            continue
+        # A Mapping snapshot is assessable. Absence of a key is NOT evidence of
+        # non-dispatchability: default draining/shutting_down to False and
+        # report the route unavailable only for a genuine dispatch withdrawal.
+        if bool(status.get("shutting_down", False)):
+            shutting_down_routes.append(str(name))
+        if bool(status.get("draining", False)):
+            draining_routes.append(str(name))
 
     if not draining_routes and not shutting_down_routes and not unavailable_routes:
         # An empty or absent controller snapshot is not evidence that the
