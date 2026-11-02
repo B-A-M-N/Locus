@@ -1,0 +1,141 @@
+"""Report configuration drift between the code and the operator documentation.
+
+This is a READ-ONLY consistency check. It performs no network calls, reads
+no credentials, and writes nothing. It answers one question: is there a
+setting that the gateway reads but that the operator documentation never
+mentions?
+
+The check deliberately distinguishes two kinds of finding:
+
+- A gateway-level setting (read under ``gateway/``) that no documentation
+  mentions is a genuine documentation gap: an operator cannot discover it.
+- A tooling setting (read only under ``ops/``, ``verify/`` or
+  ``benchmarks/``) is internal to the repository's own harnesses and is
+  reported separately as informational, not as a defect.
+
+Legacy aliases (``FI_GW_*``, ``FI_GATEWAY_*``) are documented only as
+compatibility aliases. The canonical ``LOCUS_*`` name is what the operator
+sets; an alias that is accepted but not separately documented is expected
+and is not reported.
+"""
+
+import pathlib
+import re
+import sys
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+
+#: Directories whose settings belong to the repository's own tooling.
+TOOLING_DIRS = ("ops", "verify", "benchmarks")
+
+#: Directories whose settings belong to the running gateway.
+GATEWAY_DIRS = ("gateway",)
+
+_NAME = r"(LOCUS_[A-Z0-9_]+|FI_GW_[A-Z0-9_]+|FI_GATEWAY_[A-Z0-9_]+)"
+_ENVIRON_RE = re.compile(r"os\.environ(?:\.get)?\(\s*[\"']" + _NAME + r"[\"']")
+_GETENV_RE = re.compile(r"os\.getenv\(\s*[\"']" + _NAME + r"[\"']")
+_DOCUMENTED_RE = re.compile(r"\b" + _NAME + r"\b")
+
+
+def _read(path: pathlib.Path) -> str:
+    try:
+        return path.read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def _settings_in(directory: str):
+    """Settings read by Python files under ``directory``, with their readers."""
+    found: dict[str, set[str]] = {}
+    base = REPO / directory
+    if not base.is_dir():
+        return found
+    for path in sorted(base.rglob("*.py")):
+        rel = path.relative_to(REPO)
+        if path.name.startswith("test_"):
+            continue
+        text = _read(path)
+        for pattern in (_ENVIRON_RE, _GETENV_RE):
+            for match in pattern.finditer(text):
+                found.setdefault(match.group(1), set()).add(str(rel))
+    return found
+
+
+def _documented_names():
+    """Names mentioned by the operator-facing documentation."""
+    paths = [REPO / "README.md"]
+    paths += sorted((REPO / "ops").glob("*.md"))
+    paths += sorted((REPO / "docs").glob("*.md"))
+    names: set[str] = set()
+    for path in paths:
+        names.update(_DOCUMENTED_RE.findall(_read(path)))
+    return names
+
+
+def analyze():
+    gateway = _settings_in("gateway")
+    tooling: dict[str, set[str]] = {}
+    for directory in TOOLING_DIRS:
+        for name, readers in _settings_in(directory).items():
+            tooling.setdefault(name, set()).update(readers)
+
+    documented = _documented_names()
+
+    # A gateway setting is documented if EITHER its canonical name or any
+    # accepted alias is mentioned. The canonical-first resolver accepts the
+    # legacy spellings, so mentioning the canonical name is what matters.
+    def is_documented(name: str) -> bool:
+        if name in documented:
+            return True
+        if name.startswith("FI_GW_"):
+            canonical = "LOCUS_" + name[len("FI_GW_"):]
+            if canonical in documented:
+                return True
+        if name.startswith("FI_GATEWAY_"):
+            canonical = "LOCUS_" + name[len("FI_GATEWAY_"):]
+            if canonical in documented:
+                return True
+        return False
+
+    undocumented_gateway = {
+        name: sorted(readers)
+        for name, readers in sorted(gateway.items())
+        if not is_documented(name)
+    }
+    undocumented_tooling = {
+        name: sorted(readers)
+        for name, readers in sorted(tooling.items())
+        if not is_documented(name)
+    }
+    return undocumented_gateway, undocumented_tooling
+
+
+def main() -> int:
+    undocumented_gateway, undocumented_tooling = analyze()
+
+    print("Configuration drift check (read-only)")
+    print("")
+    if undocumented_gateway:
+        print("UNDOCUMENTED GATEWAY SETTINGS (defect):")
+        for name, readers in undocumented_gateway.items():
+            print("  %-44s %s" % (name, ", ".join(readers)))
+    else:
+        print("UNDOCUMENTED GATEWAY SETTINGS: none")
+    print("")
+    if undocumented_tooling:
+        print("UNDOCUMENTED TOOLING SETTINGS (informational):")
+        for name, readers in undocumented_tooling.items():
+            print("  %-44s %s" % (name, ", ".join(readers)))
+    else:
+        print("UNDOCUMENTED TOOLING SETTINGS: none")
+
+    if undocumented_gateway:
+        print("")
+        print("DRIFT: %d gateway setting(s) are read but never documented."
+              % len(undocumented_gateway))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -162,6 +162,10 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_MAX_RETRIES_VERY_LARGE` | 0 | Internal retry budget at or above 128k estimated input tokens |
 | `LOCUS_LOG_FILE` | (auto) | Reuses an existing legacy log path when present; otherwise writes under `~/.local/state/locus/` |
 | `LOCUS_LOG_ENABLED` | 1 | Enable request logging |
+| `LOCUS_DASHBOARD_GATEWAY` | http://127.0.0.1:18769 | Base URL the local dashboard queries for gateway status. Read by `gateway/dashboard.py`; the `--gateway` flag takes precedence. |
+| `LOCUS_DASHBOARD_LOG_FILE` | (empty) | Request log the dashboard falls back to when the gateway status source is unavailable. The `--log-file` flag takes precedence. |
+| `LOCUS_JEV_CREDENTIAL_FINGERPRINT` | (empty) | One-way fingerprint the operator declares for the active JEV credential. The startup receipt reports `source_fingerprint_matches` only when this equals the fingerprint computed from the live secret; a mismatch leaves the source label `unverified`. The value is a one-way digest, never the secret. |
+| `LOCUS_JEV_CREDENTIAL_SOURCE_LABEL` | (empty) | Human-readable source label reported for the JEV credential in the startup receipt. It is published only when `LOCUS_JEV_CREDENTIAL_FINGERPRINT` matches the live secret; otherwise the label stays `unverified`. |
 
 The bundled `ops/launch_locus.py` launcher accepts provider keys from their
 canonical `LOCUS_*` variables or compatible legacy aliases. On systemd, it can

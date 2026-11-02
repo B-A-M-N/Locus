@@ -1,0 +1,103 @@
+"""Regression coverage for the configuration drift check.
+
+The check must FAIL when a gateway setting is read but never documented,
+and must PASS when the same setting is documented. A check that cannot
+detect drift is worse than no check.
+"""
+
+import importlib.util
+import pathlib
+import shutil
+import tempfile
+import unittest
+
+REPO = pathlib.Path(__file__).resolve().parent
+
+
+def _load_checker():
+    spec = importlib.util.spec_from_file_location(
+        "verify_documentation", REPO / "ops" / "verify_documentation.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ConfigurationDriftTests(unittest.TestCase):
+    """The drift check reads the real tree; these tests use a scratch copy."""
+
+    def setUp(self):
+        self.state = pathlib.Path(tempfile.mkdtemp(prefix="locus-drift-"))
+        self.addCleanup(shutil.rmtree, self.state, ignore_errors=True)
+        self.scratch = self.state / "repo"
+        (self.scratch / "ops").mkdir(parents=True)
+        (self.scratch / "gateway").mkdir(parents=True)
+        (self.scratch / "README.md").write_text(
+            "# scratch\n\n| `LOCUS_DOCUMENTED_ONE` | 1 | documented |\n")
+        shutil.copy2(REPO / "ops" / "verify_documentation.py",
+                     self.scratch / "ops" / "verify_documentation.py")
+
+    def _run_check(self):
+        module = _load_checker()
+        module.REPO = self.scratch
+        undocumented_gateway, undocumented_tooling = module.analyze()
+        return undocumented_gateway, undocumented_tooling
+
+    def test_undocumented_gateway_setting_is_detected(self):
+        (self.scratch / "gateway" / "reader.py").write_text(
+            "import os\n"
+            "def value():\n"
+            "    return os.environ.get('LOCUS_UNDOCUMENTED_SETTING', '')\n")
+        undocumented_gateway, _ = self._run_check()
+        self.assertIn("LOCUS_UNDOCUMENTED_SETTING", undocumented_gateway)
+
+    def test_documented_gateway_setting_is_not_reported(self):
+        (self.scratch / "gateway" / "reader.py").write_text(
+            "import os\n"
+            "def value():\n"
+            "    return os.environ.get('LOCUS_DOCUMENTED_ONE', '')\n")
+        undocumented_gateway, _ = self._run_check()
+        self.assertNotIn("LOCUS_DOCUMENTED_ONE", undocumented_gateway)
+
+    def test_legacy_alias_counts_as_documented_via_canonical_name(self):
+        """A legacy alias accepted by the canonical-first resolver is fine."""
+        (self.scratch / "gateway" / "reader.py").write_text(
+            "import os\n"
+            "def value():\n"
+            "    return os.environ.get('FI_GW_DOCUMENTED_ONE', '')\n")
+        undocumented_gateway, _ = self._run_check()
+        self.assertNotIn("FI_GW_DOCUMENTED_ONE", undocumented_gateway)
+
+    def test_tooling_settings_are_informational_not_gateway_defects(self):
+        """A setting read only by the repo's own harness is not a defect."""
+        (self.scratch / "ops" / "harness.py").write_text(
+            "import os\n"
+            "def value():\n"
+            "    return os.environ.get('LOCUS_HARNESS_ONLY', '')\n")
+        undocumented_gateway, undocumented_tooling = self._run_check()
+        self.assertNotIn("LOCUS_HARNESS_ONLY", undocumented_gateway)
+        self.assertIn("LOCUS_HARNESS_ONLY", undocumented_tooling)
+
+    def test_test_files_are_not_scanned(self):
+        """Test-only reads must not create a documentation obligation."""
+        (self.scratch / "gateway" / "test_reader.py").write_text(
+            "import os\n"
+            "def value():\n"
+            "    return os.environ.get('LOCUS_TEST_ONLY_SETTING', '')\n")
+        undocumented_gateway, _ = self._run_check()
+        self.assertNotIn("LOCUS_TEST_ONLY_SETTING", undocumented_gateway)
+
+
+class RealTreeTests(unittest.TestCase):
+    """The repository's own settings must be documented."""
+
+    def test_current_tree_has_no_undocumented_gateway_settings(self):
+        module = _load_checker()
+        undocumented_gateway, _ = module.analyze()
+        self.assertEqual(
+            undocumented_gateway, {},
+            "gateway settings are read but never documented: %s"
+            % sorted(undocumented_gateway))
+
+
+if __name__ == "__main__":
+    unittest.main()
