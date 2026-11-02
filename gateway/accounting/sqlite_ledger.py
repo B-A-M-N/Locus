@@ -50,22 +50,23 @@ class SqliteSpendLedger(SqliteConnectionMixin, SqliteAttemptsMixin, SqliteRecord
         "priced INTEGER NOT NULL, "
         "price_version TEXT NOT NULL, "
         "recorded_at TEXT NOT NULL, "
-        "usage_detail TEXT"
+        "usage_detail TEXT, "
+        "logical_id TEXT"
         ")"
     )
 
     _COLUMNS = (
         "attempt_id, provider, account, model, route_id, client_identity, "
         "credential_id, credential_version, attempt, wasted, cost, priced, "
-        "price_version, recorded_at, usage_detail"
+        "price_version, recorded_at, usage_detail, logical_id"
     )
 
     _INSERT = (
         "INSERT INTO spend_entries (attempt_id, provider, account, model, "
         "route_id, client_identity, credential_id, credential_version, "
         "attempt, wasted, cost, priced, price_version, recorded_at, "
-        "usage_detail) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "usage_detail, logical_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
 
     _LIFECYCLE_SCHEMA = (

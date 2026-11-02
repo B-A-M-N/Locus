@@ -320,6 +320,7 @@ class SpendLedger:
         observation,  # UsageObservation
         cost: Optional[Decimal],
         price_version: str,
+        logical_id: str = "",
     ) -> SpendEntry:
         """Append an observation together with its cost and price version."""
         entry = SpendEntry(
@@ -337,6 +338,7 @@ class SpendLedger:
             attempt=observation.attempt,
             wasted=observation.wasted,
             recorded_at=observation.timestamp,
+            logical_id=logical_id or "",
         )
         return self.record(entry)
 
@@ -367,6 +369,11 @@ class SpendLedger:
                             entry.attempt_id, existing, entry)
                 self._entries.append(entry)
                 self._mark_completed(entry.attempt_id)
+                if entry.logical_id:
+                    meta = self._lifecycle_meta.setdefault(
+                        entry.attempt_id, {})
+                    if not meta.get("logical_id"):
+                        meta["logical_id"] = entry.logical_id
             else:
                 self._entries.append(entry)
         return entry

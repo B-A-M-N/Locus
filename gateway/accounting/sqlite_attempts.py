@@ -31,6 +31,7 @@ class SqliteAttemptsMixin:
             entry.price_version,
             _store_ts(entry.recorded_at),
             encode_usage_detail(entry.observation),
+            entry.logical_id if entry.logical_id else None,
         )
 
 
@@ -54,6 +55,26 @@ class SqliteAttemptsMixin:
             "UPDATE attempt_lifecycle SET state = ?, updated_at = ? "
             "WHERE attempt_id = ?",
             (state, now, attempt_id),
+        )
+
+    def _attribute_lifecycle_locked(
+        self, attempt_id: str, logical_id: str
+    ) -> None:
+        """Fill a lifecycle row's logical id when still unset.
+
+        Called when a spend entry lands: a record following its dispatch
+        marker keeps the marker's attribution, while a record with no
+        prior marker (or a marker written without one) gains it here.
+        Fill-only: never overwrites an existing value and never changes
+        lifecycle state.
+        """
+        assert self._conn is not None
+        if not attempt_id or not logical_id:
+            return
+        self._conn.execute(
+            "UPDATE attempt_lifecycle SET logical_id = ? "
+            "WHERE attempt_id = ? AND logical_id IS NULL",
+            (logical_id, attempt_id),
         )
 
 

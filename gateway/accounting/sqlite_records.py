@@ -34,6 +34,7 @@ class SqliteRecordsMixin:
         observation,  # UsageObservation
         cost: Optional[Decimal],
         price_version: str,
+        logical_id: str = "",
     ) -> SpendEntry:
         """Append an observation together with its cost and price version."""
         entry = SpendEntry(
@@ -51,6 +52,7 @@ class SqliteRecordsMixin:
             attempt=observation.attempt,
             wasted=observation.wasted,
             recorded_at=observation.timestamp,
+            logical_id=logical_id or "",
         )
         return self.record(entry)
 
@@ -82,6 +84,8 @@ class SqliteRecordsMixin:
                     entry.attempt_id, existing, entry)
             self._conn.execute(self._INSERT, self._params(entry))
             self._set_lifecycle_locked(entry.attempt_id, "completed")
+            self._attribute_lifecycle_locked(
+                entry.attempt_id, entry.logical_id)
             self._conn.commit()
             row = self._fetch_by_attempt_id(entry.attempt_id)
             assert row is not None

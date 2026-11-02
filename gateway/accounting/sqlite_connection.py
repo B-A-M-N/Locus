@@ -94,6 +94,10 @@ class SqliteConnectionMixin:
                 conn.execute(
                     "ALTER TABLE spend_entries "
                     "ADD COLUMN usage_detail TEXT")
+            if "logical_id" not in columns:
+                conn.execute(
+                    "ALTER TABLE spend_entries "
+                    "ADD COLUMN logical_id TEXT")
             lifecycle_columns = {
                 row[1] for row in
                 conn.execute("PRAGMA table_info(attempt_lifecycle)")
