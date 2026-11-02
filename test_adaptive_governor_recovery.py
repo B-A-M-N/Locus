@@ -1,0 +1,213 @@
+"""Adaptive governor capacity-recovery regression tests.
+
+REG (defect): a model whose token-normalized latency EWMA/baseline ratio is
+above ``latency_contraction_ratio`` must NEVER have its per-model limit
+INCREASED by the adaptive recovery path, even while ``latency_contraction_hold_seconds``
+is blocking a second contraction. Today the hold gate collapses the contraction
+signal into ``False``, which also opens the growth gate (``not contract``), so
+capacity grows back while the provider is still measurably degraded.
+
+The fix separates the "latency is degraded" signal from the "may contract right
+now" eligibility. Growth requires ``not degraded`` (signal healthy), not merely
+``not contract`` (no contraction eligible this observation).
+"""
+from __future__ import annotations
+
+import unittest
+
+from gateway.admission import AdmissionController
+from gateway.config import GatewayConfig
+
+
+class Clock:
+    """Deterministic controllable clock (drives the controller's ``_clock``)."""
+
+    def __init__(self):
+        self.t = 0.0
+
+    def advance(self, dt: float) -> None:
+        self.t += dt
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _config(**overrides) -> GatewayConfig:
+    kwargs = dict(
+        max_concurrent_global=24,
+        max_concurrent_per_client=16,
+        max_concurrent_per_model=8,
+        model_max_concurrent=8,
+        adaptive_recovery_interval_seconds=0.0,
+        latency_baseline_window=32,
+        latency_baseline_min_samples=8,
+        latency_contraction_ratio=2.0,
+        latency_contraction_hold_seconds=3600.0,
+        log_enabled=False,
+    )
+    kwargs.update(overrides)
+    return GatewayConfig(**kwargs)
+
+
+class AdaptiveGovernorRecoveryTests(unittest.TestCase):
+    def _healthy_series(self, clock, ctl, model="muse", n=8):
+        for _ in range(n):
+            ctl.report_success(model=model, latency_seconds=2.0, output_tokens=100)
+            clock.advance(1.0)
+
+    def _degraded_series(self, clock, ctl, model="muse", n=12):
+        for _ in range(n):
+            ctl.report_success(model=model, latency_seconds=20.0, output_tokens=100)
+            clock.advance(1.0)
+
+    def _normalized_ratio(self, ctl, model="muse"):
+        key = ctl._model_key(model)
+        ewma = ctl._model_ewma_latency.get(key)
+        base = ctl._model_latency_baseline.get(key)
+        if not ewma or not base:
+            return None
+        return ewma / base
+
+    def test_continued_degradation_never_grows(self):
+        """(a) THE defect: while normalized ratio is above the threshold the
+        per-model limit must not increase, regardless of the hold window."""
+        clock = Clock()
+        ctl = AdmissionController(_config(), clock=clock)
+        try:
+            self._healthy_series(clock, ctl)          # limit stays 8 (default)
+            self.assertEqual(ctl._model_limit("muse"), 8)
+            # First degraded observation contracts 8 -> 4.
+            ctl.report_success(model="muse", latency_seconds=20.0, output_tokens=100)
+            clock.advance(1.0)
+            self.assertEqual(ctl._model_limit("muse"), 4)
+            self.assertEqual(ctl._latency_contractions.get(ctl._model_key("muse"), 0), 1)
+            self.assertEqual(ctl._model_successes[ctl._model_key("muse")], 3)
+            # Sustained degradation pushed the EWMA well above 2x baseline, but
+            # the hold window blocks a further contraction. The limit must stay
+            # at the contracted value -- it must NOT regrow. With only 8 total
+            # degraded observations the rolling-window median stays at the
+            # healthy 0.02 sample rate, so the ratio remains above the 2x
+            # threshold throughout.
+            self._degraded_series(clock, ctl, n=6)
+            self.assertGreater(self._normalized_ratio(ctl), 2.0)
+            for _ in range(7):
+                self.assertLessEqual(
+                    ctl._model_limit("muse"), 4,
+                    "per-model limit grew while normalized ratio was elevated")
+            self.assertEqual(
+                ctl._latency_contractions.get(ctl._model_key("muse"), 0), 1)
+            self.assertEqual(ctl._model_limit("muse"), 4)
+        finally:
+            ctl.close()
+
+    def test_recovery_after_healthy_signal(self):
+        """(b) Once the normalized signal genuinely returns to healthy, the
+        limit grows again in bounded increments up to the model ceiling."""
+        clock = Clock()
+        ctl = AdmissionController(_config(), clock=clock)
+        try:
+            self._healthy_series(clock, ctl)
+            ctl.report_success(model="muse", latency_seconds=20.0,
+                               output_tokens=100)     # 8 -> 4
+            clock.advance(1.0)
+            # Keep feeding degraded until the EWMA is clearly elevated.
+            self._degraded_series(clock, ctl, n=6)
+            # Now the signal genuinely returns to healthy (2.0s / 100 tokens).
+            for _ in range(40):
+                ctl.report_success(model="muse", latency_seconds=2.0,
+                                   output_tokens=100)
+                clock.advance(1.0)
+            ratio = self._normalized_ratio(ctl)
+            self.assertIsNotNone(ratio)
+            self.assertLess(ratio, 2.0)
+            self.assertEqual(ctl._model_limit("muse"), 8)  # capped at model ceiling
+        finally:
+            ctl.close()
+
+    def test_sparse_usage_never_contracts_nor_grows(self):
+        """(c) Missing or short usage never enters the token-normalized series
+        and never justifies a contraction or a growth."""
+        clock = Clock()
+        ctl = AdmissionController(_config(), clock=clock)
+        try:
+            initial = ctl._model_limit("muse")
+            for _ in range(20):
+                ctl.report_success(model="muse", latency_seconds=30.0)
+                clock.advance(1.0)
+            for _ in range(20):
+                ctl.report_success(model="muse", latency_seconds=5.0,
+                                   output_tokens=3)
+                clock.advance(1.0)
+            key = ctl._model_key("muse")
+            self.assertEqual(ctl._model_limit("muse"), initial)
+            self.assertEqual(ctl._latency_contractions.get(key, 0), 0)
+            self.assertNotIn(key, ctl._model_ewma_latency)
+            self.assertNotIn(key, ctl._model_latency_samples)
+            obs = ctl._model_latency_observations.get(key, {})
+            self.assertEqual(obs.get("normalized"), 0)
+            self.assertEqual(obs.get("raw"), 40)
+        finally:
+            ctl.close()
+
+    def test_hold_blocks_contraction_but_not_growth_escape(self):
+        """(d) During the hold window a second contraction is blocked but the
+        growth path must NOT open; after the hold elapses, contraction proceeds."""
+        clock = Clock()
+        ctl = AdmissionController(_config(), clock=clock)  # hold=3600
+        try:
+            self._healthy_series(clock, ctl)
+            ctl.report_success(model="muse", latency_seconds=20.0,
+                               output_tokens=100)
+            clock.advance(1.0)
+            key = ctl._model_key("muse")
+            self.assertEqual(ctl._model_limit("muse"), 4)
+            recovery_before = ctl._model_last_recovery.get(key, 0.0)
+            # Inside the hold window, still degraded: no contraction AND no growth.
+            clock.advance(100.0)
+            ctl.report_success(model="muse", latency_seconds=20.0,
+                               output_tokens=100)
+            clock.advance(100.0)
+            self.assertGreater(self._normalized_ratio(ctl), 2.0)
+            self.assertEqual(ctl._model_limit("muse"), 4)
+            self.assertEqual(ctl._latency_contractions.get(key, 0), 1)
+            # A hold-blocked contraction must not have stolen a growth step: the
+            # recovery timestamp (which growth updates) is unchanged and the
+            # limit never grew.
+            self.assertEqual(ctl._model_last_recovery.get(key, 0.0),
+                             recovery_before)
+            self.assertEqual(ctl._model_limit("muse"), 4)
+            # After the hold elapses (still degraded), contraction proceeds again.
+            clock.advance(3600.0)
+            ctl.report_success(model="muse", latency_seconds=20.0,
+                               output_tokens=100)
+            self.assertEqual(ctl._latency_contractions.get(key, 0), 2)
+            self.assertEqual(ctl._model_limit("muse"), 2)
+            self.assertEqual(ctl._model_last_contraction[key], clock.t)
+            detail = ctl._model_last_contraction_detail.get(key, {})
+            self.assertEqual(detail.get("basis"), "seconds_per_output_token")
+        finally:
+            ctl.close()
+
+    def test_cross_model_isolation(self):
+        """(e) Degrading one model must not change another model's limit."""
+        clock = Clock()
+        ctl = AdmissionController(_config(), clock=clock)
+        try:
+            baseline_other = ctl._model_limit("nova")
+            self._healthy_series(clock, ctl, model="muse")
+            self._degraded_series(clock, ctl, model="muse", n=12)
+            # Other model was never touched: limit unchanged, no latency state.
+            self.assertEqual(ctl._model_limit("nova"), baseline_other)
+            other_key = ctl._model_key("nova")
+            self.assertNotIn(other_key, ctl._model_ewma_latency)
+            self.assertEqual(
+                ctl._latency_contractions.get(other_key, 0), 0)
+            # Muse itself contracted and stayed degraded.
+            self.assertLess(ctl._model_limit("muse"), baseline_other)
+            self.assertIn(ctl._model_key("muse"), ctl._model_ewma_latency)
+        finally:
+            ctl.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -287,7 +287,14 @@ class AdmissionOutcomesMixin:
                     model_state.failure_streak = max(0, model_state.failure_streak - 1)
             self._route(model).record_success(now)
             if model:
+                # ``contract`` is the eligibility to execute a contraction right
+                # now (signal degraded AND hold-down elapsed). ``degraded`` is the
+                # independent signal that token-normalized latency is above the
+                # contraction ratio. The growth gate below keys off ``degraded``,
+                # NOT ``contract``: a hold-blocked contraction must not reopen the
+                # growth path while the provider is still measurably degraded.
                 contract = False
+                degraded = False
                 if latency_seconds is not None and latency_seconds >= 0:
                     raw_latency = float(latency_seconds)
                     self._migrate_latency_series(model_key)
@@ -346,11 +353,19 @@ class AdmissionOutcomesMixin:
                         baseline = ordered[len(ordered) // 2]
                         self._model_latency_baseline[model_key] = baseline
                         self._touch_model(model_key)
-                        contract = (
+                        # ``degraded`` is the independent signal: reliable
+                        # token-normalized latency is above the contraction ratio,
+                        # regardless of the hold-down. ``contract`` additionally
+                        # folds in the hold so a second contraction is rate-limited
+                        # by ``latency_contraction_hold_seconds``.
+                        degraded = (
                             len(samples) >= max(1, self.config.latency_baseline_min_samples)
                             and baseline > 0
                             and self._model_ewma_latency.get(model_key, float("inf"))
                             > baseline * self.config.latency_contraction_ratio
+                        )
+                        contract = (
+                            degraded
                             and now - self._model_last_contraction.get(
                                 model_key, float("-inf")
                             )
@@ -380,9 +395,12 @@ class AdmissionOutcomesMixin:
                 )
                 self._touch_model(model_key)
                 if (
-                    # One capacity transition per observation: a request that
-                    # just contracted must not also grow the limit.
-                    not contract
+                    # One capacity transition per observation and only when the
+                    # token-normalized signal is genuinely healthy: a request that
+                    # just contracted (``degraded`` True) must not also grow, and a
+                    # hold-blocked contraction must not reopen the growth path
+                    # while the provider is still degraded.
+                    not degraded
                     and self._model_successes[model_key] >= 3
                     and now - self._model_last_recovery.get(
                         model_key, 0.0
