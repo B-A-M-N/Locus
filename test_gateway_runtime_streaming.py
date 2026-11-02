@@ -1783,6 +1783,15 @@ class LiveStreamingTests(unittest.TestCase):
             self.assertNotIn(b"x" * 4096, body)
             self.assertLess(elapsed, 5.0)
             self.assertEqual(upstream.hit_count(), 1)
+            # The 504 can reach the client just before coordinator settlement
+            # closes the admission ticket and writes the completed request
+            # record. The record is emitted after cleanup, so wait on that
+            # lifecycle signal before asserting the active slot was released.
+            # This is the same sync applied to the sibling precommit test
+            # and to the first-byte-timeout test.
+            rows = gateway.wait_for_log_entries(count=1, timeout=1.0,
+                                                settle=0.0)
+            self.assertTrue(rows, "oversized event rejection did not settle/log")
             self.assertEqual(
                 gateway.controllers[ENV].get_status()["active_upstream"], 0)
 

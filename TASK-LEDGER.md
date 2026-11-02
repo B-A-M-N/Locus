@@ -1168,3 +1168,21 @@ campaign's committed source -- it additionally contains the concurrent
 agent's working-tree changes. Before freezing a release artifact, those
 changes must be reconciled (committed and reviewed, or reverted), because
 they are currently qualified but not version-controlled.
+
+### 2026-11-02 finding: streaming settlement-race flake (pre-existing)
+
+A candidate qualification run at 05:26 reported `pytest-full: FAIL` with
+one failure:
+`test_gateway_runtime_streaming.py::LiveStreamingTests::test_oversized_unterminated_sse_event_fails_without_unbounded_relay`
+(`AssertionError: 1 != 0`).
+
+| Finding | Evidence and disposition |
+|---|---|
+| The oversized-unterminated-SSE test asserts `active_upstream == 0` immediately after the client response is delivered. | **FIXED** (test-harness race, not a product defect). The 504 reaches the client just before coordinator settlement closes the admission ticket, so the counter is still 1 at that instant. A direct probe measured the counter at 1 immediately after the POST and 0 within 51 ms, so the slot is LATE-RELEASED, never stranded. The identical race was already fixed for two sibling assertions by commit `1204b44f` ("sync assertions on settlement"), which waits on the completed request log row -- the lifecycle signal emitted after cleanup -- before asserting the slot was released. That established pattern was applied to this third, previously missed instance. |
+| The failure is not a regression introduced by this campaign. | **VERIFIED NON-ISSUE (pre-existing).** Reproduced at the pre-campaign baseline `68c99b7` in an isolated worktree: 4/20 failures under 16-way CPU contention, with the same `AssertionError: 1 != 0`. The assertion's blame is `9f014e2d` (2026-11-01 17:20), from the earlier wave. This campaign's only commit touching this file, `b1beff2`, changed a different test at line 960. |
+| The fix must not mask a genuine admission-slot leak. | **Non-vacuity proven.** With the release path sabotaged so the slot never frees (`gateway/admission_queue_release.py` decrement made a no-op), the test still fails `AssertionError: 1 != 0` at the assertion. The test therefore still catches a real leak; it only stops observing a slot that has not yet been released. |
+| Stability after the fix. | **0/20 failures** under the same 16-way CPU contention that produced 4/20 at baseline. Affected groups: **125 passed** under both `/usr/bin/python3` (3.10.12) and `python3` (3.11.15). |
+
+Note on scope: `test_gateway_runtime_streaming.py` was unclaimed in the
+fleet ownership registry and was not among the concurrent agent's
+uncommitted paths, so this edit did not collide with other work.
