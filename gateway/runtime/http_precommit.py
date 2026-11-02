@@ -11,10 +11,10 @@ from gateway.runtime.http_precommit_gate import (
     PRECOMMIT_WINDOW_BYTES,
     PrecommitGate,
     PrecommitPolicy,
-    PrecommitWatchdog,
     _precommit_best_effort_enabled,
     downstream_may_emit_status,
 )
+from gateway.runtime.http_precommit_watchdog import PrecommitWatchdog
 from gateway.runtime.http_precommit_classification import (
     PrecommitClassificationMixin,
 )

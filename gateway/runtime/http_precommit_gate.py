@@ -306,7 +306,3 @@ def downstream_may_emit_status(state: Any) -> bool:
     alone.
     """
     return not downstream_output_committed(state)
-
-
-
-from gateway.runtime.http_precommit_watchdog import PrecommitWatchdog

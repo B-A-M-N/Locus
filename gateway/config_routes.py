@@ -5,11 +5,12 @@ import math
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Dict
+from typing import Any, Dict, TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from gateway.routing import endpoint_id_from_url
-from gateway.config import GatewayConfig
+if TYPE_CHECKING:
+    from gateway.config import GatewayConfig
 from gateway.environment import gateway_env
 
 @dataclass(frozen=True)
