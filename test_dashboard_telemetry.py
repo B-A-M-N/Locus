@@ -293,6 +293,11 @@ class DashboardTelemetryIndexTests(unittest.TestCase):
         self.assertEqual(detail["context_capacity"], "unknown")
 
     def test_source_ip_projection_is_validated_filterable_and_not_a_host_identity(self):
+        # The dashboard's window covers [start, now]: records whose
+        # `timestamp_completed` is in the future are deliberately excluded
+        # (see _window/_where in dashboard_data.py). Build in-window records
+        # by backdating so this test exercises the source-IP projection, not
+        # the (separately-pinned) future-dated exclusion boundary.
         direct = record("ip-direct", time.time(), client="caller-a",
                         client_mode="authenticated")
         direct.update({
@@ -301,14 +306,14 @@ class DashboardTelemetryIndexTests(unittest.TestCase):
             "client_machine_label": "spoofed-hostname",
         })
         self.append(direct)
-        nat_peer = record("ip-nat-second-caller", time.time() + 0.05,
+        nat_peer = record("ip-nat-second-caller", time.time() - 0.05,
                           client="caller-b", client_mode="authenticated")
         nat_peer.update({
             "peer_address": "100.78.4.9", "peer_port": 45124,
             "source_ip": "100.78.4.9", "source_ip_evidence": "direct_peer",
         })
         self.append(nat_peer)
-        invalid = record("ip-invalid", time.time() + 0.1, client="caller-b")
+        invalid = record("ip-invalid", time.time() - 0.1, client="caller-b")
         invalid.update({
             "peer_address": "127.0.0.1", "peer_port": 45124,
             "source_ip": "203.0.113.8", "source_ip_evidence": "direct_peer",
