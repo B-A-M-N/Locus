@@ -1635,6 +1635,34 @@ class Phase25IntegrationTestCase(unittest.TestCase):
         self.assertEqual(entry["physical_attempts"], [])
         self.assertEqual(entry["lifecycle_attempt_count"], 1)
 
+    def test_drain_rejection_http_and_log_reasons_match_without_dispatch(self):
+        config = _base_config(self.url("production"), **_AUTH)
+        controllers = _controllers_for(
+            config, {"freeinference": self.url("production")})
+        gateway = self.start_gateway(config, controllers=controllers)
+        controllers["freeinference"].set_draining(True)
+
+        status, _headers, body = gateway.post(
+            "/v1/chat/completions", REQUEST_BODY)
+        payload = json.loads(body)
+        self.assertEqual(status, 503)
+        self.assertEqual(payload["error_code"], "GATEWAY_DRAINING")
+        self.assertEqual(payload["retry_admission_reason"], "gateway_draining")
+        self.assertEqual(self.states["production"].snapshot(), [])
+
+        entries = gateway.wait_for_log_entries(count=1, timeout=3)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry["http_status"], status)
+        self.assertEqual(entry["gateway_error_code"], payload["error_code"])
+        self.assertEqual(
+            entry["retry_admission_reason"],
+            payload["retry_admission_reason"],
+        )
+        self.assertEqual(entry["physical_attempt_count"], 0)
+        self.assertEqual(entry["physical_attempts"], [])
+        self.assertEqual(controllers["freeinference"].get_status()["queued"], 0)
+
     # -- B4: operational views + distinct liveness/readiness -----------------
 
     def test_b4_off_status_has_no_operational_views_and_health_is_ok(self):

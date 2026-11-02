@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from gateway.admission_shared import (
     PRIORITY_AGING_SECONDS, _SharedReservationDenied,
+    is_gateway_draining,
 )
 
 
@@ -161,6 +162,12 @@ class AdmissionQueueReleaseMixin:
 
     def _try_admit_next(self):
         """Try to admit the next queued request."""
+        # A drain closes admission for queued as well as newly arriving work.
+        # The waiters wake on set_draining() and return a typed refusal; a
+        # concurrent capacity release must not win the race and reserve a
+        # slot for a request that has not reached the provider yet.
+        if self._shutdown or self._draining or is_gateway_draining():
+            return
         if not self._queue:
             return
 

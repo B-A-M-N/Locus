@@ -526,6 +526,28 @@ class TestMapAdmissionRejection:
         assert self._map("at_capacity").error_code == "GATEWAY_AT_CAPACITY"
         assert self._map("").downstream_status == 503
 
+    def test_terminal_drain_and_shutdown_override_stale_readiness(self):
+        draining = self._map(
+            "gateway_draining", retry_admission_reason="ready")
+        assert (draining.downstream_status, draining.error_code) == (
+            503, "GATEWAY_DRAINING")
+        assert draining.diagnostic["retry_admission_reason"] == (
+            "gateway_draining")
+
+        shutdown = self._map(
+            "controller_shutdown", retry_admission_reason="ready")
+        assert (shutdown.downstream_status, shutdown.error_code) == (
+            503, "GATEWAY_SHUTTING_DOWN")
+        assert shutdown.diagnostic["retry_admission_reason"] == (
+            "controller_shutdown")
+
+    def test_capacity_overrides_stale_readiness(self):
+        rejection = self._map(
+            "admission_capacity", retry_admission_reason="ready")
+        assert rejection.error_code == "GATEWAY_AT_CAPACITY"
+        assert rejection.diagnostic["retry_admission_reason"] == (
+            "admission_capacity")
+
     def test_rejection_is_immutable_value(self):
         import dataclasses
 

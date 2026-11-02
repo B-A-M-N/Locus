@@ -69,10 +69,11 @@ class ProxyAdmissionResponseMixin:
         error_message = rejection.error_message
         error_code = rejection.error_code
         downstream_status = rejection.downstream_status
+        retry_reason = diagnostic.get("retry_admission_reason") or reason
         log_entry.http_status = downstream_status
         log_entry.downstream_status = downstream_status
         log_entry.gateway_error_code = error_code
-        log_entry.retry_admission_reason = reason
+        log_entry.retry_admission_reason = retry_reason
         log_entry.error = error_message
         log_entry.failure_category = "gateway_capacity"
         log_entry.final_gateway_outcome = error_code
@@ -90,7 +91,7 @@ class ProxyAdmissionResponseMixin:
             "rate_limit_scope": diagnostic.get("rate_limit_scope", ""),
             "rate_limit_scope_source": diagnostic.get("rate_limit_scope_source", ""),
             "retry_not_before": diagnostic.get("retry_not_before", ""),
-            "retry_admission_reason": diagnostic.get("retry_admission_reason", reason),
+            "retry_admission_reason": retry_reason,
             "request_fingerprint": large_request_diagnostic.get("fingerprint", ""),
             "repeated_submission_count": large_request_diagnostic.get("repeat_count", 0),
             "incoming_request_id": _safe_provider_identifier(incoming_request_id, 160),
@@ -101,7 +102,7 @@ class ProxyAdmissionResponseMixin:
             "rate_limit_scope": diagnostic.get("rate_limit_scope", ""),
             "rate_limit_scope_source": diagnostic.get("rate_limit_scope_source", ""),
             "retry_not_before": diagnostic.get("retry_not_before", ""),
-            "retry_admission_reason": diagnostic.get("retry_admission_reason", reason),
+            "retry_admission_reason": retry_reason,
             "physical_attempt_count": status.get("physical_attempt_count", 0),
             "estimated_tokens_basis": status.get("estimated_tokens_basis", ""),
             "provider_error_code": status.get("last_attempt", {}).get(

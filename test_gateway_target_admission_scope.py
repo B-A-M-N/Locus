@@ -194,7 +194,7 @@ class TargetAdmissionScopeTests(unittest.TestCase):
 
         # A third provider-a reservation is refused by provider capacity.
         kind_a3, ticket_a3 = self._admit_target(
-            "provider-a", "account-a3", "model-a3", timeout=0.001)
+            "provider-a", "account-a3", "model-a3", timeout=0.02)
         self.assertEqual(kind_a3, "rejected")
         self.assertIsInstance(ticket_a3, AdmissionRejection)
         self.assertEqual(
@@ -206,7 +206,7 @@ class TargetAdmissionScopeTests(unittest.TestCase):
         # account's own cap even though provider-a has an open slot.
         self._release(ticket_a2, "model-a2")
         kind_same_account, ticket_same_account = self._admit_target(
-            "provider-a", "account-a1", "model-a4", timeout=0.001)
+            "provider-a", "account-a1", "model-a4", timeout=0.02)
         self.assertEqual(kind_same_account, "rejected")
         self.assertIsInstance(ticket_same_account, AdmissionRejection)
         self.assertEqual(

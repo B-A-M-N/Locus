@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 
 from gateway.runtime import operator_cli
@@ -111,6 +112,66 @@ def test_control_status_uses_published_generation_transport_policy(monkeypatch):
         "admission_queue_depth": 0,
         "last_rejection_by_route": {},
         "admission_limits_by_route": {},
+    }
+
+
+def test_concurrent_stop_requests_run_shutdown_once(monkeypatch):
+    from gateway.control import server as control_server
+    from gateway.credentials import route_state
+    from gateway.runtime import server as runtime_server
+    from gateway.runtime.operator_control import start_operator_control
+
+    captured = {}
+    calls = []
+    shutdown_entered = threading.Event()
+    allow_shutdown_to_finish = threading.Event()
+
+    class FakeControlServer:
+        def __init__(self, _path, _token, handlers):
+            captured["handlers"] = handlers
+
+        def start(self):
+            return True
+
+    def shutdown(*_args, **_kwargs):
+        calls.append("shutdown")
+        shutdown_entered.set()
+        assert allow_shutdown_to_finish.wait(2)
+        return True
+
+    monkeypatch.setattr(control_server, "ControlServer", FakeControlServer)
+    monkeypatch.setattr(route_state, "sync_known_environments", lambda _routes: None)
+    monkeypatch.setattr(runtime_server, "shutdown_runtime", shutdown)
+    handler = SimpleNamespace(
+        deployment_receipt={}, admission_controllers={},
+        runtime=SimpleNamespace(generation=SimpleNamespace(controllers={})),
+    )
+    start_operator_control(
+        SimpleNamespace(status_api_key="test-key", provider_id="freeinference"),
+        handler, SimpleNamespace(),
+        lambda already, drained, grace: {
+            "already_stopping": already,
+            "drained": drained,
+            "grace_seconds": grace,
+        },
+    )
+
+    first_result = []
+    first = threading.Thread(
+        target=lambda: first_result.append(captured["handlers"].stop(5)))
+    first.start()
+    assert shutdown_entered.wait(1)
+    second_result = captured["handlers"].stop(5)
+    allow_shutdown_to_finish.set()
+    first.join(2)
+
+    assert not first.is_alive()
+    assert calls == ["shutdown"]
+    assert first_result == [{
+        "already_stopping": False, "drained": True, "grace_seconds": 5.0,
+    }]
+    assert second_result == {
+        "already_stopping": True, "drained": False, "grace_seconds": 5.0,
     }
 
 

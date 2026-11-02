@@ -74,6 +74,56 @@ class AdmissionDeadlineTests(unittest.TestCase):
         controller.release("occupant", model="held", ticket=occupied)
         budget.complete_logical_request(logical)
 
+    def test_drain_rejects_queued_work_with_authoritative_diagnostics(self):
+        cfg = config(max_concurrent_global=1, max_queue_size=2)
+        budget = SharedAdmissionBudget.from_config(cfg)
+        controller = AdmissionController(cfg, shared_budget=budget)
+        occupied = controller.acquire("occupant", model="held", timeout=0)
+        self.assertIsNotNone(occupied)
+        diagnostic = {}
+        queued = controller.request_admission(
+            "queued-client", model="model", timeout=5,
+            result_diagnostic=diagnostic)
+        self.assertIsNotNone(queued)
+        result = {}
+        finished = threading.Event()
+
+        def wait_for_ticket():
+            result["admitted"] = controller.wait_for_admission(
+                queued, timeout=5, result_diagnostic=result)
+            finished.set()
+
+        waiter = threading.Thread(target=wait_for_ticket)
+        waiter.start()
+        deadline = time.monotonic() + 1
+        while controller.get_status()["queued"] != 1 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(controller.get_status()["queued"], 1)
+
+        controller.set_draining(True)
+        self.assertTrue(finished.wait(1), "drain did not wake queued admission")
+        waiter.join(1)
+        self.assertFalse(waiter.is_alive())
+        self.assertFalse(result["admitted"])
+        self.assertEqual(result["rejection_reason"], "gateway_draining")
+        self.assertEqual(
+            result["retry_admission_reason"], "gateway_draining")
+        self.assertEqual(controller.get_status()["queued"], 0)
+        controller.release("occupant", model="held", ticket=occupied)
+        self.assertEqual(
+            budget.snapshot()["gateway_wide"]["active"], 0)
+        controller.close()
+
+    def test_shutdown_rejection_sets_request_specific_retry_reason(self):
+        controller = AdmissionController(config())
+        controller.close()
+        diagnostic = {}
+        self.assertIsNone(controller.request_admission(
+            "client", result_diagnostic=diagnostic))
+        self.assertEqual(diagnostic["rejection_reason"], "controller_shutdown")
+        self.assertEqual(
+            diagnostic["retry_admission_reason"], "controller_shutdown")
+
     def test_shared_policy_scopes_provider_caps_by_provider_not_route_alias(self):
         cfg = config(
             max_concurrent_global=8,

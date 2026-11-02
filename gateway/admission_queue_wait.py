@@ -6,6 +6,7 @@ import threading
 import time
 from typing import Any, Dict, Optional
 
+from gateway.admission_shared import is_gateway_draining
 from gateway.admission_queue_request import AdmissionQueueRequestMixin
 from gateway.admission_reservation import AdmissionReservationMixin
 
@@ -43,6 +44,9 @@ class AdmissionQueueWaitMixin(
             entry._rejection_reason = reason
             if diagnostic is not None:
                 diagnostic["rejection_reason"] = reason
+                retry_reason = diagnostic.get("retry_admission_reason", "")
+                if retry_reason in ("", "ready"):
+                    diagnostic["retry_admission_reason"] = reason
                 if reason == "provider_circuit_open":
                     route = self._route(getattr(entry, "_model", ""))
                     now = self._clock()
@@ -90,6 +94,12 @@ class AdmissionQueueWaitMixin(
                     if diagnostic is not None:
                         diagnostic["admitted"] = True
                     return True
+                if self._draining or is_gateway_draining():
+                    self._dequeue(entry)
+                    set_rejection("gateway_draining")
+                    self._try_admit_next()
+                    self._condition.notify_all()
+                    return False
                 if getattr(entry, "_admission_state", "") in {
                     "timed_out", "client_disconnected",
                 }:
@@ -128,15 +138,21 @@ class AdmissionQueueWaitMixin(
                             skip_rpm_count=bool(getattr(
                                 entry, "_logical_ticket", None)),
                         )
-                        if shared_reason == "credential_capacity":
+                        if shared_reason in {
+                            "gateway_capacity", "provider_capacity",
+                            "client_capacity", "account_capacity",
+                            "credential_capacity",
+                        }:
                             capacity_reason = shared_reason
-                            if diagnostic is not None:
+                            if (diagnostic is not None
+                                    and shared_reason == "credential_capacity"):
                                 diagnostic["retry_capacity_scope"] = (
                                     "provider_credential")
                     if capacity_reason in {
                         "admission_capacity", "model_capacity",
                         "credential_capacity", "provider_capacity",
-                        "account_capacity",
+                        "account_capacity", "gateway_capacity",
+                        "client_capacity",
                     }:
                         if diagnostic is not None:
                             diagnostic.update({
@@ -145,6 +161,7 @@ class AdmissionQueueWaitMixin(
                                     if capacity_reason in {
                                         "provider_capacity",
                                         "account_capacity",
+                                        "gateway_capacity",
                                     }
                                     else capacity_reason
                                 ),

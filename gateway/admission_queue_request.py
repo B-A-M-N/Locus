@@ -158,6 +158,10 @@ class AdmissionQueueRequestMixin:
                     if diagnostic:
                         result_diagnostic.update(diagnostic)
                     result_diagnostic["rejection_reason"] = reason
+                    retry_reason = result_diagnostic.get(
+                        "retry_admission_reason", "")
+                    if retry_reason in ("", "ready"):
+                        result_diagnostic["retry_admission_reason"] = reason
                 return None
 
             self._prune_windows()

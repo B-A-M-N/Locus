@@ -132,6 +132,12 @@ def map_admission_rejection(diagnostic: Any,
     controller_status = dict(controller_status or {})
     reason = diagnostic.get("rejection_reason", "")
     retry_reason = diagnostic.get("retry_admission_reason", "")
+    # A readiness snapshot may have been taken before a request-specific
+    # terminal condition was observed. The terminal rejection owns the
+    # response category; never let a stale "ready" value mislabel it.
+    if reason in {"gateway_draining", "controller_shutdown"}:
+        retry_reason = reason
+        diagnostic["retry_admission_reason"] = reason
     # ``admission_diagnostic()`` uses "ready" for a live snapshot with no
     # active blocker. A request can nevertheless be rejected after its queue
     # deadline when the shared provider/account capacity remains occupied. Do
@@ -141,6 +147,10 @@ def map_admission_rejection(diagnostic: Any,
         "account_capacity",
     }:
         diagnostic["retry_admission_reason"] = "admission_capacity"
+        retry_reason = "admission_capacity"
+    elif retry_reason in ("", "ready") and reason:
+        diagnostic["retry_admission_reason"] = reason
+        retry_reason = reason
     rate_limited = reason == "rate_limit_backoff"
     circuit_open = reason == "provider_circuit_open"
     model_paused = reason == "model_paused"
@@ -165,6 +175,12 @@ def map_admission_rejection(diagnostic: Any,
     elif reason == "admission_timeout":
         error_message = "gateway queue wait exceeded its request budget"
         error_code = "GATEWAY_QUEUE_TIMEOUT"
+    elif reason == "gateway_draining":
+        error_message = "gateway is draining and is not accepting new requests"
+        error_code = "GATEWAY_DRAINING"
+    elif reason == "controller_shutdown":
+        error_message = "gateway is shutting down and is not accepting new requests"
+        error_code = "GATEWAY_SHUTTING_DOWN"
     else:
         error_message = "gateway at capacity"
         error_code = "GATEWAY_AT_CAPACITY"
