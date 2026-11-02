@@ -34,6 +34,14 @@ GATEWAY_DIRS = ("gateway",)
 _NAME = r"(LOCUS_[A-Z0-9_]+|FI_GW_[A-Z0-9_]+|FI_GATEWAY_[A-Z0-9_]+)"
 _ENVIRON_RE = re.compile(r"os\.environ(?:\.get)?\(\s*[\"']" + _NAME + r"[\"']")
 _GETENV_RE = re.compile(r"os\.getenv\(\s*[\"']" + _NAME + r"[\"']")
+# The gateway's PRIMARY environment reader is ``gateway_env()``, which takes
+# either a bare SUFFIX ("PORT", "OPERATIONAL_VIEWS") or a full name. A bare
+# suffix resolves to the canonical ``LOCUS_<SUFFIX>`` with the legacy
+# ``FI_GW_``/``FI_GATEWAY_`` spellings accepted as aliases. Scanning only
+# raw os.environ reads would miss the large majority of settings the
+# gateway actually reads.
+_GATEWAY_ENV_RE = re.compile(
+    r"gateway_env\(\s*[\"'](" + _NAME + r"|[A-Z][A-Z0-9_]*)[\"']")
 _DOCUMENTED_RE = re.compile(r"\b" + _NAME + r"\b")
 
 
@@ -42,6 +50,21 @@ def _read(path: pathlib.Path) -> str:
         return path.read_text(errors="replace")
     except OSError:
         return ""
+
+
+def _canonical_from_resolver(suffix: str) -> str:
+    """Map a ``gateway_env()`` argument to its canonical ``LOCUS_*`` name.
+
+    ``gateway_env`` accepts a bare suffix ("PORT") or a full name
+    ("LOCUS_PORT"). A bare suffix resolves to ``LOCUS_<SUFFIX>`` through the
+    canonical-first resolver.
+    """
+    name = suffix.strip()
+    if not name:
+        return ""
+    if name.startswith(("LOCUS_", "FI_GW_", "FI_GATEWAY_")):
+        return name
+    return "LOCUS_" + name
 
 
 def _settings_in(directory: str):
@@ -58,6 +81,9 @@ def _settings_in(directory: str):
         for pattern in (_ENVIRON_RE, _GETENV_RE):
             for match in pattern.finditer(text):
                 found.setdefault(match.group(1), set()).add(str(rel))
+        for match in _GATEWAY_ENV_RE.finditer(text):
+            found.setdefault(
+                _canonical_from_resolver(match.group(1)), set()).add(str(rel))
     return found
 
 

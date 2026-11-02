@@ -311,3 +311,55 @@ def test_source_commit_ignores_a_build_commit_environment_override():
         "source identity")
     assert doc["source"]["commit"] == git_head()
     assert doc["source"]["code_identity"] != "unknown"
+
+
+def test_matching_commit_with_a_different_tree_digest_is_stale(fake_gateway):
+    """A release mutated after staging must NOT be reported HEALTHY.
+
+    The commit identifies which SOURCE was staged; the digest identifies
+    the TREE that is actually running. A release directory whose contents
+    were modified after staging keeps the right commit but a different
+    digest, and the digest is what describes the running code. The probe
+    must detect that as a mismatch, not report HEALTHY.
+    """
+    fake_gateway.mode = {
+        "liveness": (200, "healthy"),
+        "readiness": (200, dict(SERVING_READINESS)),
+        "status_key": "test-status-key",
+        "deployment": {"deployed_commit": git_head(),
+                       "release_id": "test-release",
+                       "code_identity": "TAMPERED-DIGEST"}}
+    doc, completed = run_probe_json(base_url(fake_gateway),
+                                    "--status-key", "test-status-key")
+    assert completed.returncode == 2, completed.stdout
+    assert doc["verdict"] == "STALE_RELEASE"
+    assert doc["exit_code"] == 2
+    assert doc["drift"]["code_identity_compared"] is True
+    assert doc["drift"]["code_identity_match"] is False
+    assert doc["drift"]["match"] is False
+
+
+def test_matching_commit_and_matching_digest_is_healthy(fake_gateway):
+    """The digest check must not turn a matching release into a mismatch."""
+    fake_gateway.mode = {
+        "liveness": (200, "healthy"),
+        "readiness": (200, dict(SERVING_READINESS)),
+        "status_key": "test-status-key",
+        "deployment": {"deployed_commit": git_head(),
+                       "release_id": "test-release",
+                       "code_identity": "SOURCE-DIGEST"}}
+    # The source digest is computed by the probe, so read it from the
+    # probe's own JSON rather than duplicating the digest algorithm here.
+    probe = os.path.join(str(REPO), "ops", "probe_production_state.py")
+    completed = subprocess.run(
+        [sys.executable, probe, "--json"], capture_output=True, text=True,
+        timeout=180)
+    source_digest = json.loads(completed.stdout)["source"]["code_identity"]
+    fake_gateway.mode["deployment"]["code_identity"] = source_digest
+    doc, completed = run_probe_json(base_url(fake_gateway),
+                                    "--status-key", "test-status-key")
+    assert completed.returncode == 0, completed.stdout
+    assert doc["verdict"] == "HEALTHY"
+    assert doc["drift"]["code_identity_compared"] is True
+    assert doc["drift"]["code_identity_match"] is True
+

@@ -167,6 +167,53 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_JEV_CREDENTIAL_FINGERPRINT` | (empty) | One-way fingerprint the operator declares for the active JEV credential. The startup receipt reports `source_fingerprint_matches` only when this equals the fingerprint computed from the live secret; a mismatch leaves the source label `unverified`. The value is a one-way digest, never the secret. |
 | `LOCUS_JEV_CREDENTIAL_SOURCE_LABEL` | (empty) | Human-readable source label reported for the JEV credential in the startup receipt. It is published only when `LOCUS_JEV_CREDENTIAL_FINGERPRINT` matches the live secret; otherwise the label stays `unverified`. |
 
+Additional settings the gateway reads through the canonical environment
+resolver. Every default below is the value the code actually applies.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LOCUS_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH` | 0 | Allow a provider that is not registered in the configured environment map to pass through; off by default |
+| `LOCUS_CB_MAX_OPEN_CYCLES` | 3 | Maximum circuit-breaker OPEN cooldown cycles before the route is treated as exhausted |
+| `LOCUS_CLIENT_TIMEOUT` | 150 | Total client-side request timeout in seconds |
+| `LOCUS_CONNECT_TIMEOUT` | 30 | Upstream connect/TLS setup timeout in seconds |
+| `LOCUS_COOLDOWN_JITTER` | 0.1 | Cooldown backoff jitter ratio |
+| `LOCUS_COOLDOWN_MAX_CONCURRENT` | 1 | Concurrent requests permitted while a route is in cooldown |
+| `LOCUS_COOLDOWN_MAX_SECONDS` | (unset) | Explicit cooldown ceiling in seconds; separate from LOCUS_COOLDOWN_MAX, which is the cooldown duration |
+| `LOCUS_COOLDOWN_MULT` | 2 | Cooldown backoff multiplier |
+| `LOCUS_DASHBOARD_INDEX_PATH` | (empty) | Explicit telemetry index path for the local dashboard; empty uses the default state location |
+| `LOCUS_DEFAULT_MAX_OUTPUT_TOKENS` | 0 | Default output-token reservation when the request declares none; 0 leaves it unset |
+| `LOCUS_DEGRADED_MAX` | 2 | Concurrent requests permitted while a route is degraded |
+| `LOCUS_DEGRADE_MIN_MODELS` | 2 | Minimum eligible models required before a route is treated as degraded |
+| `LOCUS_DOWNSTREAM_WRITE_TIMEOUT` | 30 | Downstream write timeout in seconds |
+| `LOCUS_FIRST_BYTE_TIMEOUT` | 30 | Upstream first-byte timeout in seconds |
+| `LOCUS_FUSE` | 1 | Enable the runaway/stub fuse |
+| `LOCUS_FUSE_BACKSTOP_TOKENS` | 2000000 | Absolute token backstop before the fuse stops a request |
+| `LOCUS_FUSE_LARGE_PROMPT` | 32000 | Input-token threshold that counts a prompt as large |
+| `LOCUS_FUSE_MAX_ATTEMPTS` | 12 | Maximum attempts the fuse allows for one logical request |
+| `LOCUS_FUSE_RESET` | 900 | Seconds of no progress after which the fuse resets |
+| `LOCUS_FUSE_WASTED_TOKENS` | 4000000 | Wasted-token threshold that trips the fuse |
+| `LOCUS_LATENCY_HOLD` | 10 | Seconds a contracted-latency baseline is held before it can be rebuilt |
+| `LOCUS_LATENCY_MIN_SAMPLES` | 8 | Minimum samples required before a latency baseline is used |
+| `LOCUS_LATENCY_RATIO` | 2.0 | Latency contraction ratio that triggers degradation |
+| `LOCUS_LATENCY_WINDOW` | 32 | Sliding window of samples used for the latency baseline |
+| `LOCUS_LONG_FAILURE_THRESHOLD` | 2 | Consecutive long failures that mark a route unhealthy |
+| `LOCUS_LONG_FAILURE_WINDOW` | 180 | Window in seconds for the long-failure threshold |
+| `LOCUS_MAX_BODY` | 67108864 | Maximum accepted request body size in bytes (64 MiB) |
+| `LOCUS_MAX_CLIENT_HISTORY` | 256 | Bounded number of tracked client identities |
+| `LOCUS_MAX_QUEUE` | 64 | Maximum queued requests |
+| `LOCUS_MAX_QUEUED_PER_CLIENT` | 16 | Maximum queued requests per client |
+| `LOCUS_PRECOMMIT_BEST_EFFORT` | 0 | Best-effort precommit mode: release a stalled stream instead of failing it; off by default |
+| `LOCUS_READ_IDLE_TIMEOUT` | 150 | Upstream read-idle timeout in seconds |
+| `LOCUS_RESPONSE_HEADER_TIMEOUT` | 30 | Upstream response-header timeout in seconds |
+| `LOCUS_STREAM_TIMEOUT` | 600 | Total streaming response timeout in seconds |
+| `LOCUS_STUB_DETECT` | 1 | Enable stub-phrase detection on streaming responses |
+| `LOCUS_STUB_EMPTY` | 1 | Treat an empty response as a stub |
+| `LOCUS_STUB_LARGE_PROMPT` | 32000 | Input-token threshold that counts a prompt as large for stub detection |
+| `LOCUS_STUB_MIN_CHARS` | 1 | Minimum accumulated characters before stub detection applies |
+| `LOCUS_STUB_PHRASES` | 1 | Enable stub-phrase matching on streaming responses |
+| `LOCUS_STUB_RETRY_BUDGET` | 1 | Enable the stub retry budget |
+| `LOCUS_TIMEOUT` | 600 | Absolute per-request lifetime in seconds |
+
 The bundled `ops/launch_locus.py` launcher accepts provider keys from their
 canonical `LOCUS_*` variables or compatible legacy aliases. On systemd, it can
 also read distinct `LoadCredential=` files from `CREDENTIALS_DIRECTORY`:

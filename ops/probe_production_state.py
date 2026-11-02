@@ -36,8 +36,12 @@ Verdict decision table (evaluated top-down; the first match wins):
                         DEGRADED_READINESS (drift is still recorded in
                         the observations). exit 1.
   3. STALE_RELEASE      serving, AND the running identity positively
-                        differs from current source (commit or code-identity
-                        mismatch). exit 2.
+                        differs from current source (commit OR source-tree
+                        digest mismatch). exit 2.
+                        A digest mismatch with a MATCHING commit means the
+                        release directory was modified after staging, which
+                        is also a mismatch: the digest is what describes
+                        the running code.
   4. UNKNOWN            reachable but contradictory or unparseable
                         observations (readiness body is not JSON, exactly
                         one of liveness/readiness unreachable). exit 4.
@@ -170,12 +174,27 @@ def git_is_ancestor(repo: str, older: str, newer: str) -> bool | None:
     return None
 
 
-def assess_drift(repo: str, running_commit: str, source_commit: str) -> dict:
-    """Compare running vs source commits; unknown when evidence is missing."""
+def assess_drift(repo: str, running_commit: str, source_commit: str,
+                 running_code_identity: str = "",
+                 source_code_identity: str = "") -> dict:
+    """Compare running vs source identity; unknown when evidence is missing.
+
+    BOTH the commit and the source-tree digest are compared. A release
+    directory can carry the right commit while its contents have been
+    mutated after staging; the digest is what actually describes the
+    running code, so a digest mismatch must be detected even when the
+    commit matches.
+    """
     drift: dict = {"compared": False, "match": None, "behind": None,
-                   "ahead": None, "reason": ""}
+                   "ahead": None, "reason": "", "code_identity_match": None,
+                   "code_identity_compared": False}
     running = (running_commit or "").strip()
     source = (source_commit or "").strip()
+    running_digest = (running_code_identity or "").strip()
+    source_digest = (source_code_identity or "").strip()
+    if running_digest and source_digest:
+        drift["code_identity_compared"] = True
+        drift["code_identity_match"] = running_digest == source_digest
     if not running or running == "unknown":
         drift["reason"] = "running release identity unavailable (receipt gated)"
         return drift
@@ -187,6 +206,16 @@ def assess_drift(repo: str, running_commit: str, source_commit: str) -> dict:
         drift["match"] = True
         drift["behind"] = 0
         drift["ahead"] = 0
+        if drift["code_identity_compared"] and not drift["code_identity_match"]:
+            # The commit matches but the running TREE does not: the release
+            # directory was mutated after staging. The digest is what
+            # actually describes the running code, so this is a mismatch.
+            drift["match"] = False
+            drift["reason"] = ("running commit matches source but the source "
+                               "tree digest differs (release contents were "
+                               "modified after staging)")
+            return drift
+        drift["match"] = True
         drift["reason"] = "running commit equals current source"
         return drift
     drift["match"] = False
@@ -256,6 +285,11 @@ def summarize(obs: dict) -> str:
         obs["running_commit"], receipt.get("release_id"),
         obs["source"]["commit"][:12] if obs["source"]["commit"] else "?",
         obs["drift"].get("reason")))
+    if obs["drift"].get("code_identity_compared"):
+        lines.append("  source tree digest: running=%s source=%s match=%s" % (
+            (receipt.get("code_identity") or "?")[:12],
+            (obs["source"].get("code_identity") or "?")[:12],
+            obs["drift"].get("code_identity_match")))
     return "\n".join(lines)
 
 
@@ -305,7 +339,9 @@ def observe(base_url: str, timeout: float, status_key: str, repo: str) -> dict:
     receipt["running_commit"] = (running_commit or "unknown")[:64]
 
     source = source_identity(repo)
-    drift = assess_drift(repo, running_commit, source.get("commit", ""))
+    drift = assess_drift(repo, running_commit, source.get("commit", ""),
+                         receipt.get("code_identity", ""),
+                         source.get("code_identity", ""))
     obs = {
         "base_url": base,
         "liveness": {"reachable": live_ok, "status": live_status,

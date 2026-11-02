@@ -61,10 +61,14 @@ _MAX_USAGE_SCAN_BYTES = 1 << 20
 def _is_heartbeat_only(buffer: bytes) -> bool:
     """Whether data-less bytes are SSE keepalive rather than a raw body.
 
-    True when every non-blank line starts an SSE comment (``:``) or
-    carries only an event name (``event:``): framing with no content.
-    Anything else -- JSON, text, binary -- is a raw body whose clean
-    EOF completes it. Never raises.
+    True when every non-blank line is an SSE frame that carries NO
+    payload: a comment (``:``) or a field whose value is not content.
+    The SSE fields that carry data are ``data`` and the ``data:`` field
+    itself; ``event``, ``id`` and ``retry`` are metadata, so a stream of
+    only those fields is keepalive, not a completed body.
+
+    Anything with a ``data`` field -- JSON, text, binary -- is a raw body
+    whose clean EOF completes it. Never raises.
     """
     try:
         normalized = buffer.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
@@ -77,7 +81,14 @@ def _is_heartbeat_only(buffer: bytes) -> bool:
             if stripped.startswith(b":"):
                 continue
             field, separator, _ = stripped.partition(b":")
-            if separator and field.strip().lower() == b"event":
+            if not separator:
+                return False
+            name = field.strip().lower()
+            if name == b"data":
+                # A data field carries content: this is a body, not a
+                # keepalive.
+                return False
+            if name in (b"event", b"id", b"retry"):
                 continue
             return False
         return True

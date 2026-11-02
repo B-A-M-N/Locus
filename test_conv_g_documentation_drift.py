@@ -77,6 +77,42 @@ class ConfigurationDriftTests(unittest.TestCase):
         self.assertNotIn("LOCUS_HARNESS_ONLY", undocumented_gateway)
         self.assertIn("LOCUS_HARNESS_ONLY", undocumented_tooling)
 
+    def test_resolver_reads_are_detected(self):
+        """`gateway_env()` is the PRIMARY reader and must be scanned.
+
+        The gateway reads most of its settings through `gateway_env()`,
+        which accepts a bare SUFFIX that resolves to `LOCUS_<SUFFIX>`.
+        A check that only scanned raw `os.environ` reads would report
+        "no undocumented gateway settings" while the majority of the
+        gateway's settings were invisible to it.
+        """
+        (self.scratch / "gateway" / "reader.py").write_text(
+            "from gateway.environment import gateway_env\n"
+            "def value():\n"
+            "    return gateway_env('UNDOCUMENTED_VIA_RESOLVER', '')\n")
+        undocumented_gateway, _ = self._run_check()
+        self.assertIn("LOCUS_UNDOCUMENTED_VIA_RESOLVER", undocumented_gateway)
+
+    def test_resolver_read_with_a_full_canonical_name_is_detected(self):
+        (self.scratch / "gateway" / "reader.py").write_text(
+            "from gateway.environment import gateway_env\n"
+            "def value():\n"
+            "    return gateway_env('LOCUS_FULL_NAME_SETTING', '')\n")
+        undocumented_gateway, _ = self._run_check()
+        self.assertIn("LOCUS_FULL_NAME_SETTING", undocumented_gateway)
+
+    def test_resolver_read_is_not_reported_twice(self):
+        """A setting read by both a raw and a resolver read is one setting."""
+        (self.scratch / "gateway" / "reader.py").write_text(
+            "import os\n"
+            "from gateway.environment import gateway_env\n"
+            "def a():\n"
+            "    return os.environ.get('LOCUS_SHARED_READ', '')\n"
+            "def b():\n"
+            "    return gateway_env('SHARED_READ', '')\n")
+        undocumented_gateway, _ = self._run_check()
+        self.assertEqual(list(undocumented_gateway), ["LOCUS_SHARED_READ"])
+
     def test_test_files_are_not_scanned(self):
         """Test-only reads must not create a documentation obligation."""
         (self.scratch / "gateway" / "test_reader.py").write_text(

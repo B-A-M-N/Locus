@@ -205,13 +205,37 @@ class PassthroughFramingTests(unittest.TestCase):
     def test_heartbeat_only_is_never_complete(self):
         for chunks in ([b": hb\n\n: hb\n\n"],
                        [b": hb\r\n\r\n"],
-                       [b"event: ping\n\n"]):
+                       [b"event: ping\n\n"],
+                       # SSE metadata fields carry no payload, so a stream
+                       # made only of them is keepalive, not a body.
+                       [b"event: start\nid: 1\n\n"],
+                       [b"id: 5\nretry: 100\n\n"],
+                       [b"event: ping\r\nid: 7\r\n\r\n"]):
             with self.subTest(chunks=chunks):
                 terminals, _ = _terminal_of(
                     list(PassthroughAdapter().interpret_stream(
                         iter(chunks))))
                 self.assertEqual(len(terminals), 1)
                 self.assertTrue(terminals[0].incomplete)
+
+    def test_a_data_field_is_not_classified_as_a_heartbeat(self):
+        """A `data:` field carries content, so the stream is not keepalive.
+
+        The SSE path treats a data stream without a terminal marker as
+        incomplete (detail empty). The heartbeat classification is
+        distinct: it names `heartbeat_only`. A body must not be reported
+        as a keepalive.
+        """
+        for chunks in ([b"data: x\n\n"],
+                       [b"id: 1\ndata: x\n\n"],
+                       [b"event: e\ndata: {\"a\":1}\n\n"]):
+            with self.subTest(chunks=chunks):
+                terminals, _ = _terminal_of(
+                    list(PassthroughAdapter().interpret_stream(
+                        iter(chunks))))
+                self.assertEqual(len(terminals), 1)
+                self.assertNotEqual(getattr(terminals[0], "detail", ""),
+                                    "heartbeat_only")
 
     def test_raw_body_still_completes_on_clean_eof(self):
         for body in (b'{"a": 1}', b"plain bytes", b"\xff\xfe binary"):

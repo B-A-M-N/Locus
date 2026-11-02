@@ -136,6 +136,21 @@ systemctl --user daemon-reload
 systemctl --user restart fi-gateway.service
 ```
 
+**The drain does not survive the restart.** `locus pause` sets a
+process-global in-memory flag; it is not persisted, and the restarted
+process starts with admissions OPEN. The step-5 gate requires
+`admission.state == "ready"`, which is exactly the state in which new
+requests are admitted.
+
+So between the restart in this step and the `resume` in step 6, the
+gateway is serving with admissions open. Nothing in the gateway keeps
+local clients' traffic out during that window. If the operator must keep
+traffic out, close the listener's ingress at the boundary that owns it —
+for example by binding the unit to a different port until the window is
+closed, or by restricting access to `127.0.0.1:18769` at the host level
+— and record which control was used. Do not rely on the pause flag: it
+does not survive the restart.
+
 ## 5. Readiness gate (request-free probes only)
 
 ```
@@ -147,12 +162,14 @@ python3 ops/probe_production_state.py
 ```
 
 `ops/probe_production_state.py` is a read-only observation probe: it GETs
-only liveness and readiness, compares the running release identity against
-the current source, and classifies the result. It sends no inference
-traffic and mutates nothing. Add `--status-key` (or export
-`LOCUS_STATUS_API_KEY`) so the running release identity is available;
-without it the probe reports the identity as unavailable rather than
-guessing, and staleness cannot be assessed.
+only the liveness, readiness, and status endpoints (the status endpoint is
+probed twice — unauthenticated to confirm the gate, and authenticated when
+a status credential is supplied to read the deployment receipt), compares
+the running release identity against the current source, and classifies the
+result. It sends no inference traffic and mutates nothing. Add
+`--status-key` (or export `LOCUS_STATUS_API_KEY`) so the running release
+identity is available; without it the probe reports the identity as
+unavailable rather than guessing, and staleness cannot be assessed.
 
 The gate PASSES only when ALL of these hold:
 
