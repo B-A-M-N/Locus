@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 
 _REPO = os.path.dirname(os.path.abspath(__file__))
 if _REPO not in sys.path:
@@ -184,6 +185,99 @@ class TestAdmitExceptionConservation(unittest.TestCase):
             self.assertIsNotNone(t)
             ctl.release(client="y", model="m", ticket=t)
             self.assertEqual(ctl._active_count, 0)
+        finally:
+            ctl.close()
+
+    def test_rollback_preserves_evicted_client_total_victim(self):
+        # F1: a fault AFTER _record_client_total (here in route.begin_attempt)
+        # with max_client_history small must not lose the evicted LRU victim:
+        # _record_client_total() folds the victim into the OTHER_CLIENT
+        # aggregate, and a two-key rollback drops that folded total forever.
+        config = _config(max_concurrent_global=4, max_client_history=3)
+        budget = SharedAdmissionBudget.from_config(config, clock=_FakeClock())
+        ctl = AdmissionController(
+            config,
+            route=RouteContext("A", config.upstream, "/"),
+            shared_budget=budget,
+            account="A",
+        )
+        try:
+            for c in ("v1", "v2", "v3"):
+                ctl._record_client_total(c)
+            before = dict(ctl._client_total)
+            self.assertEqual(
+                before, {"v1": 1, "v2": 1, "v3": 1},
+            )
+            route = ctl._route("m")
+            original_begin = route.begin_attempt
+
+            def _boom(now):
+                raise RuntimeError("route-boom")
+
+            route.begin_attempt = _boom
+            try:
+                with self.assertRaisesRegex(RuntimeError, "route-boom"):
+                    ctl.acquire(client="clientx", model="m", timeout=1.0)
+            finally:
+                route.begin_attempt = original_begin
+            after = dict(ctl._client_total)
+            # Every pre-fault entry is still present and the totals reconcile.
+            self.assertEqual(after, before)
+            self.assertEqual(sum(after.values()), sum(before.values()))
+            self.assertEqual(budget.gateway_active, 0)
+            self.assertEqual(ctl._active_count, 0)
+        finally:
+            ctl.close()
+
+    def test_rollback_shared_release_fault_stays_reclaimable(self):
+        # F2: a shared_budget.release() fault during rollback must be visible
+        # (raised, chained to the admission fault) and must keep the ticket's
+        # handle attached so a later release can free the slot -- never
+        # swallowed with the handle cleared (which strands the shared slot).
+        config = _config(max_concurrent_global=4)
+        budget = SharedAdmissionBudget.from_config(config, clock=_FakeClock())
+        ctl = AdmissionController(
+            config,
+            route=RouteContext("A", config.upstream, "/"),
+            shared_budget=budget,
+            account="A",
+        )
+        try:
+            route = ctl._route("m")
+            original_begin = route.begin_attempt
+
+            def _boom(now):
+                raise RuntimeError("route-boom")
+
+            route.begin_attempt = _boom
+            original_release = budget.release
+
+            def _release_boom(reservation):
+                raise RuntimeError("release-boom")
+
+            budget.release = _release_boom
+            entry = SimpleNamespace(_shared_reservation=None)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "release-boom") as cm:
+                    ctl._admit("clientx", 1, "m", entry=entry)
+            finally:
+                route.begin_attempt = original_begin
+                budget.release = original_release
+            # The admission fault is preserved as the cause, not masked.
+            self.assertIsNotNone(cm.exception.__cause__)
+            self.assertIn("route-boom", str(cm.exception.__cause__))
+            # The slot is still charged, but the handle is retained ...
+            self.assertEqual(budget.gateway_active, 1)
+            reservation = entry._shared_reservation
+            self.assertIsNotNone(reservation)
+            self.assertFalse(getattr(reservation, "_released", False))
+            # ... so a later release reclaims it.
+            budget.release(reservation)
+            self.assertTrue(getattr(reservation, "_released", False))
+            self.assertEqual(budget.gateway_active, 0)
+            # Local state was still rolled back.
+            self.assertEqual(ctl._active_count, 0)
+            self.assertEqual(ctl._client_inflight.get("clientx", 0), 0)
         finally:
             ctl.close()
 

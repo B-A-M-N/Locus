@@ -55,8 +55,13 @@ class AdmissionReservationMixin:
         active_count_before = self._active_count
         prio_before = self._active_by_priority.get(priority)
         inflight_before = self._client_inflight.get(client)
-        total_before = self._client_total.get(client)
-        other_total_before = self._client_total.get(self.OTHER_CLIENT)
+        # Snapshot the WHOLE _client_total dict: _record_client_total() evicts
+        # an LRU victim (folding it into the OTHER_CLIENT aggregate) once the
+        # dict reaches max_client_history, so restoring only the admitted
+        # client's keys would permanently lose the evicted victim's total.
+        # Restore snapshots wholesale, never decrement: a level this call did
+        # not touch must never be touched back.
+        client_total_before = dict(self._client_total)
         active_model_before = self._active_by_model.get(canonical)
         model_limit_before = self._model_limits.get(canonical)
         circuits_before = dict(self._circuits)
@@ -77,14 +82,12 @@ class AdmissionReservationMixin:
                 self._client_inflight.pop(client, None)
             else:
                 self._client_inflight[client] = inflight_before
-            if total_before is None:
-                self._client_total.pop(client, None)
-            else:
-                self._client_total[client] = total_before
-            if other_total_before is None:
-                self._client_total.pop(self.OTHER_CLIENT, None)
-            else:
-                self._client_total[self.OTHER_CLIENT] = other_total_before
+            # Wholesale restore (clear+update preserves the defaultdict
+            # identity): _record_client_total() may have evicted an LRU
+            # victim and folded it into the OTHER_CLIENT aggregate, which a
+            # two-key restore would permanently lose.
+            self._client_total.clear()
+            self._client_total.update(client_total_before)
             if active_model_before is None:
                 self._active_by_model.pop(canonical, None)
             else:
@@ -142,10 +145,15 @@ class AdmissionReservationMixin:
                 entry._client = client
                 entry._priority = priority
                 entry._model = model
-        except Exception:
+        except Exception as admit_exc:
             # An admission that fails must hold neither the shared reservation
             # nor a local slot. Roll the local counters/state back and release
             # the committed shared reservation exactly once.
+            # NOTE: model-state eviction needs no restore: _touch_model ->
+            # _evict_model_state only evicts a model that passes
+            # _model_state_protected (no live reservation, no active
+            # cooldown, no model throttle, no non-CLOSED circuit), so there
+            # is no cooldown or recovery state to forget.
             _rollback_local_state()
             if (
                 shared_reservation is not None
@@ -153,13 +161,20 @@ class AdmissionReservationMixin:
             ):
                 try:
                     self.shared_budget.release(shared_reservation)
-                except Exception:
-                    # A release fault during rollback must not mask the
-                    # admission fault; the budget's own release is
-                    # transactional for its counters.
-                    pass
+                except Exception as release_exc:
+                    # Mirror release()'s semantics: the budget sets _released
+                    # only after its own counter transaction commits, so a
+                    # pre-commit failure is retryable -- keep the ticket's
+                    # handle and surface the fault (chained to the admission
+                    # fault) instead of swallowing it and stranding the slot.
+                    if not getattr(shared_reservation, "_released", False):
+                        raise release_exc from admit_exc
+                    # Committed despite the wrapper fault: fall through to
+                    # clear the handle below, then report the admission fault.
             if (
-                entry is not None
+                shared_reservation is not None
+                and getattr(shared_reservation, "_released", False)
+                and entry is not None
                 and getattr(entry, "_shared_reservation", None)
                 is shared_reservation
             ):
