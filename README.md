@@ -1188,6 +1188,23 @@ provider's route, not the whole gateway.
 >   unready; liveness remains healthy during a drain and reports stopping
 >   only when shutdown begins.
 >
+> Provider readiness is opt-in through `LOCUS_OPERATIONAL_VIEWS`. When the
+> views are NOT configured, provider health is unobservable rather than failed,
+> so readiness reports `not-configured`/unknown instead of a permanent 503 --
+> but only while every genuine serving gate is clean (admission ready, runtime
+> publication complete, credential health not blocking). A genuine serving
+> withdrawal (drain, shutdown, incomplete publication, a credential-health
+> block, or a configured-but-unusable CORE provider) keeps readiness false
+> whether or not the views are enabled. Liveness is unchanged by all of this.
+>
+> HTTP ingress and provider execution use separate bounded pools. A request
+> WAITING for admission holds an ingress slot but not an execution slot, so a
+> request queued against one provider cannot starve an eligible request on
+> another provider that still has capacity. Admission granted releases the
+> ingress slot and takes an execution slot; a retry release reverses it. The
+> status surface reports both counts plus workers waiting for admission,
+> admitted in-flight streams, and admission queue depth.
+>
 > The authenticated status API and readiness endpoint expose the same
 > versioned operational-health snapshot. Each configured route includes its
 > evidence source, last observation time, verification state, and reason. The

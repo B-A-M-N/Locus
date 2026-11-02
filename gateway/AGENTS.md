@@ -112,7 +112,22 @@ provider inference or invent a substitute model.
   independent availability probes.
 - Readiness includes admission state from the admission controllers. A drain,
   shutdown, or unavailable admission snapshot makes serving readiness false;
-  liveness remains independent of admission and provider health.
+  liveness remains independent of admission and provider health. Provider
+  readiness is OPT-IN: when the operational views are not configured, provider
+  health is unobservable rather than failed, so readiness reports
+  not-configured/unknown and stays serving ONLY while every genuine gate
+  (admission ready, publication complete, credential health not blocking) is
+  clean. A genuine serving withdrawal -- drain, shutdown, incomplete
+  publication, a credential-health block, or a configured-but-unusable core
+  provider -- keeps readiness false regardless of whether the views are on.
+- HTTP ingress and provider execution are separate bounded pools. An admission
+  WAIT holds an ingress slot but NOT an execution slot, so a request queued for
+  one provider cannot starve an eligible request on another provider that has
+  free capacity. Admission granted releases the ingress slot and takes an
+  execution slot; a retry release reverses it. Both pools stay bounded, and
+  the operator-visible counters (ingress active, execution active, workers
+  waiting for admission, admitted in-flight streams, admission queue depth)
+  stay truthful.
 - Optional provider metadata probes use only the bound adapter's body-free
   `GET models` request, are disabled unless explicitly configured, and report
   API reachability separately from request reliability and inference
