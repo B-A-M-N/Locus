@@ -31,19 +31,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-PROVIDERS = ("freeinference", "meta", "openrouter")
-SHARED_PROVIDER_ID = {"freeinference": "freeinference",
-                     "meta": "meta_model_api", "openrouter": "openrouter"}
-CLIENTS = ("muse", "hermes", "harvardcodex", "codex")
+PROVIDERS = ("freeinference", "freeinference_staging", "meta", "openrouter")
+SHARED_PROVIDER_ID = {
+    "freeinference": "freeinference",
+    "freeinference_staging": "freeinference_staging",
+    "meta": "meta_model_api",
+    "openrouter": "openrouter",
+}
+CLIENTS = ("muse", "hermes", "harvardcodex", "codex",
+           *(f"agent-{index:02d}" for index in range(5, 13)))
 SECRETS = {name: f"qualification-client-secret-{name}-v1" for name in CLIENTS}
 MODEL = {
-    "muse": "muse-qualification",
-    "hermes": "hermes-qualification",
-    "harvardcodex": "harvardcodex-qualification",
-    "codex": "codex-qualification",
+    "freeinference": "fi-production-qualification",
+    "freeinference_staging": "fi-staging-qualification",
+    "meta": "muse-spark-1.3",
+    "openrouter": "openrouter-qualification",
 }
+PROVIDER_WEIGHTS = (0.25, 0.20, 0.40, 0.15)
 TEST_ENV_KEYS = (
-    "LOCUS_API_KEY", "LOCUS_META_API_KEY", "LOCUS_OPENROUTER_API_KEY",
+    "LOCUS_API_KEY", "LOCUS_STAGING_API_KEY", "LOCUS_META_API_KEY",
+    "LOCUS_OPENROUTER_API_KEY",
     "LOCUS_ALLOW_LOOPBACK_HTTP", "LOCUS_SHARED_ADMISSION",
     "LOCUS_CREDENTIAL_HEALTH_FILE", "LOCUS_CONFIG_RELOAD",
     "LOCUS_LOG_FILE", "LOCUS_STATUS_API_KEY", "RUNAWAY_GUARD_HOME",
@@ -256,6 +263,7 @@ def isolated_environment(temp_dir, *, connection_reuse=False):
             "LOCUS_CREDENTIAL_HEALTH_FILE": str(Path(temp_dir) / "credential-health.json"),
             "RUNAWAY_GUARD_HOME": str(Path(temp_dir) / "runaway-guard"),
             "LOCUS_API_KEY": "qualification-upstream-freeinference",
+            "LOCUS_STAGING_API_KEY": "qualification-upstream-staging",
             "LOCUS_META_API_KEY": "qualification-upstream-meta",
             "LOCUS_OPENROUTER_API_KEY": "qualification-upstream-openrouter",
             "LOCUS_UPSTREAM_CONNECTION_REUSE": (
@@ -271,11 +279,12 @@ def isolated_environment(temp_dir, *, connection_reuse=False):
 
 
 def make_jobs(concurrency, run_index, rng):
-    providers = [PROVIDERS[i % len(PROVIDERS)] for i in range(concurrency)]
-    rng.shuffle(providers)
-    return [(f"q{run_index}-{i}-{uuid.uuid4().hex[:8]}",
+    providers = rng.choices(PROVIDERS, weights=PROVIDER_WEIGHTS, k=concurrency)
+    jobs = [(f"q{run_index}-{i}-{uuid.uuid4().hex[:8]}",
              providers[i], CLIENTS[(i + run_index) % len(CLIENTS)])
             for i in range(concurrency)]
+    rng.shuffle(jobs)
+    return jobs
 
 
 def summarize_single_request_samples(requests):
@@ -356,9 +365,70 @@ def summarize_single_request_samples(requests):
     return result
 
 
+def summarize_client_samples(requests):
+    """Report bounded, synthetic fairness evidence per authenticated client."""
+    rows = {}
+    for client in CLIENTS:
+        group = [item for item in requests if item["client"] == client]
+        cancelled = [item for item in group if item["cancel_requested"]]
+        completed = [item for item in group
+                     if item["status"] == 200 and not item["error"]
+                     and not item["cancel_requested"]]
+        rejected = [item for item in group if item["status"] in (429, 503)]
+        errors = [item for item in group if item["error"] or
+                  (item["status"] is not None and item["status"] >= 400)]
+        eligible = len(group) - len(cancelled)
+        rows[client] = {
+            "attempted": len(group),
+            "completed": len(completed),
+            "cancelled": len(cancelled),
+            "rejected": len(rejected),
+            "errors": len(errors),
+            "completion_rate_excluding_cancelled": (
+                round(len(completed) / eligible, 4) if eligible else None),
+            "completion_ms": _ms_distribution([
+                item["completion_seconds"] for item in completed
+                if item["completion_seconds"] is not None]),
+            "admission_wait_ms": _ms_distribution([
+                item["admission_wait_seconds"] for item in group]),
+        }
+    rates = [row["completion_rate_excluding_cancelled"] for row in rows.values()
+             if row["completion_rate_excluding_cancelled"] is not None]
+    square_sum = sum(rate * rate for rate in rates)
+    fairness = (round(sum(rates) ** 2 / (len(rates) * square_sum), 4)
+                if rates and square_sum else None)
+    return {"clients": rows, "jain_completion_rate": fairness}
+
+
+def summarize_model_capacity(samples):
+    """Peak model activity and adaptive ceilings by shared provider identity."""
+    summary = {}
+    for provider in PROVIDERS:
+        runtime_provider = SHARED_PROVIDER_ID[provider]
+        model_names = sorted({model for sample in samples
+            for model in sample["providers"].get(runtime_provider, {})
+                .get("model_capacity", {})})
+        for model in model_names:
+            states = [sample["providers"].get(runtime_provider, {})
+                      .get("model_capacity", {}).get(model, {})
+                      for sample in samples]
+            summary[f"{provider}:{model}"] = {
+                "active_peak": max((int(state.get("active", 0) or 0)
+                                    for state in states), default=0),
+                "concurrency_limit_peak": max((int(state.get(
+                    "concurrency_limit", 0) or 0) for state in states),
+                    default=0),
+                "ceiling": max((int(state.get("ceiling", 0) or 0)
+                                for state in states), default=0),
+            }
+    return summary
+
+
 def request_url(gateway_url, provider):
     if provider == "freeinference":
         return gateway_url + "/v1/chat/completions"
+    if provider == "freeinference_staging":
+        return gateway_url + "/staging/v1/chat/completions"
     if provider == "meta":
         return gateway_url + "/meta/v1/responses"
     return gateway_url + "/openrouter/v1/chat/completions"
@@ -464,12 +534,15 @@ def runtime_snapshot(controllers):
     queue_total = 0
     for name, controller in controllers.items():
         status = controller.get_status()
+        provider_key = (str(status.get("provider_id") or "")
+                        or SHARED_PROVIDER_ID.get(name, name))
         queue_total += int(status.get("queued", 0) or 0)
         if shared is None:
             shared = status.get("shared_budget") or {}
-        per_provider[name] = {
+        per_provider[provider_key] = {
             "active": int(status.get("active_upstream", 0) or 0),
             "queued": int(status.get("queued", 0) or 0),
+            "model_capacity": status.get("model_capacity") or {},
         }
     shared = shared or {}
     gateway = shared.get("gateway_wide") or {}
@@ -494,7 +567,7 @@ def run_wave(args, server, controllers, base_url, upstream_urls,
 
     def worker(job):
         request_id, provider, client = job
-        model = MODEL[client]
+        model = MODEL[provider]
         barrier.wait()
         direct_result = None
         if args.direct_baseline and run_index % 2:
@@ -638,15 +711,18 @@ def build_parser():
     parser.add_argument("--soak-seconds", type=float, default=0,
                         help="alias for --duration-seconds; hard maximum 600 seconds")
     parser.add_argument("--global-limit", type=int, default=48)
-    parser.add_argument("--freeinference-cap", type=int, default=20)
-    parser.add_argument("--meta-cap", type=int, default=20)
-    parser.add_argument("--openrouter-cap", type=int, default=20)
+    parser.add_argument("--freeinference-cap", type=int, default=16)
+    parser.add_argument("--staging-cap", type=int, default=8)
+    parser.add_argument("--meta-cap", type=int, default=24)
+    parser.add_argument("--openrouter-cap", type=int, default=12)
     parser.add_argument("--workers", type=int, default=96)
-    parser.add_argument("--client-limit", type=int, default=32)
-    parser.add_argument("--credential-limit", type=int, default=64)
-    parser.add_argument("--model-limit", type=int, default=32)
-    parser.add_argument("--queue-size", type=int, default=128)
-    parser.add_argument("--queue-wait-seconds", type=float, default=8)
+    parser.add_argument("--client-limit", type=int, default=4)
+    parser.add_argument("--credential-limit", type=int, default=12)
+    parser.add_argument("--model-initial", type=int, default=8)
+    parser.add_argument("--model-ceiling", type=int, default=12)
+    parser.add_argument("--queue-size", type=int, default=96)
+    parser.add_argument("--client-queue-size", type=int, default=16)
+    parser.add_argument("--queue-wait-seconds", type=float, default=25)
     parser.add_argument("--mock-delay-ms", type=float, default=35)
     parser.add_argument("--cancel-rate", type=float, default=0.05)
     parser.add_argument(
@@ -665,12 +741,18 @@ def validate_args(args):
         raise SystemExit("--concurrency must be in [1, 512]")
     if args.runs < 1 or args.runs > 100:
         raise SystemExit("--runs must be in [1, 100]")
-    if min(args.global_limit, args.freeinference_cap, args.meta_cap,
-           args.openrouter_cap, args.workers, args.client_limit,
-           args.credential_limit, args.model_limit, args.queue_size) < 1:
+    if min(args.global_limit, args.freeinference_cap, args.staging_cap,
+           args.meta_cap, args.openrouter_cap, args.workers,
+           args.client_limit, args.credential_limit, args.model_initial,
+           args.model_ceiling, args.queue_size, args.client_queue_size) < 1:
         raise SystemExit("all configured limits must be positive")
-    if max(args.freeinference_cap, args.meta_cap, args.openrouter_cap) > args.global_limit:
+    if max(args.freeinference_cap, args.staging_cap, args.meta_cap,
+           args.openrouter_cap) > args.global_limit:
         raise SystemExit("each provider cap must be <= the hard global limit")
+    if args.model_ceiling < args.model_initial:
+        raise SystemExit("model ceiling must be >= model initial limit")
+    if args.client_queue_size > args.queue_size:
+        raise SystemExit("per-client queue must be <= global queue")
     if args.cancel_rate < 0 or args.cancel_rate > 0.5:
         raise SystemExit("--cancel-rate must be in [0, 0.5]")
     if args.direct_baseline and args.concurrency != 1:
@@ -697,10 +779,14 @@ def run(args):
                   "concurrency": args.concurrency, "runs": args.runs,
                   "duration_seconds": duration, "global_limit": args.global_limit,
                   "provider_caps": dict(zip(PROVIDERS, (args.freeinference_cap,
-                                                         args.meta_cap, args.openrouter_cap))),
+                      args.staging_cap, args.meta_cap, args.openrouter_cap))),
+                  "provider_mix_weights": dict(zip(PROVIDERS, PROVIDER_WEIGHTS)),
                   "workers": args.workers, "client_limit": args.client_limit,
                   "credential_limit": args.credential_limit,
-                  "model_limit": args.model_limit, "queue_size": args.queue_size,
+                  "model_initial": args.model_initial,
+                  "model_ceiling": args.model_ceiling,
+                  "queue_size": args.queue_size,
+                  "client_queue_size": args.client_queue_size,
                   "queue_wait_seconds": args.queue_wait_seconds,
                   "cancel_rate": args.cancel_rate,
                   "direct_baseline": args.direct_baseline,
@@ -715,20 +801,24 @@ def run(args):
             config = GatewayConfig(
                 bind="127.0.0.1", port=0,
                 upstream=urls["freeinference"], provider_id="freeinference",
-                upstreams={"meta": urls["meta"], "openrouter": urls["openrouter"]},
+                upstreams={"staging": urls["freeinference_staging"],
+                           "meta": urls["meta"],
+                           "openrouter": urls["openrouter"]},
                 environment_providers={"freeinference": "freeinference",
+                                       "staging": "freeinference_staging",
                                        "meta": "meta_model_api",
                                        "openrouter": "openrouter"},
                 max_concurrent_global=args.global_limit,
                 max_concurrent_per_client=args.client_limit,
                 max_concurrent_per_credential=args.credential_limit,
-                max_concurrent_per_model=args.model_limit,
-                model_max_concurrent=args.model_limit,
+                max_concurrent_per_model=args.model_initial,
+                model_max_concurrent=args.model_ceiling,
                 max_queue_size=args.queue_size,
-                max_queued_per_client=args.queue_size,
+                max_queued_per_client=args.client_queue_size,
                 max_queue_wait_seconds=args.queue_wait_seconds,
                 max_inbound_connections=args.workers,
                 provider_limits={"freeinference": args.freeinference_cap,
+                                 "freeinference_staging": args.staging_cap,
                                  "meta_model_api": args.meta_cap,
                                  "openrouter": args.openrouter_cap},
                 client_identity_mode="authenticated",
@@ -811,13 +901,19 @@ def run(args):
     result["provider_upstreams"] = {name: metric.snapshot() for name, metric in providers.items()}
     result["single_request_summary"] = summarize_single_request_samples(
         request_samples)
+    result["single_client_summary"] = summarize_client_samples(request_samples)
     result["observed"] = {
         "global_active_peak": max((s["global_active"] for s in samples), default=0),
         "active_by_provider_peak": {p: max((s["active_by_provider"].get(p, 0) for s in samples), default=0)
                                     for p in PROVIDERS},
         "queue_depth_peak": max((s["queue_total"] for s in samples), default=0),
-        "provider_queue_depth_peak": {p: max((s["providers"].get(p, {}).get("queued", 0)
-                                               for s in samples), default=0) for p in PROVIDERS},
+        "provider_queue_depth_peak": {
+            provider: max((sample["providers"].get(
+                SHARED_PROVIDER_ID[provider], {}).get("queued", 0)
+                for sample in samples), default=0)
+            for provider in PROVIDERS
+        },
+        "model_capacity_peak": summarize_model_capacity(samples),
         "rss_peak_bytes": max((s["rss_bytes"] for s in samples if s["rss_bytes"] is not None), default=None),
         "sample_count": len(samples),
     }

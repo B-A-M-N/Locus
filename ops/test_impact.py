@@ -173,7 +173,8 @@ GROUPS = {
         "gate": "B — staged qualification workflow regressions",
         "focus": "source freezing, dependency impact, test partitioning, evidence reuse, and subprocess safety",
         "tests": ("test_qualification_workflow.py",
-                  "test_qualification_impact.py"),
+                  "test_qualification_impact.py",
+                  "test_benchmark_mixed_providers.py"),
     },
     "acceptance": {
         "gate": "B — standalone acceptance checks",
