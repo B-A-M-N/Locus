@@ -18,19 +18,29 @@ import time
 import unittest
 import unittest.mock as mock
 
-# Test fixtures from the shared streaming test module
+# Test fixtures from the shared streaming test module.
+#
+# The parent test class is deliberately NOT bound at module scope. pytest
+# collects every ``unittest.TestCase`` subclass reachable in a test module's
+# namespace REGARDLESS of its name, so importing ``LiveStreamingTests``
+# directly (even aliased with a leading underscore) makes this module collect
+# the parent's ~27 tests as if they were ours -- running them twice across the
+# suite and reporting their failures against this package. The class is
+# reached through the module object instead, so no collection-visible name
+# ever points at it.
 import sys
 sys.path.insert(0, os.path.dirname(__file__))
-from test_gateway_runtime_streaming import (
-    LiveStreamingTests, running_upstream, CLIENT_SECRET
-)
+import test_gateway_runtime_streaming as _streaming
+
+running_upstream = _streaming.running_upstream
+CLIENT_SECRET = _streaming.CLIENT_SECRET
 
 
 class PrecommitRaceTests(unittest.TestCase):
     """Precommit gate behavior under held-open upstream and downstream RST."""
     
     def setUp(self):
-        self.parent = LiveStreamingTests()
+        self.parent = _streaming.LiveStreamingTests()
         self.parent.setUp()
     
     def tearDown(self):
