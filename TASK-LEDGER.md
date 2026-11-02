@@ -1254,8 +1254,11 @@ endurance JSON reports under `.qualification/reports/`.
 
 The local commit was not pushed or deployed. PID 19770 remains on the
 immutable `e41b70da` rollback; its readiness is still 503 with admission
-state unavailable. A final candidate run is required after this ledger-only
-update so the final source identity covers the reconciled record.
+state unavailable. The final source tree, including this ledger record, is
+covered by a clean candidate and endurance run. The latest reports under
+`.qualification/reports/latest-candidate.json` and
+`.qualification/reports/latest-endurance.json` carry the exact source/runtime
+identities and artifact digests.
 
 Live gateway: PID 19770 untouched, still serving the pre-fix release tree
 `e41b70da`; no deployment or restart was performed.
