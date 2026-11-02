@@ -95,6 +95,18 @@ class AdmissionHolder:
             raise
         self.released = True
         self.release_error = None
+        # Release the execution slot so a retry backoff/cooldown wait
+        # does not hold a scarce execution worker.  The server wraps
+        # the handler class with _on_admission_released; this is a
+        # no-op when the handler was not wrapped (unit tests without
+        # BoundedThreadingHTTPServer).  Never raises: a committed
+        # release must not be undone by a slot-management fault.
+        release_hook = getattr(self._handler, "_on_admission_released", None)
+        if callable(release_hook):
+            try:
+                release_hook()
+            except Exception:
+                pass
 
     def close_logical(self) -> None:
         """Close the request-owned logical ticket, if any.
