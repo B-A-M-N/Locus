@@ -167,6 +167,41 @@ class AdmissionHolder:
             else:
                 release_hook()
 
+    def stash_stranded_shared(self) -> bool:
+        """Keep a still-charged shared reservation reachable for reclaim.
+
+        Terminal-settlement use only: when the final ticket release
+        faults BEFORE the shared budget commits, the local counters
+        are already rolled back but the gateway-wide slot stays
+        charged, and the ticket handle lives only on this holder --
+        which the caller drops after the propagating failure. Hand
+        the reservation to the controller's stranded stash (a
+        reachable owner holding NO capacity accounting of its own) so
+        the next ``_admit`` drain or ``reconcile_shared_reservations``
+        re-releases it through the budget's own exactly-once path.
+        The budget's ``_released`` guard keeps a later retry of this
+        holder safe: whichever path commits first wins, the other is
+        a no-op. Never raises; returns whether anything was stashed.
+        """
+        ticket = self.ticket
+        if ticket is None or getattr(ticket, "_released", False):
+            return False
+        reservation = getattr(ticket, "_shared_reservation", None)
+        if reservation is None or getattr(reservation, "_released", False):
+            return False
+        try:
+            controller = self.controller()
+        except Exception:
+            return False
+        stash = getattr(controller, "_stash_stranded_shared", None)
+        if not callable(stash):
+            return False
+        try:
+            stash(reservation)
+        except Exception:
+            return False
+        return True
+
     def close_logical(self) -> None:
         """Close the request-owned logical ticket, if any.
 

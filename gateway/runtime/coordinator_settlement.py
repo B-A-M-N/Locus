@@ -46,7 +46,27 @@ class CoordinatorSettlementMixin:
                 # the worker pools.  Any still-held execution slot is
                 # balanced exactly once by the terminal execution cleanup,
                 # so settlement can never block on saturated ingress.
-                holder.release(cancelled=cancelled, transition=False)
+                try:
+                    holder.release(cancelled=cancelled, transition=False)
+                except Exception:
+                    # Terminal path: nobody will retry this holder, and
+                    # its ticket is the only handle on a still-charged
+                    # shared reservation (local counters already rolled
+                    # back by the failed release). Stash it on the
+                    # controller -- a reachable owner holding no capacity
+                    # accounting -- so the next admission drain or an
+                    # explicit reconcile reclaims it exactly once
+                    # instead of stranding it with the dropped holder.
+                    # Best-effort and never masking: the original fault
+                    # still propagates fail-closed.
+                    try:
+                        stash = getattr(
+                            holder, "stash_stranded_shared", None)
+                        if callable(stash):
+                            stash()
+                    except Exception:
+                        pass
+                    raise
                 holder.close_logical()
         finally:
             try:
