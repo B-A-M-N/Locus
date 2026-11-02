@@ -259,3 +259,47 @@ class WireFrameBoundTests(unittest.TestCase):
             state.get("write_failed"),
             "breach must fail the wire like a failed downstream write so "
             "a completed attempt cannot settle as success")
+
+
+class TimedWriteRobustnessTests(unittest.TestCase):
+    """P1 (matrix item g): transport failure during a timed downstream
+    write cancels/ends the upstream and fails closed.
+
+    A reset surfacing as a non-listed OSError (for example a TLS
+    failure mid-write) must be contained exactly like the listed
+    disconnect errors: no exception escapes the wire layer, the breach
+    flags fail the attempt, and nothing is presented as success. The
+    TLS variant failed pre-fix (SSLError propagated); the reset
+    variant locked the already-correct containment.
+    """
+
+    def test_tls_error_during_timed_write_is_contained(self):
+        import ssl as _ssl
+        wfile = mock.Mock()
+        wfile.write.side_effect = _ssl.SSLError("tls reset mid-write")
+        writer, state = _wire_writer(wfile, cap=1024 * 1024)
+        state["upstream_is_sse"] = True
+        handler = writer.context.handler
+        handler.connection = mock.Mock()
+        handler.connection.gettimeout.return_value = 5.0
+        handler._client_is_disconnected.return_value = False
+        self.assertFalse(writer.write_stream_bytes(b"data: x\n\n"))
+        self.assertTrue(state.get("write_failed"))
+        # The failure must read as a downstream disconnect (the socket
+        # is unusable), never as a timeout, and nothing was relayed.
+        self.assertTrue(state.get("downstream_disconnected"))
+        self.assertEqual(state["bytes_relayed"], 0)
+
+    def test_reset_during_timed_write_is_contained(self):
+        wfile = mock.Mock()
+        wfile.write.side_effect = ConnectionResetError("rst mid-write")
+        writer, state = _wire_writer(wfile, cap=1024 * 1024)
+        state["upstream_is_sse"] = True
+        handler = writer.context.handler
+        handler.connection = mock.Mock()
+        handler.connection.gettimeout.return_value = 5.0
+        handler._client_is_disconnected.return_value = False
+        self.assertFalse(writer.write_stream_bytes(b"data: x\n\n"))
+        self.assertTrue(state.get("write_failed"))
+        self.assertTrue(state.get("downstream_disconnected"))
+        self.assertEqual(state["bytes_relayed"], 0)

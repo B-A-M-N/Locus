@@ -248,8 +248,12 @@ class HTTPWireWriter:
             raw = bytes(complete)
         try:
             self._write_with_timeout(raw)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
-                socket.timeout, TimeoutError) as exc:
+        except OSError as exc:
+            # Any OS-level write failure is a transport failure: contain
+            # it exactly like the listed disconnect errors (fail the
+            # wire, cancel the upstream via the False return) instead
+            # of letting an unlisted errno/SSL failure escape the wire
+            # layer as an unexpected exception.
             state["write_failed"] = True
             state["downstream_disconnected"] = not isinstance(
                 exc, (socket.timeout, TimeoutError))
@@ -279,8 +283,7 @@ class HTTPWireWriter:
             pending.clear()
         try:
             self._write_with_timeout(UPSTREAM_STREAM_INTERRUPTED_EVENT)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
-                socket.timeout, TimeoutError) as exc:
+        except OSError as exc:
             state["write_failed"] = True
             state["downstream_disconnected"] = not isinstance(
                 exc, (socket.timeout, TimeoutError))
