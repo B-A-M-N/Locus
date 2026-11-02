@@ -1233,11 +1233,29 @@ between the qualified snapshot and the committed source at `4ffd20d`
 `test_gateway_runtime_streaming.py`, `test_gateway_runtime_observability.py`,
 `test_wp_r_retry_park_plumbing.py`, `test_wp_b_admission_fairness.py`).
 
-The remaining snapshot/committed differences are the concurrent agent's
-uncommitted working-tree changes, which the harness includes in the
-fingerprint because it snapshots the working tree. They are still
-qualified but not version-controlled, and must be reconciled (committed
-and reviewed, or reverted) before a release artifact is frozen.
+The remaining snapshot/committed differences described above were reviewed
+and reconciled in local commit `480f342` (`fix(runtime): complete gateway
+integration`). The commit includes the safe caller-identity status summary,
+control-stop receipt race fix, dashboard refresh recovery, shared integration
+fixture, installed-launcher smoke, and isolated deployment plan. It also
+records the synthetic capacity profiles; these do not qualify live provider
+capacity and support retaining global 24 until comparable provider-backed
+evidence exists.
+
+Clean-commit qualification at `480f342`: candidate profile passed with 2,470
+tests completed (2,469 passed, one optional cross-repository SeqPass test
+skipped), acceptance 12/12, reproducible gateway and runaway-guard wheels,
+installed-wheel smoke 12/12, and browser smoke. Endurance checks for the
+five-minute mixed-provider soak, cancellation, and resource-leak regressions
+all passed; the profile reported `locally release-qualified` with no missing
+gates. The exact source and runtime identities, wheel digests, full test
+inventory, and per-gate evidence are in the corresponding candidate and
+endurance JSON reports under `.qualification/reports/`.
+
+The local commit was not pushed or deployed. PID 19770 remains on the
+immutable `e41b70da` rollback; its readiness is still 503 with admission
+state unavailable. A final candidate run is required after this ledger-only
+update so the final source identity covers the reconciled record.
 
 Live gateway: PID 19770 untouched, still serving the pre-fix release tree
 `e41b70da`; no deployment or restart was performed.
