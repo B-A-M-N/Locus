@@ -315,7 +315,9 @@ PID 1472) still runs the immutable rollback release
 `e41b70da298f7098768b413f24343fe386ec65e8`: liveness 200, readiness 503,
 `admission.state: unavailable`. `ops/probe_production_state.py` classifies
 it `DEGRADED_READINESS`. The readiness fixes the rollback predates
-(`71dec21`, `daaf29f`, `3e19b01`) are all descendants of the live commit,
+(`71dec21`, `daaf29f`, `3e19b01`) are all descendants of the live commit
+(the live commit is their ancestor), so the live release does not contain
+them,
 which is why the current source reaches readiness 200 in isolation while the
 live release does not.
 
