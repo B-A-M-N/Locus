@@ -1140,3 +1140,31 @@ The candidate qualification that followed the retry-park plumbing
 | Finding | Evidence and disposition |
 |---|---|
 | The installed-wheel smoke gate failed on the console-launcher check. | **VERIFIED NON-ISSUE (environment flake in an uncommitted check), not a regression.** Evidence: (1) check `10-installed-console-launcher` does not exist in the committed `ops/smoke_installed.py`; it is an UNCOMMITTED addition in the working tree of the concurrent agent working in this checkout, added between the two qualification runs. (2) The same wheel and the same installed venv that the failing run built PASS the check in isolation, and the whole smoke suite passes `12/12` on six consecutive runs and once more under six competing CPU burners. (3) The failure mechanism is identified: `operator_cli.py` returns exit code 1 when the stop receipt's `shutdown_complete` is false, i.e. when the bounded drain did not finish inside the 5s grace; the check asserts exit 0, so a slow drain fails it. The retry park is not involved -- the smoke gateway makes no upstream call, so no retry path is ever entered, and the plumbing change touches only the retry transition. **ACCEPTED RISK** for the concurrent agent's check as written: it is timing-sensitive on a bounded drain and should tolerate a non-clean drain (or use a larger grace) rather than assert a clean stop. No code change was made by this session, because the check is not committed and is owned by that other agent. |
+
+### 2026-11-02 artifact/source identity for the final candidate
+
+Final candidate qualification: `qualify-final5`, base commit `e599bd6`,
+2469 tests collected / 2469 completed / 0 failed, all 12 gates PASS
+(`installed-wheel-smoke` 12/12). All three endurance gates PASS on the
+same source (`qualify-end5`: mixed-provider-soak 302.9s,
+cancellation-regressions 4.0s, resource-leak-regressions 3.5s) with
+`missing_or_unqualified_gates: []` and `qualification_level: locally
+release-qualified`.
+
+The harness fingerprints the WORKING TREE, not the commit, so the
+recorded `source_identity` also covers the concurrent agent's uncommitted
+working-tree changes. Comparing the frozen snapshot against the committed
+tree at the qualified base commit gives an exact account:
+
+| Category | Files | Disposition |
+|---|---|---|
+| Every runtime and test file changed by this campaign | `gateway/runtime/server.py`, `gateway/runtime/coordinator_admission.py`, `gateway/runtime/coordinator_credentials.py`, `gateway/runtime/coordinator_settlement.py`, `gateway/admission_reservation.py`, `gateway/observability/health.py`, `gateway/config_routes.py`, and the six new `test_wp_*` / `test_gateway_import_integrity.py` modules | **BYTE-IDENTICAL** between the qualified artifact and the committed source. The qualified artifact IS this campaign's committed code. |
+| `TASK-LEDGER.md` | documentation only | The snapshot predates this session's final ledger commit; no runtime byte differs. |
+| The concurrent agent's uncommitted changes | 14 modified files (including `gateway/runtime/handler_control.py`, `gateway/runtime/operator_cli.py`, `gateway/runtime/operator_control.py`, `gateway/runtime/startup.py`, `gateway/security/identity.py`, `gateway/dashboard.js`) and 9 untracked files | **Present in the qualified snapshot.** They were in the working tree when the harness froze it, so the qualification covered them too. They are NOT part of this campaign's committed work and remain **uncommitted and unreviewed by this session**. |
+| `ARCHIVE/README.md`, `ARCHIVE/fi_gateway.py`, `Principal` | excluded from the snapshot by `SNAPSHOT_EXCLUDES` | Expected; not part of the qualified artifact by design. |
+
+Consequence for release: the qualified artifact is a superset of this
+campaign's committed source -- it additionally contains the concurrent
+agent's working-tree changes. Before freezing a release artifact, those
+changes must be reconciled (committed and reviewed, or reverted), because
+they are currently qualified but not version-controlled.
