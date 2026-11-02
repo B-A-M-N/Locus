@@ -112,6 +112,41 @@ def check(name):
     return deco
 
 
+def _guard_tree_digest(package_dir):
+    """Content digest of a ``runaway_guard`` package source tree.
+
+    SHA-256 over the sorted relative path + bytes of every ``.py`` file under
+    *package_dir* (``__pycache__`` ignored). Two trees that hash identically are
+    the same guard source -- same version, same commit, same bytes.
+
+    This is how the check compares the LOADED guard against the INSTALLED
+    distribution when path equality cannot hold: ``gateway/guard.py`` may have
+    discovered the shared guard from a source checkout (``RUNAWAY_GUARD_HOME``
+    or a repo-root sibling) instead of the venv's ``sys.path``, which is a
+    discovery-precedence fact of guard.py rather than a packaging defect. The
+    loaded copy is only a real defect when its version or its source tree
+    differs from the installed distribution.
+    """
+    if not package_dir or not os.path.isdir(package_dir):
+        return ""
+    digest = hashlib.sha256()
+    root = os.path.realpath(package_dir)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+        for filename in sorted(filenames):
+            if not filename.endswith(".py"):
+                continue
+            full = os.path.join(dirpath, filename)
+            rel = os.path.relpath(full, root)
+            with open(full, "rb") as fh:
+                payload = fh.read()
+            digest.update(rel.encode("utf-8", "surrogatepass"))
+            digest.update(b"\0")
+            digest.update(payload)
+            digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def check_runaway_guard(expected_commit=""):
     try:
         assert GUARD_ENABLED, "shared runaway_guard is not active"
@@ -120,16 +155,62 @@ def check_runaway_guard(expected_commit=""):
         assert dependency.version == "0.1.0", dependency.version
         installed_init = os.path.realpath(str(
             dependency.locate_file("runaway_guard/__init__.py")))
+        installed_pkg = os.path.dirname(installed_init)
         loaded_init = os.path.realpath(str(runaway_guard.__file__ or ""))
-        assert loaded_init == installed_init, (
-            "loaded runaway_guard does not match the installed distribution")
+        loaded_pkg = os.path.dirname(loaded_init) if loaded_init else ""
         recorded_commit = dependency.metadata.get("Source-Commit", "")
         assert recorded_commit, "runaway_guard wheel has no Source-Commit metadata"
         if expected_commit:
             assert recorded_commit == expected_commit, (
                 "installed runaway_guard commit does not match the frozen pin")
-        detail = "version %s, commit %s" % (
-            dependency.version, recorded_commit)
+
+        loaded_version = str(getattr(runaway_guard, "__version__", "") or "")
+        if loaded_init and loaded_init == installed_init:
+            # Strict, meaningful case (the deployment contract): the gateway is
+            # running the installed distribution itself.
+            match = True
+            identity = "installed distribution is the loaded copy (path match)"
+            loaded_desc = ("module=%s (path == installed distribution)"
+                           % loaded_init)
+        else:
+            # The loaded guard is a DIFFERENT copy -- a source checkout that
+            # gateway/guard.py discovered via RUNAWAY_GUARD_HOME or the
+            # repo-root sibling (checkout discovery outranks sys.path). That is
+            # a discovery-precedence fact of guard.py, NOT a packaging defect,
+            # so it must not fail the installed-wheel gate by itself. It IS a
+            # packaging defect when the loaded copy carries a different VERSION
+            # or a different source identity (commit) than the installed
+            # distribution -- and the check still fails loudly for that.
+            loaded_desc = "module=%s (loaded via %s)" % (loaded_init or "?",
+                                                         _RG_SOURCE)
+            installed_digest = _guard_tree_digest(installed_pkg)
+            loaded_digest = _guard_tree_digest(loaded_pkg)
+            same_tree = bool(loaded_digest) and loaded_digest == installed_digest
+            same_version = bool(loaded_version) and loaded_version == dependency.version
+            if same_version and same_tree:
+                match = True
+                identity = (
+                    "loaded guard is a DIFFERENT COPY (via %s) with the SAME "
+                    "version (%s) and a byte-identical source tree; benign "
+                    "discovery precedence, not a loaded-vs-installed mismatch"
+                    % (_RG_SOURCE, dependency.version))
+            else:
+                reasons = []
+                if not same_version:
+                    reasons.append("version loaded=%r installed=%r"
+                                   % (loaded_version, dependency.version))
+                if not same_tree:
+                    reasons.append("loaded source tree differs from the "
+                                   "installed distribution")
+                match = False
+                identity = ("genuine loaded-vs-installed mismatch (%s): %s"
+                            % (_RG_SOURCE, "; ".join(reasons)))
+        if not match:
+            raise AssertionError(
+                "loaded runaway_guard does not match the installed distribution "
+                "(%s; installed=%s)" % (identity, installed_init))
+        detail = "version %s, commit %s; loaded guard: %s; %s" % (
+            dependency.version, recorded_commit, loaded_desc, identity)
     except importlib.metadata.PackageNotFoundError:
         # The pin compares the LOADED guard against the INSTALLED
         # distribution. A source-checkout or noproxy loose smoke run can
