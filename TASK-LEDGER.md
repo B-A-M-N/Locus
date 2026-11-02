@@ -1204,3 +1204,40 @@ qualification reported `pytest-full: FAIL` with a different failure:
 Scope: `test_gateway_runtime_observability.py` was unclaimed in the fleet
 ownership registry and was not among the concurrent agent's uncommitted
 paths, so this edit did not collide with other work.
+
+### 2026-11-02 final qualification (post settlement-race fixes)
+
+Final candidate: `qualify-final7`, base commit `4ffd20d`.
+
+| Gate | Result |
+|---|---|
+| packaging-manifest / runaway-guard-source / runaway-guard-wheel | PASS |
+| pytest-full | PASS_WITH_OPTIONAL_SKIPS -- **2470 collected, 2470 completed, 0 failed** |
+| standalone-acceptance | PASS |
+| candidate-wheel / wheel-reproducibility | PASS |
+| installed-wheel-environment / installed-wheel-install | PASS |
+| installed-wheel-smoke | PASS -- 12/12 |
+| browser-smoke | PASS |
+| snapshot-integrity | PASS |
+
+Endurance (`qualify-end7`, same base commit): mixed-provider-soak PASS
+(304.1s), cancellation-regressions PASS (3.5s), resource-leak-regressions
+PASS (3.5s), `missing_or_unqualified_gates: []`, `qualification_level:
+locally release-qualified`.
+
+Artifact identity: every file this campaign changed is byte-identical
+between the qualified snapshot and the committed source at `4ffd20d`
+(verified for `gateway/runtime/server.py`, `coordinator_admission.py`,
+`coordinator_credentials.py`, `coordinator_settlement.py`,
+`gateway/admission_reservation.py`, `gateway/observability/health.py`,
+`test_gateway_runtime_streaming.py`, `test_gateway_runtime_observability.py`,
+`test_wp_r_retry_park_plumbing.py`, `test_wp_b_admission_fairness.py`).
+
+The remaining snapshot/committed differences are the concurrent agent's
+uncommitted working-tree changes, which the harness includes in the
+fingerprint because it snapshots the working tree. They are still
+qualified but not version-controlled, and must be reconciled (committed
+and reviewed, or reverted) before a release artifact is frozen.
+
+Live gateway: PID 19770 untouched, still serving the pre-fix release tree
+`e41b70da`; no deployment or restart was performed.
