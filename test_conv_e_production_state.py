@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
 import socket
 import subprocess
 import sys
@@ -130,15 +131,49 @@ def run_probe_json(url: str, *extra: str
     return json.loads(completed.stdout), completed
 
 
-def git_head_parent() -> str | None:
-    try:
-        completed = subprocess.run(
-            ["git", "-C", REPO, "rev-parse", "HEAD~1"],
-            capture_output=True, text=True, timeout=10)
-    except Exception:
-        return None
-    sha = (completed.stdout or "").strip()
-    return sha if completed.returncode == 0 and sha else None
+def _git_env() -> dict:
+    """Environment for the fixture's own commits.
+
+    This host enforces a Git identity guard that only permits the
+    canonical committer identity, so the fixture inherits the ambient
+    Git configuration rather than inventing an author of its own.
+    """
+    env = dict(os.environ)
+    for name in tuple(env):
+        if name.startswith("GIT_"):
+            env.pop(name, None)
+    return env
+
+
+def build_two_commit_repo(root) -> tuple[str, str]:
+    """Create a repo with an 'old' and a 'new' commit; return both SHAs.
+
+    The drift fixture must not depend on the checkout's own history. The
+    qualification harness's frozen snapshot has a synthetic EMPTY commit
+    at HEAD with no parent, so `HEAD~1` does not resolve there. A test
+    that SKIPS on that basis is a REQUIRED skip, and a required skip
+    fails the qualification gate. Build the history this test needs.
+    """
+    root = pathlib.Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    env = _git_env()
+    subprocess.run(["git", "init", "--quiet", str(root)], check=True, env=env,
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def commit(message: str) -> str:
+        (root / "content.txt").write_text(message + "\n")
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True,
+                       env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        subprocess.run(["git", "-C", str(root), "commit", "--quiet",
+                        "-m", message], check=True, env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
+            env=env, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+    old = commit("old")
+    new = commit("new")
+    return old, new
 
 
 def git_head() -> str:
@@ -194,18 +229,20 @@ def test_liveness_not_ok_is_degraded(fake_gateway):
     assert doc["verdict"] == "DEGRADED_READINESS"
 
 
-def test_stale_release_behind_source(fake_gateway):
-    parent = git_head_parent()
-    if parent is None:
-        pytest.skip("no parent commit available for drift fixture")
+def test_stale_release_behind_source(fake_gateway, tmp_path):
+    # The fixture builds its own two-commit history so the drift
+    # comparison has a real "behind" relationship to measure, in every
+    # repository context.
+    old_commit, new_commit = build_two_commit_repo(tmp_path / "drift-repo")
     fake_gateway.mode = {"liveness": (200, "healthy"),
                          "readiness": (200, dict(SERVING_READINESS)),
                          "status_key": "test-status-key",
-                         "deployment": {"deployed_commit": parent,
+                         "deployment": {"deployed_commit": old_commit,
                                        "release_id": "test-release",
                                        "code_identity": "test-code"}}
-    doc, completed = run_probe_json(base_url(fake_gateway),
-                                    "--status-key", "test-status-key")
+    doc, completed = run_probe_json(
+        base_url(fake_gateway), "--repo", str(tmp_path / "drift-repo"),
+        "--status-key", "test-status-key")
     assert completed.returncode == 2, completed.stdout
     assert doc["verdict"] == "STALE_RELEASE"
     assert doc["exit_code"] == 2
