@@ -51,6 +51,28 @@ to test its changes.
   the receipt maps its source and artifact IDs to the exact Git commit above.
 - This is a recovery rollback, not a newly full-suite-qualified release.
 
+## Release identity for staged candidates (2026-11-02)
+
+The `unknown` identity in the rollback receipt above was not a cosmetic
+issue: the deployment plan's cutover gate requires a startup receipt that
+carries the expected source identity and release ID, so an unstaged
+immutable release could never satisfy the gate it is required to pass.
+
+`ops/stage_release.py` now stages a candidate and writes
+`release_manifest.json` into the release directory, pinning the source
+commit, release ID, code identity and the qualified artifact digests.
+`ops/launch_locus.py` reads that manifest at startup and publishes the
+identity, so the running receipt reports the qualified artifact. An
+explicit `LOCUS_BUILD_COMMIT` / `LOCUS_RELEASE_ID` in the unit environment
+still overrides the manifest.
+
+Verified on an isolated staged release (separate port, separate state,
+synthetic credentials, no live provider traffic): the startup receipt
+reported the staged commit and release ID, and readiness returned HTTP 200
+with `admission.state == "ready"` and route names as environment
+identities. The live rollback release `e41b70da...` was not modified and
+still reports `unknown`; only a newly staged release carries the manifest.
+
 ## Current Locus candidate
 
 The `locus-rc-20261031-2` artifact below is a frozen snapshot of the earlier

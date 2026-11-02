@@ -13,12 +13,57 @@ performed.
   unavailable admission snapshots. Treat it as the service restoration point,
   not as a readiness-qualified release.
 - Deploy only a committed candidate whose source identity, gateway wheel,
-  pinned `runaway_guard` wheel, and full qualification report match. Record the
-  candidate release ID and artifact digests from that report before cutover.
+  pinned `runaway_guard` wheel, and full qualification report match. Record
+  the candidate release ID and artifact digests from that report before cutover.
 - Preserve the active unit and drop-ins. Review a sanitized effective runtime
   configuration with the operator, including identity mode, client
   credential count, route/account bindings, and limits. Do not copy credential
   values into the release record.
+
+## Release staging (required before cutover)
+
+An immutable release directory has no Git metadata, so the gateway cannot
+resolve its own commit from Git and would otherwise report
+`deployed_commit="unknown"` and `release_id="unknown"`. That fails the
+readiness gate below, which requires a receipt carrying the expected source
+identity and release ID. Stage the candidate with the tool that records that
+identity:
+
+```
+python3 ops/stage_release.py \
+    --commit <qualified-commit> \
+    --out /home/bamn/.local/share/locus/releases/<release-id> \
+    --wheel <gateway-wheel> \
+    --guard-wheel <runaway-guard-wheel> \
+    --source-identity <qualification-source-identity>
+```
+
+The tool writes `release_manifest.json` into the release directory, pinning
+the source commit, release ID, code identity and the qualified artifact
+digests. `ops/launch_locus.py` reads that manifest at startup and publishes
+the identity, so the running receipt reports the qualified artifact rather
+than `unknown`. An explicit `LOCUS_BUILD_COMMIT` / `LOCUS_RELEASE_ID` in the
+unit environment still overrides the manifest.
+
+Staging is a local filesystem operation. It does not touch the running
+service, the operator's credentials, or the live listener. The staged release
+is inert until an operator points a systemd unit at it.
+
+## Pre-cutover isolated verification (required, no live traffic)
+
+Verify the staged candidate on its own port, with its own state directory
+and synthetic credentials, before it is allowed near production. This
+exercises a REAL gateway process, not a mocked status object:
+
+```
+python3 ops/probe_isolated_readiness.py
+```
+
+The probe asserts, against the running isolated instance: liveness 200;
+readiness 200 (serving); `admission.state == "ready"` with route names
+reported as environment identities rather than integer indices; no
+credential value in the readiness payload; and the authenticated status
+endpoint still gated (401/403) without the status credential.
 
 ## Pre-cutover backup
 
@@ -46,7 +91,10 @@ performed.
    one `fi-gateway.service` instance.
 3. Before resuming traffic, require a startup receipt containing the expected
    source identity, release ID, config fingerprint, dependency revision, and
-   PID. Confirm the PID is the sole listener on `127.0.0.1:18769`.
+   PID. Confirm the PID is the sole listener on `127.0.0.1:18769`. The
+   receipt's `deployed_commit` and `release_id` MUST match the staged
+   `release_manifest.json`; a receipt reporting `unknown` for either means
+   the release was staged incorrectly and the gate has failed.
 4. Require health 200, liveness healthy, and readiness 200 with actual named
    dispatchable routes and available admission snapshots. Check authenticated
    status for expected limits and route state. Run only request-free status
