@@ -16,6 +16,53 @@ import hashlib
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# An immutable release directory carries the identity of the source it was
+# built from. The gateway resolves its commit from Git metadata, which an
+# immutable snapshot does not have, so without this the startup receipt
+# would report deployed_commit="unknown" and fail the deployment plan's
+# own cutover gate (a receipt must carry the expected source identity and
+# release ID before traffic is resumed).
+RELEASE_MANIFEST_NAME = "release_manifest.json"
+
+
+def load_release_manifest():
+    """Read the staged release manifest, if this tree is a staged release.
+
+    Returns a dict with at least ``source_commit`` and ``release_id``, or
+    an empty dict when the manifest is absent or unreadable. A malformed
+    manifest is ignored rather than fatal: the gateway must still start and
+    report what it can, and the receipt stays truthful by omission.
+    """
+    import json
+
+    path = os.path.join(REPO, RELEASE_MANIFEST_NAME)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return data
+
+
+def publish_release_identity():
+    """Publish the staged release identity into the environment.
+
+    Only fills in values that are not already set, so an operator's
+    explicit ``LOCUS_BUILD_COMMIT`` / ``LOCUS_RELEASE_ID`` always wins.
+    """
+    manifest = load_release_manifest()
+    if not manifest:
+        return {}
+    commit = str(manifest.get("source_commit") or "").strip()
+    release_id = str(manifest.get("release_id") or "").strip()
+    if commit and not os.environ.get("LOCUS_BUILD_COMMIT"):
+        os.environ["LOCUS_BUILD_COMMIT"] = commit
+    if release_id and not os.environ.get("LOCUS_RELEASE_ID"):
+        os.environ["LOCUS_RELEASE_ID"] = release_id
+    return manifest
+
 
 def bootstrap_repo_import_path():
     """Make gateway imports work when launched from the home shim."""
@@ -281,6 +328,7 @@ def main():
     for index, arg in enumerate(args[:-1]):
         if arg == "--port":
             port = int(args[index + 1])
+    manifest = publish_release_identity()
     loaded = load_keys()
     configure_provider_limit_defaults()
     configure_retry_safety_default()
@@ -312,6 +360,13 @@ def main():
         "local default" if generated_client_credential
         else "operator-supplied"), flush=True)
     print("gateway port: %s" % os.environ["LOCUS_PORT"], flush=True)
+    if manifest:
+        # The staged manifest pins the identity of the release. Report it
+        # so the operator can compare the running artifact against the
+        # qualified artifact before resuming traffic.
+        print("release id: %s" % manifest.get("release_id", ""), flush=True)
+        print("release source commit: %s" % manifest.get("source_commit", ""),
+              flush=True)
     from gateway.runtime.entrypoint import main as gateway_main
     sys.argv = ["locus"]
     gateway_main()
