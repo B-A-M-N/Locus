@@ -2,12 +2,23 @@ from __future__ import annotations
 
 from gateway.accounting.ledger_support import *
 from gateway.accounting.ledger_support import (
-    _EXCLUSIVE_HOLDERS, _EXCLUSIVE_HOLDERS_LOCK, _row_to_entry, _canonical_key, _audit_conflict
+    _EXCLUSIVE_HOLDERS, _EXCLUSIVE_HOLDERS_LOCK, _row_to_entry, _canonical_key,
+    _audit_conflict, _reject_negative_cost,
 )
 
 class SqliteRecordsMixin:
     def record(self, entry: SpendEntry) -> SpendEntry:
-        """Append one priced entry. Returns the entry for chaining."""
+        """Append one priced entry, idempotent on ``attempt_id``.
+
+        Matches :class:`SpendLedger.record`: a repeated ``attempt_id``
+        with equivalent content returns the stored entry instead of
+        double-charging, and differing content raises
+        :class:`IdempotencyConflictError` instead of leaking a raw
+        ``UNIQUE`` failure. Entries without an attempt id append.
+        """
+        if entry.attempt_id:
+            return self.record_idempotent(entry)
+        _reject_negative_cost(entry)
         with self._timed("record"):
             self._ensure_open()
             assert self._conn is not None
@@ -56,6 +67,7 @@ class SqliteRecordsMixin:
         """
         if not entry.attempt_id:
             return self.record(entry)
+        _reject_negative_cost(entry)
         with self._timed("record_idempotent"):
             self._ensure_open()
             assert self._conn is not None
