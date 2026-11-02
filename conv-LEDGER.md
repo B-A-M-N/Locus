@@ -179,6 +179,17 @@ This audit claims three P0 "production blockers" and six P1 items. Each was re-v
 
 **Net effect of this audit: zero confirmed defects.** All three P0 claims are refuted by the current source, and each P0 fix the audit proposes would have introduced a duplicate policy owner or a startup failure on a value no operator can set. The P1 items are either already enforced (P1-01, P1-05), already covered (P1-02's fail-closed status gate), or are undescribed proposals whose realization requires its own reproduction (P1-03, P1-04, P1-06).
 
+### Two further fixes that landed on the integration branch during qualification
+
+Two commits reached the integration branch (`3391e49`, `b86d21e`) after the campaign's own work was complete. They are **not** campaign output, so the lead reviewed them independently before accepting them into the qualified source.
+
+| Commit | Defect | Review |
+|---|---|---|
+| `3391e49` — "a metadata-only SSE stream is never a completed inference" | The R-3 heartbeat fix classified a bare reserved field name (a line like `event` with no colon) as a raw body, so a metadata-only SSE stream whose fields carry no colon was reported as a **completed** inference rather than keepalive. | **ACCEPTED after review.** The fix adds `_sse_field_names()` to the **canonical** SSE owner (`gateway/streaming_sse.py`) and makes `_is_heartbeat_only()` consume it, so the line grammar has exactly one implementation instead of a second copy in the passthrough adapter. That is the same "one owner" rule `gateway/AGENTS.md` requires and the same pattern this campaign applied to Worker C's SSE framing fix. Verified: the new suite `test_sse_metadata_only_fields.py` passes (14 tests, 67 subtests together with the governor suite), and the campaign's own `test_conv_c_streaming.py` regressions — including the R-3 heartbeat cases — still pass. |
+| `b86d21e` — "adaptive recovery must not grow capacity while normalized latency is degraded" | The adaptive governor collapsed two distinct signals into one boolean. `contract` means "a contraction is eligible right now" (degraded **and** hold-down elapsed); the growth gate then read `not contract`, so a **hold-blocked** contraction reopened the capacity-growth path while the provider was still measurably degraded. | **ACCEPTED after review.** The fix separates `degraded` (the independent signal that token-normalized latency is above the contraction ratio) from `contract` (the eligibility to contract right now) and gates growth on `not degraded`. This is strictly safer: growth now requires a genuinely healthy signal, not merely the absence of an eligible contraction. It preserves the existing owners — no new policy authority, no duplicated limit. Verified: `test_adaptive_governor_recovery.py` passes, and the `admission`, `http_delivery`, and `precommit` impact groups all PASS. |
+
+Both were re-qualified from scratch at the final HEAD; the campaign's qualification and endurance evidence is regenerated after them, not carried over from before.
+
 ### Qualification evidence (this campaign)
 Final candidate and endurance runs are against the SAME frozen source identity.
 
