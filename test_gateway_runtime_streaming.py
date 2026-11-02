@@ -960,8 +960,14 @@ class LiveStreamingTests(unittest.TestCase):
                     # request dispatches, so exactly one slot is held and the
                     # pool is NOT saturated. The queued A waiter holds only an
                     # ingress slot and is not execution-active.
+                    # ``inflight`` is the AUTHORITATIVE count of unfinished
+                    # request handlers (acceptance through terminal cleanup),
+                    # which is what shutdown drains on. Two requests are
+                    # unfinished here: the executing A1 and the A2 waiter, so
+                    # inflight is 2 even though only 1 holds an execution slot.
                     "available": True, "limit": 2, "active": 1,
                     "waiting_for_worker": 0, "saturated": False,
+                    "inflight": 2,
                 })
                 self.assertEqual(
                     capacity["workers_waiting_for_admission"], 1)
