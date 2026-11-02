@@ -73,15 +73,23 @@ def code_identity(root: pathlib.Path) -> str:
     This mirrors ``gateway.runtime.deployment_identity.startup_build_identity``
     so the manifest's code identity can be compared directly against the
     running gateway's receipt.
+
+    The digest is computed in a SUBPROCESS with the staged root first on
+    ``sys.path``. Importing the module in-process would reuse an already
+    cached ``gateway`` package if the caller happened to have imported it
+    from a different tree, and the digest would then describe that other
+    tree instead of the staged one.
     """
-    sys.path.insert(0, str(root))
-    try:
-        from gateway.runtime.deployment_identity import startup_build_identity
-        _commit, digest = startup_build_identity()
-        return digest
-    finally:
-        if sys.path and sys.path[0] == str(root):
-            sys.path.pop(0)
+    script = (
+        "import sys; sys.path.insert(0, %r);"
+        "from gateway.runtime.deployment_identity import startup_build_identity;"
+        "_commit, digest = startup_build_identity();"
+        "print(digest)" % str(root))
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=True, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, timeout=120,
+        env={**os.environ, "PYTHONPATH": str(root)})
+    return result.stdout.strip()
 
 
 def stage_source(commit: str, destination: pathlib.Path) -> None:

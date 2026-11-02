@@ -289,6 +289,68 @@ class StagedReleaseIdentityTests(unittest.TestCase):
                 stdout=subprocess.PIPE, text=True).stdout.strip()
             self.assertEqual(identity, reported)
 
+    def test_code_identity_ignores_an_already_imported_gateway_package(self):
+        """A cached `gateway` import must not change the staged digest.
+
+        The staging tool computes the digest of the tree it is about to
+        release. If the caller has already imported `gateway` from a
+        DIFFERENT tree, an in-process import would silently reuse that
+        cached module and report the wrong tree's digest. The staged
+        digest must always describe the staged tree.
+        """
+        sys.path.insert(0, str(REPO / "ops"))
+        try:
+            import stage_release
+        finally:
+            sys.path.pop(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            destination = pathlib.Path(tmp) / "release"
+            stage_release.stage_source("HEAD", destination)
+
+            # Make the staged tree genuinely DIFFERENT from the checkout,
+            # so the digest of one can never be mistaken for the other.
+            marker = destination / "gateway" / "_drift_probe_marker.py"
+            marker.write_text("# staged-tree-only marker\n")
+
+            # Simulate the hazard: a `gateway` package already imported
+            # from the repository checkout (a different tree) is present in
+            # sys.modules.
+            probe = (
+                "import sys; sys.path.insert(0, %r);"
+                "import gateway.runtime.deployment_identity as d;"
+                "import stage_release;"
+                "print(stage_release.code_identity(%r))"
+                % (str(REPO), str(destination)))
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(REPO / "ops")
+            reported = subprocess.run(
+                [sys.executable, "-c", probe], check=True, env=env,
+                stdout=subprocess.PIPE, text=True).stdout.strip()
+
+            # The digest must describe the STAGED tree, not the checkout.
+            staged_probe = (
+                "import sys; sys.path.insert(0, %r);"
+                "from gateway.runtime.deployment_identity import"
+                " startup_build_identity;"
+                "print(startup_build_identity()[1])" % str(destination))
+            staged = subprocess.run(
+                [sys.executable, "-c", staged_probe], check=True,
+                stdout=subprocess.PIPE, text=True).stdout.strip()
+            self.assertEqual(reported, staged)
+
+            # And it must differ from the checkout's own digest, otherwise
+            # the test would not distinguish the two trees.
+            checkout_probe = (
+                "import sys; sys.path.insert(0, %r);"
+                "from gateway.runtime.deployment_identity import"
+                " startup_build_identity;"
+                "print(startup_build_identity()[1])" % str(REPO))
+            checkout = subprocess.run(
+                [sys.executable, "-c", checkout_probe], check=True,
+                stdout=subprocess.PIPE, text=True).stdout.strip()
+            self.assertNotEqual(reported, checkout)
+
 
 if __name__ == "__main__":
     unittest.main()
