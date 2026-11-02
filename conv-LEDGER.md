@@ -247,3 +247,108 @@ The live `fi-gateway.service` PID changed from 19770 to 1492 during this campaig
 - **The live service was not touched.** No restart, no configuration
   change, no live provider traffic, no push.
 
+### Final consolidated record (2026-11-02, closing campaign)
+
+**Delivered source.** Branch `feat/security-principal`, HEAD
+`a898f0df4d7f0cf8b828194254ea9f802cce5cde`, working tree clean. The
+authoritative qualification identity is the `source_identity` recorded in
+`.qualification/reports/latest-candidate.json` and
+`.qualification/reports/latest-endurance.json`; both files carry the same
+value, so candidate and endurance provably cover one source tree. The
+value is deliberately not copied here: the identity is a digest over every
+tracked file, so recording it in this ledger would change it.
+
+**The two corrections, with their owners.**
+
+| Defect | Owner file/function | Correction | Regression |
+|---|---|---|---|
+| A metadata-only SSE stream whose reserved fields carry no colon (`event`, `id`, `retry` with no `:`) was classified as a raw body and reported as a **completed** inference. | `gateway/streaming_sse.py::_sse_field_names` (canonical SSE owner) consumed by `gateway/providers/passthrough.py::_is_heartbeat_only` and `PassthroughAdapter.interpret_stream` | The SSE line grammar now lives in ONE place and implements the SSE no-colon rule (a line without a colon is a field with an empty value). A bare reserved field name is framing, not a body. A body line that is not a reserved field name stays a raw body that completes on a clean EOF. | `test_sse_metadata_only_fields.py` (14 cases) |
+| The adaptive governor collapsed "latency is degraded" and "a contraction is eligible now" into one boolean, so a **hold-blocked** contraction reopened the capacity-growth path while the provider was still measurably degraded. | `gateway/admission_outcomes.py::AdmissionOutcomesMixin` | `degraded` (the independent token-normalized signal) is now separated from `contract` (degraded AND hold-down elapsed). Growth is gated on `not degraded`, so it requires a genuinely healthy signal. | `test_adaptive_governor_recovery.py` (5 cases) |
+
+Both fixes were proven RED→GREEN in the integration checkout: the original
+`gateway/admission_outcomes.py` produces 3 failures and the original SSE
+source produces 26 failing subtests; the corrected sources pass.
+
+**Verification actually run at the final identity.**
+
+- Layer A (focused): the 11 required files — `test_sse_metadata_only_fields.py`,
+  `test_adaptive_governor_recovery.py`, `test_conv_c_streaming.py`,
+  `test_conv_e_textfree_terminal.py`, `test_governor_typed_latency.py`,
+  `test_wp_b_admission.py`, `test_gateway_admission_deadlines.py`,
+  `test_conv_a_identity_negatives.py`, `test_conv_b_settlement_stranded.py`,
+  `test_credential_health_persistence.py`,
+  `test_credential_health_hardening.py` — **124 passed, 86 subtests passed,
+  0 failed**.
+- Layer B (impact groups): `--check` validates membership for all six
+  required groups; `ops/run_impact_groups.py` executes them —
+  `http_delivery` 103 passed, `precommit` 80 passed, `admission` 71 passed,
+  `coordinator` 170 passed + 20 subtests, `security` 278 passed + 9
+  subtests, `publication` 79 passed + 5 subtests. **ALL PASS.**
+- Layer C (candidate): 12 gates — 11 `PASS`, `pytest-full` as
+  `PASS_WITH_OPTIONAL_SKIPS` — **2,560 passed, 0 failed, 0 timed out,
+  1 optional skip, 0 required skips**, `missing_or_unqualified_gates: []`.
+  Level `locally release-qualified-with-skips`.
+- Layer D (endurance): **3/3 gates PASS** — `mixed-provider-soak` (300 s,
+  loopback mocks), `cancellation-regressions`, `resource-leak-regressions`.
+  Level `locally release-qualified`. The soak is **synthetic** and does not
+  qualify live-provider latency.
+
+**Isolated runtime evidence.** `ops/probe_isolated_readiness.py` PASSED on
+an ephemeral port with its own state directory and synthetic credentials:
+liveness 200, readiness 200, `admission.state == "ready"`, route identities
+are environment names (no numeric names), the readiness payload carries no
+credential value, and the status endpoint returns 401 without the operator
+credential. The staged release
+`/home/bamn/.hermes/profiles/dev-fleet/cache/scratch/staged-release-faa7b951`
+was launched through `ops/launch_locus.py` on port 18998 with its own
+control socket and log file; its startup receipt reported
+`deployed_commit = a898f0df4d7f0cf8b828194254ea9f802cce5cde`,
+`release_id = locus-rc-20261102-faa7b951`, and the manifest's
+`code_identity`, all matching the staged manifest. The gateway wheel digest
+`32c4bd3d54d52c6632979d29a2ad7a1d43d56bd876cf88285e9dd00be9d32a68` is
+byte-identical across two independent builds, and the pinned
+`runaway_guard` digest is
+`18feece8ca760c673c2b4b3338cec583853dbb1e5ddc93851784608365e6225e`.
+
+**Live service.** Untouched throughout. `fi-gateway.service` (user unit,
+PID 1472) still runs the immutable rollback release
+`e41b70da298f7098768b413f24343fe386ec65e8`: liveness 200, readiness 503,
+`admission.state: unavailable`. `ops/probe_production_state.py` classifies
+it `DEGRADED_READINESS`. The readiness fixes the rollback predates
+(`71dec21`, `daaf29f`, `3e19b01`) are all descendants of the live commit,
+which is why the current source reaches readiness 200 in isolation while the
+live release does not.
+
+**Ingress boundary for the cutover window — a real, verified boundary.** The
+`locus pause` drain is a process-global in-memory flag
+(`gateway/admission_shared.py::_GATEWAY_DRAIN_ACTIVE`, set through
+`set_gateway_draining`); it is not persisted, and a restarted process starts
+with admissions OPEN. There is no startup-drain setting, no drain file in
+the state directory, and the gateway has no systemd socket-activation
+support. The boundary that actually owns ingress is therefore the
+**listener socket**, and the operator's usable control during the restart
+window is to keep the unit from serving `127.0.0.1:18769` — by pointing the
+unit at a different port for the duration of the window, or by restricting
+access to that port at the host level (`ufw` is present and active on this
+host, but its rules require a sudo password, so it is an operator step, not
+an agent step). Verified here: while the staged release held port 18998, the
+live listener on 18769 stayed bound by PID 1472 and the staged instance
+created its own control socket and log file, so the two never contended.
+
+**Interface facts proven about the running deployment.** `GET /v1/models`
+and `GET /anthropic/v1/models` both return the same 10 models and **no
+Claude model**; `claude-sonnet-4-5` and `claude-sonnet-4-5-20250929` are
+absent. An unconfigured model is not silently substituted: the router
+raises `UnknownRequestModelError`, which `gateway/router/execution.py`
+maps to HTTP 404 `model_not_routed`. The Anthropic-compatible surface at
+`/anthropic` therefore proves the *dialect* is available, not that a Claude
+target is configured. The unauthenticated status GET returns 401, so it
+cannot be used as a dashboard-integration probe. These, and the rest of the
+verified interface, are recorded in `docs/integration-interface.md`.
+
+**Deployment status.** `deployment_qualified` is `false` in both reports by
+design: no authorized production activation has occurred. The release is
+source-qualified and staged; activation requires explicit operator
+authorization.
+
+
