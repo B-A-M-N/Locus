@@ -804,12 +804,14 @@ class LiveStreamingTests(unittest.TestCase):
                     record.credential_id, record.version), 0)
 
     def test_provider_admission_waiters_can_exhaust_http_workers(self):
-        """A queued slow-route request consumes a shared inbound worker.
+        """A queued route-A waiter must not consume scarce execution workers.
 
-        Provider B has free provider, client, and gateway capacity. It is
-        nevertheless delayed while one active A request and one A admission
-        waiter occupy both workers, because the server acquires workers before
-        route/admission handling.
+        Provider B has free provider, client, and gateway capacity. One active
+        A request holds an execution slot and one A admission waiter holds only
+        an ingress slot; B must reach admission and complete while A is held.
+        This guards the WP-B split of the worker pool into a bounded ingress
+        pool (held while waiting for admission) and an execution pool (held
+        only after admission), which fixed cross-provider starvation.
         """
         from concurrent.futures import ThreadPoolExecutor
         from unittest import mock
@@ -945,13 +947,21 @@ class LiveStreamingTests(unittest.TestCase):
                     time.sleep(0.005)
                 self.assertEqual(
                     controllers["freeinference"].get_status()["queued"], 1)
-                self.assertEqual(gateway.server.active_requests, 2)
+                # Corrected two-pool contract: only the queued A waiter still
+                # holds an INGRESS slot. The admitted A request released its
+                # ingress slot when it took an execution slot, so the drain
+                # counter (ingress holders) is 1, not 2.
+                self.assertEqual(gateway.server.active_requests, 1)
                 from gateway.runtime.server import runtime_capacity_snapshot
                 capacity = runtime_capacity_snapshot(
                     gateway.server, controllers)
                 self.assertEqual(capacity["worker_pool"], {
-                    "available": True, "limit": 2, "active": 2,
-                    "waiting_for_worker": 0, "saturated": True,
+                    # ``active`` counts EXECUTION slots: only the admitted A
+                    # request dispatches, so exactly one slot is held and the
+                    # pool is NOT saturated. The queued A waiter holds only an
+                    # ingress slot and is not execution-active.
+                    "available": True, "limit": 2, "active": 1,
+                    "waiting_for_worker": 0, "saturated": False,
                 })
                 self.assertEqual(
                     capacity["workers_waiting_for_admission"], 1)
@@ -978,37 +988,40 @@ class LiveStreamingTests(unittest.TestCase):
                     budget.snapshot()["active_by_provider"].get(
                         "openrouter", 0), 0)
 
-                fast_submitted_wall = time.time()
-                fast_future = pool.submit(stream_fast, gateway, fast_payload)
-                time.sleep(0.15)
-                self.assertFalse(fast_future.done())
-                self.assertEqual(fast_upstream.hit_count(), 0)
-                blocked_workers = runtime_capacity_snapshot(
-                    gateway.server, controllers)
+                # Isolation proof: B (openrouter, free capacity) reaches
+                # admission and executes even though A is held. A's queued
+                # waiter holds only an ingress slot, so the second execution
+                # slot is available to B. Pre-WP-B this request could not even
+                # reach admission and starved (its HTTP worker was consumed by
+                # A's admission waiter).
+                fast_result = pool.submit(stream_fast, gateway, fast_payload)
+                fast_res = fast_result.result(timeout=4)
+                self.assertEqual(fast_res["status"], 200, fast_res["body"][:300])
+                self.assertIn(b'"content":"fast"', fast_res["body"])
+                self.assertIsNotNone(fast_res["first_output_ms"])
+                # B completed while A was still held (A1 dispatching and A2
+                # still admission-waiting). The operator counters remain
+                # truthful and mutually consistent:
+                after_b = runtime_capacity_snapshot(gateway.server, controllers)
+                self.assertEqual(after_b["worker_pool"]["active"], 1)
+                self.assertEqual(after_b["worker_pool"]["saturated"], False)
                 self.assertEqual(
-                    blocked_workers["worker_pool"]["waiting_for_worker"], 1)
+                    after_b["workers_waiting_for_admission"], 1)
                 self.assertEqual(
-                    blocked_workers["workers_waiting_for_admission"], 1)
+                    after_b["admitted_inflight_streams"], 1)
+                self.assertEqual(after_b["admission_queue_depth"], 1)
+                self.assertFalse(slow_future.done())
                 self.assertEqual(
-                    blocked_workers["admitted_inflight_streams"], 1)
+                    controllers["freeinference"].get_status()["queued"], 1)
+                self.assertEqual(fast_upstream.hit_count(), 1)
 
-                # Release provider A. Its queued request can now dispatch,
-                # keeping both inbound workers occupied until it too finishes.
+                # Release provider A. Its queued request can then dispatch.
                 release_slow.set()
                 slow_status, _slow_headers, slow_response = slow_future.result(
                     timeout=4)
                 self.assertEqual(slow_status, 200, slow_response[:300])
                 queued_status, _headers, queued_body = queued_a.result(timeout=4)
                 self.assertEqual(queued_status, 200, queued_body[:300])
-
-                fast_result = fast_future.result(timeout=4)
-                self.assertEqual(fast_result["status"], 200)
-                self.assertIn(b'"content":"fast"', fast_result["body"])
-                self.assertIsNotNone(fast_result["first_output_ms"])
-                self.assertGreaterEqual(fast_result["first_output_ms"], 100)
-                self.assertGreaterEqual(
-                    fast_result["total_ms"], fast_result["first_output_ms"])
-                self.assertGreaterEqual(fast_result["total_ms"], 100)
                 self.assertEqual(slow_upstream.hit_count(), 2)
                 self.assertEqual(fast_upstream.hit_count(), 1)
 
@@ -1017,13 +1030,6 @@ class LiveStreamingTests(unittest.TestCase):
                     row for row in rows
                     if row.get("incoming_request_id") == "fast-b1")
                 self.assertLess(fast_row["admission_wait_ms"], 100)
-                # Request logging starts after the listener acquires a worker;
-                # the client-to-handler interval is an observed upper bound
-                # for worker/backlog wait, not an exact server-side measure.
-                handler_entry_ms = max(
-                    0.0, fast_row["timestamp_started"] * 1000
-                    - fast_submitted_wall * 1000)
-                self.assertGreaterEqual(handler_entry_ms, 100)
 
             # An account-scoped FI throttle is owned by route A's controller.
             # Route B remains healthy and dispatchable through the same shared
@@ -1060,7 +1066,9 @@ class LiveStreamingTests(unittest.TestCase):
         The two-worker reproducer proves the failure mechanism. This composed
         check uses the recorded global/client/model limits, the source default
         128-worker ceiling, and a slow A stream plus its queued follower to
-        qualify a representative low-load mixed-provider case.
+        qualify a representative low-load mixed-provider case. Under the
+        corrected two-pool contract, ``worker_pool_snapshot.active`` counts
+        only the ADMITTED request in execution (1), never the admission waiter.
         """
         from concurrent.futures import ThreadPoolExecutor
         from unittest import mock
@@ -1167,7 +1175,10 @@ class LiveStreamingTests(unittest.TestCase):
                         controllers["freeinference"].get_status()["queued"], 1)
                     capacity = gateway.server.worker_pool_snapshot
                     self.assertEqual(capacity["limit"], 128)
-                    self.assertEqual(capacity["active"], 2)
+                    # ``active`` counts EXECUTION slots only: the admitted A
+                    # request holds one; the queued A follower holds only an
+                    # ingress slot and is not execution-active.
+                    self.assertEqual(capacity["active"], 1)
                     self.assertLess(capacity["active"], capacity["limit"])
                     from gateway.runtime.server import runtime_capacity_snapshot
                     capacity_status = runtime_capacity_snapshot(
