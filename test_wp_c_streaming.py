@@ -303,3 +303,382 @@ class TimedWriteRobustnessTests(unittest.TestCase):
         self.assertTrue(state.get("write_failed"))
         self.assertTrue(state.get("downstream_disconnected"))
         self.assertEqual(state["bytes_relayed"], 0)
+
+
+class TerminalReleaseMatrixTests(unittest.TestCase):
+    """P1 verification (item 4): every terminal path releases exactly once.
+
+    Sequential success / truncated / uncertain requests through one
+    live gateway: exactly one upstream dispatch and one log row per
+    request, admission and credential lease at zero afterwards. Single
+    terminal paths are covered elsewhere; this locks the accumulation
+    behavior (a leak or double-free in any one path would surface in
+    the shared counters). Passes on the current code.
+    """
+
+    def _start(self, upstream, **config_overrides):
+        config = _base_config(upstream.url, **_AUTH, **config_overrides)
+        controllers = _controllers_for(config, {ENV: upstream.url})
+        self.manager = CredentialManager()
+        self.record = self.manager.register(
+            ENV, ENV, UPSTREAM_SECRET, actor="op")
+        gateway = GatewayFixture(
+            config, controllers=controllers,
+            manager=self.manager).start()
+        self.addCleanup(gateway.stop)
+        self.gateway = gateway
+        return gateway
+
+    def tearDown(self):
+        if not hasattr(self, "manager"):
+            return
+        self.assertEqual(
+            self.manager.inflight_count(
+                self.record.credential_id, self.record.version), 0)
+
+    def test_success_truncated_uncertain_release_exactly_once(self):
+        complete = (
+            b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            b"data: [DONE]\n\n")
+        prefix = b'data: {"choices":[{"delta":{"content":"kept"}}]}\n\n'
+        partial = b'data: {"choices":[{"delta":{"content":"lost"'
+
+        def matrix(hit, handler):
+            idx = hit["index"]
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            if idx == 0:
+                handler.wfile.write(complete)
+                handler.wfile.flush()
+                return None
+            if idx == 1:
+                handler.wfile.write(prefix)
+                handler.wfile.flush()
+                handler.wfile.write(partial)
+                handler.wfile.flush()
+                handler.close_connection = True
+                try:
+                    handler.connection.shutdown(2)
+                except OSError:
+                    pass
+                return None
+            time.sleep(2.0)
+            return None
+
+        with running_upstream(matrix) as upstream:
+            gateway = self._start(
+                upstream, response_header_timeout=2.0,
+                first_byte_timeout=0.2, read_idle_timeout=1.0)
+            bodies = {
+                "wp-c-m-0": json.dumps(
+                    {"model": "m", "messages": [
+                        {"role": "user", "content": "hi"}],
+                     "stream": True}).encode(),
+                "wp-c-m-1": json.dumps(
+                    {"model": "m", "messages": [
+                        {"role": "user", "content": "hi"}],
+                     "stream": True}).encode(),
+                "wp-c-m-2": json.dumps(
+                    {"model": "m", "messages": [
+                        {"role": "user", "content": "hi"}],
+                     "stream": True}).encode(),
+            }
+            statuses = {}
+            for request_id, payload in bodies.items():
+                status, _headers, body = gateway.post(
+                    "/v1/chat/completions", payload,
+                    {"Accept": "text/event-stream",
+                     "X-Request-ID": request_id})
+                statuses[request_id] = (status, body)
+            self.assertEqual(upstream.hit_count(), 3)
+            ok_status, ok_body = statuses["wp-c-m-0"]
+            self.assertEqual(ok_status, 200, ok_body[:300])
+            self.assertIn(b"[DONE]", ok_body)
+            trunc_status, trunc_body = statuses["wp-c-m-1"]
+            self.assertEqual(trunc_status, 200, trunc_body[:300])
+            self.assertIn(b'"content":"kept"', trunc_body)
+            self.assertIn(b"upstream_stream_interrupted", trunc_body)
+            self.assertNotIn(b"[DONE]", trunc_body)
+            un_status, un_body = statuses["wp-c-m-2"]
+            self.assertEqual(un_status, 504, un_body[:300])
+            self.assertIn(b"UPSTREAM_OUTCOME_UNCERTAIN", un_body)
+            rows = gateway.wait_for_log_entries(count=3, timeout=5.0,
+                                                settle=0.0)
+            self.assertEqual(len(rows), 3)
+            for request_id in bodies:
+                mine = [row for row in rows
+                        if row.get("incoming_request_id") == request_id]
+                self.assertEqual(len(mine), 1,
+                                 "terminal disposition not exactly once: %s"
+                                 % (request_id,))
+                self.assertEqual(len(mine[0].get("physical_attempts", ())),
+                                 1, "more than one dispatch: %s"
+                                 % (request_id,))
+            self.assertEqual(
+                gateway.controllers[ENV].get_status()["active_upstream"], 0)
+
+
+class NoReplayCharacterizationTests(unittest.TestCase):
+    """P0 verification: one logical request never dispatches twice.
+
+    These characterization tests PASS on the current code; they lock
+    the verified-correct behavior rather than fixing a defect: an
+    UNKNOWN execution outcome is never replayed, a 429/5xx alone never
+    proves non-execution, phase-aware errno classification gates
+    NOT_SENT, the adapter's explicit supports_retry declaration is the
+    only replay authority (default false), and committed output is
+    never replayed.
+    """
+
+    def _admitted(self):
+        from gateway.lifecycle_request import LogicalRequest
+        from gateway.lifecycle import RequestState
+        req = LogicalRequest()
+        req.transition(RequestState.AUTHORIZED, reason="a")
+        req.transition(RequestState.ROUTED, reason="b")
+        req.pin_selection("route://p1", "cred-1", "v1")
+        req.transition(RequestState.QUEUED, reason="c")
+        req.transition(RequestState.ADMITTED, reason="d")
+        return req
+
+    def test_unknown_with_429_never_replays(self):
+        from gateway.lifecycle_types import (
+            ExecutionOutcome, RetryDecision,
+        )
+        req = self._admitted()
+        attempt = req.begin_attempt()
+        req.complete_attempt(
+            attempt, status=429, outcome_category="transport",
+            execution_outcome=ExecutionOutcome.UNKNOWN)
+        decision = req.evaluate_retry(
+            attempt, status=429, category="transport",
+            idempotent=True, provider_supports_retry=True,
+            policy="default", max_attempts=3)
+        self.assertEqual(decision.action, RetryDecision.UNCERTAIN_OUTCOME)
+
+    def test_unknown_with_5xx_never_replays(self):
+        from gateway.lifecycle_types import ExecutionOutcome, RetryDecision
+        req = self._admitted()
+        attempt = req.begin_attempt()
+        req.complete_attempt(
+            attempt, status=503, outcome_category="upstream_5xx",
+            execution_outcome=ExecutionOutcome.UNKNOWN)
+        decision = req.evaluate_retry(
+            attempt, status=503, category="upstream_5xx",
+            idempotent=True, provider_supports_retry=True,
+            policy="default", max_attempts=3)
+        self.assertEqual(decision.action, RetryDecision.UNCERTAIN_OUTCOME)
+
+    def test_executed_5xx_never_replays_for_non_idempotent_inference(self):
+        from gateway.lifecycle_types import ExecutionOutcome, RetryDecision
+        req = self._admitted()
+        attempt = req.begin_attempt()
+        req.complete_attempt(
+            attempt, status=500, outcome_category="upstream_5xx",
+            execution_outcome=ExecutionOutcome.EXECUTED)
+        decision = req.evaluate_retry(
+            attempt, status=500, category="upstream_5xx",
+            idempotent=False, provider_supports_retry=True,
+            policy="default", max_attempts=3)
+        self.assertEqual(decision.action, RetryDecision.RETRY_REFUSED)
+
+    def test_proven_not_sent_replays_only_when_transient(self):
+        # Positive proof of non-dispatch is itself the replay
+        # authority for idempotent operations (no byte could have
+        # reached the provider); a non-transient status still refuses.
+        from gateway.lifecycle_types import ExecutionOutcome, RetryDecision
+        for status, category, expected in (
+                (429, "transport", RetryDecision.RETRY_ALLOWED),
+                (400, "client_error", RetryDecision.RETRY_REFUSED)):
+            req = self._admitted()
+            attempt = req.begin_attempt()
+            req.complete_attempt(
+                attempt, status=status, outcome_category=category,
+                execution_outcome=ExecutionOutcome.NOT_SENT)
+            decision = req.evaluate_retry(
+                attempt, status=status, category=category,
+                idempotent=True, provider_supports_retry=False,
+                policy="default", max_attempts=3)
+            self.assertEqual(decision.action, expected,
+                             "status=%r" % (status,))
+
+    def test_executed_outcome_replays_only_with_explicit_support(self):
+        # For a possibly-executed attempt the adapter's explicit
+        # supports_retry declaration is the only replay authority: no
+        # hardcoded status-code table overrides a false default.
+        from gateway.lifecycle_types import ExecutionOutcome, RetryDecision
+        for supports, expected in ((True, RetryDecision.RETRY_ALLOWED),
+                                   (False, RetryDecision.RETRY_REFUSED)):
+            req = self._admitted()
+            attempt = req.begin_attempt()
+            req.complete_attempt(
+                attempt, status=500, outcome_category="upstream_5xx",
+                execution_outcome=ExecutionOutcome.EXECUTED)
+            decision = req.evaluate_retry(
+                attempt, status=500, category="upstream_5xx",
+                idempotent=True, provider_supports_retry=supports,
+                policy="default", max_attempts=3)
+            self.assertEqual(decision.action, expected,
+                             "supports_retry=%r" % (supports,))
+
+    def test_committed_output_never_replays(self):
+        from gateway.lifecycle_types import ExecutionOutcome, RetryDecision
+        req = self._admitted()
+        attempt = req.begin_attempt()
+        req.complete_attempt(
+            attempt, status=429, outcome_category="transport",
+            execution_outcome=ExecutionOutcome.NOT_SENT)
+        req.commit_output(reason="headers sent")
+        decision = req.evaluate_retry(
+            attempt, status=429, category="transport",
+            idempotent=True, provider_supports_retry=True,
+            policy="default", max_attempts=3)
+        self.assertEqual(decision.action, RetryDecision.RETRY_REFUSED)
+
+    def test_attempt_budget_bounds_proven_replays(self):
+        from gateway.lifecycle_types import ExecutionOutcome, RetryDecision
+        req = self._admitted()
+        attempt = req.begin_attempt()
+        req.complete_attempt(
+            attempt, status=429, outcome_category="transport",
+            execution_outcome=ExecutionOutcome.NOT_SENT)
+        decision = req.evaluate_retry(
+            attempt, status=429, category="transport",
+            idempotent=True, provider_supports_retry=True,
+            policy="default", max_attempts=1)
+        self.assertEqual(decision.action, RetryDecision.RETRY_REFUSED)
+
+    def test_supports_retry_defaults_to_false(self):
+        from gateway.providers.base import ProviderAdapter
+        self.assertFalse(ProviderAdapter.supports_retry)
+        from gateway.providers.freeinference import FreeInferenceAdapter
+        self.assertFalse(FreeInferenceAdapter.supports_retry)
+
+    def test_429_buffered_body_is_unknown_never_not_sent(self):
+        from gateway.providers.base import (
+            CanonicalRequest, ProviderCredential, ProviderTarget,
+        )
+        from gateway.providers.response_buffered import _finish_buffered
+        from gateway.transport import OutcomeEvidence
+        adapter = mock.Mock()
+        adapter.name = "fake"
+        adapter.classify_error.return_value = None
+        adapter.parse_usage.return_value = None
+        response = mock.Mock()
+        response.status = 429
+        response.headers = {}
+        response.body = b'{"error": "rate limited"}'
+        response.stream = None
+        result = _finish_buffered(
+            adapter,
+            ProviderTarget(base_url="http://127.0.0.1:9", provider="p",
+                           account="a"),
+            mock.Mock(body=b"{}"), mock.Mock(), mock.Mock(),
+            response, mock.Mock(), 1024 * 1024)
+        self.assertIs(result.evidence, OutcomeEvidence.UNKNOWN)
+
+    def test_errno_classification_is_phase_aware(self):
+        import errno as _errno
+        from gateway.transport import (
+            OutcomeEvidence, classify_dispatch_url_error,
+        )
+        refused = OSError(_errno.ECONNREFUSED, "refused")
+        self.assertIs(classify_dispatch_url_error(
+            refused, phase="connect_tls"), OutcomeEvidence.NOT_SENT)
+        for phase in ("request_write", "response_headers", "mid_body",
+                      "unknown"):
+            self.assertIs(classify_dispatch_url_error(
+                refused, phase=phase), OutcomeEvidence.UNKNOWN,
+                "phase=%s" % (phase,))
+
+
+class CleanupRobustnessTests(unittest.TestCase):
+    """P1 verification (matrix item f): cleanup close() raising never
+    masks an already-observed completion.
+
+    These tests PASS on the current code: every close in the pump and
+    stream-finalization paths is already best-effort. They lock the
+    behavior against regressions.
+    """
+
+    def test_pump_close_raising_still_reports_completed(self):
+        from gateway.providers.stream_pump import pump_stream
+
+        class _CloseExplodes:
+            def __init__(self):
+                self.close_called = False
+                self._sent = False
+
+            def read(self, size):
+                if not self._sent:
+                    self._sent = True
+                    return b"data: ok\n\n"
+                return b""
+
+            def close(self):
+                self.close_called = True
+                raise RuntimeError("cleanup close exploded")
+
+        raw = _CloseExplodes()
+        seen = []
+        result = pump_stream(
+            raw, on_chunk=seen.append, max_bytes=1024 * 1024)
+        self.assertEqual(result.outcome, "completed")
+        self.assertEqual(result.bytes_read, len(b"data: ok\n\n"))
+        self.assertEqual(seen, [b"data: ok\n\n"])
+        self.assertTrue(raw.close_called)
+
+    def test_finish_stream_close_raising_does_not_mask_completion(self):
+        from gateway.providers.base import StreamEvent, StreamEventKind
+        from gateway.providers.response_stream import _finish_stream
+
+        class _EventsWithExplodingClose:
+            def __init__(self, events):
+                self._events = list(events)
+                self.close_called = False
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                if not self._events:
+                    raise StopIteration
+                return self._events.pop(0)
+
+            def close(self):
+                self.close_called = True
+                raise RuntimeError("event stream close exploded")
+
+        class _RawEOFWithExplodingClose:
+            def __init__(self):
+                self.raw_close_called = False
+
+            def read(self, size):
+                return b""
+
+            def close(self):
+                # The pump closes whatever handle it pulled; the
+                # finalized result must stand regardless.
+                self.raw_close_called = True
+
+        terminal = StreamEvent(kind=StreamEventKind.TERMINAL,
+                               incomplete=False)
+        events = _EventsWithExplodingClose([terminal])
+        adapter = mock.Mock()
+        adapter.name = "fake-complete"
+        adapter.interpret_stream.return_value = events
+        response = mock.Mock()
+        response.status = 200
+        response.headers = {"content-type": "text/event-stream"}
+        response.stream = _RawEOFWithExplodingClose()
+        response.body = b""
+        target = mock.Mock()
+        result = _finish_stream(
+            adapter, target, mock.Mock(), response, mock.Mock(),
+            65536, 64 * 1024 * 1024,
+            adapter_terminal_detection=True, expect_terminal=True)
+        self.assertFalse(result.terminal_incomplete)
+        self.assertIsNone(result.error)
+        self.assertTrue(events.close_called)
