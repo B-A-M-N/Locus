@@ -1629,6 +1629,13 @@ class LiveStreamingTests(unittest.TestCase):
             self.assertGreaterEqual(elapsed, 0.15)
             self.assertLess(elapsed, 2.0)
             self.assertEqual(upstream.hit_count(), 1)
+            # The 504 can reach the client just before coordinator settlement
+            # closes the admission ticket and writes the completed request
+            # record. The record is emitted after cleanup, so wait on that
+            # lifecycle signal before asserting the active slot was released.
+            rows = gateway.wait_for_log_entries(count=1, timeout=1.0,
+                                                settle=0.0)
+            self.assertTrue(rows, "timed-out request did not settle/log")
             self.assertEqual(
                 gateway.controllers[ENV].get_status()["active_upstream"], 0)
 
@@ -1787,6 +1794,12 @@ class LiveStreamingTests(unittest.TestCase):
             self.assertNotIn(b'"content":"kept"', body)
             self.assertNotIn(b"x" * 4096, body)
             self.assertEqual(upstream.hit_count(), 1)
+            # Request delivery may finish just before coordinator settlement
+            # closes the admission ticket. The completed log row is emitted
+            # after cleanup and is the lifecycle completion signal here.
+            rows = gateway.wait_for_log_entries(count=1, timeout=1.0,
+                                                settle=0.0)
+            self.assertTrue(rows, "precommit rejection did not settle/log")
             self.assertEqual(
                 gateway.controllers[ENV].get_status()["active_upstream"], 0)
 
