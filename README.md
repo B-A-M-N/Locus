@@ -7,6 +7,9 @@ inference. FreeInference is the primary deployment target, with other
 OpenAI/Anthropic-compatible providers available through explicit adapters and
 route configuration.
 
+Current release status, qualification evidence, and the operator activation
+boundary are recorded in `docs/production-convergence-report.md`.
+
 ## Architecture
 
 ```
