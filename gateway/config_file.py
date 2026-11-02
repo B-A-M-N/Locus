@@ -6,10 +6,6 @@ from collections.abc import Mapping
 from typing import Any, Dict, List
 
 from gateway.routing import endpoint_id_from_url
-from gateway.config import (
-    ConfigFileError, GatewayConfig, _validate_environment_config,
-    parse_upstream_spec, validate_gateway_config,
-)
 
 #: Field names in the structured config file that hold secret REFERENCES.
 #: A value here must be a reference (``ref:ENV_NAME``, ``env:ENV_NAME`` or
@@ -458,3 +454,18 @@ def load_initial_config(path: str = "") -> GatewayConfig:
         return GatewayConfig.from_env()
     return build_config_from_file(path)
 
+
+# Deferred to the bottom on purpose: gateway.config re-exports names from
+# this module at ITS module level (line ~521), so importing gateway.config
+# up top would be circular -- whichever module was imported first would
+# fail with a partially-initialized-module ImportError. Every name used
+# above is referenced only inside function bodies or annotations, so by the
+# time any of them is resolved this import has already run. GatewayConfig
+# and ConfigFileError are defined in gateway.config before its own
+# config_file re-export, so both import orders work.
+# NOTE: _validate_environment_config is intentionally NOT imported here;
+# it was an unused import and is owned by gateway.config_routes.
+from gateway.config import (
+    ConfigFileError, GatewayConfig,
+    parse_upstream_spec, validate_gateway_config,
+)
