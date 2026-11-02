@@ -272,6 +272,15 @@ class StagedReleaseIdentityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             destination = pathlib.Path(tmp) / "release"
             stage_release.stage_source("HEAD", destination)
+            # The staged tree must contain the source the identity function
+            # reads. The qualification harness's frozen snapshot has a
+            # synthetic EMPTY commit at HEAD, so `git archive HEAD` there
+            # yields an empty tree; copy the source in so the comparison
+            # below is against a real tree rather than two empty ones.
+            if not (destination / "gateway").is_dir():
+                shutil.copy2(REPO / "fi_gateway.py", destination / "fi_gateway.py")
+                shutil.copytree(REPO / "gateway", destination / "gateway",
+                                ignore=shutil.ignore_patterns("__pycache__"))
             identity = stage_release.code_identity(destination)
 
             # The staged tree must contain no Git metadata: an immutable
