@@ -1694,6 +1694,12 @@ class Phase25IntegrationTestCase(unittest.TestCase):
                 "core_usable": [], "degraded_providers": [], "providers": [],
                 "unverified_providers": [],
                 "reason": "Operational health monitoring is disabled.",
+                "admission": {
+                    "state": "ready",
+                    "draining_routes": [],
+                    "shutting_down_routes": [],
+                    "unavailable_routes": [],
+                },
             },
         })
         self.assertEqual(payload["provider_readiness"],
@@ -1788,10 +1794,12 @@ class Phase25IntegrationTestCase(unittest.TestCase):
             HealthService, ROLE_CORE, ROLE_OPTIONAL,
         )
         health = HealthService()
-        config = _base_config(self.url("production"), **_AUTH)
+        config = _base_config(
+            self.url("production"), status_api_key="status-key", **_AUTH)
+        controllers = _controllers_for(
+            config, {"freeinference": self.url("production")})
         gateway = self.start_gateway(
-            config, controllers=_controllers_for(
-                config, {"freeinference": self.url("production")}),
+            config, controllers=controllers,
         )
         GatewayHandler.health_service = health
         self.addCleanup(setattr, GatewayHandler, "health_service", None)
@@ -1812,6 +1820,47 @@ class Phase25IntegrationTestCase(unittest.TestCase):
         self.assertTrue(payload["ready"])
         self.assertEqual(payload["status"], "degraded")
         self.assertIn("aux-upstream", payload["degraded_providers"])
+        # A provider can be healthy while admission has deliberately stopped
+        # accepting new work. Readiness must withdraw the instance then.
+        controllers["freeinference"].set_draining(True)
+        try:
+            urllib.request.urlopen(
+                gateway.url + "/__fi_gateway_readiness", timeout=10)
+            self.fail("draining admission should withdraw readiness")
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 503)
+            draining_payload = json.loads(exc.read())
+        self.assertFalse(draining_payload["ready"])
+        self.assertEqual(draining_payload["admission"]["state"], "draining")
+        self.assertEqual(
+            draining_payload["admission"]["draining_routes"],
+            ["freeinference"],
+        )
+        self.assertIn("gateway_draining",
+                      draining_payload["degraded_reasons"])
+        status_request = urllib.request.Request(
+            gateway.url + "/__fi_gateway_status",
+            headers={"X-FI-Gateway-Status-Key": "status-key"},
+        )
+        status_payload = json.loads(
+            urllib.request.urlopen(status_request, timeout=10).read())
+        self.assertEqual(
+            status_payload["operational_health"]["readiness"]["admission"],
+            draining_payload["admission"],
+        )
+        controllers["freeinference"].set_draining(False)
+        controllers["freeinference"].close()
+        try:
+            urllib.request.urlopen(
+                gateway.url + "/__fi_gateway_readiness", timeout=10)
+            self.fail("shutting down admission should withdraw readiness")
+        except urllib.error.HTTPError as exc:
+            self.assertEqual(exc.code, 503)
+            shutdown_payload = json.loads(exc.read())
+        self.assertEqual(shutdown_payload["admission"]["state"],
+                         "shutting_down")
+        self.assertIn("controller_shutdown",
+                      shutdown_payload["degraded_reasons"])
         # The optional failure degraded ONLY its route, not the gateway.
         # Now the CORE provider fails -> the gateway is unready.
         health.report_provider("freeinference", ROLE_CORE, False)

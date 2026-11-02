@@ -45,6 +45,48 @@ class TempFileMixin(unittest.TestCase):
 
 
 class TestLivenessReadiness(unittest.TestCase):
+    def test_admission_drain_overrides_provider_readiness(self) -> None:
+        from gateway.observability.health import operational_health_snapshot
+
+        health = HealthService()
+        health.report_provider("core-a", ROLE_CORE, usable=True)
+
+        class Controller:
+            def get_status(self):
+                return {"draining": True}
+
+        snapshot = operational_health_snapshot(
+            health, {"core-a": Controller()})
+        readiness = snapshot["readiness"]
+        self.assertFalse(readiness["ready"])
+        self.assertEqual(readiness["status"], UNREADY)
+        self.assertEqual(readiness["admission"], {
+            "state": "draining",
+            "draining_routes": ["core-a"],
+            "shutting_down_routes": [],
+            "unavailable_routes": [],
+        })
+        self.assertIn("gateway_draining", readiness["degraded_reasons"])
+
+    def test_controller_shutdown_withdraws_readiness(self) -> None:
+        from gateway.observability.health import operational_health_snapshot
+
+        class Controller:
+            def get_status(self):
+                return {"draining": True, "shutting_down": True}
+
+        snapshot = operational_health_snapshot(
+            None, {"core-a": Controller()})
+        readiness = snapshot["readiness"]
+        self.assertFalse(readiness["ready"])
+        self.assertEqual(readiness["admission"], {
+            "state": "shutting_down",
+            "draining_routes": ["core-a"],
+            "shutting_down_routes": ["core-a"],
+            "unavailable_routes": [],
+        })
+        self.assertIn("controller_shutdown", readiness["degraded_reasons"])
+
     def test_liveness_stays_healthy_while_provider_fails(self) -> None:
         health = HealthService()
         health.report_provider("openai", ROLE_OPTIONAL, usable=False)

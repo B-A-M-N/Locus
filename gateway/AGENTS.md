@@ -110,6 +110,9 @@ provider inference or invent a substitute model.
   operational-health snapshot. Per-route evidence must identify its source,
   observation time, verification state, and reason; request outcomes are not
   independent availability probes.
+- Readiness includes admission state from the admission controllers. A drain,
+  shutdown, or unavailable admission snapshot makes serving readiness false;
+  liveness remains independent of admission and provider health.
 - Optional provider metadata probes use only the bound adapter's body-free
   `GET models` request, are disabled unless explicitly configured, and report
   API reachability separately from request reliability and inference

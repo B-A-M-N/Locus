@@ -158,7 +158,8 @@ class GatewayControlMixin:
         # Keep this readiness snapshot behind the status credential.
         from gateway.observability.health import operational_health_snapshot
         health = getattr(self, "health_service", None)
-        status["operational_health"] = operational_health_snapshot(health)
+        status["operational_health"] = operational_health_snapshot(
+            health, self.admission_controllers or {})
         status["provider_readiness"] = status["operational_health"]["readiness"]
         # OPT-IN operational views: an ADDITIONAL sub-object behind the SAME
         # auth gate (or absent entirely when the views are unconfigured).
@@ -230,7 +231,8 @@ class GatewayControlMixin:
         """
         from gateway.observability.health import operational_health_snapshot
         health = getattr(self, "health_service", None)
-        snapshot = operational_health_snapshot(health)
+        snapshot = operational_health_snapshot(
+            health, getattr(self, "admission_controllers", None) or {})
         payload = snapshot["readiness"]
         # P1-8: durable credential-health state is part of readiness
         # (see gateway.observability.health.credential_health_readiness

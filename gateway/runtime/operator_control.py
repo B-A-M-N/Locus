@@ -37,6 +37,7 @@ def start_operator_control(config: Any, handler: Any, server: Any,
             return {"error": type(exc).__name__}
         return {
             "draining": bool(status.get("draining", False)),
+            "shutting_down": bool(status.get("shutting_down", False)),
             "active_upstream": status.get("active_upstream", 0),
             "queued": status.get("queued", 0),
         }

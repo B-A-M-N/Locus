@@ -108,7 +108,9 @@ class AdmissionLifecycleMixin:
             return {
                 "health_state": self._health_state,
                 "draining": bool(
-                    self._draining or is_gateway_draining()),
+                    self._draining or is_gateway_draining()
+                    or self._shutdown),
+                "shutting_down": bool(self._shutdown),
                 "active_upstream": self._active_count,
                 "max_concurrent_global": self.config.max_concurrent_global,
                 # When a shared gateway-wide budget is wired in, the honest

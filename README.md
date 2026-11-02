@@ -1172,7 +1172,9 @@ provider's route, not the whole gateway.
 >   NOT reported, because a throttle is not an outage. Readiness is therefore
 >   per-provider-degradable: one optional provider failing degrades only that
 >   route, and the gateway becomes unready only when no CORE provider is
->   usable.
+>   usable. An operator admission drain or shutdown also makes readiness
+>   unready; liveness remains healthy during a drain and reports stopping
+>   only when shutdown begins.
 >
 > The authenticated status API and readiness endpoint expose the same
 > versioned operational-health snapshot. Each configured route includes its

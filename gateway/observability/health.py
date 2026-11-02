@@ -18,6 +18,7 @@ Boundary (the contract):
 - all core providers usable, some optional down  -> READY (degraded)
 - at least one core provider usable              -> READY (not degraded)
 - NO core provider usable                        -> UNREADY
+- admission draining/unavailable                -> UNREADY
 - any provider state                             -> LIVENESS HEALTHY
   (unless the caller explicitly reports the process itself as stopping)
 
@@ -68,24 +69,85 @@ def unmonitored_health_snapshot() -> OperationalHealthSnapshot:
     }
 
 
-def operational_health_snapshot(health: Any = None) -> OperationalHealthSnapshot:
-    """Adapt a health reporter to the shared typed API payload."""
+def operational_health_snapshot(
+        health: Any = None, admission_controllers: Any = None
+        ) -> OperationalHealthSnapshot:
+    """Adapt provider health and admission state to one serving snapshot.
+
+    Admission controllers own drain state. This function only projects that
+    state into readiness so both the readiness endpoint and authenticated
+    status API report an instance as unready while it refuses new work.
+    """
     if health is None:
-        return unmonitored_health_snapshot()
-    snapshot = getattr(health, "snapshot", None)
-    if callable(snapshot):
-        return snapshot()
-    # Keep small test/embedding reporters compatible while the production
-    # HealthService supplies one atomic snapshot method.
-    readiness = getattr(health, "readiness", None)
-    liveness = getattr(health, "liveness", None)
-    return {
-        "schema_version": 1,
-        "liveness": liveness() if callable(liveness) else
-            {"status": "healthy", "process_alive": True},
-        "readiness": readiness() if callable(readiness) else
-            unmonitored_health_snapshot()["readiness"],
-    }
+        base = unmonitored_health_snapshot()
+    else:
+        snapshot = getattr(health, "snapshot", None)
+        if callable(snapshot):
+            base = snapshot()
+        else:
+            # Keep small test/embedding reporters compatible while the
+            # production HealthService supplies one atomic snapshot method.
+            readiness = getattr(health, "readiness", None)
+            liveness = getattr(health, "liveness", None)
+            base = {
+                "schema_version": 1,
+                "liveness": liveness() if callable(liveness) else
+                    {"status": "healthy", "process_alive": True},
+                "readiness": readiness() if callable(readiness) else
+                    unmonitored_health_snapshot()["readiness"],
+            }
+
+    result = dict(base)
+    result["liveness"] = dict(base.get("liveness") or {})
+    result["readiness"] = dict(base.get("readiness") or {})
+    if admission_controllers is None:
+        return result
+
+    if isinstance(admission_controllers, dict):
+        entries = admission_controllers.items()
+    else:
+        entries = enumerate(admission_controllers or ())
+    draining_routes = []
+    shutting_down_routes = []
+    unavailable_routes = []
+    for name, controller in entries:
+        try:
+            status = controller.get_status()
+            if bool(status.get("shutting_down", False)):
+                shutting_down_routes.append(str(name))
+            if bool(status.get("draining", False)):
+                draining_routes.append(str(name))
+        except Exception:
+            unavailable_routes.append(str(name))
+
+    if unavailable_routes or draining_routes or shutting_down_routes:
+        admission_state = (
+            "unavailable" if unavailable_routes else
+            "shutting_down" if shutting_down_routes else "draining")
+        readiness = result["readiness"]
+        readiness["admission"] = {
+            "state": admission_state,
+            "draining_routes": sorted(draining_routes),
+            "shutting_down_routes": sorted(shutting_down_routes),
+            "unavailable_routes": sorted(unavailable_routes),
+        }
+        readiness["ready"] = False
+        readiness["status"] = "unready"
+        reason = ("admission_state_unavailable" if unavailable_routes
+                  else "controller_shutdown" if shutting_down_routes
+                  else "gateway_draining")
+        reasons = list(readiness.get("degraded_reasons") or ())
+        if reason not in reasons:
+            reasons.append(reason)
+        readiness["degraded_reasons"] = reasons
+    else:
+        result["readiness"]["admission"] = {
+            "state": "ready" if admission_controllers else "unconfigured",
+            "draining_routes": [],
+            "shutting_down_routes": [],
+            "unavailable_routes": [],
+        }
+    return result
 
 
 def credential_health_readiness() -> Dict[str, Any]:
