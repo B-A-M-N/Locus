@@ -13,6 +13,16 @@ promptly instead of sleeping out its budget. The bounded drain follows:
 closing the ledger only after the drain means an old-generation request
 still holding a reference never loses its storage mid-flight.
 
+The drain authority is the authoritative in-flight counter
+(``inflight_requests``), which spans acceptance through terminal
+cleanup -- NOT the ingress-slot occupancy counter (``active_requests``).
+An admitted request releases its ingress slot when it takes an execution
+slot, so draining on ingress would let shutdown complete while an
+admitted execution is still doing upstream work. Draining on the total
+unfinished count keeps the bounded drain honest and preserves exclusive
+ledger ownership when a bounded shutdown expires with workers still
+active.
+
 Exclusive-ownership policy (P1-05): an exclusive SQLite ledger claim is
 released only when the drain succeeded. When the bounded wait expires
 with workers still active, those uncontrolled workers may still
@@ -81,12 +91,23 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._stopping = threading.Event()
         self._active_lock = threading.Lock()
         # All handler threads holding an ingress slot (admitted or
-        # waiting for admission).  Used by shutdown_runtime's bounded
-        # drain to wait for every in-flight connection, including
-        # admission-waiting ones.
+        # waiting for admission).  Capacity telemetry only -- this is
+        # NOT the drain authority (see ``_inflight_requests``).
         self._active_requests = 0
         # Threads holding execution slots (past admission, dispatching).
         self._executing_requests = 0
+        # AUTHORITATIVE in-flight counter: every handler accepted by
+        # ``process_request`` and not yet terminally cleaned up in
+        # ``_process_request_thread``.  Established at acceptance and
+        # released exactly once at terminal cleanup, independent of the
+        # ingress/execution slot transitions, so an admitted execution
+        # that released its ingress slot is still counted.  Shutdown's
+        # bounded drain waits on THIS, never on ingress occupancy.
+        self._inflight_requests = 0
+        # Retry worker transitions that could not park in the ingress
+        # pool because the server was stopping (observable degradation,
+        # never a swallowed fault nor a blocked settle).
+        self._retry_ingress_unparked = 0
         # Threads waiting for an execution slot.
         self._waiting_for_worker = 0
         # Threads waiting for an ingress slot.
@@ -103,15 +124,75 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         wrapped = self._wrap_handler_class(handler_class)
         super().__init__(server_address, wrapped)
 
+    def _acquire_execution_bounded(self):
+        """Acquire an execution slot, bounded and shutdown-aware.
+
+        Returns True when acquired.  Loops in short timed slices and
+        yields to ``_stopping`` so a thread parked waiting for an
+        execution worker wakes promptly when the server begins
+        stopping.  ``_waiting_for_worker`` is maintained so the
+        operator snapshot stays truthful.
+        """
+        acquired = False
+        waiting = False
+        try:
+            while not self._stopping.is_set():
+                if self._execution_slots.acquire(timeout=0.1):
+                    acquired = True
+                    break
+                if not waiting:
+                    with self._active_lock:
+                        self._waiting_for_worker += 1
+                    waiting = True
+        finally:
+            if waiting:
+                with self._active_lock:
+                    self._waiting_for_worker -= 1
+        return acquired
+
+    def _acquire_ingress_bounded(self):
+        """Acquire an ingress slot, bounded and shutdown-aware.
+
+        Returns (acquired, stopped).  ``acquired`` is True when an
+        ingress slot was taken; ``stopped`` records whether the server
+        was stopping when the wait ended (so a retry that could not park
+        in the ingress pool is observable rather than silently dropped).
+        Like the execution acquisition, this never blocks forever: each
+        slice has a timeout and the loop yields to ``_stopping``.  A
+        genuine fault from the semaphore propagates (never swallowed).
+        """
+        acquired = False
+        waiting = False
+        try:
+            while not self._stopping.is_set():
+                if self._ingress_slots.acquire(timeout=0.1):
+                    acquired = True
+                    break
+                if not waiting:
+                    with self._active_lock:
+                        self._ingress_waiting += 1
+                    waiting = True
+        finally:
+            if waiting:
+                with self._active_lock:
+                    self._ingress_waiting -= 1
+        return acquired, self._stopping.is_set()
+
     def _wrap_handler_class(self, handler_class):
         """Return a subclass with execution-slot transition hooks.
 
         ``_on_admission_granted`` is called from
         :meth:`AdmissionCoordinator._admit_request` after admission
-        succeeds; ``_on_admission_released`` is called from
-        :meth:`AdmissionHolder.release` before a retry wait.  They
+        succeeds; ``_on_admission_released`` is the retry worker
+        transition (called only by the retry path, via
+        :meth:`AdmissionHolder.release` with ``transition=True``).  They
         manage the execution pool so admission-waiting threads do not
         consume execution workers.
+
+        The two hooks touch ONLY the ingress/execution pool counters --
+        never ``_inflight_requests``, which the terminal cleanup owns so
+        that an admitted execution stays counted for the shutdown drain
+        until it has terminally settled.
         """
         server = self
 
@@ -126,22 +207,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 makes room for another request to enter and reach
                 admission on a different provider.
                 """
-                acquired = False
-                waiting = False
-                try:
-                    while not server._stopping.is_set():
-                        if server._execution_slots.acquire(timeout=0.1):
-                            acquired = True
-                            break
-                        if not waiting:
-                            with server._active_lock:
-                                server._waiting_for_worker += 1
-                            waiting = True
-                finally:
-                    if waiting:
-                        with server._active_lock:
-                            server._waiting_for_worker -= 1
-                if not acquired:
+                if not server._acquire_execution_bounded():
                     raise RuntimeError(
                         "server shutting down: no execution slot")
                 # Transition: release ingress, hold execution.
@@ -156,24 +222,43 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 state.execution_held = True
 
             def _on_admission_released(self):
-                """Release execution slot and re-acquire ingress for retry.
+                """Retry worker transition: release execution and bounded
+                re-acquire ingress for the retry wait.
 
-                Called from AdmissionHolder.release before a retry
-                backoff/cooldown wait.  The thread transitions back
-                to the ingress pool so the execution slot is available
-                for other admitted requests while this one waits.
+                Called from the RETRY path only (``AdmissionHolder.
+                release(transition=True)``) before a retry
+                backoff/cooldown wait; final settlement calls with
+                ``transition=False`` and never reaches here.  The
+                execution slot is released exactly once, then a
+                BOUNDED, shutdown-aware ingress slot is re-acquired so
+                the thread parks in the ingress pool during the wait.
+                If the server is stopping and no ingress slot can be
+                taken, the transition degrades observably (recorded on
+                the server) instead of blocking forever -- the request
+                remains tracked by the authoritative inflight counter
+                and the retry abort path observes the stop.  A genuine
+                semaphore fault propagates; the execution release has
+                already committed exactly once.
                 """
                 state = server._slot_state
+                # Exactly-once execution slot release.
                 if getattr(state, 'execution_held', False):
                     with server._active_lock:
                         server._executing_requests -= 1
                     server._execution_slots.release()
                     state.execution_held = False
-                    # Re-acquire ingress for the retry wait.
-                    server._ingress_slots.acquire()
+                acquired, stopped = server._acquire_ingress_bounded()
+                if acquired:
                     with server._active_lock:
                         server._active_requests += 1
                     state.ingress_held = True
+                else:
+                    state.ingress_held = False
+                    if stopped:
+                        # Shutdown refused the park: observable telemetry,
+                        # never a swallowed fault or a blocked settle.
+                        with server._active_lock:
+                            server._retry_ingress_unparked += 1
 
         return _ExecutionTransitionHandler
 
@@ -181,29 +266,48 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     def active_requests(self) -> int:
         """Requests currently holding an ingress slot (admitted or waiting).
 
-        Used by shutdown_runtime's bounded drain to wait for every
-        in-flight connection, including admission-waiting ones.
+        This is INGRESS capacity telemetry only.  Shutdown's bounded
+        drain does NOT wait on this (an admitted execution has released
+        its ingress slot); it waits on :attr:`inflight_requests`.
         """
         with self._active_lock:
             return self._active_requests
 
     @property
+    def inflight_requests(self) -> int:
+        """AUTHORITATIVE count of accepted-but-unsettled handlers.
+
+        Spans acceptance (``process_request``) through terminal cleanup
+        (``_process_request_thread`` finally), so every accepted handler
+        that has not yet terminally settled -- including an admitted
+        execution that no longer holds an ingress slot -- is counted.
+        ``shutdown_runtime``'s bounded drain waits on this total, not on
+        ingress occupancy.
+        """
+        with self._active_lock:
+            return self._inflight_requests
+
+    @property
     def worker_pool_snapshot(self) -> dict:
-        """Bounded, content-free snapshot of execution worker pool use.
+        """Bounded, content-free snapshot of worker pool use.
 
         ``active`` counts requests past admission and holding an
-        execution slot (dispatching to a provider), not all handler
-        threads.  ``waiting_for_worker`` counts threads that have been
-        admitted but are waiting for an execution slot to open.
+        execution slot (dispatching to a provider).  ``inflight`` is the
+        authoritative total of accepted-but-unsettled handlers, kept
+        alongside the separate ingress/execution counters for capacity
+        telemetry.  ``waiting_for_worker`` counts threads that have been
+        admitted but are waiting for an execution slot.
         """
         with self._active_lock:
             active = self._executing_requests
             waiting = self._waiting_for_worker
+            inflight = self._inflight_requests
         return {
             "available": True,
             "limit": self._worker_limit,
             "active": active,
             "waiting_for_worker": waiting,
+            "inflight": inflight,
             "saturated": active >= self._worker_limit,
         }
 
@@ -234,13 +338,30 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             return
         with self._active_lock:
             self._active_requests += 1
+            # AUTHORITATIVE in-flight count, established at acceptance:
+            # decremented exactly once by terminal cleanup in
+            # ``_process_request_thread``.  This keeps an admitted
+            # execution counted for the shutdown drain even after it
+            # releases its ingress slot.
+            self._inflight_requests += 1
         import threading
-        t = threading.Thread(
-            target=self._process_request_thread,
-            args=(request, client_address),
-            name="admission-worker",
-            daemon=self.daemon_threads)
-        t.start()
+        try:
+            t = threading.Thread(
+                target=self._process_request_thread,
+                args=(request, client_address),
+                name="admission-worker",
+                daemon=self.daemon_threads)
+            t.start()
+        except Exception:
+            # Could not start the handler thread: undo the acceptance
+            # accounting and the ingress hold so nothing leaks, then
+            # drop the connection.
+            with self._active_lock:
+                self._active_requests -= 1
+                self._inflight_requests -= 1
+            self._ingress_slots.release()
+            self.handle_error(request, client_address)
+            request.close()
 
     def _process_request_thread(self, request, client_address):
         state = self._slot_state
@@ -267,6 +388,12 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                     self._active_requests -= 1
                 self._ingress_slots.release()
                 state.ingress_held = False
+            # Terminal execution cleanup is the sole authority over the
+            # inflight counter: whatever slots were (or were not)
+            # transitioned, this handler is now terminally settled and
+            # every accepted handler is decremented exactly once here.
+            with self._active_lock:
+                self._inflight_requests -= 1
             self.shutdown_request(request)
 
     def shutdown(self):
@@ -522,6 +649,23 @@ def _is_live_exclusive_holder(ledger: Any) -> bool:
     return True
 
 
+def _inflight_count(server: Any) -> int:
+    """Authoritative count of accepted-but-unsettled handlers.
+
+    Prefers ``inflight_requests`` (the total spanning acceptance through
+    terminal cleanup) so the drain never ignores an admitted execution
+    that has released its ingress slot.  Falls back to ``active_requests``
+    so callers passing a mock/duck-typed server still drain.
+    """
+    inflight = getattr(server, "inflight_requests", None)
+    if inflight is None:
+        inflight = getattr(server, "active_requests", 0) or 0
+    try:
+        return max(0, int(inflight or 0))
+    except Exception:
+        return 0
+
+
 def shutdown_runtime(
     server: ThreadingHTTPServer,
     *,
@@ -601,13 +745,13 @@ def shutdown_runtime(
         except Exception:
             pass
     drained = True
-    active = getattr(server, "active_requests", 0) or 0
+    active = _inflight_count(server)
     while active > 0:
         if time.monotonic() >= deadline:
             drained = False
             break
         time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
-        active = getattr(server, "active_requests", 0) or 0
+        active = _inflight_count(server)
     marked = _reconcile_outstanding(accounting_service, ledger)
     _ = marked
     underlying = None

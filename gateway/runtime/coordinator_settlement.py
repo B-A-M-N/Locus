@@ -40,7 +40,13 @@ class CoordinatorSettlementMixin:
             "client_disconnected")
         try:
             if holder is not None:
-                holder.release(cancelled=cancelled)
+                # Final settlement must NEVER re-acquire ingress for a
+                # retry wait: with transition=False the durable ticket is
+                # released (and the logical ticket closed) without touching
+                # the worker pools.  Any still-held execution slot is
+                # balanced exactly once by the terminal execution cleanup,
+                # so settlement can never block on saturated ingress.
+                holder.release(cancelled=cancelled, transition=False)
                 holder.close_logical()
         finally:
             try:
