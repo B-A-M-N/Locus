@@ -247,6 +247,20 @@ class GatewayControlMixin:
             payload["status"] = "unready"
             payload.setdefault("degraded_reasons", []).append(
                 "credential_health_persistence_degraded")
+        # Provider readiness is OPT-IN through the operational views
+        # (LOCUS_OPERATIONAL_VIEWS). When the operator has NOT configured
+        # them, a readiness that merely says "provider health is not being
+        # scored" must not become an unexplained PERMANENT 503: the gateway
+        # can still serve. Report not-configured/unknown (HTTP 200) whenever
+        # every GENUINE serving gate is clean, and keep 503 reserved for the
+        # real not-ready conditions (draining/unavailable admission, an
+        # incomplete runtime publication, credential-health degradation that
+        # blocks ready, or — when provider views ARE configured — no usable
+        # core provider). Liveness is untouched: process-level, always 200
+        # unless the process is explicitly stopping.
+        credential_blocks = bool(_chr.get("blocks_ready"))
+        admission_state = (payload.get("admission") or {}).get("state")
+        views_configured = health is not None
         runtime = getattr(
             getattr(getattr(self, "server", None), "application", None),
             "runtime", None)
@@ -265,8 +279,28 @@ class GatewayControlMixin:
             payload["status"] = "unready"
             payload.setdefault("degraded_reasons", []).append(
                 "runtime_publication_incomplete")
+        genuine_gates_clean = (
+            admission_state == "ready"
+            and not bool(publication_failure)
+            and not credential_blocks
+        )
+        if payload.get("ready"):
+            status_code = 200
+        elif views_configured:
+            # Provider views are a configured, operator-selected gate:
+            # not-ready here is a genuine serving failure.
+            status_code = 503
+        elif genuine_gates_clean:
+            # Operational views are simply NOT configured (operator choice)
+            # and every genuine serving gate is clean. This is not an outage:
+            # report not-configured/unknown instead of a permanent 503.
+            status_code = 200
+            payload.setdefault("degraded_reasons", []).append(
+                "provider_readiness_not_configured")
+        else:
+            status_code = 503
         body = json.dumps(payload, indent=2).encode("utf-8")
-        self.send_response(200 if payload.get("ready") else 503)
+        self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")

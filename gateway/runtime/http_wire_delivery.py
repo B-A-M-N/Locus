@@ -18,6 +18,53 @@ UPSTREAM_STREAM_INTERRUPTED_EVENT = (
 )
 
 
+DEFAULT_WIRE_EVENT_CAP_BYTES = 1024 * 1024
+
+
+def wire_event_cap_bytes(handler: Any) -> int:
+    """Bound for the wire-level pending SSE frame, in bytes."""
+    try:
+        configured = getattr(
+            getattr(handler, "config", None), "max_sse_event_size", None)
+        if configured is None or isinstance(configured, bool):
+            return DEFAULT_WIRE_EVENT_CAP_BYTES
+        cap = int(configured)
+        if cap > 0:
+            return cap
+    except Exception:
+        pass
+    return DEFAULT_WIRE_EVENT_CAP_BYTES
+
+
+def amend_wire_frame_breach(state: Any, result: Any) -> Any:
+    """Amend a result whose wire path dropped an oversized SSE frame."""
+    if not state.get("sse_wire_frame_too_large"):
+        return result
+    if result is None or not isinstance(state, dict):
+        return result
+    try:
+        import dataclasses as _dataclasses
+        from gateway.providers.base import (
+            ProviderError, ProviderErrorKind,
+        )
+        from gateway.transport import OutcomeEvidence
+        cap = int(state.get("sse_wire_frame_cap_bytes")
+                  or DEFAULT_WIRE_EVENT_CAP_BYTES)
+        return _dataclasses.replace(
+            result,
+            error=ProviderError(
+                kind=ProviderErrorKind.PROTOCOL_VIOLATION,
+                message=("upstream SSE event exceeded %d bytes; "
+                         "incomplete frame discarded") % (cap,),
+                status=int(getattr(result, "status", 0) or 0),
+            ),
+            terminal_incomplete=True,
+            evidence=OutcomeEvidence.UNKNOWN,
+        )
+    except Exception:
+        return result
+
+
 @dataclass
 class HTTPWireContext:
     handler: Any
@@ -143,6 +190,32 @@ class HTTPWireWriter:
                 pending = bytearray(pending or b"")
                 state["sse_wire_pending"] = pending
             pending.extend(raw)
+            wire_cap = wire_event_cap_bytes(handler)
+            try:
+                state["sse_wire_frame_cap_bytes"] = int(wire_cap)
+            except Exception:
+                pass
+            if len(pending) > wire_cap:
+                # Post-commit error semantics for an oversized or
+                # unterminated wire frame: the incomplete frame is
+                # discarded (never relayed, never concatenated with the
+                # gateway interruption marker), the stream fails
+                # truthfully as incomplete/uncertain via the False
+                # return (the pump cancels the upstream and settlement
+                # appends exactly one interruption terminal; no [DONE]
+                # is fabricated and clean completion is never claimed),
+                # and the pending buffer is provably bounded: it is
+                # empty after this call.
+                try:
+                    reason = ("upstream SSE event exceeded %d bytes; "
+                              "incomplete frame discarded") % (wire_cap,)
+                    state["sse_wire_frame_too_large"] = reason
+                except Exception:
+                    state["sse_wire_frame_too_large"] = "wire_frame_too_large"
+                state["write_failed"] = True
+                pending.clear()
+                state["sse_wire_scan_from"] = 0
+                return False
             complete = bytearray()
             try:
                 scan_from = max(0, min(
@@ -175,8 +248,12 @@ class HTTPWireWriter:
             raw = bytes(complete)
         try:
             self._write_with_timeout(raw)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
-                socket.timeout, TimeoutError) as exc:
+        except OSError as exc:
+            # Any OS-level write failure is a transport failure: contain
+            # it exactly like the listed disconnect errors (fail the
+            # wire, cancel the upstream via the False return) instead
+            # of letting an unlisted errno/SSL failure escape the wire
+            # layer as an unexpected exception.
             state["write_failed"] = True
             state["downstream_disconnected"] = not isinstance(
                 exc, (socket.timeout, TimeoutError))
@@ -206,8 +283,7 @@ class HTTPWireWriter:
             pending.clear()
         try:
             self._write_with_timeout(UPSTREAM_STREAM_INTERRUPTED_EVENT)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
-                socket.timeout, TimeoutError) as exc:
+        except OSError as exc:
             state["write_failed"] = True
             state["downstream_disconnected"] = not isinstance(
                 exc, (socket.timeout, TimeoutError))

@@ -86,6 +86,8 @@ class AccountingSettlementMixin:
         """
         normalized = SettlementOutcome.normalize(outcome)
         if normalized not in SettlementOutcome._RETAIN:
+            if normalized == SettlementOutcome.CONFIRMED_NOT_EXECUTED:
+                self._settle_confirmed_marker(reservation)
             reservation.release()
             return
         try:
@@ -95,6 +97,38 @@ class AccountingSettlementMixin:
                                         persist_exc)
             raise
         reservation.release()
+
+    def _settle_confirmed_marker(self, reservation: Any) -> None:
+        """Settle a proven-non-dispatch marker alongside the release.
+
+        The coordinator usually settles the dispatch marker first via
+        :meth:`settle_attempt`, but scope-exit cleanup can settle
+        ``CONFIRMED_NOT_EXECUTED`` on a reservation whose attempt
+        marker is still ``dispatched``. Without this, a restart would
+        reconcile the leftover marker to ``uncertain`` and quarantine
+        a scope for money that provably never moved. The transition is
+        monotonic (``completed``/``uncertain`` markers are untouched),
+        and a marker-write failure is audited without blocking the
+        hold release: the hold is proven unspent, while a leftover
+        marker fails closed toward quarantine on restart.
+        """
+        try:
+            attempt_id = (getattr(reservation, "attempt_id", "")
+                          or getattr(reservation, "reservation_id", ""))
+            settle_attempt = getattr(self, "settle_attempt", None)
+            if callable(settle_attempt) and attempt_id:
+                settle_attempt(attempt_id, "NOT_SENT")
+        except Exception as exc:
+            try:
+                self.audit(  # type: ignore[attr-defined]
+                    "settle_confirmed_marker_failed",
+                    attempt_id=str(
+                        getattr(reservation, "attempt_id", "")
+                        or getattr(reservation, "reservation_id", "")),
+                    error="%s: %s" % (type(exc).__name__, exc),
+                )
+            except Exception:
+                pass
 
     def _settle_retained(self, reservation: Any, normalized: str) -> None:
         """Retain + durably mark one uncertain liability (idempotent).

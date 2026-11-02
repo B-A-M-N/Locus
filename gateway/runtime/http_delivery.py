@@ -45,6 +45,13 @@ def deliver_attempt_response(context: AttemptDeliverySession, *, attempt_id: str
         settle_precommit_result,
     )
     result = settle_precommit_result(context, result)
+    # A wire-level frame breach dropped delivered bytes: force the
+    # truthful terminal-incomplete protocol-violation outcome here so
+    # upstream observation, attempt recording, and the coordinator all
+    # see it (never a clean completion, never a client-disconnect
+    # misattribution). No-op when no breach occurred.
+    from gateway.runtime.http_wire_delivery import amend_wire_frame_breach
+    result = amend_wire_frame_breach(state, result)
     service_seconds = float(
         state.get("attempt_service_seconds", 0.0) or 0.0)
     # Upstream completion is observed first: a failed attempt

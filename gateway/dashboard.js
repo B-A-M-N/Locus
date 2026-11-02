@@ -264,19 +264,29 @@
     let readinessLabel = "Readiness unknown";
     let readinessTone = "muted";
     let readinessDetail = "No readiness evidence";
-    if (readiness.configured === false || readiness.status === "unknown") {
-      readinessLabel = "Not monitored";
-      readinessDetail = "Provider health checks are off; availability is unknown. Request outcomes are shown separately.";
-      readinessTone = "muted";
-    } else if (readiness.ready === true) {
+    // A genuine serving withdrawal (draining/unavailable admission, an
+    // incomplete runtime publication, a credential-health block, or a
+    // configured-but-dead core provider) outweighs the not-configured label:
+    // the gateway is NOT serving even when the opt-in operational views are
+    // off. Only when admission is serving and no withdrawal is reported does
+    // the not-configured/unknown state mean "operator chose not to monitor".
+    const admissionState = readiness.admission && readiness.admission.state;
+    const withdrawing = readiness.ready === false && (
+      readiness.status === "unready"
+      || (admissionState && admissionState !== "ready"));
+    if (readiness.ready === true) {
       const unverified = (readiness.unverified_providers || []).length;
       readinessLabel = unverified ? "Dispatchable · provider unverified" : readiness.status === "degraded" ? "Degraded · serving" : "Ready";
       readinessDetail = `${(readiness.core_usable || []).length} usable core route(s)${(readiness.degraded_providers || []).length ? ` · ${readiness.degraded_providers.length} degraded` : ""}${unverified ? ` · ${unverified} provider(s) have no confirming outcome` : ""}`;
       readinessTone = unverified ? "warn" : readiness.status === "degraded" ? "warn" : "good";
-    } else if (readiness.ready === false) {
+    } else if (withdrawing) {
       readinessLabel = "Not serving";
       readinessDetail = `${(readiness.degraded_providers || []).length} route(s) reported unavailable`;
       readinessTone = "bad";
+    } else if (readiness.configured === false || readiness.status === "unknown") {
+      readinessLabel = "Not monitored";
+      readinessDetail = "Provider health checks are off; availability is unknown. Request outcomes are shown separately.";
+      readinessTone = "muted";
     }
     setSignal("readiness-value", "readiness-detail", readinessLabel, readinessDetail, readinessTone);
     const connected = connection.connected;
