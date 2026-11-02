@@ -57,6 +57,33 @@ from gateway.security.headers import build_outbound_headers
 #: anything larger is not a usage observation worth JSON-parsing.
 _MAX_USAGE_SCAN_BYTES = 1 << 20
 
+
+def _is_heartbeat_only(buffer: bytes) -> bool:
+    """Whether data-less bytes are SSE keepalive rather than a raw body.
+
+    True when every non-blank line starts an SSE comment (``:``) or
+    carries only an event name (``event:``): framing with no content.
+    Anything else -- JSON, text, binary -- is a raw body whose clean
+    EOF completes it. Never raises.
+    """
+    try:
+        normalized = buffer.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        lines = normalized.split(b"\n")
+        non_blank = [line for line in lines if line.strip()]
+        if not non_blank:
+            return False
+        for line in non_blank:
+            stripped = line.strip()
+            if stripped.startswith(b":"):
+                continue
+            field, separator, _ = stripped.partition(b":")
+            if separator and field.strip().lower() == b"event":
+                continue
+            return False
+        return True
+    except Exception:
+        return False
+
 #: ``CanonicalRequest.extra`` keys carrying the verbatim wire image.
 EXTRA_METHOD = "passthrough_method"
 EXTRA_URL = "passthrough_url"
@@ -292,7 +319,11 @@ class PassthroughAdapter(ProviderAdapter):
         # SSE-shaped traffic ends on the terminal marker; anything else
         # is raw bytes where a clean EOF is the complete body. A stream
         # that ends without its terminal marker is incomplete, never a
-        # successful completion.
+        # successful completion. Framing uses the shared SSE boundary
+        # owner (CR, LF, and CRLF line endings, mixed freely) so a
+        # CRLF-framed upstream [DONE] is not missed; an unterminated
+        # trailing [DONE] still counts, matching the historical verdict.
+        from gateway.streaming_sse import _find_sse_boundary, _parse_sse_event
         buffer = b"".join(chunks)
         if not buffer:
             yield StreamEvent(
@@ -302,21 +333,53 @@ class PassthroughAdapter(ProviderAdapter):
                 detail="empty_stream",
             )
             return
-        if b"data:" in buffer:
-            for raw in buffer.split(b"\n\n"):
-                line = raw.strip()
-                if not line.startswith(b"data:"):
-                    continue
-                if line[len(b"data:"):].strip() == b"[DONE]":
+        if b"data:" not in buffer:
+            # No data lines: either raw bytes (a clean EOF completes the
+            # body) or a heartbeat-only SSE stream (comment/event frames
+            # with no content), which is keepalive, never a complete
+            # inference result. A bare-colon or event-only line start is
+            # unambiguous SSE syntax; raw bodies do not start lines
+            # that way.
+            if _is_heartbeat_only(buffer):
+                yield StreamEvent(
+                    kind=StreamEventKind.TERMINAL, terminal_kind="",
+                    incomplete=True, detail="heartbeat_only",
+                )
+                return
+            yield StreamEvent(kind=StreamEventKind.TERMINAL, terminal_kind="done")
+            return
+        pos = 0
+        tail_at = 0
+        while True:
+            found = _find_sse_boundary(buffer, pos, eof=True)
+            if found is None:
+                tail_at = pos
+                break
+            event_end, separator = found
+            frame = buffer[pos:event_end + separator]
+            tail_at = event_end + separator
+            try:
+                if _parse_sse_event(frame)["data"].strip() == "[DONE]":
                     yield StreamEvent(
                         kind=StreamEventKind.TERMINAL, terminal_kind="done"
                     )
                     return
-            yield StreamEvent(
-                kind=StreamEventKind.TERMINAL, terminal_kind="", incomplete=True
-            )
-            return
-        yield StreamEvent(kind=StreamEventKind.TERMINAL, terminal_kind="done")
+            except Exception:
+                pass
+            pos = tail_at
+        tail = buffer[tail_at:]
+        if tail.strip():
+            try:
+                if _parse_sse_event(tail)["data"].strip() == "[DONE]":
+                    yield StreamEvent(
+                        kind=StreamEventKind.TERMINAL, terminal_kind="done"
+                    )
+                    return
+            except Exception:
+                pass
+        yield StreamEvent(
+            kind=StreamEventKind.TERMINAL, terminal_kind="", incomplete=True
+        )
 
 
 def passthrough_request(
