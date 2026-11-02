@@ -343,7 +343,9 @@ class TestCrossProviderWorkerStarvation(unittest.TestCase):
         """worker_pool_snapshot.active counts execution slots, not ingress.
 
         After the fix, with A1 executing and A2 admission-waiting:
-        - active_requests (drain counter) = 2 (both threads alive)
+        - active_requests (ingress slots) = 1 -- A1 was admitted and
+          released its ingress slot when it took an execution slot, so
+          only A2 still holds one.
         - worker_pool_snapshot.active = 1 (only A1 holds an execution slot)
         """
         server, thread = _start_server(self.controllers, max_workers=2)
@@ -383,6 +385,14 @@ class TestCrossProviderWorkerStarvation(unittest.TestCase):
                              "Only A1 should hold an execution slot; A2 is "
                              "admission-waiting and must not consume one")
             self.assertFalse(snap["saturated"])
+            # The ingress counter is the other half of the contract: A1 was
+            # admitted and released its ingress slot when it took an
+            # execution slot, so only A2 still holds one. Asserting it here
+            # keeps the two counters from drifting apart again.
+            self.assertEqual(
+                server.active_requests, 1,
+                "active_requests counts INGRESS slots: A1 released its "
+                "ingress slot on admission, so only A2 should still hold one")
 
             server.release_event.set()
             t_a1.join(timeout=5.0)
