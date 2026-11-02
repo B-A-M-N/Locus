@@ -70,18 +70,32 @@ class AdmissionHolder:
         self.credential_identity = getattr(
             ticket, "_budget_credential", "")
 
-    def release(self, *, cancelled: bool = False) -> None:
-        """Release the held ticket (idempotent, fail-closed).
+    def release(self, *, cancelled: bool = False,
+                transition: bool = True) -> None:
+        """Release the held ticket; optionally run the retry transition.
 
-        The holder is marked released only after the controller
-        confirms the release. A controller failure keeps the
-        ticket attached (``held`` stays True) and records the
-        error on ``release_error``, so a later cleanup retries the
-        SAME ticket: the controller's ticket-once guard turns a
-        retried-after-success into a counted no-op, never a double
-        decrement. Unknown release correctness therefore fails
-        closed (capacity stays accounted occupied) instead of
-        silently freeing capacity that may still be held.
+        Two independent concerns.  Concern A -- the admission-ticket
+        release -- is idempotent and fail-closed and always runs: the
+        holder is marked released only after the controller confirms the
+        release.  A controller failure keeps the ticket attached
+        (``held`` stays True) and raises after recording ``release_error``.
+
+        Concern B -- the retry worker transition -- runs only when
+        ``transition`` is True (the retry path, before a backoff/cooldown
+        wait): it releases the execution slot and re-acquires an ingress
+        slot (bounded, shutdown-aware) so the thread parks in the ingress
+        pool during the wait.  Final settlement calls this with
+        ``transition=False`` so it NEVER re-acquires ingress capacity and
+        can never block on it -- the worker slot, if any, is balanced by
+        the terminal execution cleanup, not here.
+
+        The two concerns are independently correct: a transition fault
+        after the ticket release propagates (observable -- defect 5) while
+        the ticket release has already committed exactly once; it is never
+        swallowed and never undoes that committed release.  When the
+        handler class was not wrapped (unit tests without
+        ``BoundedThreadingHTTPServer``), ``_on_admission_released`` is
+        absent and concern B is a no-op.
         """
         if not self.held:
             return
@@ -95,18 +109,14 @@ class AdmissionHolder:
             raise
         self.released = True
         self.release_error = None
-        # Release the execution slot so a retry backoff/cooldown wait
-        # does not hold a scarce execution worker.  The server wraps
-        # the handler class with _on_admission_released; this is a
-        # no-op when the handler was not wrapped (unit tests without
-        # BoundedThreadingHTTPServer).  Never raises: a committed
-        # release must not be undone by a slot-management fault.
+        if not transition:
+            return
+        # Retry worker transition.  The ticket is already released exactly
+        # once; a fault here is observable and any held slot is balanced by
+        # the terminal execution cleanup.  Never swallowed.
         release_hook = getattr(self._handler, "_on_admission_released", None)
         if callable(release_hook):
-            try:
-                release_hook()
-            except Exception:
-                pass
+            release_hook()
 
     def close_logical(self) -> None:
         """Close the request-owned logical ticket, if any.
