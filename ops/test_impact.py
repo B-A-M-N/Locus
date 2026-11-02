@@ -185,10 +185,22 @@ GROUPS = {
         "gate": "C — when installed paths or release behavior change",
         "focus": "declared dependencies, wheel contents, installed imports",
         "tests": ("test_gateway_packaging.py",),
+        # The installed-wheel smoke asserts that the PINNED runaway_guard
+        # distribution is present AND active in the smoke interpreter. A
+        # venv holding only the gateway wheel therefore fails
+        # "pinned-runaway-guard-installed" for an environment reason, not a
+        # packaging defect. Build and install the pinned guard wheel too,
+        # from the pinned commit, so this group measures the real
+        # dependency identity the release contract requires.
         "commands": (
             "python3 -m pip wheel . --no-deps --no-build-isolation -w /tmp/locus-wheels",
+            "python3 ops/build_runaway_guard_wheel.py --source /home/bamn/runaway_guard "
+            "--commit ee3969adc03e1ad3fae7c13876873615e42a7844 "
+            "--require-commit --outdir /tmp/locus-wheels",
             "python3 -m venv .venv-smoke",
-            ".venv-smoke/bin/pip install --force-reinstall /tmp/locus-wheels/locus_gateway-1.0.0-py3-none-any.whl",
+            ".venv-smoke/bin/pip install --force-reinstall "
+            "/tmp/locus-wheels/runaway_guard-0.1.0-py3-none-any.whl "
+            "/tmp/locus-wheels/locus_gateway-1.0.0-py3-none-any.whl",
             ".venv-smoke/bin/python ops/smoke_installed.py --wheel /tmp/locus-wheels/locus_gateway-1.0.0-py3-none-any.whl",
         ),
     },
