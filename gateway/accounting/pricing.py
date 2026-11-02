@@ -48,6 +48,10 @@ class ModelPrice:
             value = getattr(self, name)
             if not isinstance(value, Decimal):
                 raise TypeError(f"{name} must be Decimal, got {type(value)!r}")
+            if not value.is_finite() or value < 0:
+                raise ValueError(
+                    f"{name} must be finite and non-negative, "
+                    f"got {value!r}")
 
 
 @dataclass(frozen=True)
