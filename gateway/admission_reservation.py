@@ -1,11 +1,131 @@
-"""Atomic local and gateway-wide admission slot reservation."""
+"""Atomic local and gateway-wide admission slot reservation.
+
+When the ``_admit`` rollback's shared-budget release faults BEFORE the
+budget commits (``reservation._released`` still False), the slot stays
+charged and the ticket handle lives only on the admission ``entry`` --
+which becomes unreachable once ``_admit`` raises. This module therefore
+keeps such orphans on the controller itself (a reachable owner that
+holds NO capacity accounting of its own) so they can be re-released
+through the shared budget's own release path: opportunistically at the
+start of the next ``_admit``, or explicitly via
+``reconcile_shared_reservations``. The budget remains the single owner
+of the gateway-wide counters and its ``_released`` exactly-once guard
+still holds.
+"""
 from __future__ import annotations
+
+import threading
 
 from gateway.admission_shared import _SharedReservationDenied
 
 
+# Guards lazy creation of each controller's stranded-reservation stash.
+# (The stash's own lock is never held across a budget call; the budget
+# lock ordering is unchanged.)
+_STRANDED_STASH_LOCK = threading.Lock()
+
+
 class AdmissionReservationMixin:
+    def _stranded_shared_state(self):
+        """Return this controller's (stash list, lock), creating them once.
+
+        The stash holds shared reservations whose rollback release
+        faulted pre-commit: still charged on the budget, handle otherwise
+        unreachable. It is a reachable owner of the TICKETS only --
+        never of capacity accounting, which stays with the budget.
+        """
+        stash = self.__dict__.get("_stranded_shared_reservations")
+        if stash is None:
+            with _STRANDED_STASH_LOCK:
+                stash = self.__dict__.get("_stranded_shared_reservations")
+                if stash is None:
+                    stash = []
+                    self.__dict__["_stranded_shared_reservations"] = stash
+                    self.__dict__["_stranded_shared_lock"] = threading.Lock()
+        return stash, self.__dict__["_stranded_shared_lock"]
+
+    @property
+    def stranded_shared_reservations(self) -> int:
+        """Count of charged-but-unreleased shared reservations with a
+        reachable owner (operator-visible; content-free)."""
+        stash, lock = self._stranded_shared_state()
+        with lock:
+            return len(stash)
+
+    def _stash_stranded_shared(self, reservation) -> None:
+        """Keep a pre-commit-faulted reservation reachable for reclaim."""
+        if reservation is None:
+            return
+        if getattr(reservation, "_released", False):
+            return
+        stash, lock = self._stranded_shared_state()
+        with lock:
+            if not any(tracked is reservation for tracked in stash):
+                stash.append(reservation)
+
+    def _drain_stranded_shared(self):
+        """Re-release stashed reservations via the budget's own release.
+
+        Returns ``(reclaimed, still_pending)``. A reservation the budget
+        reports ``_released`` (committed despite a wrapper fault) is
+        dropped WITHOUT another release call, so the exactly-once guard
+        holds and no anomaly is recorded. Failures stay stashed (still
+        reachable, still observable via
+        ``stranded_shared_reservations``); the original admission fault
+        already surfaced to its caller, so this best-effort drain never
+        raises.
+        """
+        stash, lock = self._stranded_shared_state()
+        with lock:
+            pending = list(stash)
+            del stash[:]
+        if self.shared_budget is None:
+            with lock:
+                stash.extend(pending)
+            return 0, len(pending)
+        reclaimed = 0
+        still_pending = []
+        for reservation in pending:
+            if getattr(reservation, "_released", False):
+                # Committed despite the wrapper fault: already reclaimed.
+                reclaimed += 1
+                continue
+            try:
+                self.shared_budget.release(reservation)
+            except Exception:
+                if getattr(reservation, "_released", False):
+                    # Post-commit wrapper fault: the budget committed the
+                    # release exactly once; dropping is correct.
+                    reclaimed += 1
+                else:
+                    still_pending.append(reservation)
+            else:
+                reclaimed += 1
+        if still_pending:
+            with lock:
+                for reservation in still_pending:
+                    if not any(tracked is reservation for tracked in stash):
+                        stash.append(reservation)
+        return reclaimed, len(still_pending)
+
+    def reconcile_shared_reservations(self):
+        """Explicitly reclaim stranded shared slots through the budget.
+
+        Returns ``{"reclaimed": n, "remaining": m}``. Never raises:
+        unreclaimable reservations stay stashed (reachable) and counted
+        in ``remaining`` / ``stranded_shared_reservations``.
+        """
+        reclaimed, remaining = self._drain_stranded_shared()
+        return {"reclaimed": reclaimed, "remaining": remaining}
+
     def _admit(self, client: str, priority: int, model: str = "", entry=None):
+        # Reclaim any previously stranded shared slot BEFORE reserving:
+        # a faulted rollback's orphan is retried through the budget's
+        # own release path here (best-effort; failures stay stashed and
+        # observable), so freed capacity is visible to this admission.
+        # No-op when nothing is stranded.
+        if self.shared_budget is not None:
+            self._drain_stranded_shared()
         # Reserve from the shared gateway-wide budget FIRST, before any local
         # increment, so a shared refusal leaves no local state to roll back.
         # With a shared budget this is the atomic all-or-nothing hierarchy
@@ -168,6 +288,14 @@ class AdmissionReservationMixin:
                     # handle and surface the fault (chained to the admission
                     # fault) instead of swallowing it and stranding the slot.
                     if not getattr(shared_reservation, "_released", False):
+                        # The slot is still charged, but the ticket handle
+                        # lives only on `entry`, which becomes unreachable
+                        # once this raises. Stash it on the controller so it
+                        # stays reachable and reclaimable through the
+                        # budget's own release path (next _admit drain or
+                        # reconcile_shared_reservations) -- no second state
+                        # owner, no parallel accounting.
+                        self._stash_stranded_shared(shared_reservation)
                         raise release_exc from admit_exc
                     # Committed despite the wrapper fault: fall through to
                     # clear the handle below, then report the admission fault.

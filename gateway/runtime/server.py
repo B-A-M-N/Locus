@@ -108,6 +108,18 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         # pool because the server was stopping (observable degradation,
         # never a swallowed fault nor a blocked settle).
         self._retry_ingress_unparked = 0
+        # Retry worker transitions that ended the ingress park WITHOUT a
+        # slot for a request-level reason: the client disconnected while
+        # parked (cancelled), or the request's retry deadline passed
+        # while parked (deadline exceeded). Kept separate from
+        # ``_retry_ingress_unparked`` so the shutdown bucket keeps its
+        # exact meaning (server stopping). Like the shutdown bucket,
+        # these count observable degradations only: the execution slot
+        # was already released exactly once, no ingress slot is held,
+        # and the request stays tracked by the authoritative inflight
+        # counter until terminal cleanup.
+        self._retry_ingress_cancelled = 0
+        self._retry_ingress_deadline_exceeded = 0
         # Threads waiting for an execution slot.
         self._waiting_for_worker = 0
         # Threads waiting for an ingress slot.
@@ -150,7 +162,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                     self._waiting_for_worker -= 1
         return acquired
 
-    def _acquire_ingress_bounded(self):
+    def _acquire_ingress_bounded(self, cancel_check=None, deadline_s=None):
         """Acquire an ingress slot, bounded and shutdown-aware.
 
         Returns (acquired, stopped).  ``acquired`` is True when an
@@ -160,11 +172,30 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         Like the execution acquisition, this never blocks forever: each
         slice has a timeout and the loop yields to ``_stopping``.  A
         genuine fault from the semaphore propagates (never swallowed).
+
+        ``cancel_check`` is an optional zero-argument callable reporting
+        client cancellation (the retry worker passes the handler's own
+        disconnect probe); ``deadline_s`` is an optional
+        ``time.monotonic`` timestamp bounding the park at the request's
+        retry deadline.  Either one ends the park WITHOUT a slot so a
+        disconnected or out-of-budget retry never waits out the pool.
+        A ``cancel_check`` that raises is read as not-cancelled (the
+        shutdown and deadline bounds still hold); the caller re-derives
+        the abort reason for its observable telemetry.
         """
         acquired = False
         waiting = False
         try:
             while not self._stopping.is_set():
+                if cancel_check is not None:
+                    try:
+                        cancelled = bool(cancel_check())
+                    except Exception:
+                        cancelled = False
+                    if cancelled:
+                        break
+                if deadline_s is not None and time.monotonic() >= deadline_s:
+                    break
                 if self._ingress_slots.acquire(timeout=0.1):
                     acquired = True
                     break
@@ -221,7 +252,8 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                     server._executing_requests += 1
                 state.execution_held = True
 
-            def _on_admission_released(self):
+            def _on_admission_released(self, cancel_check=None,
+                                       retry_deadline_s=None):
                 """Retry worker transition: release execution and bounded
                 re-acquire ingress for the retry wait.
 
@@ -236,9 +268,25 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 taken, the transition degrades observably (recorded on
                 the server) instead of blocking forever -- the request
                 remains tracked by the authoritative inflight counter
-                and the retry abort path observes the stop.  A genuine
-                semaphore fault propagates; the execution release has
-                already committed exactly once.
+                and the retry abort path observes the stop.
+
+                The park is also cancellation- and deadline-aware: when
+                no explicit ``cancel_check`` is passed, the handler's
+                own ``_client_is_disconnected`` probe is used (this hook
+                runs on the retry worker thread, which IS the handler,
+                so its disconnect signal is directly reachable here --
+                the same signal the admission queue waits on).  An
+                explicit ``cancel_check`` (zero-argument callable) and
+                ``retry_deadline_s`` (``time.monotonic`` timestamp, the
+                request's retry budget) may be plumbed by the retry
+                caller.  A park that ends WITHOUT a slot for a
+                request-level reason degrades observably into its own
+                counters (``_retry_ingress_cancelled`` /
+                ``_retry_ingress_deadline_exceeded``) without touching
+                the shutdown bucket's meaning: still exactly-once
+                execution release, no phantom ingress slot, inflight
+                untouched.  A genuine semaphore fault propagates; the
+                execution release has already committed exactly once.
                 """
                 state = server._slot_state
                 # Exactly-once execution slot release.
@@ -247,7 +295,12 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                         server._executing_requests -= 1
                     server._execution_slots.release()
                     state.execution_held = False
-                acquired, stopped = server._acquire_ingress_bounded()
+                if cancel_check is None:
+                    probe = getattr(self, "_client_is_disconnected", None)
+                    if callable(probe):
+                        cancel_check = probe
+                acquired, stopped = server._acquire_ingress_bounded(
+                    cancel_check=cancel_check, deadline_s=retry_deadline_s)
                 if acquired:
                     with server._active_lock:
                         server._active_requests += 1
@@ -259,6 +312,22 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                         # never a swallowed fault or a blocked settle.
                         with server._active_lock:
                             server._retry_ingress_unparked += 1
+                    else:
+                        # Request-level abort: re-derive which bound fired
+                        # so the degradation lands in the right bucket.
+                        # (``stopped`` is False here, so shutdown did not.)
+                        if cancel_check is not None:
+                            try:
+                                aborted = bool(cancel_check())
+                            except Exception:
+                                aborted = False
+                        else:
+                            aborted = False
+                        with server._active_lock:
+                            if aborted:
+                                server._retry_ingress_cancelled += 1
+                            else:
+                                server._retry_ingress_deadline_exceeded += 1
 
         return _ExecutionTransitionHandler
 
