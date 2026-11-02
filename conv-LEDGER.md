@@ -153,10 +153,14 @@ Writable (exclusive to WP-C):
 
 ### Qualification evidence (this campaign)
 
-| Profile | Result |
-|---|---|
-| `candidate` (source `cb37d24a8732f87a`) | **11/11 gates PASS** — `packaging-manifest`, `runaway-guard-source`, `runaway-guard-wheel`, `pytest-full` (PASS_WITH_OPTIONAL_SKIPS), `standalone-acceptance` (12/12), `candidate-wheel`, `wheel-reproducibility`, `installed-wheel-environment`, `installed-wheel-install`, `installed-wheel-smoke`, `browser-smoke`, plus `snapshot-integrity`. The single skip is the optional cross-repository SeqPass integration (`SEQPASS_REPO` unset). Level: `locally-qualified-with-open-gates`. |
-| `endurance` (source `0874b42951e32e1a`) | **3/3 gates PASS** — `mixed-provider-soak` (305.24 s, 128-caller soak against loopback mocks), `cancellation-regressions`, `resource-leak-regressions`. `missing_or_unqualified_gates: []`. Level: **`locally release-qualified`**. `deployment_qualified` remains `false` because the endurance profile is a soak, not a cutover approval. |
+Final candidate and endurance runs are against the SAME frozen source identity.
+
+| Profile | Source identity | Result |
+|---|---|---|
+| `candidate` | `876b01381b7b6e4d` (HEAD `60467da`) | **11/11 gates PASS** — `packaging-manifest`, `runaway-guard-source`, `runaway-guard-wheel`, `pytest-full` (**PASS_WITH_OPTIONAL_SKIPS**), `standalone-acceptance` (13/13), `candidate-wheel`, `wheel-reproducibility`, `installed-wheel-environment`, `installed-wheel-install`, `installed-wheel-smoke`, `browser-smoke`, `snapshot-integrity`. **2,539 passed, 0 failed, 0 timed out, 1 optional skip** (the cross-repository SeqPass integration, `SEQPASS_REPO` unset), **0 required skips**. `missing_or_unqualified_gates: []`. Level: `locally release-qualified-with-skips`. |
+| `endurance` | same source | **3/3 gates PASS** — `mixed-provider-soak` (five-minute 128-caller soak against loopback mocks), `cancellation-regressions`, `resource-leak-regressions`. `missing_or_unqualified_gates: []`. Level: `locally release-qualified`. |
+
+`deployment_qualified` is `false` in both reports by design: it records that no authorized production deployment has occurred, not that the source failed a gate.
 
 The endurance soak uses `benchmarks/benchmark_mixed_providers.py`, which binds mock upstreams to `127.0.0.1` with synthetic keys. It sends no live provider traffic and consumes no inference quota. Its results are **synthetic** and do not qualify live-provider latency.
 
