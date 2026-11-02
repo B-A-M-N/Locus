@@ -42,5 +42,5 @@ _EXCLUSIVE_HOLDERS_LOCK = threading.Lock()
 from gateway.accounting.ledger_types import (
     SpendEntry, SpendQuery, IdempotencyConflictError, _parse_stored_ts,
     _store_ts, _audit_conflict, _canonical_key, _identity_observation,
-    _row_to_entry,
+    _row_to_entry, _reject_negative_cost,
 )

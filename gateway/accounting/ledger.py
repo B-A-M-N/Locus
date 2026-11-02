@@ -32,7 +32,7 @@ __all__ = ["SpendEntry", "SpendQuery", "SpendLedger", "SqliteSpendLedger"]
 from gateway.accounting.ledger_types import (
     SpendEntry, SpendQuery, IdempotencyConflictError, _parse_stored_ts,
     _store_ts, _audit_conflict, _canonical_key, _identity_observation,
-    _row_to_entry,
+    _row_to_entry, _reject_negative_cost,
 )
 from gateway.accounting.ledger_support import (
     _EXCLUSIVE_HOLDERS, _EXCLUSIVE_HOLDERS_LOCK,
@@ -92,6 +92,10 @@ class SpendLedger:
         """
         if not attempt_id:
             return
+        if estimate_usd is not None and estimate_usd < 0:
+            raise ValueError(
+                "dispatch estimate must be non-negative, got %r"
+                % (estimate_usd,))
         with self._lock:
             self._lifecycle.setdefault(attempt_id, self._DISPATCHED)
             meta = self._lifecycle_meta.setdefault(attempt_id, {})
@@ -301,11 +305,15 @@ class SpendLedger:
             self._lifecycle[attempt_id] = state
 
     def record(self, entry: SpendEntry) -> SpendEntry:
-        """Append one priced entry. Returns the entry for chaining."""
-        with self._lock:
-            self._entries.append(entry)
-            self._mark_completed(entry.attempt_id)
-        return entry
+        """Append one priced entry, idempotent on ``attempt_id``.
+
+        A repeated ``attempt_id`` with equivalent content returns the
+        stored entry; differing content raises
+        :class:`IdempotencyConflictError`. This matches the durable
+        ledger, so a retried write can never double-charge in one
+        backend and fail in the other.
+        """
+        return self.record_idempotent(entry)
 
     def record_observation(
         self,
@@ -344,6 +352,7 @@ class SpendLedger:
         Entries with an empty attempt_id are always appended. Returns
         the recorded (or previously recorded) entry.
         """
+        _reject_negative_cost(entry)
         with self._lock:
             if entry.attempt_id:
                 for existing in self._entries:

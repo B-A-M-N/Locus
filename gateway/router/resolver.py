@@ -196,7 +196,14 @@ class Router:
         via_alias: Optional[str] = None
         if self._aliases.has(requested_model):
             via_alias = requested_model
-            requested_model = self._aliases.resolve(via_alias, self._registry.has)
+            try:
+                requested_model = self._aliases.resolve(via_alias, self._registry.has)
+            except AliasResolutionError as exc:
+                # Typed-error contract: every resolver failure is a
+                # RoutingError subclass so the coordinator's status mapping
+                # (404 model_not_routed) applies. An AliasResolutionError is
+                # not, and escaped to callers as an untyped failure.
+                raise UnknownRequestModelError(str(exc)) from exc
         elif not self._registry.has(requested_model):
             raise UnknownRequestModelError(
                 f"unknown model or alias: {requested_model!r}"

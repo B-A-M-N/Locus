@@ -86,6 +86,10 @@ class SqliteAttemptsMixin:
         """
         if not attempt_id:
             return
+        if estimate_usd is not None and estimate_usd < 0:
+            raise ValueError(
+                "dispatch estimate must be non-negative, got %r"
+                % (estimate_usd,))
         with self._timed("note_dispatch"):
             self._ensure_open()
             assert self._conn is not None

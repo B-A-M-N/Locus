@@ -147,13 +147,18 @@ class BudgetGuard(
         :meth:`resolve_liability`. Deduplicated by ``reservation_id``:
         repeated settlement of the same reservation retains once.
         """
+        amount = Decimal(amount)
+        if not amount.is_finite() or amount < Decimal("0"):
+            raise ValueError(
+                "liability amount must be finite and non-negative, "
+                "got %r" % (amount,))
         liability = UncertainLiability(
             reservation_id=reservation_id,
             attempt_id=attempt_id,
             client_identity=client_identity,
             provider=provider,
             account=account,
-            amount=Decimal(amount),
+            amount=amount,
             at=_as_utc(at) if at is not None else _as_utc(self._now()),
             note=note,
         )

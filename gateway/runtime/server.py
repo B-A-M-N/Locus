@@ -38,7 +38,27 @@ from typing import Any, Iterable, Optional
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
-    """Cap request workers before parsing headers or reading request bodies."""
+    """Separate bounded ingress from scarce execution workers.
+
+    Owner of socket binding and worker topology (restart-required
+    settings).  Ingress threads handle connection acceptance, header
+    parsing, and admission waiting.  Execution workers handle requests
+    that have been admitted and are dispatching to a provider.
+
+    An admission WAIT does not consume an execution worker, so an
+    eligible request on a different provider can proceed while another
+    request waits for capacity on its own provider.  The handler class
+    is wrapped with execution-slot transition hooks: when admission is
+    granted the thread releases its ingress slot and acquires an
+    execution slot; when admission is released for retry the thread
+    releases the execution slot and re-acquires an ingress slot.
+
+    The ingress pool is the same size as the execution pool, so
+    non-admission handlers (control endpoints, health checks) see the
+    same concurrency bound as before.  Admission-using handlers free
+    their ingress slot once admitted, making room for another request
+    to enter and reach admission on a different provider.
+    """
 
     daemon_threads = True
 
@@ -46,32 +66,138 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                  header_timeout: float = 15.0):
         import threading
         # Keep accepted socket backlog bounded but large enough to absorb a
-        # short burst while the fixed worker pool drains. The stdlib default
-        # backlog of five caused connection resets before gateway admission
-        # could apply its own queue and deadline policy.
+        # short burst while the ingress pool drains.
         worker_limit = max(1, int(max_workers))
+        # Ingress pool matches the execution pool.  Admission-granted
+        # threads release their ingress slot, so the pool is not
+        # monopolised by admission-waiting requests on one provider.
+        ingress_limit = worker_limit
         self._worker_limit = worker_limit
-        self.request_queue_size = max(128, min(2048, worker_limit * 2))
-        self._worker_slots = threading.BoundedSemaphore(
-            worker_limit)
+        self._ingress_limit = ingress_limit
+        self.request_queue_size = max(128, min(2048, ingress_limit * 2))
+        self._ingress_slots = threading.BoundedSemaphore(ingress_limit)
+        self._execution_slots = threading.BoundedSemaphore(worker_limit)
         self._header_timeout = max(0.1, float(header_timeout))
         self._stopping = threading.Event()
         self._active_lock = threading.Lock()
+        # All handler threads holding an ingress slot (admitted or
+        # waiting for admission).  Used by shutdown_runtime's bounded
+        # drain to wait for every in-flight connection, including
+        # admission-waiting ones.
         self._active_requests = 0
+        # Threads holding execution slots (past admission, dispatching).
+        self._executing_requests = 0
+        # Threads waiting for an execution slot.
         self._waiting_for_worker = 0
-        super().__init__(server_address, handler_class)
+        # Threads waiting for an ingress slot.
+        self._ingress_waiting = 0
+        # Per-thread slot state (threading.local so each handler
+        # thread's state is isolated from the serve loop).
+        self._slot_state = threading.local()
+
+        # Wrap the handler so admission grant/release transitions the
+        # request between the ingress and execution pools.  The hooks
+        # are opt-in: handlers without the server wrapper (unit tests
+        # that bypass BoundedThreadingHTTPServer) simply lack the
+        # methods and AdmissionCoordinator._admit_request skips them.
+        wrapped = self._wrap_handler_class(handler_class)
+        super().__init__(server_address, wrapped)
+
+    def _wrap_handler_class(self, handler_class):
+        """Return a subclass with execution-slot transition hooks.
+
+        ``_on_admission_granted`` is called from
+        :meth:`AdmissionCoordinator._admit_request` after admission
+        succeeds; ``_on_admission_released`` is called from
+        :meth:`AdmissionHolder.release` before a retry wait.  They
+        manage the execution pool so admission-waiting threads do not
+        consume execution workers.
+        """
+        server = self
+
+        class _ExecutionTransitionHandler(handler_class):
+            def _on_admission_granted(self):
+                """Release ingress slot and acquire an execution slot.
+
+                Called after admission succeeds.  The thread
+                transitions from the ingress pool (where it waited
+                for admission) to the execution pool (where it will
+                dispatch to a provider).  Releasing the ingress slot
+                makes room for another request to enter and reach
+                admission on a different provider.
+                """
+                acquired = False
+                waiting = False
+                try:
+                    while not server._stopping.is_set():
+                        if server._execution_slots.acquire(timeout=0.1):
+                            acquired = True
+                            break
+                        if not waiting:
+                            with server._active_lock:
+                                server._waiting_for_worker += 1
+                            waiting = True
+                finally:
+                    if waiting:
+                        with server._active_lock:
+                            server._waiting_for_worker -= 1
+                if not acquired:
+                    raise RuntimeError(
+                        "server shutting down: no execution slot")
+                # Transition: release ingress, hold execution.
+                state = server._slot_state
+                if getattr(state, 'ingress_held', False):
+                    server._ingress_slots.release()
+                    with server._active_lock:
+                        server._active_requests -= 1
+                    state.ingress_held = False
+                with server._active_lock:
+                    server._executing_requests += 1
+                state.execution_held = True
+
+            def _on_admission_released(self):
+                """Release execution slot and re-acquire ingress for retry.
+
+                Called from AdmissionHolder.release before a retry
+                backoff/cooldown wait.  The thread transitions back
+                to the ingress pool so the execution slot is available
+                for other admitted requests while this one waits.
+                """
+                state = server._slot_state
+                if getattr(state, 'execution_held', False):
+                    with server._active_lock:
+                        server._executing_requests -= 1
+                    server._execution_slots.release()
+                    state.execution_held = False
+                    # Re-acquire ingress for the retry wait.
+                    server._ingress_slots.acquire()
+                    with server._active_lock:
+                        server._active_requests += 1
+                    state.ingress_held = True
+
+        return _ExecutionTransitionHandler
 
     @property
     def active_requests(self) -> int:
-        """Requests currently holding a worker slot (admitted, unfinished)."""
+        """Requests currently holding an ingress slot (admitted or waiting).
+
+        Used by shutdown_runtime's bounded drain to wait for every
+        in-flight connection, including admission-waiting ones.
+        """
         with self._active_lock:
             return self._active_requests
 
     @property
     def worker_pool_snapshot(self) -> dict:
-        """Bounded, content-free snapshot of accepted HTTP worker use."""
+        """Bounded, content-free snapshot of execution worker pool use.
+
+        ``active`` counts requests past admission and holding an
+        execution slot (dispatching to a provider), not all handler
+        threads.  ``waiting_for_worker`` counts threads that have been
+        admitted but are waiting for an execution slot to open.
+        """
         with self._active_lock:
-            active = self._active_requests
+            active = self._executing_requests
             waiting = self._waiting_for_worker
         return {
             "available": True,
@@ -82,52 +208,73 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         }
 
     def process_request(self, request, client_address):
-        # Do not create unbounded request threads or immediately reset a
-        # burst of otherwise healthy clients. The serve loop waits in short,
-        # interruptible slices for a worker; excess sockets stay in the
-        # kernel's bounded listen backlog until capacity opens.
+        # Acquire an ingress slot (bounded, larger than execution).
+        # Admission-waiting requests hold ingress slots, NOT execution
+        # slots, so an eligible request on a different provider can
+        # proceed while another request waits for its own provider's
+        # capacity.  Excess sockets stay in the kernel's bounded listen
+        # backlog until an ingress slot opens.
         acquired = False
         waiting = False
         try:
             while not self._stopping.is_set():
-                if self._worker_slots.acquire(timeout=0.1):
+                if self._ingress_slots.acquire(timeout=0.1):
                     acquired = True
                     break
                 if not waiting:
                     with self._active_lock:
-                        self._waiting_for_worker += 1
+                        self._ingress_waiting += 1
                     waiting = True
         finally:
             if waiting:
                 with self._active_lock:
-                    self._waiting_for_worker -= 1
+                    self._ingress_waiting -= 1
         if not acquired:
             request.close()
             return
         with self._active_lock:
             self._active_requests += 1
+        import threading
+        t = threading.Thread(
+            target=self._process_request_thread,
+            args=(request, client_address),
+            name="admission-worker",
+            daemon=self.daemon_threads)
+        t.start()
+
+    def _process_request_thread(self, request, client_address):
+        state = self._slot_state
+        state.execution_held = False
+        state.ingress_held = True  # acquired in process_request
         try:
             request.settimeout(self._header_timeout)
-            super().process_request(request, client_address)
+            self.finish_request(request, client_address)
         except Exception:
-            with self._active_lock:
-                self._active_requests -= 1
-            self._worker_slots.release()
-            raise
+            self.handle_error(request, client_address)
+        finally:
+            # Release the execution slot if the handler acquired one
+            # via _on_admission_granted and did not release it (e.g.
+            # the handler finished normally without retrying).
+            if getattr(state, 'execution_held', False):
+                with self._active_lock:
+                    self._executing_requests -= 1
+                self._execution_slots.release()
+                state.execution_held = False
+            # Release the ingress slot if still held (admission was
+            # rejected or the handler never called _on_admission_granted).
+            if getattr(state, 'ingress_held', False):
+                with self._active_lock:
+                    self._active_requests -= 1
+                self._ingress_slots.release()
+                state.ingress_held = False
+            self.shutdown_request(request)
+
     def shutdown(self):
-        # Wake a serve loop waiting for a worker slot before asking the
+        # Wake a serve loop waiting for an ingress slot before asking the
         # stdlib loop to stop. Active workers remain daemonized and are
         # drained by shutdown_runtime's existing bounded lifecycle.
         self._stopping.set()
         return super().shutdown()
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            with self._active_lock:
-                self._active_requests -= 1
-            self._worker_slots.release()
 
 
 def runtime_capacity_snapshot(server: Any, controllers: Any) -> dict:
