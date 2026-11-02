@@ -40,6 +40,27 @@ def _address(
         return None
 
 
+def _canonical(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> str:
+    """Stable canonical textual form of an address, independent of Python.
+
+    ``ipaddress.ip_address(...).compressed`` renders an IPv4-mapped IPv6
+    address differently by interpreter version: 3.10 yields ``::ffff:7f00:1``
+    while 3.11+ yields ``::ffff:127.0.0.1``. That makes ``source_ip`` /
+    ``peer_address`` unstable as a cross-version identifier and breaks the
+    dashboard's ``source_ip`` filter when it compares a canonicalized caller
+    value against the stored form. Force IPv4-mapped addresses into the
+    dotted-quad ``::ffff:<v4>`` spelling (the 3.11+ canonical form) so every
+    interpreter produces the same string. Native IPv4 and IPv6 addresses are
+    unchanged by ``compressed``.
+    """
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        return "::ffff:{}".format(mapped)
+    return address.compressed
+
+
 def _in_network(
     address: ipaddress.IPv4Address | ipaddress.IPv6Address,
     network: ipaddress.IPv4Network | ipaddress.IPv6Network,
@@ -82,7 +103,7 @@ def source_attribution(
     if peer is None or not 1 <= port <= 65535:
         return result
 
-    peer_text = peer.compressed
+    peer_text = _canonical(peer)
     result.update(peer_address=peer_text, peer_port=port)
     networks = []
     try:
@@ -113,7 +134,7 @@ def source_attribution(
             if not is_trusted:
                 source = hop
                 break
-        result.update(source_ip=source.compressed,
+        result.update(source_ip=_canonical(source),
                       source_ip_evidence="trusted_proxy")
         return result
 
