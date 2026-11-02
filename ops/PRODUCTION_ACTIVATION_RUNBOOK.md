@@ -15,7 +15,7 @@ runbook is its executable form.
 |---|---|
 | Live unit | `fi-gateway.service` (user unit) |
 | Live listener | `127.0.0.1:18769` |
-| Live PID at time of writing | 19770 |
+| Live PID | verify with `systemctl --user show fi-gateway.service -p MainPID` immediately before acting; the value changes when the host reboots or the unit restarts |
 | Current release (rollback) | `/home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8` |
 | Current release state | health 200, liveness 200 healthy, **readiness 503** (`admission_state_unavailable`, numeric routes `"0".."6"`) |
 | Candidate source | the commit recorded in the qualification report for the candidate you are activating |
@@ -143,7 +143,16 @@ systemctl --user status fi-gateway.service --no-pager
 curl -s -o /dev/null -w "health=%{http_code}\n" http://127.0.0.1:18769/__fi_gateway_status
 curl -s -w "\n" http://127.0.0.1:18769/__fi_gateway_liveness
 curl -s -w "\n" http://127.0.0.1:18769/__fi_gateway_readiness
+python3 ops/probe_production_state.py
 ```
+
+`ops/probe_production_state.py` is a read-only observation probe: it GETs
+only liveness and readiness, compares the running release identity against
+the current source, and classifies the result. It sends no inference
+traffic and mutates nothing. Add `--status-key` (or export
+`LOCUS_STATUS_API_KEY`) so the running release identity is available;
+without it the probe reports the identity as unavailable rather than
+guessing, and staleness cannot be assessed.
 
 The gate PASSES only when ALL of these hold:
 
@@ -158,6 +167,10 @@ The gate PASSES only when ALL of these hold:
   `source_commit` and `release_id` equal to the manifest's `release_id`.
   A receipt reporting `unknown` for either FAILS the gate.
 - `runtime_publication.ready` is true with no `failed_effects`
+- `ops/probe_production_state.py` reports `verdict=HEALTHY` (exit 0).
+  `DEGRADED_READINESS`, `STALE_RELEASE`, `UNREACHABLE` or `UNKNOWN` all
+  fail the gate. `STALE_RELEASE` in particular means the running release
+  is not the qualified candidate.
 
 Do not send any inference request until this gate passes.
 
@@ -212,6 +225,7 @@ reactivating traffic.
   dependency revision, PID
 - gateway wheel and `runaway_guard` wheel SHA-256 digests
 - readiness and liveness response bodies (content-free)
+- the `ops/probe_production_state.py` verdict and JSON observation document
 - the bounded observation's request count, terminal outcome categories and
   accounting-anomaly count
 - the rollback release's receipt, unchanged
