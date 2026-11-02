@@ -99,7 +99,12 @@ endpoint still gated (401/403) without the status credential.
    dispatchable routes and available admission snapshots. Check authenticated
    status for expected limits and route state. Run only request-free status
    probes until this gate passes.
-5. Resume admissions. Observe content-free route evidence and terminal
+5. Require `python3 ops/probe_production_state.py` to report `verdict=HEALTHY`
+   (exit 0). The probe is read-only: it GETs only liveness and readiness and
+   compares the running release identity against the current source. Any
+   other verdict fails the gate — `STALE_RELEASE` in particular means the
+   running release is not the qualified candidate.
+6. Resume admissions. Observe content-free route evidence and terminal
    outcomes for the first operator-approved bounded workload. Confirm no
    unexpected route, credential, or readiness failures before closing the
    window.
@@ -109,6 +114,7 @@ endpoint still gated (401/403) without the status credential.
 - One service PID owns the listener and reports the qualified release identity.
 - Health and liveness are healthy; readiness is 200 and lists expected
   dispatchable routes by name.
+- The production-state probe reports `HEALTHY`.
 - Effective sanitized runtime configuration matches the reviewed identity,
   routing, credential/account isolation, and capacity profile.
 - Admission drains cleanly; control-socket pause/resume works; request evidence
