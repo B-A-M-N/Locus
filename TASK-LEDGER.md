@@ -1023,3 +1023,56 @@ This section supersedes the earlier “active process absent” observation abov
 - Credential, dashboard-control, config, and SeqPass recipient modules: **188 passed, 1 skipped** in 42.91s after the manager-owner enforcement refactor. The skip is `test_actual_seqpass_go_adapter_round_trips_through_gateway_recipient`, explicitly requiring external `SEQPASS_REPO`; all loopback Unix-socket tests ran under sandbox escalation.
 - Added regressions for default hardened rejection, explicit unverified policy, Locus-only setting parsing, SeqPass rejection before credential mutation, and policy refresh from the active configuration snapshot. Impact-group path checks for `security` and `handler_scope` and `git diff --check` passed.
 - Independent read-only review first found the SeqPass bypass and stale `handler.config` read, then verified closure after refactoring: the recipient callback follows `active_generation_config(handler)`, passes policy to the credential owner, and that owner blocks changed values before writes; replay and exact-value acknowledgement are non-mutating, and `reconcile` remains read-only. No live provider calls or secret reads occurred.
+
+### 2026-11-02 P0/P1 remediation and release convergence
+
+Start commit `68c99b7`; final commit recorded at qualification freeze.
+Three work packages plus an adversarial review and an independent
+import-integrity repair were integrated on `feat/security-principal`.
+
+| Finding | Evidence and disposition |
+|---|---|
+| `active_requests` measured ingress-slot ownership, not all unfinished request handlers; shutdown drained on ingress occupancy, so an admitted execution could outlive the drain. | **FIXED.** An authoritative request-inflight counter now spans acceptance through terminal cleanup, alongside the separate ingress and execution counters. Shutdown waits on total unfinished requests. Final settlement no longer reacquires ingress. Retry ingress reacquisition is bounded and cancellation/deadline aware. Exactly-once semaphore release and ticket settlement hold on every exit path, and the durable ledger claim is retained while a worker remains active after bounded shutdown. Failing-first: 7 of the 9 new lifecycle tests fail against the pre-fix code, covering all six mandated scenarios. **217 passed** in the affected group under both /usr/bin/python3 (3.10.12) and python3 (3.11.15). |
+| A fault during `_admit`'s local bookkeeping stranded the already-committed shared reservation and left partially applied local counters, leaving the controller permanently at capacity with no ticket able to release it. | **FIXED.** `_admit` binds the reservation to its ticket before any local mutation and wraps the whole post-reservation window in a transaction that rolls back all local state and releases the shared reservation exactly once. Independently reproduced as a capacity strand before the fix (controller `active_upstream=1`, shared `gateway_active=1`); clean after. A competing unintegrated implementation that covered only the bookkeeping block was rejected because it left capacity leaked on a route-probe fault. |
+| The rollback restored only two `_client_total` keys, so an LRU victim evicted and folded into the aggregate was permanently lost. | **FIXED.** The rollback snapshots and restores the whole dict, still by restore rather than decrement. `_client_total` feeds only `get_status()["client_totals"]` (observability statistics), so this is stats accuracy rather than a capacity or spend-enforcement leak. |
+| The rollback swallowed a `shared_budget.release()` fault and cleared the only handle to the shared slot, hiding the fault behind a bare except. | **FIXED.** The rollback now mirrors `release()`: a pre-commit release fault propagates chained to the admission fault with the ticket's handle retained so the release stays retryable, and the handle is cleared only once the release commits. |
+| A snapshot that omits the drain key was reported as dispatchable, contradicting the rule that an unavailable admission snapshot makes serving readiness false. | **FIXED.** An incomplete admission snapshot is again an incomplete snapshot and is reported unavailable. The original live false-503 was a separate defect — the real controller map is a `MappingProxyType`, which is a `Mapping` but not a `dict`, so it fell into the `enumerate()` branch and produced numeric routes "0".."6". Treating `Mapping` correctly resolves it without weakening the drain-key rule. |
+| Dashboard query parsing and source-attribution canonicalisation behaved differently on Python 3.10 than on 3.11. | **FIXED.** Query parsing is now version-independent on an empty query string, and source attribution uses a stable IPv4-mapped canonical form across versions. The earlier Python 3.10 failures were a genuine compatibility defect, not an unsupported interpreter. |
+| `ops/launch_locus.py` crashed at startup with `ImportError` because `gateway.config_routes` and `gateway.config` imported each other at module level. | **FIXED.** Three circular-import cycles were broken (config_routes, config_file, http_precommit_gate/watchdog) with no constant, type, or policy duplicated. Independently reproduced: the launcher's own import order failed before the fix and succeeds after. The live gateway was unaffected because it runs from an immutable release snapshot. |
+
+#### Adversarial review dispositions
+
+One DeepSeek V4 Flash reviewer attacked the integrated diff against the
+binding contracts and was required to produce concrete failure paths, not
+hypotheses.
+
+- WP-A execution-lifecycle claims and WP-C readiness/identity claims:
+  **VERIFIED NON-ISSUE** under direct attack. The inflight counter was
+  stress-probed under concurrency and does not drift; exactly-once release
+  held under concurrent `release()` calls; lock ordering has no cycle;
+  shutdown and ledger fencing behave as specified.
+- WP-B rollback completeness: one confirmed P2 (the `_client_total` victim
+  loss) and one confirmed P2 (the swallowed release fault), both FIXED as
+  above. A third raised hypothesis about unrestored model rate-limit state
+  was **REFUTED**: `_touch_model` -> `_evict_model_state` only evicts a model
+  that passes `_model_state_protected`, so there is no cooldown or recovery
+  state to forget.
+- Not independently exercised: live-provider behavior, live credential
+  isolation paths, and ambiguous-execution/replay against a real upstream.
+
+#### Qualification evidence
+
+Full candidate qualification and all three endurance gates pass against the
+frozen source, with `MISSING_GATES: none`. The five-minute
+admission/transport/streaming mixed-provider soak runs entirely against
+loopback mock upstreams on 127.0.0.1 with synthetic credentials; it
+contacts no real provider. The twelve-client profile reports a Jain
+completion-rate fairness index of 1.0 with zero rejections and zero errors.
+This is synthetic evidence. It does not establish live provider latency,
+live credential isolation, or live upstream behavior.
+
+#### Operational status
+
+The running gateway was not restarted, reconfigured, or otherwise
+disrupted; it serves 127.0.0.1:18769 from an immutable release snapshot
+separate from this checkout, and no live provider request was sent.
