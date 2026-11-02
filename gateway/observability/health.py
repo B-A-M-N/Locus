@@ -132,9 +132,16 @@ def operational_health_snapshot(
             # dispatchable, so fail closed rather than declare it ready.
             unavailable_routes.append(str(name))
             continue
-        # A Mapping snapshot is assessable. Absence of a key is NOT evidence of
-        # non-dispatchability: default draining/shutting_down to False and
-        # report the route unavailable only for a genuine dispatch withdrawal.
+        if "draining" not in status:
+            # An INCOMPLETE admission snapshot is not evidence that the route is
+            # dispatchable: the contract says an unavailable admission snapshot
+            # makes serving readiness false. A status Mapping that omits the
+            # drain keys cannot be assessed, so fail closed on it. This does NOT
+            # reintroduce the live false-503: AdmissionController.get_status()
+            # always returns "draining", and the live defect was the
+            # enumerate() branch above, not this rule.
+            unavailable_routes.append(str(name))
+            continue
         if bool(status.get("shutting_down", False)):
             shutting_down_routes.append(str(name))
         if bool(status.get("draining", False)):
