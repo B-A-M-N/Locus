@@ -277,7 +277,13 @@ class CoordinatorCredentialsMixin(CoordinatorCredentialBindingMixin):
 
         # The upstream attempt is over: release BEFORE the wait so the
         # slot is usable by other requests during backoff/cooldown.
-        admission.release()
+        # The release also runs the retry worker transition, which parks
+        # this thread in the ingress pool for the wait.  Pass the
+        # cancellation signal and the retry deadline so that park ends
+        # promptly when the client disconnects or the retry budget is
+        # exhausted, instead of waiting out the pool.
+        admission.release(cancel_check=cancel_check,
+                          retry_deadline_s=retry_deadline_s)
         try:
             logical.transition(
                 RequestState.QUEUED,

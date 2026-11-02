@@ -1,7 +1,37 @@
 """Request-scoped admission ticket ownership."""
 from __future__ import annotations
 
+import inspect
 from typing import Any, Optional
+
+
+def _accepts_park_bounds(hook: Any) -> bool:
+    """Whether a retry-transition hook can receive the park bounds.
+
+    The transition hook is duck-typed: the server's wrapper accepts
+    ``cancel_check`` and ``retry_deadline_s``, but a handler (or a test
+    double) may define a no-argument hook.  Inspect the signature rather
+    than guessing, so an existing no-arg hook keeps working and a
+    bounds-aware hook receives them.
+
+    A hook whose signature cannot be inspected (a C builtin, or a
+    ``**kwargs``-less callable with an opaque signature) is treated as
+    NOT accepting the bounds: the server's wrapper is the only hook in
+    production, and it accepts them.
+    """
+    try:
+        signature = inspect.signature(hook)
+    except (TypeError, ValueError):
+        return False
+    for parameter in signature.parameters.values():
+        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if parameter.name in ("cancel_check", "retry_deadline_s"):
+            if parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                  inspect.Parameter.KEYWORD_ONLY):
+                return True
+    return False
+
 
 class AdmissionHolder:
     """Owns one logical request's current admission ticket.
@@ -71,7 +101,9 @@ class AdmissionHolder:
             ticket, "_budget_credential", "")
 
     def release(self, *, cancelled: bool = False,
-                transition: bool = True) -> None:
+                transition: bool = True,
+                cancel_check: Any = None,
+                retry_deadline_s: Any = None) -> None:
         """Release the held ticket; optionally run the retry transition.
 
         Two independent concerns.  Concern A -- the admission-ticket
@@ -88,6 +120,15 @@ class AdmissionHolder:
         ``transition=False`` so it NEVER re-acquires ingress capacity and
         can never block on it -- the worker slot, if any, is balanced by
         the terminal execution cleanup, not here.
+
+        ``cancel_check`` and ``retry_deadline_s`` bound that ingress
+        park.  The retry caller owns both (it already consults them for
+        the backoff and the re-admission), so passing them here lets the
+        park end promptly on client cancellation or an exhausted retry
+        budget instead of waiting out the pool.  Both are optional: when
+        they are absent the server's transition hook falls back to the
+        handler's own disconnect probe, and shutdown still bounds the
+        park.
 
         The two concerns are independently correct: a transition fault
         after the ticket release propagates (observable -- defect 5) while
@@ -116,7 +157,15 @@ class AdmissionHolder:
         # the terminal execution cleanup.  Never swallowed.
         release_hook = getattr(self._handler, "_on_admission_released", None)
         if callable(release_hook):
-            release_hook()
+            # The hook is duck-typed: the server's transition wrapper
+            # accepts the park bounds, but a handler may define a
+            # no-argument hook.  Pass the bounds only when the hook can
+            # take them, so an existing no-arg hook keeps working.
+            if _accepts_park_bounds(release_hook):
+                release_hook(cancel_check=cancel_check,
+                             retry_deadline_s=retry_deadline_s)
+            else:
+                release_hook()
 
     def close_logical(self) -> None:
         """Close the request-owned logical ticket, if any.
