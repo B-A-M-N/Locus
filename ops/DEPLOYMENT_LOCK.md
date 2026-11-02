@@ -43,7 +43,10 @@ to test its changes.
   `/home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8`
   with the pinned `runaway_guard` 0.1.0 dependency.
 - Startup on isolated port 18770 returned HTTP 200 from the health endpoint.
-  The production listener is active on 127.0.0.1:18769 (PID 19770) and its
+  The production listener is active on 127.0.0.1:18769 (PID 19770 at the time
+  of that deployment; the PID changes on reboot and is not a stable identity —
+  check `systemctl --user show fi-gateway.service -p MainPID` immediately
+  before acting) and its
   health endpoint returned `ok`. No live provider request was sent.
 - Deployment evidence is recorded in the release directory's
   `deployment_receipt.json`. The runtime startup log reported commit and
@@ -141,3 +144,35 @@ before any cutover; the working tree remains uncommitted and undeployed.
 
 Do not restart production from an uncommitted tree. Freeze, commit, qualify,
 then perform one controlled deployment.
+
+## Qualified candidate awaiting activation (2026-11-02)
+
+The candidate on branch `feat/security-principal` is **source-qualified and
+deployable**. It has NOT been activated: live activation requires operator
+authorization and a separately approved cutover.
+
+- Qualification level: `locally release-qualified-with-skips` (candidate) and
+  `locally release-qualified` (endurance). All 11 candidate gates and all 3
+  endurance gates passed; `missing_or_unqualified_gates: []`. The authoritative
+  identity is the `source_identity` recorded in
+  `.qualification/reports/latest-candidate.json` and
+  `.qualification/reports/latest-endurance.json`, which carry the **same** value
+  and therefore cover exactly the same source tree.
+- One optional skip: the cross-repository SeqPass integration
+  (`SEQPASS_REPO` is unset). Zero required skips. The soak results are
+  **synthetic** (loopback mocks) and do not qualify live-provider latency.
+- `deployment_qualified` is `false` in the reports by design: it records that
+  no authorized production deployment has occurred, not that the source
+  failed a gate.
+- The live service still runs the **rollback** release
+  `e41b70da298f7098768b413f24343fe386ec65e8` from
+  `/home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8`.
+  Its readiness is 503 with `admission_state_unavailable` because that release
+  predates the admission snapshot type fix; the current source reaches
+  readiness 200 in isolation. The rollback remains a valid restoration point
+  but is NOT a readiness-qualified release.
+- Activation procedure, drain/restart window, readiness gate, evidence to
+  record, and rollback steps: `ops/PRODUCTION_ACTIVATION_RUNBOOK.md`. The
+  `locus pause` drain is process-global and in-memory and does **not** survive
+  the restart, so the runbook requires an external ingress control across that
+  window.
