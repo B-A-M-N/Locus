@@ -213,6 +213,14 @@ class ReleaseManifestTests(unittest.TestCase):
         env.pop("LOCUS_BUILD_COMMIT", None)
         env.pop("LOCUS_RELEASE_ID", None)
         env["PYTHONPATH"] = str(snapshot)
+        # An immutable release has no Git metadata of its own. Point GIT_DIR
+        # at a path that cannot exist so the resolution FAILS for that
+        # reason alone, instead of depending on whether some ancestor
+        # directory of the temporary tree happens to be a Git repository.
+        # (A checkout that contains the test file IS inside a repository,
+        # and the ambient discovery would otherwise find the checkout's
+        # commit and make the precondition below non-deterministic.)
+        env["GIT_DIR"] = os.path.join(str(self.state), "no-such-git-dir")
         probe = (
             "import sys; sys.path.insert(0, %r);"
             "from gateway.runtime.deployment_identity import"
