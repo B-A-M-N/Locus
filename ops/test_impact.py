@@ -95,6 +95,8 @@ GROUPS = {
         "focus": "usage provenance, spend preflight, persistence, and uncertain recovery",
         "tests": (
             "test_gateway_accounting.py",
+            "test_wp_e_accounting.py",
+            "test_wp_h_attempt_correlation.py",
             "test_input_token_quota.py",
             "test_gateway_runtime_execute.py",
             "test_gateway_runtime_coordinator_execute.py",

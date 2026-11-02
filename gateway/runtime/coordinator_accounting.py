@@ -82,7 +82,11 @@ class CoordinatorAccountingMixin:
         service = self._accounting_service(plan)
         if service is None:
             return None
-        return service.record_attempt(observation, attempt_id=attempt_id)
+        return service.record_attempt(
+            observation,
+            attempt_id=attempt_id,
+            logical_id=getattr(plan, "logical_request_id", "") or "",
+        )
 
     def note_attempt_dispatch(
         self, plan: RequestPlan, *, attempt_id: str, reservation: Any = None
@@ -127,6 +131,7 @@ class CoordinatorAccountingMixin:
                 getattr(reservation, "client_identity", None)
                 or getattr(plan, "client_identity", None)
             ),
+            logical_id=getattr(plan, "logical_request_id", None) or None,
             estimated_input_tokens=getattr(
                 reservation, "estimated_input_tokens", None),
         )

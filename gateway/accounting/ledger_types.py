@@ -26,6 +26,7 @@ class SpendEntry:
     wasted: bool
     recorded_at: datetime
     attempt_id: str = ""  # physical attempt name; "" means unattributed
+    logical_id: str = ""  # logical request id; "" means unattributed
 
     def to_json(self) -> str:
         """Serialized form. Must contain identity references only."""
@@ -187,6 +188,7 @@ def _canonical_key(entry: SpendEntry) -> tuple:
         bool(entry.priced),
         entry.price_version,
         encode_usage_detail(entry.observation),
+        entry.logical_id or "",
     )
 
 
@@ -253,6 +255,7 @@ def _row_to_entry(row) -> SpendEntry:
         price_version,
         recorded_at_text,
         usage_detail,
+        logical_id,
     ) = row
     recorded_at = _parse_stored_ts(recorded_at_text)
     cost = None if cost_text is None else Decimal(cost_text)
@@ -284,4 +287,5 @@ def _row_to_entry(row) -> SpendEntry:
         wasted=bool(wasted),
         recorded_at=recorded_at,
         attempt_id=attempt_id if attempt_id else "",
+        logical_id=logical_id if logical_id else "",
     )

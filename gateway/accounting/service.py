@@ -375,6 +375,7 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
         observation: UsageObservation,
         *,
         attempt_id: str = "",
+        logical_id: str = "",
     ) -> SpendEntry:
         """Persist one physical attempt with its actual observed usage.
 
@@ -421,6 +422,7 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
             wasted=observation.wasted,
             recorded_at=observation.timestamp,
             attempt_id=attempt_id,
+            logical_id=logical_id or "",
         )
         record = getattr(self._ledger, "record_idempotent", None)
         if callable(record):
