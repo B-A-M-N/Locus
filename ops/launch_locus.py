@@ -106,9 +106,21 @@ def publish_release_identity():
 
 
 def bootstrap_repo_import_path():
-    """Make gateway imports work when launched from the home shim."""
-    if REPO not in sys.path:
-        sys.path.insert(0, REPO)
+    """Make gateway imports work when launched from the home shim.
+
+    The managed release directory must be the FIRST entry on sys.path, so
+    the running source is the tree this launcher ships. `REPO` can already
+    be present (a PYTHONPATH entry, or a repeated bootstrap), and simply
+    leaving it where it is lets another path -- notably the empty string,
+    which resolves against the current working directory -- win the import
+    and shadow the release. That would make the running source a DIFFERENT
+    tree than the one the manifest describes, and the identity check in
+    publish_release_identity() would then (correctly) withhold the
+    identity. So REPO is moved to the front rather than merely added.
+    """
+    while REPO in sys.path:
+        sys.path.remove(REPO)
+    sys.path.insert(0, REPO)
 
 # systemd LoadCredential= entries are private, read-only files in
 # $CREDENTIALS_DIRECTORY. Each provider identity has its own file so staging,

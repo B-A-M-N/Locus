@@ -61,6 +61,7 @@ from gateway.providers.base import (
 )
 from gateway.routing import EDGE_REJECTION_MARKERS
 from gateway.providers.openai_compatible import _nested_cached_tokens
+from gateway.security.headers import provider_extra_headers_allowed
 
 ANTHROPIC_MESSAGES_PATH = "/v1/messages"
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
@@ -274,7 +275,7 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
         headers["Accept-Encoding"] = "identity"
         headers.update(self.outbound_extra_headers())
         for name, value in self.config.extra_default_headers.items():
-            if name.lower() != "user-agent":
+            if name.lower() != "user-agent" and provider_extra_headers_allowed(name):
                 headers.setdefault(name, value)
         return headers
 

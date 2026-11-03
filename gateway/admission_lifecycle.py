@@ -248,6 +248,11 @@ class AdmissionLifecycleMixin:
                             model, "unobserved"
                         ),
                         "latency_baseline_basis": "rolling_median",
+                        # The baseline window admits only observations that
+                        # were not themselves degraded, so sustained latency
+                        # pressure cannot raise the reference until the
+                        # degradation becomes invisible.
+                        "latency_baseline_population": "non_degraded_samples",
                         "latency_samples": len(self._model_latency_samples.get(model, ())),
                         "latency_normalized_observations": self._latency_observation_count(
                             model, "normalized"),

@@ -1315,6 +1315,102 @@ class TestProductionLogicalRPMWiring(SharedBudgetTestBase):
         self.assertEqual(entry.queue_wait_ms, 0.0)
         self.assertEqual(entry.queue_rejection_reason, "client_rate_limit")
 
+    def test_queue_wait_never_exceeds_admission_wait(self):
+        """Queue exposure is a SUBSET of admission acquisition, so the
+        reported queue wait can never exceed the reported admission wait.
+
+        Both figures are wall-clock measurements taken after the admission
+        completes. Reading the two clocks in the wrong order let a
+        scheduling gap between the reads inflate ``queue_wait_ms`` past
+        ``admission_wait_ms`` -- an impossible ordering that intermittently
+        failed the evidence assertions above.
+        """
+        from gateway.admission import AdmissionController
+        from gateway.observability.logentry import RequestLogEntry
+
+        controller = AdmissionController(_rpm_config(max_concurrent_global=1))
+        host = _CoordinatorHost(controller)
+        held = controller.acquire("holder", model="m", timeout=1)
+        self.assertIsNotNone(held)
+        entry = RequestLogEntry()
+        result = []
+        waiter = threading.Thread(target=lambda: result.append(
+            host._admit_request(entry, "waiter", 1, "m", 2.0,
+                                result_diagnostic={})))
+        waiter.start()
+        deadline = time.monotonic() + 1
+        while not getattr(controller, "_queue", ()) and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertTrue(controller._queue)
+        time.sleep(0.02)
+        controller.release("holder", 1, "m", ticket=held)
+        waiter.join(timeout=2)
+
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(len(result), 1)
+        self.assertIsNotNone(result[0])
+        self.assertTrue(entry.entered_queue)
+        queue_wait_ms = float(entry.queue_wait_ms or 0.0)
+        self.assertGreaterEqual(
+            float(entry.admission_wait_ms), queue_wait_ms,
+            "queue exposure exceeded the admission wait that contains it")
+        controller.release("waiter", 1, "m", ticket=result[0])
+
+    def test_queue_wait_never_exceeds_admission_wait_under_injected_clock(self):
+        """The subset invariant must survive an INJECTED controller clock.
+
+        ``AdmissionController`` accepts an injectable ``clock`` so admission
+        deadlines, cooldowns and queue timing are deterministic under test.
+        The controller records the queue-entry instant with THAT clock, so
+        the queue wait can only be measured against it. If the admission
+        wait is measured against a different clock (``time.monotonic()``),
+        the two figures are not comparable and the queue wait can exceed
+        the admission wait that contains it -- an impossible ordering, and
+        one that a deterministic harness (which advances its own clock)
+        produces immediately.
+
+        Both figures must therefore be taken in ONE clock domain.
+        """
+        from gateway.admission import AdmissionController
+        from gateway.observability.logentry import RequestLogEntry
+
+        # A deterministic harness clock with its own epoch, advanced by the
+        # test to simulate time spent waiting in the queue.
+        now = [100.0]
+        controller = AdmissionController(
+            _rpm_config(max_concurrent_global=1), clock=lambda: now[0])
+        host = _CoordinatorHost(controller)
+        held = controller.acquire("holder", model="m", timeout=1)
+        self.assertIsNotNone(held)
+        entry = RequestLogEntry()
+        result = []
+        waiter = threading.Thread(target=lambda: result.append(
+            host._admit_request(entry, "waiter", 1, "m", 10.0,
+                                result_diagnostic={})))
+        waiter.start()
+        deadline = time.monotonic() + 1
+        while not getattr(controller, "_queue", ()) and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertTrue(controller._queue)
+        # Three seconds of queue exposure on the injected clock. The real
+        # elapsed wall time here is a few milliseconds.
+        now[0] += 3.0
+        controller.release("holder", 1, "m", ticket=held)
+        waiter.join(timeout=2)
+
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(len(result), 1)
+        self.assertIsNotNone(result[0])
+        self.assertTrue(entry.entered_queue)
+        queue_wait_ms = float(entry.queue_wait_ms or 0.0)
+        self.assertGreater(
+            queue_wait_ms, 1000.0,
+            "the injected clock did not drive the queue wait measurement")
+        self.assertGreaterEqual(
+            float(entry.admission_wait_ms), queue_wait_ms,
+            "queue exposure exceeded the admission wait that contains it")
+        controller.release("waiter", 1, "m", ticket=result[0])
+
     def test_queue_evidence_starts_only_after_actual_queue_insertion(self):
         from gateway.admission import AdmissionController
         from gateway.observability.logentry import RequestLogEntry

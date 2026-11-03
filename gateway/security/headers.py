@@ -52,14 +52,35 @@ _COOKIE_HEADERS = frozenset({"cookie", "cookie2", "set-cookie"})
 _CLIENT_CREDENTIAL_HEADERS = frozenset({"authorization", "x-api-key"})
 
 #: Headers a provider `extra_headers` mapping may never claim.
-#: Authentication, transport-owned, and gateway-control headers are
-#: always applied by the gateway itself, after extras.
+#: Authentication, transport-owned, gateway-control, and cookie headers are
+#: always applied by the gateway itself, after extras. Cookies are included
+#: because the client path deliberately strips them: a cookie is a session
+#: credential, and the outbound policy is deny-by-default, so no metadata
+#: mapping may reintroduce a header class the client path refuses to
+#: forward. This keeps ONE rule for the whole gateway->upstream hop.
 _PROTECTED_OUTBOUND_HEADERS = frozenset(
     set(_CLIENT_CREDENTIAL_HEADERS)
     | set(MANAGED_HEADERS)
     | set(HOP_BY_HOP_HEADERS)
+    | set(_COOKIE_HEADERS)
     | {"connection", "accept-encoding", "host", "proxy-authorization"}
 )
+
+
+def provider_extra_headers_allowed(name: str) -> bool:
+    """Whether a provider metadata mapping may claim this header name.
+
+    The shared owner of the outbound policy. Adapters that apply their own
+    metadata outside :func:`build_outbound_headers` use this so there is
+    exactly one rule for what may cross the gateway->upstream hop.
+    """
+    try:
+        lowered = str(name).lower()
+    except Exception:
+        return False
+    if lowered.startswith(GATEWAY_HEADER_PREFIXES):
+        return False
+    return lowered not in _PROTECTED_OUTBOUND_HEADERS
 
 #: How a MANAGED upstream credential is injected into the outbound headers.
 #: The values mirror gateway.providers.base.AuthScheme but are declared

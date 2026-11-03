@@ -334,23 +334,43 @@ class AdmissionOutcomesMixin:
                         self._model_ewma_latency[model_key] = (
                             latency if previous is None else alpha * latency + (1 - alpha) * previous
                         )
-                        # Baseline = rolling median of recent normalized
-                        # samples (seconds per output token from ACTUAL
-                        # usage), not the first sample ever observed.
+                        # Baseline = rolling median of the samples observed
+                        # while the model was NOT degraded (seconds per output
+                        # token from ACTUAL usage), not the first sample ever
+                        # observed and not a median over degraded samples.
                         # Raw service seconds live in the separate
                         # service series and never reach this median.
                         # (Queue wait is excluded upstream of here: if it
                         # leaked in, congestion would inflate the EWMA,
                         # contract the limit, deepen the queue, and
                         # never recover.)
+                        #
+                        # A degraded observation is NOT admitted to the
+                        # baseline window. Admitting it lets sustained
+                        # degradation ratchet the baseline up to the degraded
+                        # level, which silently retires the very signal that
+                        # detected it: the ratio collapses back to ~1,
+                        # ``degraded`` goes False, and the growth gate reopens
+                        # until the limit is at the ceiling again while the
+                        # provider is still degraded. The baseline is the
+                        # healthy reference; it only moves on healthy evidence.
                         samples = self._model_latency_samples.setdefault(
                             model_key,
                             deque(maxlen=max(1, self.config.latency_baseline_window)),
                         )
-                        samples.append(latency)
                         self._bump_latency_observations(model_key, "normalized")
                         ordered = sorted(samples)
-                        baseline = ordered[len(ordered) // 2]
+                        baseline = ordered[len(ordered) // 2] if ordered else 0.0
+                        degraded = (
+                            len(samples) >= max(1, self.config.latency_baseline_min_samples)
+                            and baseline > 0
+                            and self._model_ewma_latency.get(model_key, float("inf"))
+                            > baseline * self.config.latency_contraction_ratio
+                        )
+                        if not degraded:
+                            samples.append(latency)
+                            ordered = sorted(samples)
+                            baseline = ordered[len(ordered) // 2]
                         self._model_latency_baseline[model_key] = baseline
                         self._touch_model(model_key)
                         # ``degraded`` is the independent signal: reliable
@@ -358,12 +378,6 @@ class AdmissionOutcomesMixin:
                         # regardless of the hold-down. ``contract`` additionally
                         # folds in the hold so a second contraction is rate-limited
                         # by ``latency_contraction_hold_seconds``.
-                        degraded = (
-                            len(samples) >= max(1, self.config.latency_baseline_min_samples)
-                            and baseline > 0
-                            and self._model_ewma_latency.get(model_key, float("inf"))
-                            > baseline * self.config.latency_contraction_ratio
-                        )
                         contract = (
                             degraded
                             and now - self._model_last_contraction.get(

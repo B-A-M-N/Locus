@@ -238,12 +238,21 @@ class ReleaseManifestTests(unittest.TestCase):
                          "precondition: an un-staged snapshot has no commit")
 
         # With the launcher publishing the manifest, the receipt is truthful.
+        # The launcher resolves its imports the way it does in production:
+        # the release directory it manages is placed FIRST on sys.path, so
+        # the running source IS the snapshot. Without that, the import
+        # resolves to the ambient checkout (sys.path[0] is the working
+        # directory for `python -c`), the launcher compares the manifest
+        # against a DIFFERENT tree than the one it ships, and it correctly
+        # withholds the identity -- which made this test assert on the
+        # developer's working tree rather than on the release.
         publish = (
             "import importlib.util, os, sys;"
             "spec = importlib.util.spec_from_file_location('l', %r);"
             "m = importlib.util.module_from_spec(spec);"
             "spec.loader.exec_module(m);"
             "m.REPO = %r;"
+            "m.bootstrap_repo_import_path();"
             "m.publish_release_identity();"
             "from gateway.runtime.deployment_identity import"
             " startup_build_identity, build_deployment_receipt;"

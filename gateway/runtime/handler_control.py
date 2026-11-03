@@ -194,9 +194,8 @@ class GatewayControlMixin:
     def _authorize_control_endpoint(self) -> bool:
         """The status credential gate, shared by the new control endpoints.
 
-        UNCONDITIONALLY authenticated (unlike _handle_status, which gates only
-        when some environment is in authenticated identity mode): a mutating
-        or diagnostic control endpoint must never be answerable without the
+        UNCONDITIONALLY authenticated, like _handle_status: a mutating or
+        diagnostic control endpoint must never be answerable without the
         credential, whatever the identity mode.
         """
         presented = (self.headers.get(GATEWAY_STATUS_HEADER, "")

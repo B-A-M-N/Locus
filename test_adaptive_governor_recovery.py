@@ -208,6 +208,77 @@ class AdaptiveGovernorRecoveryTests(unittest.TestCase):
         finally:
             ctl.close()
 
+    def test_sustained_degradation_does_not_raise_the_baseline(self):
+        """(f) THE defect: a SUSTAINED degradation must not ratchet the
+        rolling baseline up to the degraded level and thereby retire its own
+        detection signal.
+
+        The baseline is the reference the degraded signal is measured
+        against. If degraded observations were admitted into the baseline
+        window, a long enough degraded run drags the median up to the
+        degraded rate; the EWMA/baseline ratio then collapses back toward
+        1.0, ``degraded`` goes False, the growth gate reopens, and the
+        per-model limit climbs back to the ceiling while the provider is
+        still measurably slow.
+
+        The baseline window therefore admits only observations that were
+        NOT themselves degraded: the baseline is the healthy reference, and
+        it moves only on healthy evidence.
+        """
+        clock = Clock()
+        ctl = AdmissionController(_config(), clock=clock)
+        try:
+            model = "muse"
+            key = ctl._model_key(model)
+            self._healthy_series(clock, ctl, model=model, n=40)
+            healthy_baseline = ctl._model_latency_baseline[key]
+            self.assertGreater(healthy_baseline, 0)
+            self.assertEqual(ctl._model_limit(model), 8)
+
+            # Sustained degradation far longer than the baseline window
+            # (32 samples): the degraded run must not raise the baseline.
+            self._degraded_series(clock, ctl, model=model, n=200)
+
+            self.assertAlmostEqual(
+                ctl._model_latency_baseline[key], healthy_baseline,
+                places=9,
+                msg="sustained degradation ratcheted the baseline up")
+            ratio = self._normalized_ratio(ctl)
+            self.assertIsNotNone(ratio)
+            assert ratio is not None
+            self.assertGreater(
+                ratio, 2.0,
+                "the degradation signal was retired by baseline contamination")
+            # The limit must not climb back to the ceiling while the
+            # provider is still degraded.
+            self.assertLess(ctl._model_limit(model), 8)
+            # And the run must have actually contracted at least once.
+            self.assertGreaterEqual(
+                ctl._latency_contractions.get(key, 0), 1)
+        finally:
+            ctl.close()
+
+    def test_recovery_after_sustained_degradation_regrows(self):
+        """(g) Once the signal genuinely returns to healthy, capacity grows
+        again -- the held baseline must not make recovery unreachable."""
+        clock = Clock()
+        ctl = AdmissionController(_config(), clock=clock)
+        try:
+            model = "muse"
+            key = ctl._model_key(model)
+            self._healthy_series(clock, ctl, model=model, n=40)
+            self._degraded_series(clock, ctl, model=model, n=200)
+            self.assertLess(ctl._model_limit(model), 8)
+            # The provider returns to its healthy rate.
+            self._healthy_series(clock, ctl, model=model, n=40)
+            ratio = self._normalized_ratio(ctl)
+            self.assertIsNotNone(ratio)
+            assert ratio is not None
+            self.assertLess(ratio, 2.0)
+            self.assertEqual(ctl._model_limit(model), 8)  # capped at ceiling
+        finally:
+            ctl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

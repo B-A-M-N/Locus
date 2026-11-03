@@ -94,7 +94,27 @@ class AdmissionCoordinator:
         """
         controller = self._ctl()
         budget = self._effective_queue_wait_seconds(timeout)
-        wait_started = time.monotonic()
+        # The admission wait and the queue wait it contains must be
+        # measured in ONE clock domain, or they are not comparable and the
+        # queue wait can exceed the admission wait that contains it.
+        #
+        # The controller records the queue-entry instant with its OWN
+        # clock (`ticket._queued_monotonic`), and that clock is
+        # injectable so admission deadlines, cooldowns and queue timing
+        # are deterministic under test. A queue wait measured against
+        # `time.monotonic()` while the queue-entry instant came from the
+        # controller clock compares two unrelated epochs: an injected
+        # clock that advances 3 s of simulated queue time reports a
+        # 3000 ms queue wait against a ~100 ms admission wait, an
+        # impossible ordering. So BOTH figures are taken from the
+        # controller's clock.
+        #
+        # In production the controller's clock IS `time.monotonic`
+        # (the default in `AdmissionController.__init__`), so the
+        # observable values are unchanged there; this only makes the
+        # measurement well-defined under an injected clock.
+        clock = getattr(controller, "_clock", time.monotonic)
+        wait_started = clock()
         ticket = controller.request_admission(
             client=client,
             priority=priority,
@@ -134,12 +154,23 @@ class AdmissionCoordinator:
             cancel_check=self._client_is_disconnected,
             result_diagnostic=result_diagnostic,
         )
-        entry.admission_wait_ms += max(0.0, time.monotonic() - wait_started) * 1000
+        # Queue exposure is a SUBSET of admission acquisition (queueing
+        # only starts after the request does), so the queue wait can only
+        # be <= the admission wait that contains it if the two are
+        # measured against ORDERED instants in the SAME clock domain.
+        # Sample the queue clock BEFORE the admission clock: sampling them
+        # the other way round let a scheduling gap between the two reads
+        # inflate queue_wait_ms past the admission wait it is contained in.
         if queued:
             queued_at = float(getattr(ticket, "_queued_monotonic", wait_started))
-            queue_wait_ms = max(0.0, controller._clock() - queued_at) * 1000
+            queue_now = clock()
+            queue_wait_ms = max(0.0, queue_now - queued_at) * 1000
             entry.queue_wait_ms = (float(entry.queue_wait_ms or 0.0)
                                    + queue_wait_ms)
+        # Both ends of the admission interval come from the SAME clock the
+        # queue-entry instant was recorded with, so the queue wait is
+        # genuinely a subset of the admission wait.
+        entry.admission_wait_ms += max(0.0, clock() - wait_started) * 1000
         if not admitted:
             reason = (result_diagnostic or {}).get(
                 "rejection_reason", getattr(ticket, "_rejection_reason", ""))

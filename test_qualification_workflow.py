@@ -76,6 +76,17 @@ def test_clause_inventory_prefers_locus_tooling_settings_and_keeps_fi_aliases(
         "LOCUS_GOAL_ID", "FI_GW_GOAL_ID", "default-goal") == "default-goal"
 
 
+def test_clause_index_preserves_original_status_header_source_wording():
+    from verify.check_clause_inventory import load_index
+
+    rows = load_index("OBJECTIVE-CLAUSE-INDEX.md")
+    assert any(
+        row[0] == "130"
+        and row[1] == "The gateway defines `X-FI-Gateway-Status-Key` as an internal status credential"
+        for row in rows
+    )
+
+
 def test_candidate_wheel_evidence_reuse_revalidates_artifact_digest(tmp_path):
     wheel = tmp_path / "candidate.whl"
     wheel.write_bytes(b"frozen wheel bytes")

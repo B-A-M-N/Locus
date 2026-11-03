@@ -583,6 +583,12 @@ header), hop-by-hop headers (`Connection`, `Keep-Alive`,
 `Trailer`, `Transfer-Encoding`, `Upgrade`), `Cookie`, and `Host` /
 `Content-Length` / `Accept-Encoding` / `Expect` (recomputed by the gateway).
 
+The same rule governs provider metadata (attribution headers such as
+`HTTP-Referer` and `X-OpenRouter-Title`): a metadata mapping may add its own
+headers but may never claim a gateway-control, authentication, transport-owned,
+or cookie header, so it cannot reintroduce a header class the client path
+strips.
+
 Clients still using the previous gateway names may send corresponding
 `X-FI-*` headers and `/__fi_gateway_*` control paths as compatibility aliases.
 New clients should use `X-Locus-*` and `/__locus_gateway_*`. Locus emits only
@@ -1498,6 +1504,13 @@ provider-route exhaustion, and sustained latency pressure contract that model's
 limit. Paused models retain queued work and recover through a single controlled
 probe before increasing concurrency again.
 
+Latency pressure is measured against a per-model baseline: the rolling median
+of recent token-normalized samples. Only samples that were **not** themselves
+degraded enter that window, so the baseline stays a healthy reference. A
+sustained degradation therefore keeps the model's limit contracted instead of
+raising the baseline until the degradation becomes invisible to itself. The
+limit grows again only once the provider genuinely returns to a healthy rate.
+
 ## Limitations
 
 - **Machine-wide only** — coordinates clients on this machine. If the same
@@ -1509,10 +1522,13 @@ probe before increasing concurrency again.
   an identical retry from any client receives a 503 with `Retry-After` instead
   of consuming upstream capacity; the cooldown grows to a five-minute maximum
   and clears after a successful request.
-- **No throttle on failed authentication attempts** — a client credential can
-  be guessed without rate limiting. A failed attempt has no identity to
-  rate-limit, because the credential did not resolve. This matters for a
-  central deployment.
+- **Failed authentication attempts are throttled per environment** — in
+  `authenticated` identity mode, failed credential attempts are counted against
+  the environment (not the guessed secret, which would give every distinct
+  guess a fresh budget). Past the limit the gateway answers `429` until the
+  sliding window decays, so a secret cannot be guessed by unbounded rotation.
+  An attacker can briefly deny an environment this way, but cannot guess
+  unboundedly.
 - **Environment-level identity-mode override disables the security model** —
   `LOCUS_<ENV>_CLIENT_IDENTITY_MODE=cooperative` silently disables BOTH
   authentication AND all per-client permission scopes for that environment.

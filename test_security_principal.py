@@ -554,6 +554,40 @@ class TestBuildOutboundHeaders(unittest.TestCase):
         self.assertNotIn("Cookie2", outbound)
         self.assertNotIn("Set-Cookie", outbound)
 
+    def test_provider_extras_cannot_reintroduce_a_cookie(self) -> None:
+        """Provider metadata may not reintroduce a stripped header class.
+
+        The client path deliberately drops cookies: a cookie is a session
+        credential. The outbound policy is deny-by-default, so the same rule
+        must hold for the provider-metadata path -- otherwise an extras
+        mapping could put a cookie back on the wire that the client path
+        refused to forward. The gateway control prefix and the
+        authentication/transport headers are excluded for the same reason.
+        """
+        outbound = build_outbound_headers(
+            {"Accept": "application/json"},
+            extra_headers={
+                "Cookie": "sess=secret",
+                "Cookie2": "$v",
+                "Set-Cookie": "x=y",
+                "Authorization": "Bearer client-supplied",
+                "X-Api-Key": "client-supplied",
+                "Content-Length": "99999",
+                "X-Locus-Gateway-Status-Key": "client-supplied",
+                # Genuine provider metadata must still cross.
+                "HTTP-Referer": "https://example.invalid",
+                "X-OpenRouter-Title": "locus",
+            },
+        )
+        for name in ("Cookie", "Cookie2", "Set-Cookie", "Authorization",
+                     "X-Api-Key", "X-Locus-Gateway-Status-Key"):
+            self.assertNotIn(name, outbound)
+        # The gateway computes these itself; an extras value never wins.
+        self.assertEqual(outbound["Content-Length"], "0")
+        # Provider metadata is untouched by the exclusion.
+        self.assertEqual(outbound["HTTP-Referer"], "https://example.invalid")
+        self.assertEqual(outbound["X-OpenRouter-Title"], "locus")
+
     def test_managed_headers_recomputed(self) -> None:
         outbound = build_outbound_headers(
             {"Host": "evil.example.com", "Content-Length": "99999",
@@ -748,6 +782,217 @@ class OutboundAuthSchemeTests(unittest.TestCase):
 
     def test_known_schemes_are_exactly_the_three_supported(self):
         self.assertEqual(set(KNOWN_AUTH_SCHEMES), {"bearer", "x-api-key", "none"})
+
+
+class TestAdapterOutboundHeaderPolicy(unittest.TestCase):
+    """The FINAL outbound headers of the real adapter request paths.
+
+    The shared builder is only one hop of the policy. Each adapter assembles
+    its own final header dict AFTER the builder runs, so a builder-level
+    test cannot prove what actually reaches the wire. These tests drive the
+    real ``_headers`` methods of the FreeInference and OpenRouter adapters
+    with a malicious provider metadata mapping and assert on the dict that
+    would be sent upstream.
+
+    The security property is VALUE-shaped, not presence-shaped: the gateway
+    legitimately computes ``Authorization``, ``Content-Length``,
+    ``Accept-Encoding`` and ``Connection`` itself, so those headers ARE on
+    the wire. What must never happen is an ATTACKER-supplied value reaching
+    the wire, under any casing, and no header name outside the gateway's
+    own allowlist being introduced.
+    """
+
+    #: Marker embedded in every attacker-supplied value. If this marker
+    #: appears anywhere in the final header dict, a protected value was
+    #: reintroduced upstream.
+    MARKER = "ATTACKER-MARKER"
+
+    def _malicious_extras(self):
+        """A provider metadata mapping trying to claim every protected class."""
+        return {
+            # Authentication.
+            "Authorization": "Bearer " + self.MARKER,
+            "X-Api-Key": self.MARKER,
+            # Gateway status/control credentials.
+            "X-Locus-Gateway-Status-Key": self.MARKER,
+            "X-FI-Gateway-Status-Key": self.MARKER,
+            # Cookies.
+            "Cookie": "sess=" + self.MARKER,
+            "Cookie2": self.MARKER,
+            "Set-Cookie": "x=" + self.MARKER,
+            # Transport-owned.
+            "Host": "evil.example.com",
+            "Content-Length": "99999",
+            "Connection": "keep-alive",
+            "Accept-Encoding": "gzip",
+            # Hop-by-hop.
+            "Keep-Alive": "timeout=5",
+            "TE": "trailers",
+            "Trailer": "X-Foo",
+            "Transfer-Encoding": "chunked",
+            "Upgrade": "websocket",
+            # Proxy authentication.
+            "Proxy-Authenticate": "Basic " + self.MARKER,
+            "Proxy-Authorization": "Basic " + self.MARKER,
+            "Proxy-Connection": "keep-alive",
+            # Gateway control prefixes.
+            "X-Locus-Request-Intent": "completion",
+            "X-FI-Request-Intent": "completion",
+            # Differently-cased variants of protected names.
+            "aUtHoRiZaTiOn": "Bearer " + self.MARKER,
+            "SET-cookie": "x=" + self.MARKER,
+            "X-LOCUS-Gateway-Status-Key": self.MARKER,
+            # Legitimate provider metadata that MUST still cross.
+            "HTTP-Referer": "https://example.invalid",
+            "X-OpenRouter-Title": "locus",
+            "X-Custom-Metadata": "kept",
+        }
+
+    def _assert_no_attacker_value(self, outbound):
+        """No attacker-supplied value may appear as a name or a value."""
+        for name, value in outbound.items():
+            self.assertNotIn(
+                self.MARKER, str(name),
+                "attacker-controlled header NAME %r reached the wire" % (name,))
+            self.assertNotIn(
+                self.MARKER, str(value),
+                "attacker-controlled header VALUE for %r reached the wire: %r"
+                % (name, value))
+        # The gateway's own credential header, if present, carries the
+        # MANAGED secret and never a client/extras one.
+        if "Authorization" in outbound:
+            self.assertEqual(outbound["Authorization"], "Bearer managed-secret")
+        if "X-Api-Key" in outbound:
+            self.assertEqual(outbound["X-Api-Key"], "managed-secret")
+
+    def _assert_no_protected_name_besides_the_gateway_ones(self, outbound):
+        """No cookie/hop-by-hop/control header may exist at all."""
+        forbidden = {
+            "cookie", "cookie2", "set-cookie", "host", "keep-alive", "te",
+            "trailer", "transfer-encoding", "upgrade", "proxy-authenticate",
+            "proxy-authorization", "proxy-connection",
+        }
+        for name in outbound:
+            lowered = str(name).lower()
+            self.assertNotIn(lowered, forbidden,
+                             "protected header %r reached the wire" % (name,))
+            self.assertFalse(
+                lowered.startswith("x-locus-")
+                or lowered.startswith("x-fi-"),
+                "gateway control header %r reached the wire" % (name,))
+
+    def _assert_gateway_owned_headers(self, outbound, body_length):
+        self.assertEqual(outbound.get("Authorization"), "Bearer managed-secret")
+        self.assertEqual(outbound.get("Content-Length"), str(body_length))
+        self.assertEqual(outbound.get("Accept-Encoding"), "identity")
+        self.assertEqual(outbound.get("Connection"), "close")
+
+    def _freeinference_final_headers(self, extra_headers,
+                                     adapter_extra_headers=None):
+        from gateway.providers.freeinference import FIConfig, FreeInferenceAdapter
+        from gateway.providers.types import ProviderCredential, ProviderTarget
+
+        config = FIConfig()
+        if adapter_extra_headers is not None:
+            config = FIConfig(extra_default_headers=adapter_extra_headers)
+        adapter = FreeInferenceAdapter(config)
+        target = ProviderTarget(
+            base_url="https://upstream.invalid",
+            extra_headers=extra_headers,
+            provider="freeinference",
+            account="acct",
+        )
+        credential = ProviderCredential(
+            secret="managed-secret", provider="freeinference", account="acct")
+        return adapter._headers(
+            target, credential, body_length=17, client_headers={})
+
+    def _openrouter_final_headers(self, extra_headers):
+        from gateway.providers.openrouter import OpenRouterAdapter, OpenRouterConfig
+        from gateway.providers.types import ProviderCredential, ProviderTarget
+
+        adapter = OpenRouterAdapter(OpenRouterConfig(
+            http_referer="https://example.invalid", title="locus"))
+        target = ProviderTarget(
+            base_url="https://openrouter.invalid/api/v1",
+            extra_headers=extra_headers,
+            provider="openrouter",
+            account="acct",
+        )
+        credential = ProviderCredential(
+            secret="managed-secret", provider="openrouter", account="acct")
+        return adapter._headers(
+            target, credential, body=b"{}", client_headers={})
+
+    def test_freeinference_route_extras_reject_protected_names(self):
+        """Route-level provider extras (target.extra_headers)."""
+        outbound = self._freeinference_final_headers(self._malicious_extras())
+        self._assert_no_attacker_value(outbound)
+        self._assert_no_protected_name_besides_the_gateway_ones(outbound)
+        self._assert_gateway_owned_headers(outbound, 17)
+
+    def test_freeinference_adapter_config_extras_reject_protected_names(self):
+        """Adapter-level provider extras (FIConfig.extra_default_headers).
+
+        These are applied by the adapter AFTER the shared builder runs, so
+        they are the path with no builder-level protection at all.
+        """
+        outbound = self._freeinference_final_headers(
+            {}, adapter_extra_headers=self._malicious_extras())
+        self._assert_no_attacker_value(outbound)
+        self._assert_no_protected_name_besides_the_gateway_ones(outbound)
+        self._assert_gateway_owned_headers(outbound, 17)
+        # Genuine provider metadata still crosses.
+        self.assertEqual(outbound.get("HTTP-Referer"), "https://example.invalid")
+        self.assertEqual(outbound.get("X-Custom-Metadata"), "kept")
+
+    def test_openrouter_route_extras_reject_protected_names(self):
+        """Route-level provider extras on the OpenRouter adapter."""
+        outbound = self._openrouter_final_headers(self._malicious_extras())
+        self._assert_no_attacker_value(outbound)
+        self._assert_no_protected_name_besides_the_gateway_ones(outbound)
+        self._assert_gateway_owned_headers(outbound, 2)
+        # OpenRouter's own config-owned attribution survives.
+        self.assertEqual(outbound.get("HTTP-Referer"), "https://example.invalid")
+        self.assertEqual(outbound.get("X-OpenRouter-Title"), "locus")
+
+    def test_client_supplied_credentials_never_reach_either_adapter(self):
+        """A client credential must not ride along beside the managed secret."""
+        from gateway.providers.freeinference import FIConfig, FreeInferenceAdapter
+        from gateway.providers.openrouter import OpenRouterAdapter, OpenRouterConfig
+        from gateway.providers.types import ProviderCredential, ProviderTarget
+
+        client_headers = {
+            "Authorization": "Bearer " + self.MARKER,
+            "X-Api-Key": self.MARKER,
+            "X-Locus-Gateway-Status-Key": self.MARKER,
+            "Cookie": "sess=" + self.MARKER,
+            "Host": "evil.example.com",
+            "Content-Length": "99999",
+        }
+
+        fi_target = ProviderTarget(
+            base_url="https://upstream.invalid",
+            provider="freeinference", account="acct")
+        fi_credential = ProviderCredential(
+            secret="managed-secret", provider="freeinference", account="acct")
+        fi_out = FreeInferenceAdapter(FIConfig())._headers(
+            fi_target, fi_credential, body_length=5, client_headers=client_headers)
+
+        or_target = ProviderTarget(
+            base_url="https://openrouter.invalid/api/v1",
+            provider="openrouter", account="acct")
+        or_credential = ProviderCredential(
+            secret="managed-secret", provider="openrouter", account="acct")
+        or_out = OpenRouterAdapter(OpenRouterConfig())._headers(
+            or_target, or_credential, body=b"{}", client_headers=client_headers)
+
+        for label, outbound in (("freeinference", fi_out), ("openrouter", or_out)):
+            with self.subTest(adapter=label):
+                self._assert_no_attacker_value(outbound)
+                self._assert_no_protected_name_besides_the_gateway_ones(outbound)
+                self.assertEqual(
+                    outbound.get("Authorization"), "Bearer managed-secret")
 
 
 if __name__ == "__main__":

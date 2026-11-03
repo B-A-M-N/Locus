@@ -63,6 +63,7 @@ from gateway.providers.openai_compatible import (
     OpenAICompatibleAdapter,
     OpenAICompatibleConfig,
 )
+from gateway.security.headers import provider_extra_headers_allowed
 
 #: Suffix the OpenRouter catalog uses for its free-variant model ids
 #: (e.g. ``openai/gpt-...:free``). It is a NAMING convention only: a suffix
@@ -257,7 +258,9 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
         # Config-owned attribution applied LAST so it wins over any
         # client-supplied value in target.extra_headers. Empty config values
         # leave the header absent entirely.
-        headers.update(self.outbound_extra_headers())
+        for name, value in self.outbound_extra_headers().items():
+            if provider_extra_headers_allowed(name):
+                headers[name] = value
         return headers
 
     # -- free-only policy ------------------------------------------------------------

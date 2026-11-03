@@ -49,42 +49,54 @@ from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# The script directory (ops/) stays importable; the repository root must
-# NOT provide the gateway under test -- that would silently qualify the
-# checkout instead of the installed wheel.
-for _p in (os.getcwd(), REPO_ROOT):
-    while _p in sys.path:
-        sys.path.remove(_p)
-
-import gateway  # noqa: E402  (resolved after sys.path surgery above)
-
 
 def _fail(msg):
     raise SystemExit("smoke_installed: " + msg)
 
 
-GW_FILE = os.path.abspath(gateway.__file__)
-INSTALLED_PURELIB = os.path.realpath(sysconfig.get_paths()["purelib"])
+# The script directory (ops/) stays importable; the repository root must
+# NOT provide the gateway under test -- that would silently qualify the
+# checkout instead of the installed wheel.
+#
+# The surgery is scoped to the imports below and the caller's ``sys.path`` is
+# restored immediately afterwards. This module is also loaded in-process by
+# test_wp_l_guard_pin.py, and a permanent removal of the repository root from
+# ``sys.path`` would break every later sibling test that imports from the
+# checkout (the gateway package would no longer resolve).
+_SAVED_SYS_PATH = list(sys.path)
 try:
-    _gateway_is_installed = os.path.commonpath(
-        [os.path.realpath(GW_FILE), INSTALLED_PURELIB]) == INSTALLED_PURELIB
-except ValueError:
-    _gateway_is_installed = False
-if not _gateway_is_installed:
-    _fail("imported gateway outside the active interpreter's site-packages "
-          "(%s); run with the smoke venv python instead" % GW_FILE)
+    for _p in (os.getcwd(), REPO_ROOT):
+        while _p in sys.path:
+            sys.path.remove(_p)
 
-from locus_gateway import GatewayHandler  # noqa: E402
-from gateway.guard import GUARD_ENABLED, _RG_SOURCE  # noqa: E402
-from gateway.config import (  # noqa: E402
-    ClientCredential,
-    GatewayConfig,
-    RouteContext,
-)
-from gateway.admission import AdmissionController  # noqa: E402
-from gateway.credentials.manager import CredentialManager  # noqa: E402
-from gateway.credentials.store import MemoryCredentialStore  # noqa: E402
-from gateway.security import PrincipalResolver  # noqa: E402
+    import gateway  # noqa: E402  (resolved after sys.path surgery above)
+
+    from locus_gateway import GatewayHandler  # noqa: E402
+    from gateway.guard import GUARD_ENABLED, _RG_SOURCE  # noqa: E402
+    from gateway.config import (  # noqa: E402
+        ClientCredential,
+        GatewayConfig,
+        RouteContext,
+    )
+    from gateway.admission import AdmissionController  # noqa: E402
+    from gateway.credentials.manager import CredentialManager  # noqa: E402
+    from gateway.credentials.store import MemoryCredentialStore  # noqa: E402
+    from gateway.security import PrincipalResolver  # noqa: E402
+
+    GW_FILE = os.path.abspath(gateway.__file__)
+    INSTALLED_PURELIB = os.path.realpath(sysconfig.get_paths()["purelib"])
+    try:
+        _gateway_is_installed = os.path.commonpath(
+            [os.path.realpath(GW_FILE), INSTALLED_PURELIB]) == INSTALLED_PURELIB
+    except ValueError:
+        _gateway_is_installed = False
+    if not _gateway_is_installed:
+        _fail("imported gateway outside the active interpreter's site-packages "
+              "(%s); run with the smoke venv python instead" % GW_FILE)
+finally:
+    # The modules this script exercises are bound above; restore the caller's
+    # import path so loading this file never mutates the importing process.
+    sys.path[:] = _SAVED_SYS_PATH
 
 CLIENT_SECRET = "ci-secret-installed-smoke"
 UPSTREAM_SECRET = "upstream-secret-installed-smoke"

@@ -276,6 +276,46 @@ Both fixes were proven RED→GREEN in the integration checkout: the original
 `gateway/admission_outcomes.py` produces 3 failures and the original SSE
 source produces 26 failing subtests; the corrected sources pass.
 
+### Final convergence pass (2026-11-02, release-convergence authority)
+
+A further independent review of the admitted source against the repository
+contract, the production defaults, and the release machinery found three
+reproduced defects. All three are corrections inside existing owners; no new
+policy authority, no duplicated limit, and no new configuration were added.
+
+| Defect | Owner file/function | Correction | Regression |
+|---|---|---|---|
+| **Adaptive governor retired its own degradation signal.** The rolling-median baseline admitted *every* normalized sample, including degraded ones. A sustained degradation therefore dragged the median up to the degraded rate; the EWMA/baseline ratio collapsed back to ~1.0, `degraded` went False, and the per-model limit climbed back to the ceiling (8) while the provider was still ~10x slower than its healthy baseline. Reproduced against the production defaults (`latency_baseline_window=32`, `latency_baseline_min_samples=8`, `latency_contraction_ratio=2.0`): healthy 0.02 s/token for 40 observations, then 0.2 s/token; at degraded #20 the baseline had become 0.2, the ratio 0.99, and the limit was regrowing. | `gateway/admission_outcomes.py::AdmissionOutcomesMixin.report_success` | The baseline window now admits only samples that were **not** themselves degraded, so the baseline stays a healthy reference and moves only on healthy evidence. The degraded signal therefore survives an arbitrarily long degraded run, the limit keeps contracting to the floor, and it grows again only when the provider genuinely returns to a healthy rate. Telemetry now states the population explicitly (`latency_baseline_population: non_degraded_samples`). | `test_adaptive_governor_recovery.py` (2 new cases, 7 total) — proven RED on the unfixed owner (`0.2 != 0.02`), GREEN after the fix |
+| **Installed-wheel smoke mutated the importing process's `sys.path`.** `ops/smoke_installed.py` removed the repository root from the global `sys.path` at import time and never restored it. `test_wp_l_guard_pin.py` loads that module in-process, so any later sibling test in the same pytest process could no longer import `gateway` from the checkout — an order-dependent, whole-suite failure mode. | `ops/smoke_installed.py` (module scope) | The surgery is now scoped to the module's own imports and the caller's `sys.path` is restored in a `finally` block. The installed-wheel requirement is unchanged and still enforced: the real smoke still reports `gateway origin: .../site-packages/gateway/__init__.py` and passes 12/12. | `test_smoke_installed_import_isolation.py` (new) |
+| **Queue exposure could exceed the admission wait that contains it.** `gateway/admission_coordinator.py` sampled `time.monotonic()` for `admission_wait_ms` and *then* `controller._clock()` for `queue_wait_ms`. Queueing only begins after the request does, so queue wait is a strict subset of admission wait, but reading the two clocks in that order let a scheduling gap between the reads inflate `queue_wait_ms` past `admission_wait_ms` — an impossible ordering that intermittently failed `test_gateway_admission_hierarchy.py` and would have reddened a qualification run. | `gateway/admission_coordinator.py::_admit_request` | The controller clock is now sampled **before** the admission-wait clock and reused for the queue measurement, so the queue wait is measured against an earlier-or-equal instant and can never exceed the admission wait. | `test_gateway_admission_hierarchy.py::test_queue_wait_never_exceeds_admission_wait` (new) — proven RED on the unfixed owner (115.20 < 117.28), GREEN after the fix |
+| **A staged release could report the wrong identity.** `ops/launch_locus.py::bootstrap_repo_import_path` added the managed release directory to `sys.path` only when it was not already there. When it WAS already present (a `PYTHONPATH` entry), the release stayed behind the empty-string entry, which resolves against the current working directory. The running source was then a *different* tree than the manifest describes, so `publish_release_identity()` correctly withheld the identity and the startup receipt reported `deployed_commit="unknown"`. | `ops/launch_locus.py::bootstrap_repo_import_path` | `REPO` is now moved to the front of `sys.path` rather than merely added, so the running source is always the tree the launcher ships. The identity check itself is unchanged and still fails closed. | `test_conv_d_release_identity.py::ReleaseManifestTests::test_published_identity_reaches_the_startup_receipt` — proven RED on the unfixed launcher, GREEN after the fix |
+
+**Two documentation/comment defects found by the same review.** The README
+claimed "No throttle on failed authentication attempts", which is false: a
+per-environment failed-authentication throttle exists and is wired into the
+live request path (`gateway/security/auth.py::check_auth_throttle`, invoked
+from `gateway/security/identity.py` keyed by environment). The bullet was
+corrected to describe the control that actually ships. The docstring of
+`gateway/runtime/handler_control.py::_authorize_control_endpoint` claimed
+`_handle_status` gates *only* in authenticated identity mode, which is the
+opposite of the code: it gates unconditionally. Both were documentation-only;
+no behavior changed.
+
+**One security-boundary defect found by the same review.** The outbound policy
+is deny-by-default, and the client path deliberately strips cookies (a cookie
+is a session credential). The provider-metadata path did not: the protected
+header set omitted the cookie family, so an extras mapping could put a
+`Cookie`/`Set-Cookie` back on the wire that the client path refused to
+forward. The extras are operator-config-owned, so this was not
+attacker-widenable — but it contradicted the stated contract in
+`gateway/security/AGENTS.md` ("cookies ... must not leak to providers"), and
+the two adapter sites that apply metadata *outside* the shared builder had no
+rule at all. The cookie family now joins the protected set, and the two
+adapter sites consult the shared owner through
+`gateway/security/headers.py::provider_extra_headers_allowed`, so there is
+ONE rule for the whole gateway→upstream hop. Genuine provider metadata
+(`HTTP-Referer`, `X-OpenRouter-Title`, custom headers) still crosses.
+
 **Verification actually run at the final identity.**
 
 - Layer A (focused): the 11 required files — `test_sse_metadata_only_fields.py`,
@@ -359,5 +399,55 @@ verified interface, are recorded in `docs/integration-interface.md`.
 design: no authorized production activation has occurred. The release is
 source-qualified and staged; activation requires explicit operator
 authorization.
+
+### Concurrent-writer finding (2026-11-03, release-convergence authority)
+
+A second, independent Hermes session in the same profile
+(`local-881db745cfa72c0901c5c0f5cef14e2276caef0075b325cf2d9b0f3ef68aeb20`,
+owner PID 1862657, CWD `/home/bamn/Locus`) was writing to **this** checkout
+while the qualification campaign was running. It is not a delegated child of
+this session — it has its own origin session, its own owner PID, and it
+dispatched its own three adversarial review subagents at 07:38. The checkout
+is a single shared working tree, so "worktree isolation" did not hold: both
+sessions owned the same physical files.
+
+**How it was detected.** The candidate qualification reported source identity
+`39c77b4a0b2f20733ee2a6f45e72fe46191b5fd5240f87fe8823f113a569f56a`, but
+recomputing `ops.qualify._source_digest` over `ops.qualify._file_list`
+immediately afterwards produced a different identity. The drift was localized
+by mtime to two files written *after* the candidate report was sealed:
+`test_gateway_admission_hierarchy.py` (07:42:57) and
+`gateway/admission_coordinator.py` (07:46:27). The digest is computed over
+**every** tracked file, so any concurrent edit — including a test or comment
+change — invalidates a candidate/endurance pair. A 45-second quiescence
+window over tracked-file hashes then confirmed the tree was stable, and the
+sibling's own message record was read to establish intent rather than
+guessing.
+
+**Disposition: ACCEPTED RISK (environmental), with the affected fix corrected
+in place.** The concurrent writer is not a product defect and is not
+remediable by a code change. The working-tree state after the merge was
+verified rather than assumed, and the durable rule is recorded here: a
+candidate/endurance pair is only meaningful when the tree is quiescent for
+the whole interval between the two runs.
+
+**The concurrent edit was an improvement, and it was kept.** The sibling
+independently found the *same* queue/admission timing defect and produced a
+strictly stronger correction. This session's version sampled the controller
+clock before the admission clock, which restored the ordering invariant only
+*by accident* under a real clock: the admission-wait end was still measured
+with `time.monotonic()` while the queue-entry instant came from the
+controller's injectable clock, so under an injected clock the two ends
+compared two unrelated epochs. The sibling unified **both** ends of the
+interval onto the controller's clock
+(`clock = getattr(controller, "_clock", time.monotonic)`), which makes the
+subset invariant hold by construction rather than by luck. In production the
+controller clock *is* `time.monotonic`, so observable values are unchanged.
+The merged owner is the sibling's version, and the regression coverage was
+extended with a second case,
+`test_queue_wait_never_exceeds_admission_wait_under_injected_clock`, which
+drives a deterministic clock forward 3 s and fails on the single-domain fix
+alone. Both the ordering case and the injected-clock case are proven GREEN
+against the merged owner.
 
 
