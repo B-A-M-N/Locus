@@ -1372,5 +1372,94 @@ class DashboardTelemetryIndexTests(unittest.TestCase):
                          "provider_5xx")
 
 
+class GatewayStatusPayloadBoundTests(unittest.TestCase):
+    """The status payload must stay readable by the local control clients.
+
+    The dashboard reads the gateway status through a size-bounded proxy.
+    The per-environment view used to embed a complete controller status
+    for every installed route, which duplicated every top-level aggregate
+    and pushed the payload past the limit the dashboard accepts. That made
+    every settings and policy read fail with a 502 and left the
+    configuration panels blank.
+    """
+
+    def test_per_environment_status_is_bounded_and_keeps_route_evidence(self):
+        from gateway.runtime.handler_control import _bounded_environment_status
+
+        controller_status = {
+            "environment": "staging",
+            "provider_id": "freeinference_staging",
+            "endpoint_id": "freeinference_staging",
+            "active_upstream": 2,
+            "queued": 1,
+            "health_state": "healthy",
+            "availability_state": "available",
+            "draining": False,
+            "cooldown": "no",
+            "account_rate_limit": {"active": False},
+            "model_rate_limits": {},
+            "model_capacity": {"model-a": {"paused": False}},
+            "circuits": {f"circuit-{index}": {"state": "closed"}
+                         for index in range(200)},
+            "client_totals": {f"client-{index}": {"requests": 1}
+                              for index in range(200)},
+            # Top-level aggregates that must not be repeated per route.
+            "total_requests": 999,
+            "requests_last_60s": 12,
+        }
+        bounded = _bounded_environment_status(controller_status)
+        self.assertEqual(bounded["provider_id"], "freeinference_staging")
+        self.assertEqual(bounded["model_capacity"]["model-a"]["paused"], False)
+        self.assertEqual(bounded["account_rate_limit"], {"active": False})
+        self.assertEqual(bounded["active_upstream"], 2)
+        # The unbounded per-route maps are capped, and the cap is
+        # reported rather than silently applied.
+        self.assertLessEqual(len(bounded["model_capacity"]), 65)
+        self.assertLessEqual(len(bounded["client_totals"]), 65)
+        # The circuit map is not part of the per-route view at all.
+        self.assertNotIn("circuits", bounded)
+        # The unbounded aggregate counters are dropped from the per-route
+        # view: the primary environment publishes them at the top level.
+        self.assertNotIn("total_requests", bounded)
+        self.assertNotIn("requests_last_60s", bounded)
+
+    def test_status_payload_fits_the_dashboard_proxy_limit(self):
+        from gateway.dashboard import _MAX_BODY
+        from gateway.runtime.handler_control import _bounded_environment_status
+
+        # A controller status shaped like the real one, repeated for the
+        # seven routes the live gateway installs.
+        controller_status = {
+            "environment": "route",
+            "provider_id": "provider-a",
+            "endpoint_id": "provider-a",
+            "active_upstream": 0,
+            "queued": 0,
+            "health_state": "healthy",
+            "availability_state": "available",
+            "draining": False,
+            "cooldown": "no",
+            "account_rate_limit": {"active": False, "retry_after": 0},
+            "model_rate_limits": {f"model-{index}": {"paused": False}
+                                  for index in range(40)},
+            "model_capacity": {f"model-{index}": {"paused": False,
+                                                 "active": False,
+                                                 "limit": 8}
+                               for index in range(40)},
+            "circuits": {f"circuit-{index}": {"state": "closed"}
+                         for index in range(100)},
+            "client_totals": {f"client-{index}": {"requests": 1, "errors": 0}
+                              for index in range(40)},
+        }
+        environments = {
+            f"route-{index}": _bounded_environment_status(controller_status)
+            for index in range(7)
+        }
+        payload = json.dumps({"environments": environments})
+        self.assertLessEqual(
+            len(payload), _MAX_BODY,
+            "per-route status view must fit the dashboard's response limit")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -294,10 +294,10 @@ class DashboardProxyTests(unittest.TestCase):
     def test_status_proxy_returns_typed_error_for_oversized_json(self):
         import json
         from urllib.request import Request
-        from gateway.dashboard import _MAX_BODY
+        from gateway.dashboard import _MAX_GATEWAY_BODY
 
         prefix = b'{"ok":true}'
-        body = prefix + (b" " * (_MAX_BODY + 1 - len(prefix)))
+        body = prefix + (b" " * (_MAX_GATEWAY_BODY + 1 - len(prefix)))
         root = self._start_proxy({"get": (200, body)})
         status, response = self._read_response(Request(root + "/api/status"))
         self.assertEqual(status, 502)
@@ -428,10 +428,10 @@ class DashboardProxyTests(unittest.TestCase):
     def test_settings_proxy_returns_typed_error_for_oversized_admin_response(self):
         import json
         from urllib.request import Request
-        from gateway.dashboard import _MAX_BODY
+        from gateway.dashboard import _MAX_GATEWAY_BODY
 
         prefix = b'{"generation":2}'
-        body = prefix + (b" " * (_MAX_BODY + 1 - len(prefix)))
+        body = prefix + (b" " * (_MAX_GATEWAY_BODY + 1 - len(prefix)))
         state = {"post": (200, body)}
         root = self._start_proxy(state)
         payload = b'{"config":{"max_concurrent_per_client":4},"expected_generation":1}'

@@ -24,6 +24,12 @@ from gateway.environment import gateway_env
 normalize_gateway_environment()
 
 _MAX_BODY = 65536
+#: The gateway status payload is the largest response the dashboard reads.
+#: It carries the per-environment view for every installed route, so its
+#: size grows with the route count. The cap exists to bound a local
+#: response, not to reject a legitimate one: the gateway bounds the
+#: per-route view, and this limit leaves room for that growth.
+_MAX_GATEWAY_BODY = 4 * _MAX_BODY
 _RELOADABLE_SETTINGS = {
     "max_concurrent_per_client",
     "max_concurrent_per_credential",
@@ -105,7 +111,7 @@ def _proxy_error(code: str, message: str):
 
 def _validated_json_response(status: int, body: bytes):
     """Bound and validate one gateway API response before forwarding it."""
-    if len(body) > _MAX_BODY:
+    if len(body) > _MAX_GATEWAY_BODY:
         return _proxy_error(
             "gateway_response_too_large",
             "Gateway response exceeds the dashboard API size limit.",
@@ -311,9 +317,9 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                     try:
                         with urlopen(req, timeout=8) as response:
                             return _validated_json_response(
-                                response.status, response.read(_MAX_BODY + 1))
+                                response.status, response.read(_MAX_GATEWAY_BODY + 1))
                     except HTTPError as exc:
-                        raw = exc.read(_MAX_BODY + 1)
+                        raw = exc.read(_MAX_GATEWAY_BODY + 1)
                         last_response = _validated_json_response(exc.code, raw)
                         if exc.code in (401, 404):
                             continue

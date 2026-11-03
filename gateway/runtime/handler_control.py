@@ -38,6 +38,72 @@ def _jsonable_control_value(value):
         return [_jsonable_control_value(item) for item in value]
     return value
 
+
+#: Per-environment status fields the dashboard and operator CLI consume.
+#: The full controller status also carries the top-level aggregates, so
+#: embedding it once per route duplicated every field and grew the status
+#: payload past the size a local control client can accept.
+_ENVIRONMENT_STATUS_FIELDS = (
+    "environment", "provider_id", "provider_ids", "endpoint_id",
+    "account", "model", "resolved_model",
+    "active_upstream", "queued", "max_concurrent_global",
+    "max_concurrent_per_client", "max_concurrent_per_credential",
+    "max_concurrent_per_model", "model_max_concurrent",
+    "health_state", "availability_state", "draining", "shutting_down",
+    "cooldown", "cooldown_remaining_seconds", "last_rejection_reason",
+    "last_upstream_status", "last_attempt", "last_429_time",
+    "consecutive_429s", "recent_429_count", "recent_5xx_count",
+    "total_429s", "total_5xxs", "total_transport_errors",
+    "recent_transport_error_count", "recent_5xx_models",
+    "recent_5xx_unattributed_count", "upstream_failure_category",
+    "circuit_state", "account_rate_limit", "model_rate_limits",
+    "model_capacity", "client_totals", "active_by_client",
+    "active_by_model", "active_by_priority", "queued_by_client",
+    "queued_by_model", "shared_budget", "client_identity",
+    "effective_max_concurrent", "effective_queue_wait_seconds",
+    "rate_limit_scope_source", "request_log_source",
+)
+
+#: Maps inside the per-environment view whose size grows with the number of
+#: clients, models, or circuits. They are capped so the status payload
+#: stays bounded as the gateway's working set grows.
+_ENVIRONMENT_MAP_CAPS = {
+    "model_capacity": 64,
+    "model_rate_limits": 64,
+    "client_totals": 64,
+    "active_by_client": 64,
+    "active_by_model": 64,
+    "active_by_priority": 64,
+    "queued_by_client": 64,
+    "queued_by_model": 64,
+}
+
+
+def _bounded_environment_status(status: Any) -> Dict[str, Any]:
+    """Project one environment's controller status onto the fields used.
+
+    The per-environment view exists so a staging 429, degraded streak, or
+    open circuit is diagnosable. It does not need to repeat every
+    top-level aggregate: the primary environment already publishes those
+    at the top level. Keep only the route-scoped fields so the status
+    payload stays bounded no matter how many routes are installed.
+    """
+    if not isinstance(status, Mapping):
+        return {}
+    bounded = {
+        name: _jsonable_control_value(status[name])
+        for name in _ENVIRONMENT_STATUS_FIELDS if name in status
+    }
+    # Cap the maps whose size grows with the gateway's working set.
+    for name, cap in _ENVIRONMENT_MAP_CAPS.items():
+        value = bounded.get(name)
+        if isinstance(value, Mapping) and len(value) > cap:
+            kept = dict(list(value.items())[:cap])
+            kept["__truncated__"] = len(value) - cap
+            bounded[name] = kept
+    return bounded
+
+
 class GatewayControlMixin:
     def _handle_status(self):
         """Diagnostics for every environment, not only the primary one.
@@ -147,7 +213,8 @@ class GatewayControlMixin:
         environments: Dict[str, Any] = {}
         for name, controller in (self.admission_controllers or {}).items():
             try:
-                environments[name] = controller.get_status()
+                environments[name] = _bounded_environment_status(
+                    controller.get_status())
             except Exception:
                 continue
         if not environments:
