@@ -76,6 +76,23 @@ def _readiness_payload(*, probe_enabled=False):
 
 class StubGateway(BaseHTTPRequestHandler):
     readiness_payload = _readiness_payload()
+    settings = {"max_concurrent_global": 24,
+                "max_concurrent_per_client": 4,
+                "max_concurrent_per_credential": 64,
+                "max_concurrent_per_model": 8,
+                "model_max_concurrent": 8,
+                "max_queue_wait_seconds": 25,
+                "circuit_breaker_threshold": 5,
+                "max_retries_small": 2, "max_retries_medium": 2,
+                "max_retries_large": 1, "max_retries_very_large": 1,
+                "provider_limits": {"meta": 16},
+                "client_permissions": {"smoke": ["traffic:use"]},
+                "client_quotas": {}, "priority_clients": [],
+                "environment_providers": {"staging": "meta"},
+                "routing_policy": {}, "declared_models": [],
+                "declared_providers": [], "declared_accounts": []}
+    generation = 7
+    forwarded_settings = []
 
     def do_GET(self):
         if self.path == "/__locus_gateway_liveness":
@@ -97,16 +114,9 @@ class StubGateway(BaseHTTPRequestHandler):
             }).encode(), "application/json", 200
         else:
             body, content_type, status = json.dumps({
-                "generation": 7, "environment": "staging",
+                "generation": self.generation, "environment": "staging",
                 "provider_id": "meta", "provider_ids": ["meta"],
-                "settings": {"max_concurrent_global": 24,
-                             "max_concurrent_per_client": 4,
-                             "provider_limits": {"meta": 16},
-                             "client_permissions": {"smoke": ["traffic:use"]},
-                             "client_quotas": {}, "priority_clients": [],
-                             "environment_providers": {"staging": "meta"},
-                             "routing_policy": {}, "declared_models": [],
-                             "declared_providers": [], "declared_accounts": []},
+                "settings": self.settings,
                 "route_environments": ["staging"], "disabled_routes": {},
                 "route_policies": {"staging": {
                     "environment": "staging", "runtime_disabled": False,
@@ -125,6 +135,27 @@ class StubGateway(BaseHTTPRequestHandler):
             }).encode(), "application/json", 200
         self.send_response(status)
         self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path != "/__locus_gateway_reload":
+            self.send_error(404)
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length))
+        self.__class__.forwarded_settings.append({
+            "path": self.path,
+            "status_key_present": bool(self.headers.get(
+                "X-Locus-Gateway-Status-Key")),
+            "payload": payload,
+        })
+        self.__class__.generation += 1
+        self.__class__.settings.update(payload.get("config") or {})
+        body = json.dumps({"generation": self.__class__.generation}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -378,6 +409,29 @@ def main():
                 state = result["result"].get("value")
                 if not state or state.get("title") != "Locus · Operations":
                     raise RuntimeError(f"dashboard did not render: {state!r}")
+                settings_update = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=settings]').click(); const start = Date.now(); const poll = () => { const input = document.querySelector('[name=max_concurrent_per_client]'); if (input) { input.value = '5'; input.dispatchEvent(new Event('input', {bubbles:true})); window.confirm = () => true; document.getElementById('settings-form').requestSubmit(); const done = () => { const message = document.getElementById('settings-message').textContent; if (message.includes('Applied as generation')) resolve({message}); else if (Date.now() - start > 5000) resolve({message}); else setTimeout(done, 50); }; done(); } else if (Date.now() - start > 5000) resolve(null); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 23)["result"].get("value")
+                forwarded_settings = list(StubGateway.forwarded_settings)
+                if (not settings_update or
+                        not settings_update["message"].startswith("Applied as generation") or
+                        not forwarded_settings or
+                        forwarded_settings[-1]["path"] != "/__locus_gateway_reload" or
+                        not forwarded_settings[-1]["status_key_present"] or
+                        forwarded_settings[-1]["payload"].get("expected_generation") != 7 or
+                        forwarded_settings[-1]["payload"].get("config", {}).get(
+                            "max_concurrent_per_client") != 5 or
+                        StubGateway.generation != 8 or
+                        StubGateway.settings.get("max_concurrent_per_client") != 5):
+                    raise RuntimeError(
+                        "dashboard settings edit failed to reach the authenticated, "
+                        f"generation-checked gateway path: {settings_update!r} "
+                        f"{forwarded_settings!r}")
+                _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=overview]').click(); setTimeout(resolve, 400); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 24)
                 ax_nodes = _cdp(ws, "Accessibility.getFullAXTree").get("nodes", [])
                 accessible_names = [
                     (node.get("role", {}).get("value", ""),
@@ -438,7 +492,7 @@ def main():
                     "expression": "new Promise(resolve => { document.querySelector('[data-view=policies]').click(); setTimeout(() => { const policy = {generation: document.getElementById('policy-generation').textContent, route: document.getElementById('route-controls').textContent, permissions: document.querySelector('[name=client_permissions]').value}; document.querySelector('[data-view=credentials]').click(); setTimeout(() => resolve({...policy, credentials: document.getElementById('credential-rows').textContent, credentialStatus: document.getElementById('credentials-status').textContent}), 300); }, 300); })",
                     "awaitPromise": True, "returnByValue": True,
                 }, 17)["result"].get("value")
-                if (not controls or controls["generation"] != "Generation 7" or
+                if (not controls or controls["generation"] != "Generation 8" or
                         "staging" not in controls["route"] or "traffic:use" not in controls["permissions"] or
                         "smoke-account" not in controls["credentials"] or
                         "available" not in controls["credentialStatus"]):
@@ -571,6 +625,7 @@ def main():
                 time.sleep(0.25)
                 print(json.dumps({"result": "PASS", "browser": "Chrome headless",
                                   "dashboard": state, "mobile": mobile,
+                                  "settings_update": settings_update,
                                   "mobile_overview": mobile_overview,
                                   "failure_isolated": failure_isolated,
                                   "integrity": integrity,

@@ -1,8 +1,10 @@
 # Locus production activation — operator runbook
 
-Status: PREPARED. Nothing in this runbook has been executed against the live
-service. Every step below that touches `fi-gateway.service`, the live
-listener, or live provider traffic requires explicit operator authorization.
+Status: candidate `f44738f5510fdb32234e9ced2533655e66d904be` is active and
+passed request-free production readiness qualification on 2026-11-03. The
+procedure below records the controlled activation; live provider canary
+traffic was not sent. Any future activation still requires explicit
+authorization for the target release and operation.
 
 This runbook is the concrete command sequence for activating the qualified
 release candidate and rolling back to the preserved rollback release. It
@@ -16,13 +18,14 @@ runbook is its executable form.
 | Live unit | `fi-gateway.service` (user unit) |
 | Live listener | `127.0.0.1:18769` |
 | Live PID | verify with `systemctl --user show fi-gateway.service -p MainPID` immediately before acting; the value changes when the host reboots or the unit restarts |
-| Current release (rollback) | `/home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8` |
-| Current release state | health 200, liveness 200 healthy, **readiness 503** (`admission_state_unavailable`, numeric routes `"0".."6"`) |
+| Active release | `/home/bamn/.local/share/locus/releases/locus-rc-e8cd61b679dc` (`locus-f44738f5510f`) |
+| Active release state | one service PID, liveness 200 healthy, readiness 200 with admission ready and runtime publication ready; seven configured controllers |
+| Preserved rollback | `/home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8` (known readiness defect; historical) |
 | Candidate source | the commit recorded in the qualification report for the candidate you are activating |
 | Candidate release directory | the path you pass to `ops/stage_release.py --out` |
 | Operator credential sources | systemd `LoadCredential=` files; unchanged by this runbook |
 
-The rollback release is 87 commits behind the candidate. Its readiness 503 is
+The rollback release was 87 commits behind the candidate. Its readiness 503 is
 a known defect in that release (a `MappingProxyType` admission map mis-read
 as a non-dict, so route names were reported as integer indices). It is fixed
 in the candidate source. The rollback remains a valid restoration point but
@@ -101,6 +104,23 @@ ls -la /home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386
 
 ## 3. Drain
 
+Before draining, record the current PID, executable, release ID, candidate ID,
+and the exact named route set in a private transaction checkpoint. Advance the
+checkpoint to `drained` after authenticated status confirms every route is
+draining and idle. The checkpoint contains no credentials:
+
+```
+python3 ops/deployment_recovery.py checkpoint \
+  --path ~/.local/state/locus/deployment-transaction.json \
+  --stage prepared --previous-pid <pid> \
+  --previous-executable <absolute-python-path> \
+  --previous-release-id <release-id> \
+  --candidate-release-id <candidate-release-id> \
+  --expected-route freeinference --expected-route freetheai \
+  --expected-route jev --expected-route meta --expected-route nvidia-nim \
+  --expected-route openrouter --expected-route staging
+```
+
 Pause new admissions and wait for in-flight work to settle. The operator CLI
 authenticates with the local status credential and talks to the control
 socket; it resolves the credential from the local status secret file (or
@@ -108,7 +128,23 @@ socket; it resolves the credential from the local status secret file (or
 line:
 
 ```
-/home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8/venv/bin/locus pause
+/home/bamn/.local/share/locus/releases/locus-rc-e8cd61b679dc/venv/bin/locus pause
+```
+
+Once authenticated status confirms every expected route is draining with zero
+active and queued work, persist the `drained` checkpoint with the same
+identity and route arguments shown above:
+
+```
+python3 ops/deployment_recovery.py checkpoint \
+  --path ~/.local/state/locus/deployment-transaction.json \
+  --stage drained --previous-pid <pid> \
+  --previous-executable <absolute-python-path> \
+  --previous-release-id <release-id> \
+  --candidate-release-id <candidate-release-id> \
+  --expected-route jev --expected-route freeinference \
+  --expected-route openrouter --expected-route nim \
+  --expected-route together --expected-route groq --expected-route staging
 ```
 
 If the CLI reports that operator access is not configured, the control
@@ -128,15 +164,23 @@ be silently replayed.
 Point the unit at the staged release. Keep the existing port and every
 existing drop-in; change only the ExecStart target.
 
-Write the drop-in:
+Record the `drained` checkpoint, then atomically replace the complete
+candidate drop-in. This resets `ExecStart` and `LOCUS_START_PAUSED` together,
+so later candidates do not inherit stale values:
 
 ```
-cat > /home/bamn/.config/systemd/user/fi-gateway.service.d/30-candidate.conf <<'EOF'
-[Service]
-ExecStart=
-ExecStart=/home/bamn/.local/share/locus/releases/<release-id>/venv/bin/python /home/bamn/.local/share/locus/releases/<release-id>/ops/launch_locus.py --port 18769
-Environment=LOCUS_START_PAUSED=1
-EOF
+python3 ops/deployment_recovery.py write-candidate-dropin \
+  --path ~/.config/systemd/user/fi-gateway.service.d/30-candidate.conf \
+  --release-root /home/bamn/.local/share/locus/releases/<release-id>
+python3 ops/deployment_recovery.py checkpoint \
+  --path ~/.local/state/locus/deployment-transaction.json \
+  --stage candidate_override_written \
+  --previous-pid <pid> --previous-executable <absolute-python-path> \
+  --previous-release-id <release-id> \
+  --candidate-release-id <candidate-release-id> \
+  --expected-route freeinference --expected-route freetheai \
+  --expected-route jev --expected-route meta --expected-route nvidia-nim \
+  --expected-route openrouter --expected-route staging
 ```
 
 Then reload and restart:
@@ -151,6 +195,52 @@ new process opens the listener. The restarted gateway rejects inference
 requests until the operator verifies its receipt and explicitly resumes it.
 The old process's `locus pause` state remains process-local and does not
 survive; the candidate's startup setting owns the new process's initial drain.
+
+After daemon reload and before restart, inspect `systemctl --user show` and
+confirm the effective `ExecStart` names this candidate and `NeedDaemonReload`
+is false. Confirm every `LoadCredential` source is readable by the service
+user. If any check is uncertain, do not restart. Advance the checkpoint to
+`candidate_started` immediately before restart, then record the actual PID and
+receipt after startup.
+
+### Interrupted cutover recovery
+
+Collect fresh systemd observations and authenticated status from the selected
+live control socket. Put only content-free fields in a JSON observation file:
+`main_pid`, `executable` (the running interpreter path), `deployment_receipt`
+(the authenticated receipt object), `controllers` (the complete per-route
+status map), and `shutdown_complete` (`false` only when systemd and control
+status both establish the process is not shutting down). The route map must
+contain `draining`, `shutting_down`, `active_upstream`, and `queued` for each
+route. Missing fields block recovery.
+
+```
+python3 ops/deployment_recovery.py decide \
+  --transaction ~/.local/state/locus/deployment-transaction.json \
+  --observation /path/to/content-free-observation.json
+```
+
+For actual recovery, use the fresh-state command. It reads the active unit,
+process arguments, and authenticated control status immediately before the
+decision. `--apply` is required to resume, and the authenticated socket peer
+PID must match the recorded process:
+
+```
+python3 ops/deployment_recovery.py recover-previous \
+  --transaction ~/.local/state/locus/deployment-transaction.json --apply
+```
+
+Only `action: resume_previous` permits resuming the previous process. The
+decision requires exact PID, executable and receipt identity; the exact
+recorded route set must all be draining with zero active and queued work, and
+shutdown must be false. Unknown identity, a missing route snapshot, changed
+process, candidate startup, or unsettled work blocks recovery. Without
+`--apply`, the helper only reports the decision. It never edits systemd state,
+restarts a process, or sends provider traffic. After an applied resume it
+checks the same PID-bound control socket again; if post-resume evidence fails,
+it attempts to re-pause and reports the failure.
+Reconcile the candidate override separately, then record a new checkpoint
+before the next cutover.
 
 ## 5. Verify the paused startup (request-free probes only)
 

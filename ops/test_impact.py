@@ -179,6 +179,11 @@ GROUPS = {
                   "test_stage_release_qualification.py",
                   "test_conv_e_production_state.py"),
     },
+    "operator_control": {
+        "gate": "B — deployment recovery and authenticated operator control",
+        "focus": "live control-socket discovery, isolated status credentials, and interrupted cutover recovery",
+        "tests": ("test_operator_cli.py", "test_deployment_recovery.py"),
+    },
     "acceptance": {
         "gate": "B — standalone acceptance checks",
         "focus": "independent security, authorization, retry, and destination invariants",
@@ -262,7 +267,8 @@ COMPONENTS = {
     },
     "gateway-observability": {
         "paths": ["gateway/observability/**", "gateway/dashboard*.py",
-                  "gateway/dashboard.*", "gateway/dashboard_*"],
+                  "gateway/dashboard.*", "gateway/dashboard_*",
+                  "ops/smoke_dashboard_browser.py"],
         "groups": ["dashboard_telemetry", "provider_health"],
         "dependencies": ["gateway-streaming-runtime"],
         "endurance": False,
@@ -282,6 +288,14 @@ COMPONENTS = {
                           "gateway-admission-accounting",
                           "gateway-streaming-runtime",
                           "gateway-observability"],
+        "endurance": False,
+    },
+    "gateway-operator-control": {
+        "paths": ["gateway/control/**", "gateway/runtime/operator_cli.py",
+                  "gateway/runtime/operator_control.py",
+                  "ops/deployment_recovery.py"],
+        "groups": ["operator_control"],
+        "dependencies": [],
         "endurance": False,
     },
     "qualification-runtime": {
@@ -307,6 +321,8 @@ COMPONENTS = {
 }
 
 TEST_COMPONENTS = {
+    "test_operator_cli.py": ["operator_control"],
+    "test_deployment_recovery.py": ["operator_control"],
     "test_qualification_workflow.py": ["qualification"],
     "test_qualification_impact.py": ["qualification"],
     "test_stage_release_qualification.py": ["qualification"],

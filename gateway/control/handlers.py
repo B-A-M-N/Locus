@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import socket
 from typing import Any, Callable, Dict, Optional
 
 from gateway.control.server import ControlError
@@ -78,16 +79,32 @@ class ControlHandlers:
 
 
 def default_socket_path() -> str:
-    """Control socket path: override, existing legacy path, or Locus state."""
+    """Find the live control socket, honoring explicit and legacy settings."""
     from gateway.environment import gateway_env
     override = (gateway_env("CONTROL_SOCKET", "") or "").strip()
     if override:
         return override
-    locus = os.path.join(os.path.expanduser("~"), ".local", "state",
-                         "locus", "control.sock")
-    if os.path.exists(os.path.dirname(locus)):
+    home = os.path.expanduser("~")
+    locus = os.path.join(home, ".local", "state", "locus", "control.sock")
+    legacy = os.path.join(home, ".fi-gateway", "control.sock")
+
+    # State directories can outlive the process that used them. Prefer the
+    # socket that currently accepts connections, so a pre-migration gateway
+    # remains controllable after the new-style state directory is created.
+    for path in (locus, legacy):
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            client.settimeout(0.25)
+            client.connect(path)
+            return path
+        except OSError:
+            pass
+        finally:
+            client.close()
+
+    # With no live process, retain the path the next Locus process will use.
+    if os.path.isdir(os.path.dirname(locus)):
         return locus
-    legacy = os.path.join(os.path.expanduser("~"), ".fi-gateway", "control.sock")
-    if os.path.exists(os.path.dirname(legacy)):
+    if os.path.isdir(os.path.dirname(legacy)):
         return legacy
     return locus

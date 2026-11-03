@@ -123,7 +123,71 @@ readiness 503, `admission.state` unavailable, route identities `"0"`–`"6"`),
 exit 1. That is the expected state for the stale rollback release — the
 current source reaches readiness 200 in isolation.
 
-## Current Locus candidate
+## Active release (2026-11-03)
+
+The staged candidate has been activated and request-free qualified:
+
+- Source commit: `f44738f5510fdb32234e9ced2533655e66d904be`.
+- Release ID: `locus-f44738f5510f`.
+- Release path: `/home/bamn/.local/share/locus/releases/locus-rc-e8cd61b679dc`.
+- Startup receipt code identity:
+  `ca04edf69d3ae77ff1d1e41c0c6c38c258b83039450a1829de8e6be4bf2b1051`.
+- At final observation, PID `17915` owned the listener; systemd was active,
+  `NeedDaemonReload=no`, liveness and readiness were HTTP 200, admission was
+  ready for seven named controllers, and runtime publication was ready.
+- Authenticated control status confirmed all routes enabled. A content-free
+  audit of `/home/bamn/.local/state/locus/gateway-requests.jsonl`, filtered by
+  this receipt's startup time, commit, and code identity, found 41 records:
+  35 `success`, four `precommit_failed`, one disconnect, and one uncertain
+  outcome. Thirty success records had upstream/downstream HTTP 200, completed
+  bodies, terminal events, positive actual output usage, and no stub marker
+  (29 FreeInference, one Meta). Their caller identity mode was `cooperative`
+  rather than independently authenticated; outbound credential references
+  and fingerprints were present, and no secret values or request/response
+  contents were read. This is existing workload evidence; qualification sent
+  no provider request. The five other named routes were admission-ready but
+  had no completed inference record in this sample.
+- `probe_production_state.py --repo <active-release-root>` returned
+  `HEALTHY`; its source code identity matched the authenticated receipt and
+  manifest. The default checkout probe returned `STALE_RELEASE` because this
+  working tree contains operator-control/recovery fixes that are not part of
+  the active release. The checkout warning is source drift, not a
+  manifest/receipt mismatch or proof that the immutable release was modified.
+  The scheduled checkout-based probe remains truthful and will keep reporting
+  that drift until the changed source is separately qualified.
+- Credential values and per-route systemd credential sources were not
+  changed. Configured admission limits were not changed.
+
+## Operator control and cutover recovery (2026-11-03)
+
+The active release predates the operator-control and interrupted-cutover
+recovery work now committed on `feat/security-principal`. That work is source
+only: it is not in the active release and has not been activated.
+
+- Operator CLI socket discovery now selects a control socket that accepts a
+  connection, so a pre-migration gateway stays controllable after the
+  new-style state directory exists. When a legacy socket is selected, its
+  status key is read from that same legacy state directory, never from the
+  other one.
+- Recovery may supply an expected PID; the CLI then verifies the Unix socket
+  peer PID before sending any authenticated control command and fails closed
+  where the platform cannot provide peer credentials.
+- `ops/deployment_recovery.py` records a credential-free deployment
+  transaction (stage, previous process identity, candidate release ID,
+  expected route set) and evaluates a fresh systemd plus authenticated-control
+  observation. Recovery resumes a previous process only when the recorded PID,
+  executable, startup receipt, exact route set, drained idle state, and
+  non-shutdown state all match. Missing or contradictory evidence blocks it.
+- The candidate drop-in is rendered in full and replaced atomically, so
+  `ExecStart` and `LOCUS_START_PAUSED` cannot inherit a stale prior value.
+- `ops/test_impact.py` groups this surface as `operator_control`. The group
+  and the dashboard telemetry group pass; the dashboard browser smoke proves
+  the authenticated, generation-checked settings path end to end.
+
+The continuation below is historical evidence for the earlier
+`locus-rc-20261031-2` candidate and rollback observation.
+
+## Historical Locus candidate
 
 The `locus-rc-20261031-2` artifact below is a frozen snapshot of the earlier
 tree. Subsequent retry-safety, request-budget, provider-cap, and streaming-test

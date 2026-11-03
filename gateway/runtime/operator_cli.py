@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import stat
 import sys
 from typing import Optional
@@ -16,13 +17,25 @@ from gateway.control.handlers import default_socket_path
 from gateway.environment import gateway_env
 
 
-def _status_key() -> str:
+def _status_key(socket_path: Optional[str] = None) -> str:
     value = (gateway_env("STATUS_API_KEY", "") or "").strip()
     if value:
         return value
     home = Path.home()
-    for path in (home / ".local" / "state" / "locus" / "status_secret",
-                 home / ".fi-gateway" / "status_secret"):
+    locus_state = home / ".local" / "state" / "locus"
+    legacy_state = home / ".fi-gateway"
+    preferred = None
+    if socket_path:
+        socket_dir = Path(socket_path).parent
+        if socket_dir == locus_state:
+            preferred = locus_state
+        elif socket_dir == legacy_state:
+            preferred = legacy_state
+    state_dirs = ([preferred] if preferred is not None else [])
+    state_dirs.extend(directory for directory in (locus_state, legacy_state)
+                       if directory != preferred)
+    for directory in state_dirs:
+        path = directory / "status_secret"
         try:
             if path.is_symlink():
                 continue
@@ -37,8 +50,10 @@ def _status_key() -> str:
     return ""
 
 
-def _control_request(command: str, arguments: Optional[dict] = None) -> dict:
-    token = _status_key()
+def _control_request(command: str, arguments: Optional[dict] = None, *,
+                     expected_peer_pid: Optional[int] = None) -> dict:
+    socket_path = default_socket_path()
+    token = _status_key(socket_path)
     if not token:
         raise RuntimeError(
             "Locus operator access is not configured. Set LOCUS_STATUS_API_KEY "
@@ -52,7 +67,18 @@ def _control_request(command: str, arguments: Optional[dict] = None) -> dict:
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(5.0)
-            client.connect(default_socket_path())
+            client.connect(socket_path)
+            if expected_peer_pid is not None:
+                peer_option = getattr(socket, "SO_PEERCRED", None)
+                if peer_option is None:
+                    raise RuntimeError(
+                        "Cannot verify the Locus control process identity on this platform.")
+                credentials = client.getsockopt(
+                    socket.SOL_SOCKET, peer_option, struct.calcsize("3i"))
+                peer_pid, _peer_uid, _peer_gid = struct.unpack("3i", credentials)
+                if peer_pid != expected_peer_pid:
+                    raise RuntimeError(
+                        "The Locus control socket belongs to a different process.")
             client.sendall(request)
             chunks = bytearray()
             while len(chunks) <= 65536:

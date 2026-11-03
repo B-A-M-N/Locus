@@ -110,6 +110,18 @@ provider inference or invent a substitute model.
   operational-health snapshot. Per-route evidence must identify its source,
   observation time, verification state, and reason; request outcomes are not
   independent availability probes.
+- Operator CLI socket discovery preserves explicit overrides, then selects a
+  control socket that accepts a connection before falling back to the path for
+  a future process. When it selects a legacy socket, its status key must come
+  from that same state directory. Keep control authentication enabled.
+- When recovery supplies an expected PID, verify the Unix socket peer PID
+  before sending any authenticated control command; fail closed where the
+  platform cannot provide peer credentials.
+- Deployment recovery records are audit inputs, not a second admission or
+  process-identity authority. Resume a prior process only when the recorded
+  PID, executable, startup receipt, exact route set, drained idle state, and
+  non-shutdown state all match fresh systemd and authenticated-control
+  observations. Missing or contradictory evidence blocks recovery.
 - Readiness includes admission state from the admission controllers. A drain,
   shutdown, or unavailable admission snapshot makes serving readiness false;
   liveness remains independent of admission and provider health. Provider

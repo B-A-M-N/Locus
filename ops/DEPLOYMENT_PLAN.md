@@ -1,17 +1,19 @@
 # Locus controlled deployment plan
 
-Status: prepared for operator review; no deployment or service change has been
-performed.
+Status: release `f44738f5510fdb32234e9ced2533655e66d904be` is deployed,
+passed request-free readiness qualification, and has content-free completed
+inference evidence from existing agent workload. No new provider canary was
+sent as part of qualification.
 
 ## Current state and release inputs
 
 - Service: user unit `fi-gateway.service`, listener `127.0.0.1:18769`.
-- Active rollback: immutable release
-  `/home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8`,
-  with receipt `deployment_receipt.json`.
-- The rollback currently answers health with 200 but readiness with 503 due
-  unavailable admission snapshots. Treat it as the service restoration point,
-  not as a readiness-qualified release.
+- Active release: immutable candidate
+  `/home/bamn/.local/share/locus/releases/locus-rc-e8cd61b679dc`,
+  release ID `locus-f44738f5510f`.
+- The preserved `e41b70da...` rollback is historical and has a known
+  admission-readiness defect. It is not the active release or a
+  readiness-qualified restoration target.
 - Deploy only a committed candidate whose source identity, gateway wheel,
   pinned `runaway_guard` wheel, and full qualification report match. Record
   the candidate release ID and artifact digests from that report before cutover.
