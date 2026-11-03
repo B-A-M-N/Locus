@@ -58,6 +58,24 @@ def test_frozen_snapshot_has_isolated_git_metadata_and_integrity(tmp_path):
         shutil.rmtree(snapshot.parent)
 
 
+def test_clause_inventory_prefers_locus_tooling_settings_and_keeps_fi_aliases(
+        monkeypatch):
+    from verify.check_clause_inventory import _environment_setting
+
+    monkeypatch.setenv("FI_GW_GOAL_ID", "legacy-goal")
+    monkeypatch.setenv("LOCUS_GOAL_ID", "locus-goal")
+    assert _environment_setting(
+        "LOCUS_GOAL_ID", "FI_GW_GOAL_ID", "default-goal") == "locus-goal"
+
+    monkeypatch.delenv("LOCUS_GOAL_ID")
+    assert _environment_setting(
+        "LOCUS_GOAL_ID", "FI_GW_GOAL_ID", "default-goal") == "legacy-goal"
+
+    monkeypatch.delenv("FI_GW_GOAL_ID")
+    assert _environment_setting(
+        "LOCUS_GOAL_ID", "FI_GW_GOAL_ID", "default-goal") == "default-goal"
+
+
 def test_candidate_wheel_evidence_reuse_revalidates_artifact_digest(tmp_path):
     wheel = tmp_path / "candidate.whl"
     wheel.write_bytes(b"frozen wheel bytes")

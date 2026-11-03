@@ -54,6 +54,15 @@ CONCRETE_SPECS = ("command", "test", "file")
 LINE_RE = re.compile(r"^(\d+)\t(.*?)\t([^\t]*)\t([^\t]*)$")
 
 
+def _environment_setting(canonical: str, legacy: str, default: str) -> str:
+    """Read a canonical Locus tooling setting before its FI migration alias."""
+    if canonical in os.environ:
+        return os.environ[canonical]
+    if legacy in os.environ:
+        return os.environ[legacy]
+    return default
+
+
 def norm(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip().lower())
 
@@ -244,9 +253,15 @@ def chunk_text(clauses: list[str], assignments: dict, occurrences: int, goal: st
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="verify the objective clause inventory")
-    parser.add_argument("--goal", default=os.environ.get("FI_GW_GOAL_ID", DEFAULT_GOAL))
-    parser.add_argument("--db", default=os.environ.get("FI_GW_GOAL_DB", DEFAULT_DB))
-    parser.add_argument("--index", default=os.environ.get("FI_GW_CLAUSE_INDEX", DEFAULT_INDEX))
+    parser.add_argument(
+        "--goal", default=_environment_setting(
+            "LOCUS_GOAL_ID", "FI_GW_GOAL_ID", DEFAULT_GOAL))
+    parser.add_argument(
+        "--db", default=_environment_setting(
+            "LOCUS_GOAL_DB", "FI_GW_GOAL_DB", DEFAULT_DB))
+    parser.add_argument(
+        "--index", default=_environment_setting(
+            "LOCUS_CLAUSE_INDEX", "FI_GW_CLAUSE_INDEX", DEFAULT_INDEX))
     parser.add_argument("--chunk", type=int, default=0, help="verify only this inventory chunk")
     parser.add_argument("--chunks", type=int, default=DEFAULT_CHUNKS)
     parser.add_argument("--emit", type=int, default=0, help="print one inventory chunk and exit")
