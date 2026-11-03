@@ -417,7 +417,12 @@ class GatewayNamespaceTests(unittest.TestCase):
         self.addCleanup(
             lambda: route_state.sync_known_environments(()))
         self.log_file = tempfile.NamedTemporaryFile(
-            prefix="fi-ns-gw-log-", suffix=".jsonl", delete=False)
+            prefix="fi-ns-gw-log-", suffix=".jsonl", delete=False,
+            # Text mode: the gateway writes str log lines (json.dumps +
+            # newline). The binary default would raise TypeError on every
+            # request and trip the process-global degraded-logging flags.
+            mode="w",
+        )
         self.addCleanup(self._close_log)
         self.saved = bind_gateway_handler(
             GatewayHandler,

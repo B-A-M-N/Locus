@@ -11,6 +11,7 @@ from __future__ import annotations
 _HANDLER_ATTRIBUTES = (
     "admission_controller", "admission_controllers", "config",
     "environments", "environment_adapters", "log_file_handle",
+    "log_degraded", "log_failure_reported",
     "principal_resolver", "credential_manager", "model_router",
     "provider_adapter", "adapter_terminal_detection", "lifecycle_v2",
     "config_manager", "operational_audit_log", "operational_views",
