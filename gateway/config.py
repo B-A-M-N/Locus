@@ -442,7 +442,7 @@ def route_provider(config: GatewayConfig, environment: str) -> str:
         raise RouteProviderConfigError(
             f"environment {environment!r} has no provider binding: "
             "LOCUS_ENVIRONMENT_PROVIDERS (legacy alias: "
-            "LOCUS_ENVIRONMENT_PROVIDERS) must map every configured "
+            "FI_GW_ENVIRONMENT_PROVIDERS) must map every configured "
             f"environment (mapped: {mapped})"
         ) from None
 
