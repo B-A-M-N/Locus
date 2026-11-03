@@ -16,6 +16,7 @@ from gateway.config import (
 from gateway.observability.health import credential_health_readiness
 from gateway.runtime import http as _runtime_http_mod
 from gateway.runtime.composition import (
+    RESTART_REQUIRED_FIELDS,
     RuntimePublicationError,
     restart_required_changes,
 )
@@ -148,6 +149,17 @@ class GatewayControlMixin:
         for name in setting_names:
             value = _jsonable_control_value(getattr(active_config, name))
             status["settings"][name] = value
+        # Classify every published setting so an operator interface can
+        # say whether a value can be changed live, needs a restart, or is
+        # read-only. The classification is derived from the same
+        # authoritative restart list the reload path enforces, so the
+        # interface cannot promise a hot reload the gateway would reject.
+        status["setting_mutability"] = {
+            name: ("restart_required"
+                   if name in RESTART_REQUIRED_FIELDS else "hot_reloadable")
+            for name in setting_names
+        }
+        status["restart_required_settings"] = sorted(RESTART_REQUIRED_FIELDS)
         log_path = str(getattr(active_config, "log_file", "") or "").strip()
         status["request_log_source"] = {
             "configured": bool(log_path),
@@ -542,8 +554,8 @@ class GatewayControlMixin:
         self.end_headers()
         self.wfile.write(body)
 
-    def _handle_credentials(self, rotate: bool = False):
-        """Authenticated, secret-safe credential inventory and rotation."""
+    def _handle_credentials(self, rotate: bool = False, create: bool = False):
+        """Authenticated, secret-safe credential inventory, creation, rotation."""
         if not self._authorize_control_endpoint():
             self._send_client_error(401, "gateway_authentication_required",
                                     "A valid status credential is required.")
@@ -551,7 +563,11 @@ class GatewayControlMixin:
         manager = getattr(self, "credential_manager", None)
         if manager is None:
             self._send_control_json(503, {"available": False,
-                "message": "Managed credential storage is not configured."})
+                "message": "Managed credential storage is not configured.",
+                "remediation": (
+                    "Set LOCUS_CREDENTIAL_MANAGER=1 in the gateway service "
+                    "environment and restart the gateway to enable managed "
+                    "provider credential storage.")})
             return
         if not rotate:
             raw = manager.status()
@@ -570,6 +586,9 @@ class GatewayControlMixin:
                 }
             self._send_control_json(200, {"available": True,
                 "credentials": credentials, "provider_capabilities": capabilities})
+            return
+        if create:
+            self._create_managed_credential(manager)
             return
         try:
             raw = _runtime_http_mod.read_control_body(self)
@@ -620,6 +639,56 @@ class GatewayControlMixin:
             "validation_performed": result.validation_performed,
             "provider_revocation_performed": result.provider_revocation_performed,
             "failure_reason": "rotation rejected" if not result.success else "",
+        })
+
+    def _create_managed_credential(self, manager):
+        """Register a NEW managed provider credential.
+
+        Creation reuses the credential manager's own register path so the
+        durable store, secret backend, fingerprinting, and audit trail
+        stay owned by one authority. The submitted secret is never echoed
+        back; the response carries only the internal reference and the
+        fingerprint.
+        """
+        try:
+            raw = _runtime_http_mod.read_control_body(self)
+            payload = json.loads(raw, object_pairs_hook=_unique_control_json)
+            if (not isinstance(payload, dict)
+                    or set(payload) - {"provider", "account", "secret", "expires_at"}
+                    or any(not isinstance(payload.get(k), str)
+                           for k in ("provider", "account", "secret"))
+                    or not payload.get("provider") or not payload.get("account")
+                    or not payload.get("secret")):
+                raise ValueError("provider, account, and secret are required")
+            if (len(payload["provider"]) > 96 or len(payload["account"]) > 96
+                    or len(payload["secret"]) > 8192):
+                raise ValueError("credential field exceeds its size limit")
+            expires_at = None
+            if payload.get("expires_at") is not None:
+                raw_expiry = payload.get("expires_at")
+                if isinstance(raw_expiry, bool) or not isinstance(raw_expiry, (int, float)):
+                    raise ValueError("expires_at must be a unix timestamp")
+                expires_at = float(raw_expiry)
+            record = manager.register(
+                payload["provider"], payload["account"], payload["secret"],
+                expires_at=expires_at, actor="dashboard",
+            )
+        except _runtime_http_mod.ControlBodyError as exc:
+            self._send_client_error(exc.status, exc.code, str(exc))
+            return
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            self._send_client_error(400, "invalid_credential_creation", str(exc))
+            return
+        except Exception:
+            self._send_client_error(400, "credential_creation_failed",
+                                    "Credential creation was rejected.")
+            return
+        data = record.as_dict()
+        self._send_control_json(200, {
+            "success": True,
+            "credential": {key: data.get(key) for key in (
+                "credential_id", "provider", "account", "version", "status",
+                "fingerprint", "expires_at")},
         })
 
     def _handle_route_policy(self):

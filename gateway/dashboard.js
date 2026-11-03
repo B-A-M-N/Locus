@@ -217,7 +217,7 @@
       const error = payload && payload.error;
       throw new Error(typeof error === "object" ? text(error.message, `Request failed (${response.status})`) : text(error, `Request failed (${response.status})`));
     }
-    const controlResponse = ["/api/settings", "/api/policies", "/api/routes", "/api/credentials/rotate"].includes(String(path).split("?", 1)[0]);
+    const controlResponse = ["/api/settings", "/api/policies", "/api/routes", "/api/credentials/rotate", "/api/credentials/create"].includes(String(path).split("?", 1)[0]);
     if (!payload || (!controlResponse && payload.schema_version !== 1)) throw new Error("Unsupported telemetry response schema.");
     return payload;
   }
@@ -456,6 +456,7 @@
     });
     if (runtime.settings && typeof runtime.settings === "object") {
       state.settings = { ...runtime.settings };
+      state.settingMutability = { ...(runtime.setting_mutability || {}) };
       const generation = runtime.generation;
       const changedGeneration = generation !== state.generation;
       settingFields.forEach((name) => {
@@ -469,7 +470,50 @@
       }
       state.generation = generation;
       $("settings-generation").textContent = `Generation ${generation ?? "—"}`;
+      renderSettingMutability(state.settingMutability, runtime.restart_required_settings || []);
       refreshDirtyState();
+    }
+  }
+  // Label every control with how its value can be changed. A setting the
+  // gateway classifies as restart-required must not look like it applies
+  // on submit, so the badge is derived from the gateway's own
+  // classification rather than from the interface.
+  function renderSettingMutability(mutability, restartRequired) {
+    settingFields.forEach((name) => {
+      const input = $("settings-form").elements.namedItem(name);
+      if (!input) return;
+      const wrapper = input.closest("label");
+      if (!wrapper) return;
+      let badge = wrapper.querySelector(".mutability-badge");
+      if (!badge) {
+        badge = document.createElement("span");
+        badge.className = "mutability-badge";
+        wrapper.append(badge);
+      }
+      const kind = mutability[name] || "hot_reloadable";
+      badge.textContent = kind === "restart_required" ? "restart required" : "hot reloadable";
+      badge.dataset.kind = kind;
+    });
+    const host = $("restart-required-list");
+    if (!host) return;
+    host.replaceChildren();
+    const names = Object.keys(mutability).filter((name) => mutability[name] === "restart_required");
+    if (!names.length) {
+      const empty = document.createElement("p");
+      empty.className = "footnote";
+      empty.textContent = "Every published setting can be changed on the running gateway.";
+      host.append(empty);
+      return;
+    }
+    const note = document.createElement("p");
+    note.className = "footnote";
+    note.textContent = `These settings need a gateway restart to take effect: ${names.join(", ")}.`;
+    host.append(note);
+    if (restartRequired.length) {
+      const other = document.createElement("p");
+      other.className = "footnote";
+      other.textContent = `Also restart-required and not editable here: ${restartRequired.join(", ")}.`;
+      host.append(other);
     }
   }
   function renderProviderLimitFields(limits) {
@@ -1304,6 +1348,7 @@
     $("policy-reload").addEventListener("click", loadPolicies);
     $("policy-form").addEventListener("submit", submitPolicies);
     $("credentials-refresh").addEventListener("click", loadCredentials);
+    $("credential-create-form").addEventListener("submit", submitCredentialCreation);
     $("rotation-form").addEventListener("submit", submitRotation);
     window.addEventListener("resize", () => {
       const overviewSeries = state.seriesByView["overview-chart"];
@@ -1315,34 +1360,154 @@
       }
     });
   }
+  // Structured policy editors replace the raw JSON textareas. Each policy
+  // declares the shape of its values so the editor never has to guess:
+  //   "scalar" - one plain string per entry
+  //   "list"   - a comma-separated list of strings per entry
+  //   "pairs"  - comma-separated key=value pairs per entry
+  //   "json"   - an arbitrary nested object, edited as JSON
+  // The submitted value is still the configuration the gateway already
+  // accepts; only the editing surface changes.
   const policyFields = [
-    ["client_permissions", "Client permissions", "object"],
-    ["client_quotas", "Client quotas", "object"],
-    ["priority_clients", "Priority clients", "array"],
-    ["environment_providers", "Environment to provider", "object"],
-    ["routing_policy", "Provider/model routing policy", "object"],
-    ["declared_models", "Declared models", "array"],
-    ["declared_providers", "Declared providers", "array"],
-    ["declared_accounts", "Declared accounts", "array"],
+    ["client_permissions", "Client permissions", "list",
+     "Which client keys may use which models, providers, accounts, or permissions."],
+    ["client_quotas", "Client quotas", "pairs",
+     "Per-client request, token, and spend limits."],
+    ["priority_clients", "Priority clients", "scalar",
+     "Clients served first when the gateway is saturated."],
+    ["environment_providers", "Environment to provider", "scalar",
+     "Which upstream provider each environment route uses."],
+    ["routing_policy", "Provider/model routing policy", "json",
+     "Primary provider and model, fallbacks, and priority."],
+    ["declared_models", "Declared models", "scalar",
+     "Models this gateway is permitted to serve."],
+    ["declared_providers", "Declared providers", "scalar",
+     "Upstream providers this gateway is permitted to use."],
+    ["declared_accounts", "Declared accounts", "scalar",
+     "Upstream accounts this gateway is permitted to use."],
   ];
   function buildPolicyFields() {
     const host = $("policy-fields"); host.replaceChildren();
-    policyFields.forEach(([name, label, type]) => {
-      const wrapper = document.createElement("label"); wrapper.className = "policy-field";
-      wrapper.append(document.createTextNode(label));
-      const area = document.createElement("textarea"); area.name = name; area.rows = 5;
-      area.spellcheck = false; area.setAttribute("aria-label", label);
-      area.dataset.expectedType = type; wrapper.append(area); host.append(wrapper);
+    policyFields.forEach(([name, label, type, help]) => {
+      const section = document.createElement("section"); section.className = "policy-section";
+      const heading = document.createElement("div"); heading.className = "subsection-heading";
+      const title = document.createElement("h3"); title.textContent = label;
+      const count = document.createElement("span"); count.dataset.policyCount = name;
+      heading.append(title, count);
+      const note = document.createElement("p"); note.className = "footnote"; note.textContent = help;
+      const rows = document.createElement("div"); rows.className = "policy-rows"; rows.dataset.policyRows = name;
+      const add = document.createElement("button"); add.type = "button"; add.className = "button secondary";
+      add.dataset.policyAdd = name; add.textContent = "Add entry";
+      add.addEventListener("click", () => addPolicyRow(rows, type, "", ""));
+      section.append(heading, note, rows, add);
+      host.append(section);
     });
+  }
+  function policyRowValues(rows, shape) {
+    const entries = [];
+    rows.querySelectorAll(".policy-row").forEach((row) => {
+      const key = row.querySelector("[data-policy-key]");
+      const value = row.querySelector("[data-policy-value]");
+      if (!key || !value) return;
+      const rawKey = key.value.trim(); const rawValue = value.value.trim();
+      if (!rawKey && !rawValue) return;
+      entries.push([rawKey, rawValue]);
+    });
+    const result = {};
+    entries.forEach(([key, value]) => {
+      switch (shape) {
+        case "scalar": result[key] = value; break;
+        case "list": result[key] = value ? value.split(",").map((item) => item.trim()).filter(Boolean) : []; break;
+        case "pairs": {
+          const pairs = {};
+          value.split(",").map((item) => item.trim()).filter(Boolean).forEach((pair) => {
+            const index = pair.indexOf("=");
+            if (index < 1) throw new Error(`“${pair}” must be written as key=value.`);
+            const number = Number(pair.slice(index + 1).trim());
+            if (!Number.isFinite(number)) throw new Error(`“${pair}” must have a numeric value.`);
+            pairs[pair.slice(0, index).trim()] = number;
+          });
+          result[key] = pairs; break;
+        }
+        case "json": {
+          let parsed;
+          try { parsed = value ? JSON.parse(value) : {}; }
+          catch (error) { throw new Error(`“${key}” must be valid JSON: ${error.message}`); }
+          if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") {
+            throw new Error(`“${key}” must be a JSON object.`);
+          }
+          result[key] = parsed; break;
+        }
+        default: result[key] = value; break;
+      }
+    });
+    return result;
+  }
+  function addPolicyRow(rows, shape, key, value) {
+    const row = document.createElement("div"); row.className = "policy-row";
+    const keyInput = document.createElement("input");
+    keyInput.type = "text"; keyInput.placeholder = "name"; keyInput.dataset.policyKey = "";
+    keyInput.value = key; keyInput.setAttribute("aria-label", "Entry name");
+    row.append(keyInput);
+    if (shape === "json") {
+      const area = document.createElement("textarea");
+      area.rows = 3; area.spellcheck = false; area.dataset.policyValue = "json";
+      area.setAttribute("aria-label", "Entry value as JSON");
+      area.value = value || "{}";
+      row.append(area);
+    } else {
+      const valueInput = document.createElement("input");
+      valueInput.type = "text"; valueInput.dataset.policyValue = shape;
+      valueInput.setAttribute("aria-label", "Entry value");
+      valueInput.placeholder = shape === "list" ? "comma separated values"
+        : shape === "pairs" ? "key=value, key=value" : "value";
+      valueInput.value = value;
+      row.append(valueInput);
+    }
+    const remove = document.createElement("button");
+    remove.type = "button"; remove.className = "button secondary"; remove.textContent = "Remove";
+    remove.addEventListener("click", () => { row.remove(); refreshPolicyCounts(); });
+    row.append(remove);
+    rows.append(row);
+    refreshPolicyCounts();
+  }
+  function refreshPolicyCounts() {
+    policyFields.forEach(([name, , shape]) => {
+      const rows = document.querySelector(`[data-policy-rows="${name}"]`);
+      const counter = document.querySelector(`[data-policy-count="${name}"]`);
+      if (!rows || !counter) return;
+      const size = rows.querySelectorAll(".policy-row").length;
+      counter.textContent = size ? `${size} configured` : "not configured";
+    });
+  }
+  function renderPolicyFields(settings) {
+    policyFields.forEach(([name, , shape]) => {
+      const rows = document.querySelector(`[data-policy-rows="${name}"]`);
+      if (!rows) return;
+      rows.replaceChildren();
+      const value = settings?.[name];
+      const entries = (value && typeof value === "object" && !Array.isArray(value))
+        ? Object.entries(value) : [];
+      entries.forEach(([key, item]) => {
+        addPolicyRow(rows, shape, key, policyValueToText(item, shape));
+      });
+    });
+    refreshPolicyCounts();
+  }
+  function policyValueToText(value, shape) {
+    if (shape === "json") return JSON.stringify(value, null, 2);
+    if (shape === "list") return Array.isArray(value) ? value.join(", ") : String(value ?? "");
+    if (shape === "pairs") {
+      if (!value || typeof value !== "object") return String(value ?? "");
+      return Object.entries(value).map(([key, item]) => `${key}=${item}`).join(", ");
+    }
+    return String(value ?? "");
   }
   async function loadPolicies() {
     const result = await api("/api/policies");
     state.policyGeneration = result.generation;
     $("policy-generation").textContent = `Generation ${text(result.generation)}`;
-    policyFields.forEach(([name]) => {
-      const area = $("policy-form").elements.namedItem(name);
-      if (area) area.value = JSON.stringify(result.settings?.[name] ?? (area.dataset.expectedType === "array" ? [] : {}), null, 2);
-    });
+    renderPolicyFields(result.settings || {});
     const host = $("route-controls"); host.replaceChildren();
     if (!result.routes?.length) host.textContent = "No configured environment routes were reported.";
     (result.routes || []).forEach((environment) => {
@@ -1374,12 +1539,10 @@
     event.preventDefault();
     const config = {};
     try {
-      policyFields.forEach(([name]) => {
-        const area = $("policy-form").elements.namedItem(name);
-        const value = JSON.parse(area.value);
-        if ((area.dataset.expectedType === "array" && !Array.isArray(value)) ||
-            (area.dataset.expectedType === "object" && (!value || Array.isArray(value) || typeof value !== "object"))) throw new Error(`${name} must be a JSON ${area.dataset.expectedType}.`);
-        config[name] = value;
+      policyFields.forEach(([name, , shape]) => {
+        const rows = document.querySelector(`[data-policy-rows="${name}"]`);
+        if (!rows) return;
+        config[name] = policyRowValues(rows, shape);
       });
     } catch (error) { $("policy-message").textContent = error.message; return; }
     if (!window.confirm(`Validate and publish these policy changes against generation ${state.policyGeneration}?`)) return;
@@ -1393,14 +1556,58 @@
   async function loadCredentials() {
     try {
       const result = await api("/api/credentials");
-      $("credentials-status").textContent = result.available ? "Managed credential store is available." : "Managed credential store is not configured.";
+      const status = $("credentials-status");
+      if (result.available) {
+        status.textContent = "Managed credential store is available.";
+        status.className = "";
+      } else {
+        // An unavailable store is not an empty store. Say which capability
+        // is missing and what enables it, so the operator is not left
+        // staring at a blank table with no explanation.
+        status.textContent = result.remediation
+          ? `Managed credential storage is not configured. ${result.remediation}`
+          : (result.message || "Managed credential storage is not configured.");
+        status.className = "footnote";
+      }
       const body = $("credential-rows"); body.replaceChildren();
       (result.credentials || []).forEach((credential) => {
         const row = document.createElement("tr");
         [credential.provider, credential.account, credential.version, credential.status, credential.fingerprint, credential.inflight].forEach((value) => cell(row, value)); body.append(row);
       });
-      if (!body.children.length) emptyRow(body, 6, result.available ? "No managed provider keys." : "Credential manager unavailable.");
+      if (!body.children.length) emptyRow(body, 6, result.available ? "No managed provider keys." : "Managed credential storage is unavailable, so no keys can be listed.");
+      populateCredentialHints(result.credentials || []);
     } catch (error) { $("credentials-status").textContent = error.message; emptyRow($("credential-rows"), 6, "Credential status unavailable."); }
+  }
+  function populateCredentialHints(credentials) {
+    const providers = new Set(); const accounts = new Set();
+    credentials.forEach((item) => {
+      if (item.provider) providers.add(String(item.provider));
+      if (item.account) accounts.add(String(item.account));
+    });
+    const fill = (id, values) => {
+      const host = $(id); if (!host) return;
+      host.replaceChildren();
+      [...values].sort().forEach((value) => {
+        const option = document.createElement("option");
+        option.value = value; host.append(option);
+      });
+    };
+    fill("known-providers", providers);
+    fill("known-accounts", accounts);
+  }
+  async function submitCredentialCreation(event) {
+    event.preventDefault();
+    const form = $("credential-create-form"); const data = Object.fromEntries(new FormData(form).entries());
+    if (!window.confirm(`Register a new managed key for ${data.provider} / ${data.account}? The key is stored by the gateway and is never shown again.`)) return;
+    const message = $("credential-create-message");
+    message.className = "form-message"; message.textContent = "Registering key…";
+    try {
+      const result = await api("/api/credentials/create", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+      form.elements.namedItem("secret").value = "";
+      const credential = result.credential || {};
+      message.textContent = `Registered ${credential.provider} / ${credential.account} (fingerprint ${credential.fingerprint}).`;
+      await loadCredentials();
+    } catch (error) { form.elements.namedItem("secret").value = ""; message.className = "form-message error"; message.textContent = error.message; }
   }
   async function submitRotation(event) {
     event.preventDefault();

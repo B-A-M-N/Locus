@@ -489,11 +489,14 @@ def main():
                 state["readiness"] = active_state["readiness"]
                 state["providerEvidence"] = active_state["evidence"]
                 controls = _cdp(ws, "Runtime.evaluate", {
-                    "expression": "new Promise(resolve => { document.querySelector('[data-view=policies]').click(); setTimeout(() => { const policy = {generation: document.getElementById('policy-generation').textContent, route: document.getElementById('route-controls').textContent, permissions: document.querySelector('[name=client_permissions]').value}; document.querySelector('[data-view=credentials]').click(); setTimeout(() => resolve({...policy, credentials: document.getElementById('credential-rows').textContent, credentialStatus: document.getElementById('credentials-status').textContent}), 300); }, 300); })",
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=policies]').click(); setTimeout(() => { const rows = document.querySelector('[data-policy-rows=client_permissions]'); const readRows = rows ? [...rows.querySelectorAll('.policy-row')].map(row => [...row.querySelectorAll('input,textarea')].map(input => input.value).join('=')).join('; ') : ''; const policy = {generation: document.getElementById('policy-generation').textContent, route: document.getElementById('route-controls').textContent, permissions: readRows, policyRows: document.querySelectorAll('[data-policy-rows] .policy-row').length}; document.querySelector('[data-view=credentials]').click(); setTimeout(() => resolve({...policy, credentials: document.getElementById('credential-rows').textContent, credentialStatus: document.getElementById('credentials-status').textContent}), 300); }, 300); })",
                     "awaitPromise": True, "returnByValue": True,
                 }, 17)["result"].get("value")
                 if (not controls or controls["generation"] != "Generation 8" or
-                        "staging" not in controls["route"] or "traffic:use" not in controls["permissions"] or
+                        "staging" not in controls["route"] or
+                        "smoke" not in controls["permissions"] or
+                        "traffic:use" not in controls["permissions"] or
+                        not controls.get("policyRows") or
                         "smoke-account" not in controls["credentials"] or
                         "available" not in controls["credentialStatus"]):
                     raise RuntimeError(f"operator policy/credential views failed: {controls!r}")

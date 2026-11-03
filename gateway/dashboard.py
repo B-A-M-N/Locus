@@ -662,9 +662,34 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                         self._local_json(200, {"schema_version": 1,
                             "generation": payload.get("generation"),
                             "settings": payload.get("settings", {}),
+                            "setting_mutability": payload.get("setting_mutability", {}),
+                            "restart_required_settings": payload.get("restart_required_settings", []),
                             "routes": payload.get("route_environments", []),
                             "disabled_routes": payload.get("disabled_routes", {}),
                             "route_policies": payload.get("route_policies", {})})
+                    except (TypeError, ValueError):
+                        self._send(status, body, "application/json; charset=utf-8")
+                else:
+                    self._send(status, body, "application/json; charset=utf-8")
+            elif path == "/api/settings":
+                # The editable view of the active policy: the current
+                # values plus how each one can be changed. The gateway
+                # owns the classification so the interface cannot promise
+                # a hot reload the gateway would reject.
+                status, body = self._proxy("GET", "/__locus_gateway_status")
+                if status == 200:
+                    try:
+                        from gateway.dashboard_data import _source_identity
+                        payload = json.loads(body)
+                        settings = payload.get("settings") or {}
+                        mutability = payload.get("setting_mutability") or {}
+                        self._local_json(200, {"schema_version": 1,
+                            "generation": payload.get("generation"),
+                            "settings": settings,
+                            "setting_mutability": mutability,
+                            "restart_required_settings": payload.get("restart_required_settings", []),
+                            "source_identity": _source_identity(payload.get("deployment")),
+                            "deployment": payload.get("deployment") or {}})
                     except (TypeError, ValueError):
                         self._send(status, body, "application/json; charset=utf-8")
                 else:
@@ -701,7 +726,8 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                 _audit("authorization_failure", outcome="failure",
                        target=urlsplit(self.path).path[:96])
                 return
-            if path not in ("/api/settings", "/api/policies", "/api/credentials/rotate", "/api/routes"):
+            if path not in ("/api/settings", "/api/policies", "/api/credentials/rotate",
+                            "/api/credentials/create", "/api/routes"):
                 self._send(404, b"Not found", "text/plain; charset=utf-8")
                 return
             if not self._same_origin():
@@ -744,6 +770,22 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                     self._send(status, body, "application/json; charset=utf-8")
                     return
                 else:
+                    if path == "/api/credentials/create":
+                        if (set(data) - {"provider", "account", "secret", "expires_at"}
+                                or any(not isinstance(data.get(k), str)
+                                       for k in ("provider", "account", "secret"))
+                                or not data["provider"] or not data["account"]
+                                or not data["secret"]):
+                            raise ValueError("provider, account, and new key are required")
+                        status, body = self._proxy(
+                            "POST", "/__locus_gateway_credentials/create",
+                            json.dumps(data, separators=(",", ":")).encode())
+                        _audit("credential_creation",
+                               actor=_session_actor(self.headers),
+                               outcome="success" if status < 400 else "failure",
+                               target=(data["provider"] + ":" + data["account"]))
+                        self._send(status, body, "application/json; charset=utf-8")
+                        return
                     if (set(data) != {"provider", "account", "secret"}
                             or any(not isinstance(data[k], str) for k in data)
                             or not data["provider"] or not data["account"] or not data["secret"]):

@@ -29,6 +29,7 @@ _LEGACY_GATEWAY_CONTROL_PATHS = {
     "/__fi_gateway_credentials": "/__locus_gateway_credentials",
     "/__fi_gateway_reload": "/__locus_gateway_reload",
     "/__fi_gateway_credentials/rotate": "/__locus_gateway_credentials/rotate",
+    "/__fi_gateway_credentials/create": "/__locus_gateway_credentials/create",
     "/__fi_gateway_route": "/__locus_gateway_route",
 }
 
@@ -311,6 +312,8 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
             self._handle_reload()
         elif path == "/__locus_gateway_credentials/rotate":
             self._handle_credentials(rotate=True)
+        elif path == "/__locus_gateway_credentials/create":
+            self._handle_credentials(create=True)
         elif path == "/__locus_gateway_route":
             self._handle_route_policy()
         else:

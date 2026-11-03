@@ -379,6 +379,11 @@ class DashboardData:
             "client_identity_mode": (gateway_status.get("deployment") or {}).get("client_identity_mode"),
             "telemetry_source": "sanitized request log + active gateway status",
             "settings": gateway_status.get("settings") or {},
+            # The gateway owns the classification of how each setting can
+            # be changed, so the interface cannot promise a hot reload
+            # the gateway would reject.
+            "setting_mutability": gateway_status.get("setting_mutability") or {},
+            "restart_required_settings": gateway_status.get("restart_required_settings") or [],
         }
         shared = gateway_status.get("shared_budget") or {}
         readiness_configured = readiness_status in (200, 503) and readiness.get("status") != "unknown"
