@@ -89,7 +89,7 @@ def _load_smoke(guard_source="checkout:/src/runaway_guard"):
     store = _make("gateway.credentials.store",
                   {"MemoryCredentialStore": object})
     sec = _make("gateway.security", {"PrincipalResolver": object})
-    fg = _make("fi_gateway", {"GatewayHandler": object})
+    locus = _make("locus_gateway", {"GatewayHandler": object})
 
     stub_modules = {
         "gateway": gateway,
@@ -100,7 +100,7 @@ def _load_smoke(guard_source="checkout:/src/runaway_guard"):
         "gateway.credentials.manager": mgr,
         "gateway.credentials.store": store,
         "gateway.security": sec,
-        "fi_gateway": fg,
+        "locus_gateway": locus,
     }
     repo_root = os.path.dirname(os.path.abspath(__file__))
     smoke_path = os.path.join(repo_root, "ops", "smoke_installed.py")

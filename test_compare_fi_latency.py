@@ -43,8 +43,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 "path": self.path,
                 "body": body,
                 "auth": self.headers.get("Authorization"),
-                "client_key": self.headers.get("X-FI-Gateway-Credential"),
-                "local_client": self.headers.get("X-FI-Local-Client"),
+                "client_key": self.headers.get("X-Locus-Gateway-Credential"),
+                "local_client": self.headers.get("X-Locus-Local-Client"),
                 "request_id": self.headers.get("X-Request-ID"),
             })
         response = b""

@@ -200,12 +200,12 @@ def measure(base_url: str, *, api_key: str, model: str, prompt: str,
     if request_id:
         headers["X-Request-ID"] = request_id
     if gateway_key:
-        headers["X-FI-Gateway-Credential"] = gateway_key
+        headers["X-Locus-Gateway-Credential"] = gateway_key
     if gateway_client_label:
         # Authenticated mode uses the credential; cooperative mode requires
         # a stable caller label. Sending both lets the active route policy
         # choose without changing its authorization semantics.
-        headers["X-FI-Local-Client"] = gateway_client_label
+        headers["X-Locus-Local-Client"] = gateway_client_label
     if api_key:
         headers["Authorization"] = "Bearer " + api_key
 
@@ -235,11 +235,15 @@ def measure(base_url: str, *, api_key: str, model: str, prompt: str,
         response = connection.getresponse()
         result["status"] = response.status
         for result_name, header_name in (
-                ("provider_reported_model", "X-FI-Served-Model"),
-                ("provider_reported_provider", "X-FI-Served-Provider"),
-                ("provider_reported_endpoint", "X-FI-Served-Endpoint")):
+                ("provider_reported_model", "X-Locus-Served-Model"),
+                ("provider_reported_provider", "X-Locus-Served-Provider"),
+                ("provider_reported_endpoint", "X-Locus-Served-Endpoint")):
             result[result_name] = _safe_identifier(
                 response.getheader(header_name))
+            if not result[result_name]:
+                legacy_header = header_name.replace("X-Locus-", "X-FI-")
+                result[result_name] = _safe_identifier(
+                    response.getheader(legacy_header))
         result["dispatch_to_headers_ms"] = (
             time.monotonic() - started) * 1000
         if not 200 <= response.status < 300:
