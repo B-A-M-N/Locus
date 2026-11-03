@@ -171,7 +171,7 @@ class TestOperatorCliFailClosed:
     def test_missing_status_key_fails_closed(self, monkeypatch, capsys):
         import pytest
         from gateway.runtime import operator_cli as oc
-        monkeypatch.setattr(oc, "_status_key", lambda: "")
+        monkeypatch.setattr(oc, "_status_key", lambda *_a, **_k: "")
         with pytest.raises(RuntimeError):
             oc._control_request("status")
         result = oc.run_operator_cli(

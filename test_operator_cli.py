@@ -205,96 +205,109 @@ def test_route_socket_setting_prefers_locus_name(monkeypatch):
 
 
 def test_default_socket_path_finds_live_legacy_socket_with_locus_state_dir(
-        monkeypatch, tmp_path):
+        monkeypatch):
     import os
     import socket
+    import tempfile
     from gateway.control.handlers import default_socket_path
 
-    home = tmp_path / "home"
-    (home / ".local" / "state" / "locus").mkdir(parents=True)
-    legacy_dir = home / ".fi-gateway"
-    legacy_dir.mkdir()
-    legacy_path = legacy_dir / "control.sock"
-    monkeypatch.setattr(os.path, "expanduser", lambda _path: str(home))
-    monkeypatch.delenv("LOCUS_CONTROL_SOCKET", raising=False)
-    monkeypatch.delenv("FI_GW_CONTROL_SOCKET", raising=False)
-    monkeypatch.delenv("FI_GATEWAY_CONTROL_SOCKET", raising=False)
+    # A short temp dir keeps the Unix socket path inside the 107-byte
+    # AF_UNIX limit; pytest's tmp_path can be long enough to overflow it.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        home = os.path.join(tmpdir, "home")
+        os.makedirs(os.path.join(home, ".local", "state", "locus"))
+        legacy_dir = os.path.join(home, ".fi-gateway")
+        os.makedirs(legacy_dir)
+        legacy_path = os.path.join(legacy_dir, "control.sock")
+        monkeypatch.setattr(os.path, "expanduser", lambda _path: home)
+        monkeypatch.delenv("LOCUS_CONTROL_SOCKET", raising=False)
+        monkeypatch.delenv("FI_GW_CONTROL_SOCKET", raising=False)
+        monkeypatch.delenv("FI_GATEWAY_CONTROL_SOCKET", raising=False)
 
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
-        server.bind(str(legacy_path))
-        server.listen()
-        assert default_socket_path() == str(legacy_path)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(legacy_path)
+            server.listen()
+            assert default_socket_path() == legacy_path
 
 
 def test_control_cli_uses_secret_for_live_legacy_socket_with_both_states(
-        monkeypatch, tmp_path):
+        monkeypatch):
     import os
     import socket
+    import tempfile
+    from pathlib import Path
     from gateway.control.server import ControlServer
 
-    home = tmp_path / "home"
-    locus_state = home / ".local" / "state" / "locus"
-    legacy_state = home / ".fi-gateway"
-    locus_state.mkdir(parents=True)
-    legacy_state.mkdir()
-    (locus_state / "status_secret").write_text("new-style-secret\n")
-    (legacy_state / "status_secret").write_text("legacy-secret\n")
-    (locus_state / "status_secret").chmod(0o600)
-    (legacy_state / "status_secret").chmod(0o600)
-    monkeypatch.setattr(operator_cli.Path, "home", lambda: home)
-    monkeypatch.setattr(os.path, "expanduser", lambda _path: str(home))
-    for name in ("LOCUS_CONTROL_SOCKET", "FI_GW_CONTROL_SOCKET",
-                 "FI_GATEWAY_CONTROL_SOCKET", "LOCUS_STATUS_API_KEY",
-                 "FI_GW_STATUS_API_KEY", "FI_GATEWAY_STATUS_API_KEY"):
-        monkeypatch.delenv(name, raising=False)
+    # A short temp dir keeps the Unix socket path inside the 107-byte
+    # AF_UNIX limit; pytest's tmp_path can be long enough to overflow it.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        home = Path(tmpdir) / "home"
+        locus_state = home / ".local" / "state" / "locus"
+        legacy_state = home / ".fi-gateway"
+        locus_state.mkdir(parents=True)
+        legacy_state.mkdir()
+        (locus_state / "status_secret").write_text("new-style-secret\n")
+        (legacy_state / "status_secret").write_text("legacy-secret\n")
+        (locus_state / "status_secret").chmod(0o600)
+        (legacy_state / "status_secret").chmod(0o600)
+        monkeypatch.setattr(operator_cli.Path, "home", lambda: home)
+        monkeypatch.setattr(os.path, "expanduser", lambda _path: str(home))
+        for name in ("LOCUS_CONTROL_SOCKET", "FI_GW_CONTROL_SOCKET",
+                     "FI_GATEWAY_CONTROL_SOCKET", "LOCUS_STATUS_API_KEY",
+                     "FI_GW_STATUS_API_KEY", "FI_GATEWAY_STATUS_API_KEY"):
+            monkeypatch.delenv(name, raising=False)
 
-    path = str(legacy_state / "control.sock")
-    handlers = SimpleNamespace(
-        status=lambda: {"uptime_seconds": 12},
-        drain=lambda: {"draining": True},
-        undrain=lambda: {"draining": False},
-        disable_route=lambda name, reason: {"environment": name},
-        enable_route=lambda name: {"environment": name},
-        stop=lambda grace: {"shutdown_complete": True},
-    )
-    server = ControlServer(path, "legacy-secret", handlers)
-    server.start()
-    try:
-        assert operator_cli._control_request("status") == {
-            "ok": True, "uptime_seconds": 12}
-        assert operator_cli._control_request(
-            "status", expected_peer_pid=os.getpid()) == {
+        path = str(legacy_state / "control.sock")
+        handlers = SimpleNamespace(
+            status=lambda: {"uptime_seconds": 12},
+            drain=lambda: {"draining": True},
+            undrain=lambda: {"draining": False},
+            disable_route=lambda name, reason: {"environment": name},
+            enable_route=lambda name: {"environment": name},
+            stop=lambda grace: {"shutdown_complete": True},
+        )
+        server = ControlServer(path, "legacy-secret", handlers)
+        server.start()
+        try:
+            assert operator_cli._control_request("status") == {
                 "ok": True, "uptime_seconds": 12}
-        with pytest.raises(RuntimeError, match="different process"):
-            operator_cli._control_request("status", expected_peer_pid=-1)
-    finally:
-        server.stop()
+            assert operator_cli._control_request(
+                "status", expected_peer_pid=os.getpid()) == {
+                    "ok": True, "uptime_seconds": 12}
+            with pytest.raises(RuntimeError, match="different process"):
+                operator_cli._control_request("status", expected_peer_pid=-1)
+        finally:
+            server.stop()
 
 
-def test_cli_control_client_uses_authenticated_local_socket(monkeypatch, tmp_path):
+def test_cli_control_client_uses_authenticated_local_socket(monkeypatch):
+    import tempfile
     from gateway.control.server import ControlServer
 
-    path = str(tmp_path / "operator.sock")
-    handlers = SimpleNamespace(
-        status=lambda: {"uptime_seconds": 12},
-        drain=lambda: {"draining": True},
-        undrain=lambda: {"draining": False},
-        disable_route=lambda name, reason: {"environment": name, "reason": reason},
-        enable_route=lambda name: {"environment": name},
-        stop=lambda grace: {"shutdown_complete": grace == 5},
-    )
-    server = ControlServer(path, "cli-test-token", handlers)
-    server.start()
-    monkeypatch.setattr(operator_cli, "_status_key",
-                        lambda _socket_path=None: "cli-test-token")
-    monkeypatch.setattr(operator_cli, "default_socket_path", lambda: path)
-    try:
-        assert operator_cli._control_request("status") == {
-            "ok": True, "uptime_seconds": 12}
-        assert operator_cli._control_request("stop", {"grace_seconds": 5}) == {
-            "ok": True, "shutdown_complete": True}
-    finally:
-        server.stop()
+    # A short temp dir keeps the Unix socket path inside the 107-byte
+    # AF_UNIX limit; pytest's tmp_path can be long enough to overflow it.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = str(tmpdir) + "/operator.sock"
+        handlers = SimpleNamespace(
+            status=lambda: {"uptime_seconds": 12},
+            drain=lambda: {"draining": True},
+            undrain=lambda: {"draining": False},
+            disable_route=lambda name, reason: {"environment": name, "reason": reason},
+            enable_route=lambda name: {"environment": name},
+            stop=lambda grace: {"shutdown_complete": grace == 5},
+        )
+        server = ControlServer(path, "cli-test-token", handlers)
+        server.start()
+        monkeypatch.setattr(operator_cli, "_status_key",
+                            lambda _socket_path=None: "cli-test-token")
+        monkeypatch.setattr(operator_cli, "default_socket_path", lambda: path)
+        try:
+            assert operator_cli._control_request("status") == {
+                "ok": True, "uptime_seconds": 12}
+            assert operator_cli._control_request("stop", {"grace_seconds": 5}) == {
+                "ok": True, "shutdown_complete": True}
+        finally:
+            server.stop()
 
 
 def test_help_shows_everyday_commands(capsys):
