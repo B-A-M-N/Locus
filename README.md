@@ -184,7 +184,7 @@ resolver. Every default below is the value the code actually applies.
 | `LOCUS_CONNECT_TIMEOUT` | 30 | Upstream connect/TLS setup timeout in seconds |
 | `LOCUS_COOLDOWN_JITTER` | 0.1 | Cooldown backoff jitter ratio |
 | `LOCUS_COOLDOWN_MAX_CONCURRENT` | 1 | Concurrent requests permitted while a route is in cooldown |
-| `LOCUS_COOLDOWN_MAX_SECONDS` | (unset) | Explicit cooldown ceiling in seconds; separate from LOCUS_COOLDOWN_MAX, which is the cooldown duration |
+| `LOCUS_COOLDOWN_MAX_SECONDS` | 120 | Explicit cooldown ceiling in seconds; when unset it inherits `LOCUS_COOLDOWN_MAX` (default 120), so it is not independent of that setting unless you set it explicitly |
 | `LOCUS_COOLDOWN_MULT` | 2 | Cooldown backoff multiplier |
 | `LOCUS_DASHBOARD_INDEX_PATH` | (empty) | Explicit telemetry index path for the local dashboard; empty uses the default state location |
 | `LOCUS_DEFAULT_MAX_OUTPUT_TOKENS` | 0 | Default output-token reservation when the request declares none; 0 leaves it unset |

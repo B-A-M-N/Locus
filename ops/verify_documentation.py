@@ -44,6 +44,15 @@ _GATEWAY_ENV_RE = re.compile(
     r"gateway_env\(\s*(?:[\"'](?P<quoted>" + _NAME + r"|[A-Z][A-Z0-9_]*)[\"']"
     r"|(?P<bare>[A-Z][A-Z0-9_]*))"
     r"(?:\s*,\s*(?P<default>[^(),]*?))?(?:\s*,[^()]*)?\s*\)")
+
+#: A default that is itself a resolver call: the setting INHERITS another
+#: setting's value when it is unset. ``gateway_env("COOLDOWN_MAX_SECONDS",
+#: gateway_env("COOLDOWN_MAX", "120"))`` means the effective default is
+#: whatever COOLDOWN_MAX defaults to -- 120 -- not "unset".
+_INHERITED_DEFAULT_RE = re.compile(
+    r"gateway_env\(\s*[\"'](?P<name>" + _NAME + r"|[A-Z][A-Z0-9_]*)[\"']"
+    r"\s*,\s*gateway_env\(\s*[\"'](?P<parent>" + _NAME + r"|[A-Z][A-Z0-9_]*)[\"']"
+    r"(?:\s*,\s*(?P<parent_default>[^(),]*?))?\s*\)\s*\)")
 _DOCUMENTED_RE = re.compile(r"\b" + _NAME + r"\b")
 
 
@@ -152,6 +161,26 @@ def code_defaults():
             if name in defaults and defaults[name] != value:
                 conflicting.add(name)
             defaults.setdefault(name, value)
+
+    # A setting whose default is another resolver call INHERITS that
+    # setting's default. Record the inherited value so the README cannot
+    # claim the setting is "unset" when the code actually applies the
+    # parent's value.
+    for path in sorted((REPO / "gateway").rglob("*.py")):
+        if path.name.startswith("test_"):
+            continue
+        text = _read(path)
+        for match in _INHERITED_DEFAULT_RE.finditer(text):
+            name = _canonical_from_resolver(match.group("name"))
+            parent_default = (match.group("parent_default") or "").strip()
+            if not (parent_default.startswith('"')
+                    or parent_default.startswith("'")):
+                continue
+            value = parent_default[1:-1]
+            if name in defaults and defaults[name] != value:
+                conflicting.add(name)
+            defaults.setdefault(name, value)
+
     for name in conflicting:
         defaults.pop(name, None)
     return defaults
