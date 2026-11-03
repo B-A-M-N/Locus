@@ -22,6 +22,10 @@ FI specifics owned here:
     ``adaptive_signals`` -- observational, never control authority here;
   - the OpenAI ``data: [DONE]`` / Anthropic ``message_stop`` terminal rules,
     selected per protocol family.
+  - OpenAI-family ``namespace`` tool containers are flattened to dotted flat
+    function tools (``muse`` + ``write_file`` -> ``muse.write_file``) before
+    serialization; a duplicate final name or a non-function inner entry is
+    refused pre-dispatch instead of being silently converted.
 """
 from __future__ import annotations
 
@@ -110,6 +114,130 @@ def schema_incompatibility_reason(body: bytes) -> Optional[str]:
         f"by the FreeInference validator at {shown}{extra}; "
         "no semantics-preserving translation exists"
     )
+
+
+def flatten_namespace_tools(tools: List[Any]) -> List[Any]:
+    """Flatten OpenAI-Responses ``namespace`` tool containers for FI upstream.
+
+    The FreeInference upstream does not implement the ``namespace``
+    container: a request forwarded verbatim leaves the model with no usable
+    tool binding. Each inner tool of a namespace container therefore becomes
+    its own flat tool -- the inner tool's own fields are kept verbatim and
+    only ``name`` is set to the dotted canonical id formed by joining every
+    enclosing namespace segment and the inner tool name with a dot
+    (``muse`` containing ``write_file`` -> ``muse.write_file``). Order is
+    preserved and non-namespace tools pass through unchanged and in place.
+    Namespaces nest: a namespace inside a namespace joins every enclosing
+    segment. An empty namespace container contributes no tools.
+
+    Refusals (fail-closed, pre-dispatch -- no upstream socket is opened):
+
+    - a duplicate final name (e.g. a flat ``muse.write_file`` alongside a
+      ``muse`` namespace containing ``write_file``) raises
+      :class:`AdapterCapabilitiesError` naming the duplicate instead of
+      sending an ambiguous request;
+    - a namespace inner entry whose ``type`` is present and is not
+      ``function`` raises :class:`AdapterCapabilitiesError` naming the
+      offending type instead of silently converting it (conversion would
+      change its semantics).
+
+    When no namespace container is present the tools are returned with
+    equal content, so flat requests are never rewritten.
+    """
+    if not any(
+        isinstance(entry, dict) and entry.get("type") == "namespace"
+        for entry in tools
+    ):
+        return list(tools)
+    flattened: List[Any] = []
+    seen: set = set()
+    _flatten_namespace_entries(
+        list(tools), "", flattened, seen, inside_namespace=False
+    )
+    return flattened
+
+
+def _flatten_namespace_entries(
+    entries: List[Any],
+    prefix: str,
+    out: List[Any],
+    seen: set,
+    *,
+    inside_namespace: bool,
+) -> None:
+    """Recursive worker for :func:`flatten_namespace_tools`."""
+    for entry in entries:
+        if not isinstance(entry, dict):
+            if inside_namespace:
+                raise AdapterCapabilitiesError(
+                    "freeinference: namespace tool container holds a "
+                    f"non-object entry {entry!r}; "
+                    "no semantics-preserving translation exists",
+                    feature="tools",
+                )
+            out.append(entry)
+            continue
+        entry_type = entry.get("type")
+        if entry_type == "namespace":
+            segment = entry.get("name")
+            segment = segment if isinstance(segment, str) and segment else ""
+            if prefix and segment:
+                child = f"{prefix}.{segment}"
+            else:
+                child = segment or prefix
+            inner = entry.get("tools")
+            if inner is None:
+                inner = []
+            if not isinstance(inner, list):
+                raise AdapterCapabilitiesError(
+                    "freeinference: namespace tool container "
+                    f"{segment!r} holds a malformed inner tools value "
+                    f"{inner!r}; refusing instead of silently dropping it",
+                    feature="tools",
+                )
+            _flatten_namespace_entries(
+                inner, child, out, seen, inside_namespace=True
+            )
+            continue
+        if inside_namespace:
+            if entry_type is not None and entry_type != "function":
+                raise AdapterCapabilitiesError(
+                    "freeinference: namespace tool container "
+                    f"{prefix!r} contains non-function inner tool "
+                    f"type {entry_type!r}; "
+                    "no semantics-preserving translation exists",
+                    feature="tools",
+                )
+            base = entry.get("name")
+            base = base if isinstance(base, str) and base else ""
+            if prefix and base:
+                dotted = f"{prefix}.{base}"
+            else:
+                dotted = base or prefix
+            flat = dict(entry)
+            flat["name"] = dotted
+            if isinstance(dotted, str) and dotted:
+                if dotted in seen:
+                    raise AdapterCapabilitiesError(
+                        "freeinference: namespace tool flattening would "
+                        f"produce duplicate tool name {dotted!r}; "
+                        "refusing ambiguous request",
+                        feature="tools",
+                    )
+                seen.add(dotted)
+            out.append(flat)
+            continue
+        name = entry.get("name")
+        if isinstance(name, str) and name:
+            if name in seen:
+                raise AdapterCapabilitiesError(
+                    "freeinference: namespace tool flattening would "
+                    f"produce duplicate tool name {name!r}; "
+                    "refusing ambiguous request",
+                    feature="tools",
+                )
+            seen.add(name)
+        out.append(entry)
 
 
 @dataclass
@@ -225,6 +353,17 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
                 payload["stream"] = True
             if request.response_format and "response_format" not in payload:
                 payload["response_format"] = dict(request.response_format)
+            tools = payload.get("tools")
+            if isinstance(tools, list) and any(
+                isinstance(item, dict) and item.get("type") == "namespace"
+                for item in tools
+            ):
+                # FI-specific provider-boundary translation: the FI upstream
+                # does not implement namespace containers, so flatten them to
+                # dotted flat function tools here. Refusals raise
+                # AdapterCapabilitiesError pre-dispatch (no socket opened).
+                # Flat requests fall through untouched.
+                payload["tools"] = flatten_namespace_tools(tools)
             body = serialize_json(payload)
             return ProviderRequest(
                 "POST", join_upstream_url(target.base_url, path),
