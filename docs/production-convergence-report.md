@@ -91,6 +91,13 @@ source failed a gate.
   would have believed three caps were active that are not. The checker now
   compares each documented default against the code's own literal default,
   which surfaced three more undocumented settings.
+- **An inherited default stated as unset.** `LOCUS_COOLDOWN_MAX_SECONDS` was
+  documented as "(unset)" and as "separate from `LOCUS_COOLDOWN_MAX`". The
+  code reads it as `gateway_env("LOCUS_COOLDOWN_MAX_SECONDS",
+  gateway_env("LOCUS_COOLDOWN_MAX", "120"))`, so unset means the parent's
+  default — **120** — applies, and the setting inherits rather than being
+  independent. The checker now resolves inherited defaults, which closes
+  the class of the defect, not just this instance.
 - **A false security claim.** The interface document said `LOCUS_BIND`
   could widen the listener. `gateway/config_validation.py:29` rejects any
   bind outside loopback before the listener opens.
@@ -110,6 +117,12 @@ source failed a gate.
   already in the startup receipt (confirmed on the live service).
 - **Every commit that reached the branch was reviewed before acceptance**,
   including three that arrived from outside this campaign.
+- **Every residual the reviewers raised was checked and dispositioned**,
+  not filed. The one that turned out to be a real defect
+  (`LOCUS_COOLDOWN_MAX_SECONDS`) was fixed and the checker extended to
+  catch the whole class. The others were confirmed against the code as
+  non-issues or accepted risks; `conv-LEDGER.md` records each with its
+  reasoning.
 
 ## 5. Live service — untouched
 
