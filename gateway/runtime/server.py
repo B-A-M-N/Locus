@@ -44,7 +44,7 @@ from __future__ import annotations
 
 import time
 from http.server import ThreadingHTTPServer
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -491,10 +491,12 @@ def runtime_capacity_snapshot(server: Any, controllers: Any) -> dict:
     else:
         workers = {"available": False}
 
-    if isinstance(controllers, dict):
+    if isinstance(controllers, Mapping):
         entries = list(controllers.items())
+    elif controllers is None:
+        entries = []
     else:
-        entries = list(enumerate(controllers or ()))
+        entries = list(enumerate(controllers))
     active = 0
     queued = 0
     rejection_by_route = {}
@@ -626,7 +628,7 @@ def _iter_controllers(controllers: Any) -> list:
     """Normalize the ``controllers`` argument to a list."""
     if controllers is None:
         return []
-    if isinstance(controllers, dict):
+    if isinstance(controllers, Mapping):
         return list(controllers.values())
     if isinstance(controllers, (list, tuple, set, frozenset)):
         return list(controllers)

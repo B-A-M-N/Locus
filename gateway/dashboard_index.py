@@ -23,6 +23,12 @@ from gateway.runtime.entrypoint_policies import default_request_log_path
 from gateway.observability.logentry import client_correlation_id
 
 SCHEMA_VERSION = 1
+# Version of the record-shape understanding used to classify telemetry
+# lines. Bump it whenever the classifier changes what it accepts, so an
+# existing index re-reads the source under the new rules and its
+# malformed/event counters describe the current classifier instead of a
+# retired one.
+RECORD_CLASSIFIER_VERSION = 2
 MAX_RECORD_BYTES = 2 * 1024 * 1024
 DEFAULT_BATCH_RECORDS = 256
 DEFAULT_BATCH_BYTES = 8 * 1024 * 1024
@@ -31,6 +37,50 @@ MAX_INGESTION_ISSUES = 500
 # Operational telemetry events are finalized operational facts, not finalized
 # logical requests. They must never pass through safe_request_record().
 _OPERATIONAL_EVENT_TYPES = frozenset({"admission_queued", "retry_admission_queued"})
+
+# Compat: the record schema the index was built against. When the writer
+# starts emitting a record shape the projection does not understand, the
+# index must recognize that shape as an operational event rather than
+# counting it as a malformed request. Older gateway builds wrote
+# admission_queued events without the ``event_type`` key this release
+# added, so those legacy lines were counted as invalid_schema and the
+# malformed counter grew without bound even though nothing was corrupt.
+#
+# Every event shape this index has ever seen carries a stable identifier
+# and a timestamp, but no completed-request outcome. A record with those
+# markers and no request outcome is an operational event under either
+# schema, so it is classified by shape instead of by a key that only
+# newer writers set.
+_EVENT_ONLY_KEYS = frozenset({"event_type", "queue_depth", "queue_wait_budget_seconds"})
+
+
+def is_operational_event(record: Dict[str, Any]) -> bool:
+    """Return True when a parsed telemetry record is an operational event.
+
+    A record is an operational event when it declares ``event_type`` or
+    when it carries the legacy admission-queue shape: a stable request
+    identifier, a timestamp, and queue bookkeeping, but no completed
+    request outcome. Request records always carry an outcome, so the
+    two shapes stay disjoint.
+    """
+    if not isinstance(record, dict):
+        return False
+    if record.get("event_type") in _OPERATIONAL_EVENT_TYPES:
+        return True
+    if record.get("event_type"):
+        # An event type this release does not know by name is still an
+        # event: it is not a finalized request.
+        return True
+    if record.get("final_gateway_outcome"):
+        return False
+    has_identifier = bool(
+        record.get("logical_request_id") or record.get("request_id"))
+    has_timestamp = bool(
+        record.get("timestamp") or record.get("timestamp_started") or
+        record.get("timestamp_completed"))
+    has_event_markers = bool(
+        _EVENT_ONLY_KEYS.intersection(record))
+    return has_identifier and has_timestamp and has_event_markers
 
 _REQUEST_COLUMNS = (
     "logical_id", "request_id", "started", "completed", "environment",
@@ -887,6 +937,29 @@ class SQLiteTelemetryIndex:
                           row["logical_id"]) for row in batch],
                     )
             conn.execute("INSERT OR REPLACE INTO index_meta(key,value) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
+            # Compat: when the record classifier changes, the per-source
+            # counters describe how the retired classifier read those
+            # bytes. Reset the ingestion cursors and the counters so the
+            # next pass re-reads each source under the current rules and
+            # the reported malformed/event counts match this classifier.
+            # The request and attempt projections are keyed by primary
+            # key and re-inserted with INSERT OR IGNORE, so re-reading a
+            # source updates counters without duplicating or deleting
+            # any historical request row.
+            classifier_row = conn.execute(
+                "SELECT value FROM index_meta WHERE key='record_classifier_version'"
+            ).fetchone()
+            stored_classifier = (classifier_row["value"] if classifier_row else None)
+            if stored_classifier != str(RECORD_CLASSIFIER_VERSION):
+                conn.execute(
+                    "UPDATE source_files SET offset=0, last_size=0, "
+                    "malformed=0, dropped=0, invalid_json=0, invalid_schema=0, "
+                    "oversized=0, events=0, missing=0, last_ingested=NULL")
+                conn.execute("DELETE FROM ingestion_issues")
+                conn.execute(
+                    "INSERT OR REPLACE INTO index_meta(key,value) "
+                    "VALUES('record_classifier_version',?)",
+                    (str(RECORD_CLASSIFIER_VERSION),))
             conn.commit()
             self._schema_ready = True
         try:
@@ -1019,7 +1092,7 @@ class SQLiteTelemetryIndex:
                                 if not isinstance(parsed, dict):
                                     reason = "invalid_schema"
                                 else:
-                                    if parsed.get("event_type") in _OPERATIONAL_EVENT_TYPES:
+                                    if is_operational_event(parsed):
                                         # Operational event, not a finalized request:
                                         # count it without touching the request
                                         # projection or the malformed counters.

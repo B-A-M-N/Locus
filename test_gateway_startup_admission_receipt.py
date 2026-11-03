@@ -85,3 +85,35 @@ def test_runtime_capacity_reports_installed_policy_and_unavailable_routes():
     unavailable = runtime_capacity_snapshot(None, {})
     assert unavailable['admission_snapshot_available'] is False
     assert unavailable['available_admission_routes'] == 0
+
+
+def test_runtime_capacity_accepts_the_published_mapping_proxy_controllers():
+    """A published generation exposes controllers as a MappingProxyType.
+
+    RuntimeGeneration.__post_init__ proxies the controller map so a
+    published generation cannot gain, lose, or swap components. The
+    capacity projection must read that shape, not only a plain dict:
+    otherwise every route silently disappears from the capacity view and
+    the dashboard reports the admission snapshot as unavailable while the
+    gateway is in fact admitting work.
+    """
+    from types import MappingProxyType
+    from gateway.runtime.server import runtime_capacity_snapshot
+    from gateway.admission import AdmissionController
+
+    controller = AdmissionController(GatewayConfig(
+        provider_id='provider-a',
+        provider_limits={'provider-a': 3},
+    ))
+    controller.shared_provider_id = 'provider-a'
+    controller.account = 'account-a'
+    published = MappingProxyType({'route-a': controller})
+    capacity = runtime_capacity_snapshot(None, published)
+    assert capacity['admission_snapshot_available'] is True
+    assert capacity['available_admission_routes'] == 1
+    assert capacity['admission_limits_by_route']['route-a'][
+        'provider_identity'] == 'provider-a'
+    assert capacity['admission_state_by_route']['route-a'] == {
+        'draining': False,
+        'shutting_down': False,
+    }

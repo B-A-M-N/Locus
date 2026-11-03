@@ -625,6 +625,101 @@ class DashboardTelemetryIndexTests(unittest.TestCase):
             self.index.completeness()["recent_ingestion_issues"]))
         self.assertEqual(self.index.count_rows(), 1)
 
+    def test_legacy_admission_event_shape_is_counted_not_malformed(self):
+        # Compat: a gateway build that predates the explicit event_type
+        # key still wrote admission-queue events with the same queue
+        # bookkeeping and a stable identifier. Those lines are operational
+        # events, not finalized requests. Classifying them by shape keeps
+        # the malformed counter honest instead of letting it grow for
+        # every event an older build wrote.
+        now = time.time()
+        self.append(record("req-ok", now - 30))
+        self.append({
+            "request_id": "req-ok", "logical_request_id": "req-ok",
+            "attempt": 1,
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "client": "operator",
+            "queue_depth": 3,
+            "queue_wait_budget_seconds": 30,
+            "active_upstream_count": 2,
+        })
+        total = {"new_requests": 0, "new_events": 0, "malformed_records": 0}
+        while True:
+            result = self.index.ingest_once()
+            for key in total:
+                total[key] += result.get(key, 0)
+            if not result.get("backlog"):
+                break
+        self.assertEqual(total["new_requests"], 1)
+        self.assertEqual(total["new_events"], 1)
+        self.assertEqual(total["malformed_records"], 0)
+        counts = self.index.completeness()["ingestion_issue_counts"]
+        self.assertEqual(counts.get("invalid_schema", 0), 0)
+        self.assertEqual(self.index.count_rows(), 1)
+
+    def test_classifier_version_change_re_reads_source_and_recounts(self):
+        # Compat: the per-source counters describe how the classifier that
+        # read those bytes understood them. When the classifier changes,
+        # the index re-reads the source under the new rules so the
+        # reported counts match the current classifier. Historical request
+        # rows are keyed by primary key, so re-reading must neither
+        # duplicate nor delete them.
+        now = time.time()
+        self.append(record("req-keep", now - 40))
+        self.append({
+            "request_id": "req-keep", "logical_request_id": "req-keep",
+            "attempt": 1,
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "client": "operator",
+            "queue_depth": 3,
+            "queue_wait_budget_seconds": 30,
+        })
+        while True:
+            result = self.index.ingest_once()
+            if not result.get("backlog"):
+                break
+        self.assertEqual(self.index.count_rows(), 1)
+        # Simulate an index whose counters were accumulated by a retired
+        # classifier that counted the legacy event shape as malformed.
+        conn = self.index._connect()
+        try:
+            conn.execute(
+                "UPDATE source_files SET malformed=1, invalid_schema=1")
+            conn.execute(
+                "INSERT OR REPLACE INTO index_meta(key,value) "
+                "VALUES('record_classifier_version','1')")
+            conn.commit()
+        finally:
+            conn.close()
+        self.assertEqual(
+            self.index.completeness()["ingestion_issue_counts"].get(
+                "invalid_schema"), 1)
+        # A new index instance opens the same database and reconciles.
+        reopened = SQLiteTelemetryIndex(self.log, self.db)
+        total = {"new_requests": 0, "new_events": 0, "malformed_records": 0}
+        while True:
+            result = reopened.ingest_once()
+            for key in total:
+                total[key] += result.get(key, 0)
+            if not result.get("backlog"):
+                break
+        conn = reopened._connect()
+        try:
+            stored = conn.execute(
+                "SELECT value FROM index_meta "
+                "WHERE key='record_classifier_version'").fetchone()
+            self.assertIsNotNone(stored)
+            conn.commit()
+        finally:
+            conn.close()
+        completeness = reopened.completeness()
+        self.assertEqual(
+            completeness["ingestion_issue_counts"].get("invalid_schema", 0), 0)
+        self.assertEqual(completeness["malformed_records"], 0)
+        self.assertGreaterEqual(completeness["operational_events"], 1)
+        # The historical request row survives the re-read exactly once.
+        self.assertEqual(reopened.count_rows(), 1)
+
     def test_cache_projection_distinguishes_hit_miss_unknown_and_unsupported(self):
         for item in (
             record("hit", time.time() - 4, cache_state="HIT", read=20, write=5, eligible=100, provenance="reported"),
