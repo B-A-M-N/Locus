@@ -164,6 +164,31 @@ class RealTreeTests(unittest.TestCase):
             "README documents a default the code does not apply: %s"
             % mismatches)
 
+    def test_an_inherited_default_is_not_documented_as_unset(self):
+        """A setting that inherits another setting's default has a value.
+
+        ``LOCUS_COOLDOWN_MAX_SECONDS`` is read as
+        ``gateway_env("LOCUS_COOLDOWN_MAX_SECONDS",
+        gateway_env("LOCUS_COOLDOWN_MAX", "120"))``. When it is unset the
+        code applies 120 -- the parent's default -- so documenting it as
+        "(unset)" states the opposite of what an operator would get.
+        """
+        module = _load_checker()
+        readme = (REPO / "README.md").read_text(errors="replace")
+        defaults = module.code_defaults()
+
+        self.assertIn("LOCUS_COOLDOWN_MAX_SECONDS", defaults)
+        self.assertEqual(defaults["LOCUS_COOLDOWN_MAX_SECONDS"], "120")
+
+        documented = module.documented_default(
+            readme, "LOCUS_COOLDOWN_MAX_SECONDS")
+        self.assertIsNotNone(documented)
+        self.assertTrue(
+            module.defaults_agree(
+                documented, defaults["LOCUS_COOLDOWN_MAX_SECONDS"]),
+            "LOCUS_COOLDOWN_MAX_SECONDS is documented as %r but the code "
+            "applies %r" % (documented, defaults["LOCUS_COOLDOWN_MAX_SECONDS"]))
+
 
 if __name__ == "__main__":
     unittest.main()
