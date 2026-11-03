@@ -201,7 +201,7 @@ class RequestLogEntry:
     model: str = ""
     resolved_model: str = ""
     # Served-backend identity, propagated from HI's sanitized response headers
-    # (X-FI-Served-*). ``model``/``resolved_model`` are what the CLIENT asked
+    # (X-Locus-Served-*). ``model``/``resolved_model`` are what the CLIENT asked
     # for; these name the endpoint/provider that actually served the request.
     # Empty when the upstream did not emit them (e.g. a non-HI upstream) — never
     # inferred from owned_by or the route label.

@@ -39,14 +39,14 @@ class GatewayProxyMixin(ProxyAdmissionResponseMixin, ProxyTransportMixin):
         model_status = status.get("model_capacity", {}).get(model, {})
         safe_model = re.sub(r"[^A-Za-z0-9._:-]", "_", model)[:128]
         return {
-            "X-FI-Gateway-State": str(status.get("health_state", "unknown")),
-            "X-FI-Gateway-Model": safe_model or "unknown",
-            "X-FI-Gateway-Attempt": str(max(1, attempt)),
-            "X-FI-Gateway-Retry-Count": str(max(0, attempt - 1)),
-            "X-FI-Gateway-Queue-Depth": str(status.get("queued", 0)),
-            "X-FI-Gateway-Model-Active": str(model_status.get("active", 0)),
-            "X-FI-Gateway-Model-Limit": str(model_status.get("concurrency_limit", 0)),
-            "X-FI-Gateway-Request-ID": getattr(self, "_gateway_request_id", ""),
+            "X-Locus-Gateway-State": str(status.get("health_state", "unknown")),
+            "X-Locus-Gateway-Model": safe_model or "unknown",
+            "X-Locus-Gateway-Attempt": str(max(1, attempt)),
+            "X-Locus-Gateway-Retry-Count": str(max(0, attempt - 1)),
+            "X-Locus-Gateway-Queue-Depth": str(status.get("queued", 0)),
+            "X-Locus-Gateway-Model-Active": str(model_status.get("active", 0)),
+            "X-Locus-Gateway-Model-Limit": str(model_status.get("concurrency_limit", 0)),
+            "X-Locus-Gateway-Request-ID": getattr(self, "_gateway_request_id", ""),
         }
 
 

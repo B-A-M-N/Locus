@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compatibility launcher for the decomposed gateway runtime."""
+"""Compatibility import and launcher for the historical FI module name."""
 
 import sys
 from gateway.runtime import entrypoint as _entrypoint

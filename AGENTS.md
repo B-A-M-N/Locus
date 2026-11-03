@@ -42,8 +42,8 @@ turn Locus into a model selector or autonomous orchestration agent.
 
 ## Source map
 
-- `fi_gateway.py`, `gateway/runtime/entrypoint.py`: public startup and request
-  server entry points.
+- `locus_gateway.py`, `gateway/runtime/entrypoint.py`: canonical startup and
+  request server entry points. `fi_gateway.py` remains a compatibility shim.
 - `gateway/runtime/`: request lifecycle, generation pinning, routing,
   admission integration, response delivery, operator controls, and startup.
 - `gateway/admission*.py`: bounded admission, reservations, queueing, and

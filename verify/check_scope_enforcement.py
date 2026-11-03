@@ -73,7 +73,7 @@ def scenario():
                     body=body,
                     headers={
                         "Content-Type": "application/json",
-                        "X-FI-Gateway-Credential": SECRETS[name],
+                        "X-Locus-Gateway-Credential": SECRETS[name],
                     },
                 )
 
@@ -187,7 +187,7 @@ def scenario():
             status, _headers, _body = http_request(
                 gateway.url + "/v1/models",
                 method="GET",
-                headers={"X-FI-Gateway-Credential": SECRETS["modeler"]},
+                headers={"X-Locus-Gateway-Credential": SECRETS["modeler"]},
             )
             check(
                 status == 200,

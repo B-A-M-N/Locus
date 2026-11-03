@@ -92,7 +92,7 @@ def build_generation(
     # The coordinator owns every request's attempt loop (adapter-owned
     # attempts plus verbatim passthrough); there is no legacy transport
     # left to opt into. The field stays on the generation for
-    # compatibility; the FI_GW_COORDINATOR_EXECUTE switch is retired.
+    # compatibility; the LOCUS_COORDINATOR_EXECUTE switch is retired.
     coordinator_execute = True
     # Previous generation supplies ONLY intentionally stateful objects
     # (credential handles, views, health). Declarative decisions --
@@ -107,7 +107,7 @@ def build_generation(
     # Durable credential-health exclusions survive process restarts: an
     # exhausted/quarantined key stays unavailable until its reset
     # condition or operator requalification, never silently revived by
-    # a restart. Opt-in via FI_GW_CREDENTIAL_HEALTH_FILE; when unset,
+    # a restart. Opt-in via LOCUS_CREDENTIAL_HEALTH_FILE; when unset,
     # behavior is unchanged (process-local only). Reloads reuse the
     # live in-memory table, which every mutation already persisted.
     # P1-8: validate the durable health snapshot against a scratch

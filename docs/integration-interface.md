@@ -51,10 +51,10 @@ Gateway caller credentials are separate from any upstream provider key, and
 separate from the operator status credential.
 
 - Identity mode is selected by `LOCUS_CLIENT_IDENTITY_MODE`.
-- `authenticated` mode: the client sends `X-FI-Gateway-Credential` holding a
+- `authenticated` mode: the client sends `X-Locus-Gateway-Credential` holding a
   secret from `LOCUS_CLIENT_CREDENTIALS`. A missing or invalid credential is
   rejected with 401 before the request body is read.
-- `cooperative` mode (the default): the client sends the `X-FI-Local-Client`
+- `cooperative` mode (the default): the client sends the `X-Locus-Local-Client`
   label. The label is self-declared, separates fairness buckets only, and is
   consumed locally and stripped before the upstream request. It is not
   authentication and grants no enforceable quota or priority.
@@ -110,7 +110,7 @@ anything the worker declares about itself.
 - Under `authenticated` mode the authenticated principal is the configured
   credential name. Per-client permission and quota grants are keyed to that
   principal and are stable across requests.
-- `X-FI-Local-Session` is a request-correlation label, not an identity.
+- `X-Locus-Local-Session` is a request-correlation label, not an identity.
 - Under `cooperative` mode a label can be changed by the caller per request,
   so it cannot enforce a security boundary, a quota, or privilege.
 
@@ -139,13 +139,13 @@ retried, and is not reported as a success.
 
 ## 6. Status and readiness semantics
 
-- `/__fi_gateway_liveness` reports process liveness and is independent of
+- `/__locus_gateway_liveness` reports process liveness and is independent of
   provider health.
-- `/__fi_gateway_readiness` reports serving readiness, including the
+- `/__locus_gateway_readiness` reports serving readiness, including the
   admission state. A drain, a shutdown, an unavailable admission snapshot, an
   incomplete publication, or a credential-health block makes readiness
   false.
-- `/__fi_gateway_status` is authenticated. An unauthenticated GET returns
+- `/__locus_gateway_status` is authenticated. An unauthenticated GET returns
   401; the status body is not a public integration probe.
 
 Readiness names the actual dispatchable routes by environment identity.

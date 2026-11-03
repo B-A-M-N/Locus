@@ -10,6 +10,8 @@ from gateway.guard import (
     GUARD_ENABLED, GuardUnavailableError, ensure_guard_available,
 )
 from gateway.config import validate_gateway_config
+from gateway.admission import set_gateway_draining
+from gateway.environment import gateway_env
 from gateway.providers import UnknownProviderError
 from gateway.runtime.deployment_identity import (
     build_deployment_receipt, runtime_credential_provenance,
@@ -19,6 +21,14 @@ from gateway.runtime.composition import build_runtime, publish_runtime_to_handle
 from gateway.runtime.composition_helpers import (
     admission_policy_snapshot, effective_config_manifest, fingerprint_manifest,
 )
+
+
+def configure_startup_admission() -> bool:
+    """Seed the existing process-wide admission authority before serving."""
+    requested = gateway_env("LOCUS_START_PAUSED", "0").strip() == "1"
+    if requested:
+        set_gateway_draining(True)
+    return requested
 
 
 def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
@@ -38,14 +48,19 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
     except GuardUnavailableError as exc:
         parser.error(str(exc))
     print(
-        f"[fi-gateway] guard source={guard_record.get('source')} "
+        f"[locus] guard source={guard_record.get('source')} "
         f"digest={(guard_record.get('digest') or 'none')[:12]}",
         file=sys.stderr,
     )
     print(
-        f"[fi-gateway] provider={config.provider_id} endpoint={endpoint_id}",
+        f"[locus] provider={config.provider_id} endpoint={endpoint_id}",
         file=sys.stderr,
     )
+
+    # Set the existing admission authority before controllers are constructed
+    # and before the listener can accept a request. This survives the startup
+    # window without introducing a second drain owner.
+    start_paused = configure_startup_admission()
 
     try:
         runtime = build_runtime(config, source="startup")
@@ -61,6 +76,7 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
     config_manifest = effective_config_manifest(config, controllers)
     config_manifest["runtime_generation"] = int(
         getattr(runtime.generation, "generation", 0) or 0)
+    config_manifest["start_paused"] = start_paused
     config_manifest["lifecycle_v2"] = bool(
         getattr(runtime.generation, "lifecycle_v2", False))
     config_fingerprint = fingerprint_manifest(config_manifest)
@@ -122,5 +138,6 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
             getattr(controller, "shared_budget", None) is not None
             for controller in controllers.values()
         ),
+        "start_paused": start_paused,
     }
     print(json.dumps(startup_record, sort_keys=True), file=sys.stderr)

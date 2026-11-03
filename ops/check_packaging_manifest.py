@@ -31,8 +31,8 @@ def main() -> int:
     if packages != expected:
         errors.append("explicit package list does not match gateway package tree")
     modules = set(tools.get("py-modules", ()))
-    if modules != {"fi_gateway"}:
-        errors.append("only fi_gateway may be declared as a top-level module")
+    if modules != {"locus_gateway", "fi_gateway"}:
+        errors.append("locus_gateway and the fi_gateway compatibility module must be declared")
     if "verify" in packages or "tests" in packages:
         errors.append("verification code must stay out of the installed wheel")
     if project.get("dependencies") != []:

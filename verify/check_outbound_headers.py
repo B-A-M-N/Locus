@@ -38,10 +38,11 @@ REQUEST_BODY = b'{"model":"code-fast","messages":[]}'
 #: Every internal/hostile header the client sends, on top of the gateway
 #: credential that authenticates it.
 HOSTILE_HEADERS = {
-    "X-FI-Gateway-Status-Key": "spoofed-status-secret",
-    "X-FI-Gateway-Credential": CLIENT_SECRET,
-    "X-FI-Local-Client": "admin",
-    "X-FI-Local-Session": "sess-abcdef123",
+    "X-Locus-Gateway-Status-Key": "spoofed-status-secret",
+    "X-FI-Gateway-Status-Key": "legacy-spoofed-status-secret",
+    "X-Locus-Gateway-Credential": CLIENT_SECRET,
+    "X-Locus-Local-Client": "admin",
+    "X-Locus-Local-Session": "sess-abcdef123",
     "X-Fi-Served-Model": "spoofed-served-model",
     "Proxy-Authorization": "Basic cHJveHk6cHJveHk=",
     "Cookie": "session=spoofed-cookie-value",

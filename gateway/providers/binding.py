@@ -7,7 +7,7 @@ configured provider has no registered adapter raises
 ``UnknownProviderError`` at startup instead of silently serving the route
 with the legacy outbound scheme and terminal rule. Legacy passthrough for
 such routes is available ONLY through the explicit opt-in flag
-``FI_GW_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH=1``.
+``LOCUS_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH=1``.
 """
 
 from __future__ import annotations
@@ -57,11 +57,11 @@ def legacy_passthrough_opted_in() -> bool:
 # gateway's environment table.
 
 def bind_provider_adapters(handler, config=None) -> None:
-    """OPT-IN: bind provider adapters from the FI_GW_* environment.
+    """OPT-IN: bind provider adapters from the LOCUS_* environment.
 
     Two independent opt-ins are wired here:
 
-    - GLOBAL (historical, unchanged): ``FI_GW_PROVIDER_ADAPTER`` binds one
+    - GLOBAL: ``LOCUS_PROVIDER_ADAPTER`` binds one
       adapter for every route. Uses the provider registry's own lookup: a
       known name binds the shared registry adapter instance, and adapter-
       owned stream terminal detection is enabled exactly when the adapter
@@ -71,7 +71,7 @@ def bind_provider_adapters(handler, config=None) -> None:
       startup must fail loudly, never silently fall back to a default
       adapter.
 
-    - PER ENVIRONMENT (FI_GW_ENVIRONMENT_PROVIDERS): with a non-empty
+    - PER ENVIRONMENT (LOCUS_ENVIRONMENT_PROVIDERS): with a non-empty
       binding table, every configured environment whose provider is a
       REGISTERED provider name gets the shared registry adapter instance in
       ``handler.environment_adapters``. An environment whose provider is
@@ -79,7 +79,7 @@ def bind_provider_adapters(handler, config=None) -> None:
       a missing configured adapter must never silently degrade to the
       legacy outbound scheme and terminal rule. The ONLY exception is the
       explicit legacy-passthrough opt-in
-      (``FI_GW_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH=1``), under which
+      (``LOCUS_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH=1``), under which
       the route keeps the legacy scheme/terminal rule and the fact is
       logged. With the table unset the map stays EMPTY, so startup is
       byte-for-byte identical to the single-provider gateway.
@@ -106,7 +106,7 @@ def bind_provider_adapters(handler, config=None) -> None:
             # crash — the environment simply gets no adapter.
             logger.warning(
                 "environment %r has no provider binding in "
-                "FI_GW_ENVIRONMENT_PROVIDERS; binding no adapter for it",
+                "LOCUS_ENVIRONMENT_PROVIDERS; binding no adapter for it",
                 name,
             )
             continue
@@ -120,5 +120,5 @@ def bind_provider_adapters(handler, config=None) -> None:
                 "registered provider adapter; legacy passthrough "
                 "explicitly opted in via %s, so the route keeps the "
                 "legacy outbound auth scheme and terminal rule",
-                name, provider, LEGACY_PASSTHROUGH_ENV_VAR,
+                name, provider, PASSTHROUGH_ENV_VAR,
             )

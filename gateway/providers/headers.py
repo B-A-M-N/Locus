@@ -5,7 +5,7 @@ import hashlib
 from typing import Dict, Mapping, Optional
 
 from gateway.security.headers import (
-    ALLOWED_CLIENT_HEADERS, GATEWAY_HEADER_PREFIX, HOP_BY_HOP_HEADERS,
+    ALLOWED_CLIENT_HEADERS, GATEWAY_HEADER_PREFIXES, HOP_BY_HOP_HEADERS,
 )
 from gateway.providers.types import AdapterCapabilitiesError
 
@@ -16,7 +16,7 @@ _COOKIE_HEADERS = frozenset({"cookie", "cookie2", "set-cookie"})
 _CREDENTIAL_HEADERS = frozenset({"authorization", "x-api-key"})
 
 
-_FORBIDDEN_PREFIXES = (GATEWAY_HEADER_PREFIX, "proxy-")
+_FORBIDDEN_PREFIXES = GATEWAY_HEADER_PREFIXES + ("proxy-",)
 
 
 def _credential_connection_fingerprint(headers: Mapping[str, str]) -> str:
@@ -45,7 +45,7 @@ def _credential_connection_fingerprint(headers: Mapping[str, str]) -> str:
 def sanitize_client_headers(headers: Mapping[str, str]) -> Dict[str, str]:
     """Keep only explicitly allowlisted client headers.
 
-    Gateway control headers (``X-FI-*``), hop-by-hop headers, cookies,
+    Gateway control headers (``X-Locus-*`` and legacy ``X-FI-*``), hop-by-hop headers, cookies,
     proxy-authentication metadata and client credentials never cross the
     adapter boundary: adapters build their OWN auth header from the
     credential, and no header can relabel the request.

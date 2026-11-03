@@ -125,7 +125,7 @@ def _client_post(gateway):
         body=REQUEST_BODY,
         headers={
             "Content-Type": "application/json",
-            "X-FI-Gateway-Credential": CLIENT_SECRET,
+            "X-Locus-Gateway-Credential": CLIENT_SECRET,
         },
     )
 

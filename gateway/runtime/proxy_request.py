@@ -74,7 +74,8 @@ def prepare_proxy_request(
     # bind_executable_plan, which refuses unrepresentable tool schemas
     # with a typed error instead of mutating them.
     session_id = _safe_provider_identifier(
-        handler.headers.get("X-FI-Local-Session", "")
+        handler.headers.get("X-Locus-Local-Session", "")
+        or handler.headers.get("X-FI-Local-Session", "")
         or handler.headers.get("X-Session-Id", ""),
         128,
     )

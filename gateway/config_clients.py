@@ -19,10 +19,12 @@ class ClientCredential:
     secret: str = field(repr=False)
 
 
-#: Header carrying the gateway client credential. Distinct from the FI upstream
-#: API key, and stripped before the request is forwarded upstream.
-GATEWAY_CREDENTIAL_HEADER = "X-FI-Gateway-Credential"
-GATEWAY_STATUS_HEADER = "X-FI-Gateway-Status-Key"
+#: Header carrying the gateway client credential. Distinct from the
+#: FreeInference upstream API key, and stripped before forwarding.
+GATEWAY_CREDENTIAL_HEADER = "X-Locus-Gateway-Credential"
+LEGACY_GATEWAY_CREDENTIAL_HEADER = "X-FI-Gateway-Credential"
+GATEWAY_STATUS_HEADER = "X-Locus-Gateway-Status-Key"
+LEGACY_GATEWAY_STATUS_HEADER = "X-FI-Gateway-Status-Key"
 
 #: Permission names the gateway understands. Scoped permissions use the
 #: ``provider:``/``account:``/``model:`` prefixes. Kept here (rather than
@@ -80,7 +82,7 @@ def parse_client_credentials(raw: str) -> Tuple[ClientCredential, ...]:
         name = name.strip()
         if not separator or not name or not secret:
             raise ValueError(
-                "FI_GW_CLIENT_CREDENTIALS entries must be 'name:secret' pairs"
+                "LOCUS_CLIENT_CREDENTIALS entries must be 'name:secret' pairs"
             )
         if name in seen_names:
             raise ValueError(f"duplicate client credential name {name!r}")
@@ -105,7 +107,7 @@ def _is_known_permission(token: str) -> bool:
 
 
 def parse_client_permissions(raw: str) -> Dict[str, Tuple[str, ...]]:
-    """Parse ``FI_GW_CLIENT_PERMISSIONS`` into per-client permission grants.
+    """Parse ``LOCUS_CLIENT_PERMISSIONS`` into per-client permission grants.
 
     Format: ``name:perm,perm;other:perm``. A malformed entry raises
     ``ValueError`` so a typo fails at startup instead of silently granting
@@ -120,7 +122,7 @@ def parse_client_permissions(raw: str) -> Dict[str, Tuple[str, ...]]:
         name = name.strip()
         if not separator:
             raise ValueError(
-                f"FI_GW_CLIENT_PERMISSIONS entry {segment!r} must be 'name:perm,perm'"
+                f"LOCUS_CLIENT_PERMISSIONS entry {segment!r} must be 'name:perm,perm'"
             )
         if not name or not _valid_client_name(name):
             raise ValueError(f"invalid client name {name!r}")
@@ -139,7 +141,7 @@ def parse_client_permissions(raw: str) -> Dict[str, Tuple[str, ...]]:
 
 
 def parse_provider_limits(raw: str) -> Dict[str, int]:
-    """Parse ``FI_GW_PROVIDER_LIMITS`` into per-provider concurrency caps.
+    """Parse ``LOCUS_PROVIDER_LIMITS`` into per-provider concurrency caps.
 
     Format: ``name=int,name=int`` (e.g. ``meta=8,openrouter=4``). A
     malformed entry, an unknown name shape, a duplicate, or a negative
@@ -158,7 +160,7 @@ def parse_provider_limits(raw: str) -> Dict[str, int]:
         value_text = value_text.strip()
         if not eq or not name or not value_text:
             raise ValueError(
-                f"FI_GW_PROVIDER_LIMITS entry {segment!r} must be 'name=int'"
+                f"LOCUS_PROVIDER_LIMITS entry {segment!r} must be 'name=int'"
             )
         if not _valid_client_name(name):
             raise ValueError(f"invalid provider name {name!r}")
@@ -178,7 +180,7 @@ def parse_provider_limits(raw: str) -> Dict[str, int]:
 
 
 def parse_client_quotas(raw: str) -> Dict[str, Dict[str, float]]:
-    """Parse ``FI_GW_CLIENT_QUOTAS`` into per-client numeric quota grants.
+    """Parse ``LOCUS_CLIENT_QUOTAS`` into per-client numeric quota grants.
 
     Format: ``name:key=value,key=value``. A malformed entry, an unknown key
     or a negative value raises ``ValueError`` so a typo fails at startup
@@ -193,7 +195,7 @@ def parse_client_quotas(raw: str) -> Dict[str, Dict[str, float]]:
         name = name.strip()
         if not separator:
             raise ValueError(
-                f"FI_GW_CLIENT_QUOTAS entry {segment!r} must be 'name:key=value'"
+                f"LOCUS_CLIENT_QUOTAS entry {segment!r} must be 'name:key=value'"
             )
         if not name or not _valid_client_name(name):
             raise ValueError(f"invalid client name {name!r}")
@@ -209,7 +211,7 @@ def parse_client_quotas(raw: str) -> Dict[str, Dict[str, float]]:
             value_text = value_text.strip()
             if not eq or not key or not value_text:
                 raise ValueError(
-                    f"FI_GW_CLIENT_QUOTAS assignment {assignment!r} must be 'key=value'"
+                    f"LOCUS_CLIENT_QUOTAS assignment {assignment!r} must be 'key=value'"
                 )
             if key not in KNOWN_QUOTA_KEYS:
                 raise ValueError(f"unknown quota key {key!r}")

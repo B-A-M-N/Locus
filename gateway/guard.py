@@ -1,13 +1,13 @@
 """Adapter to the shared `runaway_guard` package (optional).
 
-Extracted byte-exact from ``fi_gateway.py``. Owns *discovery* of the runaway_guard
+Extracted from the original gateway monolith. Owns *discovery* of the runaway_guard
 runtime and the module-level handles (``_RG`` availability sentinel, the bridge /
 config / budget / policy classes, and the ``GUARD_ENABLED`` flag). This is a LEAF
 module: it depends only on stdlib, so transport / streaming may import from it
 without a cycle.
 
 The two *usage* helpers that translate ``GatewayConfig`` into guard objects
-(``_guard_budget`` and ``_make_guard_bridge``) deliberately stay in ``fi_gateway``:
+(``_guard_budget`` and ``_make_guard_bridge``) deliberately stay in the entrypoint module:
 they read the re-exported handles from the gateway module namespace, which is the
 contract the ``test_locus_stub_runaway`` characterization suite monkeypatches.
 
@@ -45,7 +45,7 @@ def _load_runaway_guard():
     import importlib
     import importlib.util
     # This adapter lives at <repo>/gateway/guard.py, one level below the repo root
-    # where fi_gateway.py used to sit. Anchor ``here`` to the repo root so the
+    # where the original launcher used to sit. Anchor ``here`` to the repo root so the
     # runaway_guard search candidates resolve to the exact same paths they did
     # before extraction (byte-exact discovery semantics, not byte-exact source).
     # dirname twice: gateway/ -> <repo>.

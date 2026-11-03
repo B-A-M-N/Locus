@@ -96,7 +96,7 @@ def scenario():
                 body=BODY,
                 headers={
                     "Content-Type": "application/json",
-                    "X-FI-Gateway-Credential": "not-the-secret",
+                    "X-Locus-Gateway-Credential": "not-the-secret",
                 },
             )
             code, parse_error = _json_error_code(body)
@@ -118,7 +118,7 @@ def scenario():
                 body=BODY_OTHER,
                 headers={
                     "Content-Type": "application/json",
-                    "X-FI-Gateway-Credential": SECRETS["restricted"],
+                    "X-Locus-Gateway-Credential": SECRETS["restricted"],
                 },
             )
             code, parse_error = _json_error_code(body)
@@ -139,7 +139,7 @@ def scenario():
                 body=BODY,
                 headers={
                     "Content-Type": "application/json",
-                    "X-FI-Gateway-Credential": SECRETS["quota"],
+                    "X-Locus-Gateway-Credential": SECRETS["quota"],
                 },
             )
             check(
@@ -154,7 +154,7 @@ def scenario():
                 body=BODY,
                 headers={
                     "Content-Type": "application/json",
-                    "X-FI-Gateway-Credential": SECRETS["quota"],
+                    "X-Locus-Gateway-Credential": SECRETS["quota"],
                 },
             )
             code, parse_error = _json_error_code(body)

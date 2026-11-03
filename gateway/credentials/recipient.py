@@ -347,7 +347,7 @@ class CredentialRecipient:
         self._socket_dev = info.st_dev
         self._socket_inode = info.st_ino
         self._thread = threading.Thread(
-            target=self.server.serve_forever, name="fi-gateway-credential-recipient", daemon=True
+            target=self.server.serve_forever, name="locus-credential-recipient", daemon=True
         )
         self._thread.start()
 

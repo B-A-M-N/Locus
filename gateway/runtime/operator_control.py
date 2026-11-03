@@ -18,7 +18,7 @@ def start_operator_control(config: Any, handler: Any, server: Any,
     """
     control_token = (getattr(config, "status_api_key", "") or "").strip()
     if not control_token:
-        print("Control: disabled (FI_GW_STATUS_API_KEY is not set)")
+        print("Control: disabled (LOCUS_STATUS_API_KEY is not set)")
         return None
 
     from gateway.control.handlers import ControlHandlers, default_socket_path

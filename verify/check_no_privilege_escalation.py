@@ -3,7 +3,7 @@
 
 Configures two credentials: "ci" (model:code-fast) and "admin"
 (model:other-model). The attacker presents ci's secret plus a spoofed
-X-FI-Local-Client: admin label.
+X-Locus-Local-Client: admin label.
 
 - the applied permission set must be the CREDENTIAL's: code-fast is allowed,
   other-model (an admin-only grant) is still 403 — the label confers nothing;
@@ -70,8 +70,8 @@ def scenario():
                 body=BODY_CODE_FAST,
                 headers={
                     "Content-Type": "application/json",
-                    "X-FI-Gateway-Credential": CI_SECRET,
-                    "X-FI-Local-Client": "admin",
+                    "X-Locus-Gateway-Credential": CI_SECRET,
+                    "X-Locus-Local-Client": "admin",
                 },
             )
             check(
@@ -92,13 +92,13 @@ def scenario():
                 body=BODY_OTHER,
                 headers={
                     "Content-Type": "application/json",
-                    "X-FI-Gateway-Credential": CI_SECRET,
-                    "X-FI-Local-Client": "admin",
+                    "X-Locus-Gateway-Credential": CI_SECRET,
+                    "X-Locus-Local-Client": "admin",
                 },
             )
             check(
                 status == 403,
-                f"a client-supplied X-FI-Local-Client: admin label must NOT "
+                f"a client-supplied X-Locus-Local-Client: admin label must NOT "
                 f"change the applied permissions: other-model (an admin-only "
                 f"grant) must stay 403, got {status} body {body[:160]!r}",
             )
@@ -121,13 +121,13 @@ def scenario():
                 body=BODY_CODE_FAST,
                 headers={
                     "Content-Type": "application/json",
-                    "X-FI-Local-Client": "admin",
+                    "X-Locus-Local-Client": "admin",
                 },
             )
             check(
                 status == 401,
                 f"an unauthenticated request must stay 401 even when it "
-                f"presents an administrative X-FI-Local-Client label, got "
+                f"presents an administrative X-Locus-Local-Client label, got "
                 f"{status} body {body[:160]!r}",
             )
             check(

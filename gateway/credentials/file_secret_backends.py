@@ -25,7 +25,8 @@ def _import_keyring() -> object | None:
 MASTER_KEY_ENV_VAR = "LOCUS_CREDENTIALS_MASTER_KEY"
 
 
-MASTER_KEY_SERVICE = "fi-gateway-credentials"
+MASTER_KEY_SERVICE = "locus-credentials"
+LEGACY_MASTER_KEY_SERVICE = "fi-gateway-credentials"
 
 
 MASTER_KEY_USER = "master-key"
@@ -119,10 +120,16 @@ class EncryptedFileSecretStore(SecretStore):
                 stored = self._keyring_module.get_password(
                     keyring_service, keyring_user
                 )
+                source_service = keyring_service
+                if not stored and keyring_service == MASTER_KEY_SERVICE:
+                    stored = self._keyring_module.get_password(
+                        LEGACY_MASTER_KEY_SERVICE, keyring_user)
+                    if stored:
+                        source_service = LEGACY_MASTER_KEY_SERVICE
             except Exception:
                 stored = None
             if stored:
-                self._key_source = f"keyring:{keyring_service}/{keyring_user}"
+                self._key_source = f"keyring:{source_service}/{keyring_user}"
                 return stored.encode("utf-8")
             # No key anywhere: generate one and persist it to the keyring
             # so subsequent runs reuse it. If that is impossible, fail

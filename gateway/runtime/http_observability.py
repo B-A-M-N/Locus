@@ -124,10 +124,11 @@ class HTTPAttemptObserver:
                 self.log_entry.upstream_request_id = (
                     _safe_provider_identifier(request_id, 160))
             for field, header in (
-                    ("served_model", "x-fi-served-model"),
-                    ("served_endpoint_id", "x-fi-served-endpoint"),
-                    ("served_provider", "x-fi-served-provider")):
-                value = lowered.get(header, "")
+                    ("served_model", "x-locus-served-model"),
+                    ("served_endpoint_id", "x-locus-served-endpoint"),
+                    ("served_provider", "x-locus-served-provider")):
+                legacy_header = header.replace("x-locus-", "x-fi-", 1)
+                value = lowered.get(header, lowered.get(legacy_header, ""))
                 if value:
                     setattr(self.log_entry, field,
                             _safe_provider_identifier(value, 160))

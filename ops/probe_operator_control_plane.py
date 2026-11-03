@@ -67,7 +67,7 @@ def main() -> int:
     env.update(SYNTHETIC_ENV)
 
     process = subprocess.Popen(
-        [sys.executable, str(REPO / "fi_gateway.py"), "--port", str(port)],
+        [sys.executable, str(REPO / "locus_gateway.py"), "--port", str(port)],
         cwd=str(REPO), env=env, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, text=True)
     failures = []

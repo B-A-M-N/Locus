@@ -44,7 +44,7 @@ def serve_gateway(
     print(f"Locus listening on {config.bind}:{config.port}")
     print(f"Upstream: {config.upstream}")
     print(f"Log: {config.log_file}")
-    print(f"Status: http://{config.bind}:{config.port}/__fi_gateway_status")
+    print(f"Status: http://{config.bind}:{config.port}/__locus_gateway_status")
     # Operator status/drain/stop control is a separate control-plane boundary.
     try:
         control_server = start_operator_control(
@@ -77,7 +77,7 @@ def serve_gateway(
                 credential_manager.close()
             except Exception as exc:
                 print(
-                    f"[fi-gateway] credential store close failed ({type(exc).__name__})",
+                    f"[locus] credential store close failed ({type(exc).__name__})",
                     file=sys.stderr,
                 )
         for controller in (

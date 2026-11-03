@@ -1,9 +1,9 @@
-"""Packaging contract tests for FI Gateway Release.
+"""Packaging contract tests for the Locus Gateway release.
 
 These tests hold the distribution honest:
 
   * the gateway core imports only the standard library, and every
-    third-party import in the shipped code is LAZY, so importing fi_gateway
+    third-party import in the shipped code is LAZY, so importing locus_gateway
     works on a bare CPython install;
   * the manifest ships every gateway subpackage and neither the acceptance
     harness nor the top-level test modules;
@@ -34,7 +34,7 @@ LOCK = os.path.join(REPO_ROOT, "requirements-lock.txt")
 WHEEL_BUILDER = os.path.join(REPO_ROOT, "ops", "build_runaway_guard_wheel.py")
 GUARD_MODULE = os.path.join(REPO_ROOT, "gateway", "guard.py")
 
-LOCAL_PACKAGES = frozenset({"fi_gateway", "gateway"})
+LOCAL_PACKAGES = frozenset({"locus_gateway", "fi_gateway", "gateway"})
 
 #: Third-party distributions the lock file may cover with a source pin
 #: instead of an index pin.
@@ -56,7 +56,8 @@ def _tomllib():
 
 def _shipped_sources():
     """Every python file that the distribution ships."""
-    paths = [os.path.join(REPO_ROOT, "fi_gateway.py")]
+    paths = [os.path.join(REPO_ROOT, "locus_gateway.py"),
+             os.path.join(REPO_ROOT, "fi_gateway.py")]
     gateway = os.path.join(REPO_ROOT, "gateway")
     for current, dirnames, filenames in os.walk(gateway):
         dirnames[:] = [d for d in dirnames if d != "__pycache__"]
@@ -225,11 +226,13 @@ class ManifestTests(unittest.TestCase):
     def test_harness_and_tests_are_not_shipped(self):
         self.assertNotIn("verify", self.setuptools["packages"])
         self.assertNotIn("verify", self.setuptools.get("py-modules", []))
-        self.assertEqual(self.setuptools.get("py-modules"), ["fi_gateway"])
+        self.assertEqual(self.setuptools.get("py-modules"),
+                         ["locus_gateway", "fi_gateway"])
         for name in self.setuptools.get("py-modules", []):
             self.assertFalse(name.startswith("test_"))
 
-    def test_console_script_points_at_the_launcher(self):
+    def test_console_scripts_use_locus_with_fi_compatibility_alias(self):
+        self.assertEqual(self.project["scripts"]["locus"], "gateway.runtime.entrypoint:main")
         self.assertEqual(self.project["scripts"]["fi-gateway"], "gateway.runtime.entrypoint:main")
 
     def test_home_shim_bootstraps_gateway_imports_from_external_cwd(self):
@@ -292,7 +295,7 @@ class LockFileTests(unittest.TestCase):
     def _manifest_tool_section(self):
         tomllib = _tomllib()
         manifest = tomllib.loads(_read(MANIFEST))
-        return manifest["tool"]["fi-gateway"]
+        return manifest["tool"]["locus"]
 
     def test_every_third_party_import_is_covered(self):
         pins = _lock_pins()

@@ -57,6 +57,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import subprocess
 import sys
 import urllib.error
@@ -64,7 +65,8 @@ import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIVE_BASE_URL = "http://127.0.0.1:18769"
-STATUS_HEADER = "X-FI-Gateway-Status-Key"
+STATUS_HEADER = "X-Locus-Gateway-Status-Key"
+LEGACY_STATUS_HEADER = "X-FI-Gateway-Status-Key"
 MAX_BODY_BYTES = 64 * 1024
 
 VERDICT_EXIT = {
@@ -96,12 +98,36 @@ def fetch(url: str, timeout: float, headers: dict | None = None):
         return False, None, "", "%s: %s" % (type(exc).__name__, exc)
 
 
+def fetch_control(base: str, endpoint: str, timeout: float,
+                  headers: dict | None = None):
+    """Use a Locus control path, falling back to the deployed FI alias."""
+    result = fetch(base + "/__locus_gateway_" + endpoint, timeout, headers)
+    if result[1] == 404:
+        result = fetch(base + "/__fi_gateway_" + endpoint, timeout, headers)
+    return result
+
+
 def parse_json_object(body: str):
     try:
         payload = json.loads(body)
     except ValueError:
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def read_status_key_file(path: str) -> str:
+    """Read a private status key without exposing it in process arguments."""
+    try:
+        metadata = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & 0o077:
+            raise ValueError("status key file must be a private regular file")
+        with open(path, "r", encoding="utf-8") as handle:
+            value = handle.read(4097)
+    except OSError as exc:
+        raise ValueError("unable to read status key file") from exc
+    if len(value) > 4096 or not value.strip():
+        raise ValueError("status key file is empty or too large")
+    return value.strip()
 
 
 def source_identity(repo: str) -> dict:
@@ -295,14 +321,14 @@ def summarize(obs: dict) -> str:
 
 def observe(base_url: str, timeout: float, status_key: str, repo: str) -> dict:
     base = base_url.rstrip("/")
-    live_ok, live_status, live_body, live_err = fetch(
-        base + "/__fi_gateway_liveness", timeout)
-    ready_ok, ready_status, ready_body, ready_err = fetch(
-        base + "/__fi_gateway_readiness", timeout)
+    live_ok, live_status, live_body, live_err = fetch_control(
+        base, "liveness", timeout)
+    ready_ok, ready_status, ready_body, ready_err = fetch_control(
+        base, "readiness", timeout)
     # Receipt lookup WITHOUT the credential first: records whether the
     # deployment identity is openly reachable or gated. Never prints bodies.
-    gate_ok, gate_status, gate_body, _ = fetch(
-        base + "/__fi_gateway_status", timeout)
+    gate_ok, gate_status, gate_body, _ = fetch_control(
+        base, "status", timeout)
     receipt: dict = {"reachable_without_credential": bool(gate_ok and gate_status == 200),
                      "gate_status": gate_status, "release_id": "",
                      "code_identity": ""}
@@ -315,9 +341,12 @@ def observe(base_url: str, timeout: float, status_key: str, repo: str) -> dict:
         receipt["code_identity"] = str(deployment.get("code_identity") or "")[:128]
     elif status_key and gate_status in (401, 403):
         # Authenticated receipt lookup (key in header only, never in output).
-        auth_ok, auth_status, auth_body, _ = fetch(
-            base + "/__fi_gateway_status", timeout,
-            headers={STATUS_HEADER: status_key})
+        auth_ok, auth_status, auth_body, _ = fetch_control(
+            base, "status", timeout, headers={STATUS_HEADER: status_key})
+        if auth_status == 401:
+            auth_ok, auth_status, auth_body, _ = fetch_control(
+                base, "status", timeout,
+                headers={LEGACY_STATUS_HEADER: status_key})
         receipt["authenticated_lookup"] = bool(auth_ok and auth_status == 200)
         receipt["authenticated_status"] = auth_status
         if auth_ok and auth_status == 200:
@@ -372,14 +401,23 @@ def main() -> int:
         "LOCUS_STATUS_API_KEY", ""),
         help="status credential for the receipt lookup "
              "(default: $LOCUS_STATUS_API_KEY)")
+    parser.add_argument("--status-key-file", default="",
+                        help="read the status credential from a private file")
     parser.add_argument("--repo", default=REPO,
                         help="repository root for the source identity + drift")
     args = parser.parse_args()
+    status_key = args.status_key
+    if args.status_key_file:
+        try:
+            status_key = read_status_key_file(args.status_key_file)
+        except ValueError as exc:
+            print("probe_production_state: %s" % exc, file=sys.stderr)
+            return VERDICT_EXIT["UNKNOWN"]
     if args.timeout <= 0 or args.timeout > 60:
         print("probe_production_state: --timeout must be in (0, 60]",
               file=sys.stderr)
         return VERDICT_EXIT["UNKNOWN"]
-    obs = observe(args.base_url, args.timeout, args.status_key, args.repo)
+    obs = observe(args.base_url, args.timeout, status_key, args.repo)
     if args.json:
         print(json.dumps(obs, indent=2, sort_keys=True))
     else:

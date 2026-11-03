@@ -96,7 +96,7 @@ class SharedAdmissionPolicyMixin:
         """Per-provider concurrency cap, or 0 when TRACKED-only.
 
         Read from the explicit ``provider_limits`` map keyed by provider
-        name (``FI_GW_PROVIDER_LIMITS``). No entry for the provider means
+        name (``LOCUS_PROVIDER_LIMITS``). No entry for the provider means
         the level is tracked but not independently limited, preserving
         the historical behavior for unconfigured upstreams.
         """

@@ -1,4 +1,4 @@
-# FI Gateway deployment lock
+# Locus deployment lock
 
 ## Owner
 
@@ -15,6 +15,17 @@ to test its changes.
   before returning traffic.
 - Candidate qualification runs on an isolated port and isolated state
   directory, never against production sockets/state.
+- `ops/qualify.py` writes immutable, source-addressed candidate and endurance
+  reports atomically. Only a matching endurance run promotes the pair under
+  the qualification promotion lock; `latest-qualification.json` is the single
+  authoritative pointer. `ops/stage_release.py` verifies that pair, its full
+  source identity, base commit, pinned dependency provenance, required gates,
+  and gateway/guard wheel hashes before creating or installing a release.
+- `ops/systemd/locus-readiness-probe.timer` schedules a read-only readiness
+  and release-identity observation every five minutes. Non-healthy results
+  make the oneshot service fail and remain visible in the user journal; it
+  never restarts or changes the gateway. Install and enable it only after
+  confirming the service user's status-secret path.
 - Every deployment records a startup receipt first: source commit,
   release/artifact ID, config fingerprint, dependency revision, PID.
   The running commit must match the qualified release before traffic.
@@ -84,6 +95,12 @@ with `admission.state == "ready"` and route names as environment
 identities. The live rollback release `e41b70da...` was not modified and
 still reports `unknown`; only a newly staged release carries the manifest.
 
+For an activation restart, set `LOCUS_START_PAUSED=1` in the candidate
+service environment. Startup seeds the existing global admission drain before
+opening the listener. Verify the startup receipt and authenticated status,
+then use `locus resume` and require readiness 200 before sending inference.
+This avoids relying on an in-memory drain from the old process across restart.
+
 ## Observing the live service (2026-11-02)
 
 The live release has been serving readiness 503 with
@@ -145,19 +162,24 @@ before any cutover; the working tree remains uncommitted and undeployed.
 Do not restart production from an uncommitted tree. Freeze, commit, qualify,
 then perform one controlled deployment.
 
-## Qualified candidate awaiting activation (2026-11-02)
+## Prior candidate qualification (historical, 2026-11-02)
 
-The candidate on branch `feat/security-principal` is **source-qualified and
-deployable**. It has NOT been activated: live activation requires operator
-authorization and a separately approved cutover.
+The following records describe an earlier source identity. They do not
+qualify a later checkout or replace the promoted candidate/endurance pair
+that `ops/stage_release.py` verifies.
 
-- Qualification level: `locally release-qualified-with-skips` (candidate) and
+- Qualification level at that time: `locally release-qualified-with-skips` (candidate) and
   `locally release-qualified` (endurance). All 11 candidate gates and all 3
   endurance gates passed; `missing_or_unqualified_gates: []`. The authoritative
-  identity is the `source_identity` recorded in
+  identity was the `source_identity` recorded in
   `.qualification/reports/latest-candidate.json` and
   `.qualification/reports/latest-endurance.json`, which carry the **same** value
-  and therefore cover exactly the same source tree.
+  and therefore covered exactly the same source tree.
+- At the start of the final-convergence task, the latest candidate and
+  endurance reports had different identities (`ca20a11a…` and `65e47991…`).
+  They could not be staged together. The current verdict is recorded in
+  `.qualification/reports/final-delivery.md` after current evidence is
+  regenerated and checked.
 - One optional skip: the cross-repository SeqPass integration
   (`SEQPASS_REPO` is unset). Zero required skips. The soak results are
   **synthetic** (loopback mocks) and do not qualify live-provider latency.
@@ -171,8 +193,8 @@ authorization and a separately approved cutover.
   predates the admission snapshot type fix; the current source reaches
   readiness 200 in isolation. The rollback remains a valid restoration point
   but is NOT a readiness-qualified release.
-- Activation procedure, drain/restart window, readiness gate, evidence to
-  record, and rollback steps: `ops/PRODUCTION_ACTIVATION_RUNBOOK.md`. The
-  `locus pause` drain is process-global and in-memory and does **not** survive
-  the restart, so the runbook requires an external ingress control across that
-  window.
+- Activation procedure, start-paused restart, readiness gate, evidence to
+  record, and rollback steps: `ops/PRODUCTION_ACTIVATION_RUNBOOK.md`. A
+  pre-restart `locus pause` is process-global and does **not** survive; the
+  candidate must start with `LOCUS_START_PAUSED=1` and remain paused until its
+  identity is verified.

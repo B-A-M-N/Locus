@@ -279,6 +279,7 @@ class StagedReleaseIdentityTests(unittest.TestCase):
             # below is against a real tree rather than two empty ones.
             if not (destination / "gateway").is_dir():
                 shutil.copy2(REPO / "fi_gateway.py", destination / "fi_gateway.py")
+                shutil.copy2(REPO / "locus_gateway.py", destination / "locus_gateway.py")
                 shutil.copytree(REPO / "gateway", destination / "gateway",
                                 ignore=shutil.ignore_patterns("__pycache__"))
             identity = stage_release.code_identity(destination)
@@ -323,6 +324,7 @@ class StagedReleaseIdentityTests(unittest.TestCase):
         def build_tree(root: pathlib.Path, marker: str) -> pathlib.Path:
             root.mkdir(parents=True, exist_ok=True)
             shutil.copy2(REPO / "fi_gateway.py", root / "fi_gateway.py")
+            shutil.copy2(REPO / "locus_gateway.py", root / "locus_gateway.py")
             shutil.copytree(REPO / "gateway", root / "gateway",
                             ignore=shutil.ignore_patterns("__pycache__"))
             (root / "gateway" / "_identity_probe_marker.py").write_text(

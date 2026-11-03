@@ -57,7 +57,7 @@ def _raw_get(gateway, target):
             raw_request_bytes(
                 "GET",
                 target,
-                {"X-FI-Gateway-Credential": CLIENT_SECRET},
+                {"X-Locus-Gateway-Credential": CLIENT_SECRET},
                 host_header="evil.invalid",
             )
         )
@@ -77,7 +77,7 @@ def scenario():
                 headers={
                     "Content-Type": "application/json",
                     "Host": "evil.invalid",
-                    "X-FI-Gateway-Credential": CLIENT_SECRET,
+                    "X-Locus-Gateway-Credential": CLIENT_SECRET,
                 },
             )
             check(

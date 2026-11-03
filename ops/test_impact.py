@@ -119,6 +119,7 @@ GROUPS = {
             "test_gateway_runtime_composition.py",
             "test_gateway_runtime_reload.py",
             "test_credential_health_persistence.py",
+            "test_startup_admission.py",
         ),
     },
     "provider_health": {
@@ -154,7 +155,7 @@ GROUPS = {
             "test_source_attribution.py",
         ),
         "commands": (
-            "python3 -m compileall -q gateway fi_gateway.py",
+            "python3 -m compileall -q gateway locus_gateway.py fi_gateway.py",
             "node --check gateway/dashboard.js",
             "PYTHONPATH=. python3 ops/smoke_dashboard_browser.py",
             "git diff --check",
@@ -164,7 +165,7 @@ GROUPS = {
         "gate": "A — fast",
         "focus": "syntax, import integrity, duplicate policy authorities",
         "commands": (
-            "python3 -m compileall -q gateway fi_gateway.py",
+            "python3 -m compileall -q gateway locus_gateway.py fi_gateway.py",
             "git diff --check",
             "python3 verify/check_no_duplicate_authority.py",
         ),
@@ -174,7 +175,9 @@ GROUPS = {
         "focus": "source freezing, dependency impact, test partitioning, evidence reuse, and subprocess safety",
         "tests": ("test_qualification_workflow.py",
                   "test_qualification_impact.py",
-                  "test_benchmark_mixed_providers.py"),
+                  "test_benchmark_mixed_providers.py",
+                  "test_stage_release_qualification.py",
+                  "test_conv_e_production_state.py"),
     },
     "acceptance": {
         "gate": "B — standalone acceptance checks",
@@ -265,9 +268,13 @@ COMPONENTS = {
         "endurance": False,
     },
     "packaging-release": {
-        "paths": ["pyproject.toml", "requirements-lock.txt", "ops/launch_locus.py",
+        "paths": ["pyproject.toml", "requirements-lock.txt", "locus_gateway.py",
+                  "fi_gateway.py", "ops/launch_locus.py",
                   "ops/smoke_installed.py", "ops/build_runaway_guard_wheel.py",
-                  "ops/check_packaging_manifest.py", "deploy/**", "conftest.py"],
+                  "ops/check_packaging_manifest.py", "ops/stage_release.py",
+                  "ops/probe_isolated_readiness.py",
+                  "ops/probe_production_state.py", "ops/systemd/**",
+                  "deploy/**", "conftest.py"],
         "groups": ["full", "packaging"],
         "dependencies": ["gateway-config-and-environment",
                           "gateway-credentials-security",
@@ -302,6 +309,9 @@ COMPONENTS = {
 TEST_COMPONENTS = {
     "test_qualification_workflow.py": ["qualification"],
     "test_qualification_impact.py": ["qualification"],
+    "test_stage_release_qualification.py": ["qualification"],
+    "test_conv_e_production_state.py": ["qualification"],
+    "test_startup_admission.py": ["publication"],
     "test_gateway_integration_phase25.py": ["coordinator", "security", "routing"],
     "test_gateway_runtime_lifecycle.py": ["coordinator"],
     "test_gateway_runtime_execute_live.py": ["coordinator"],

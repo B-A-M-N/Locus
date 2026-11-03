@@ -244,9 +244,9 @@ class CompareFILatencyTests(unittest.TestCase):
                 self.rfile.read(size)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
-                self.send_header("X-FI-Served-Model", "header-model")
-                self.send_header("X-FI-Served-Provider", "freeinference")
-                self.send_header("X-FI-Served-Endpoint", "fi-account-a")
+                self.send_header("X-Locus-Served-Model", "header-model")
+                self.send_header("X-Locus-Served-Provider", "freeinference")
+                self.send_header("X-Locus-Served-Endpoint", "fi-account-a")
                 payload = (
                     b'data: {"choices":[{"delta":{"content":"ok"}}],'
                     b'"model":"sse-model","provider":"sse-provider",'

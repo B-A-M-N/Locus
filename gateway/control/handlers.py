@@ -83,7 +83,11 @@ def default_socket_path() -> str:
     override = (gateway_env("CONTROL_SOCKET", "") or "").strip()
     if override:
         return override
+    locus = os.path.join(os.path.expanduser("~"), ".local", "state",
+                         "locus", "control.sock")
+    if os.path.exists(os.path.dirname(locus)):
+        return locus
     legacy = os.path.join(os.path.expanduser("~"), ".fi-gateway", "control.sock")
     if os.path.exists(os.path.dirname(legacy)):
         return legacy
-    return os.path.join(os.path.expanduser("~"), ".local", "state", "locus", "control.sock")
+    return locus

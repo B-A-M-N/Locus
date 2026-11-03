@@ -158,7 +158,7 @@ class DashboardProxyTests(unittest.TestCase):
                 state["post_calls"] = state.get("post_calls", 0) + 1
                 state["post_path"] = self.path
                 state["post_key"] = self.headers.get(
-                    "X-FI-Gateway-Status-Key")
+                    "X-Locus-Gateway-Status-Key")
                 state["post_content_type"] = self.headers.get("Content-Type")
                 state["post_body"] = self.rfile.read(
                     int(self.headers.get("Content-Length", "0")))
@@ -281,14 +281,14 @@ class DashboardProxyTests(unittest.TestCase):
             root + "/api/policies", data=json.dumps(policy).encode(), method="POST",
             headers={"Content-Type": "application/json", "Origin": root}))
         self.assertEqual(status, 200)
-        self.assertEqual(state["post_path"], "/__fi_gateway_reload")
+        self.assertEqual(state["post_path"], "/__locus_gateway_reload")
         self.assertEqual(json.loads(state["post_body"]), policy)
         route = {"action": "disable", "environment": "staging"}
         status, body = self._read_response(Request(
             root + "/api/routes", data=json.dumps(route).encode(), method="POST",
             headers={"Content-Type": "application/json", "Origin": root}))
         self.assertEqual(status, 200)
-        self.assertEqual(state["post_path"], "/__fi_gateway_route")
+        self.assertEqual(state["post_path"], "/__locus_gateway_route")
         self.assertEqual(json.loads(state["post_body"]), route)
 
     def test_status_proxy_returns_typed_error_for_oversized_json(self):
@@ -618,7 +618,7 @@ class DashboardProxyTests(unittest.TestCase):
 
         class Upstream(BaseHTTPRequestHandler):
             def do_GET(self):
-                observed["key"] = self.headers.get("X-FI-Gateway-Status-Key")
+                observed["key"] = self.headers.get("X-Locus-Gateway-Status-Key")
                 body = json.dumps({"health_state": "healthy"}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))

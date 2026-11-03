@@ -74,7 +74,7 @@ if not _gateway_is_installed:
     _fail("imported gateway outside the active interpreter's site-packages "
           "(%s); run with the smoke venv python instead" % GW_FILE)
 
-from fi_gateway import GatewayHandler  # noqa: E402
+from locus_gateway import GatewayHandler  # noqa: E402
 from gateway.guard import GUARD_ENABLED, _RG_SOURCE  # noqa: E402
 from gateway.config import (  # noqa: E402
     ClientCredential,
@@ -137,6 +137,7 @@ def check_installed_console_launcher():
         env.update({
             "LOCUS_FUSE": "0",
             "LOCUS_LOG_ENABLED": "0",
+            "LOCUS_START_PAUSED": "1",
             "LOCUS_STATUS_API_KEY": "installed-launcher-smoke-key",
             "LOCUS_CONTROL_SOCKET": socket_path,
         })
@@ -153,7 +154,7 @@ def check_installed_console_launcher():
                     raise AssertionError("installed launcher exited during startup")
                 try:
                     with urllib.request.urlopen(
-                            "http://127.0.0.1:%d/__fi_gateway_liveness" % port,
+                            "http://127.0.0.1:%d/__locus_gateway_liveness" % port,
                             timeout=0.3) as response:
                         if response.status == 200:
                             body = response.read()
@@ -162,6 +163,41 @@ def check_installed_console_launcher():
                     time.sleep(0.1)
             if body != b"healthy":
                 raise AssertionError("installed launcher did not serve liveness")
+
+            try:
+                with urllib.request.urlopen(
+                        "http://127.0.0.1:%d/__locus_gateway_readiness" % port,
+                        timeout=0.5) as response:
+                    readiness_status = response.status
+                    readiness_body = response.read()
+            except urllib.error.HTTPError as exc:
+                readiness_status = exc.code
+                readiness_body = exc.read()
+            readiness = json.loads(readiness_body.decode("utf-8"))
+            admission = readiness.get("admission") or {}
+            if (readiness_status != 503 or readiness.get("ready") is not False
+                    or admission.get("state") != "draining"
+                    or not admission.get("draining_routes")):
+                raise AssertionError("start-paused launcher accepted requests")
+
+            resumed = subprocess.run(
+                [launcher, "resume"], cwd=td, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+            if resumed.returncode != 0:
+                raise AssertionError("installed CLI resume failed")
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/__locus_gateway_readiness" % port,
+                    timeout=1) as response:
+                resumed_readiness = json.loads(response.read().decode("utf-8"))
+                resumed_status = response.status
+            resumed_admission = resumed_readiness.get("admission") or {}
+            if (resumed_admission.get("state") != "ready"
+                    or resumed_admission.get("draining_routes")):
+                raise AssertionError(
+                    "resume did not clear admission drain: %s"
+                    % json.dumps(resumed_admission, sort_keys=True))
 
             status = subprocess.run(
                 [launcher, "status", "--json"], cwd=td, env=env,
@@ -196,7 +232,9 @@ def check_installed_console_launcher():
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
-    return "installed console script served liveness, reported its PID, and stopped cleanly"
+    return ("installed console script served liveness, started paused, resumed "
+            "admission (readiness HTTP %s), reported its PID, and stopped cleanly"
+            % resumed_status)
 
 
 def _guard_tree_digest(package_dir):
@@ -515,7 +553,7 @@ class Gateway:
     def post(self, path, body, headers=None, timeout=15.0):
         self._log_completed.clear()
         merged = {"Content-Type": "application/json",
-                  "X-FI-Gateway-Credential": CLIENT_SECRET}
+                  "X-Locus-Gateway-Credential": CLIENT_SECRET}
         merged.update(headers or {})
         req = urllib.request.Request(
             self.url + path, data=body, headers=merged, method="POST")
@@ -866,7 +904,7 @@ def check_disconnect():
         conn.request(
             "POST", "/v1/chat/completions", body=STREAM_BODY,
             headers={"Content-Type": "application/json",
-                     "X-FI-Gateway-Credential": CLIENT_SECRET,
+                     "X-Locus-Gateway-Credential": CLIENT_SECRET,
                      "Accept": "text/event-stream"},
         )
         resp = conn.getresponse()

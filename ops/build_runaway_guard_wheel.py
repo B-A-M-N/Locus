@@ -159,7 +159,7 @@ def build_wheel(source, outdir, version=None, commit=None, require_commit=False,
         metadata += "Source-Commit: " + commit + "\n"
     wheel_metadata = (
         "Wheel-Version: " + WHEEL_VERSION + "\n"
-        "Generator: fi-gateway-release build_runaway_guard_wheel\n"
+        "Generator: locus-release build_runaway_guard_wheel\n"
         "Root-Is-Purelib: true\n"
         "Tag: py3-none-any\n"
     )

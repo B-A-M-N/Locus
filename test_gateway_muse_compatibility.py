@@ -199,7 +199,7 @@ class MuseCompatibilityTests(unittest.TestCase):
             extra_headers={"X-Session-Id": "muse-session-123"},
         )
         self.assertEqual(status, 200)
-        self.assertTrue(headers.get("X-FI-Gateway-Request-ID"))
+        self.assertTrue(headers.get("X-Locus-Gateway-Request-ID"))
         self.assertEqual(json.loads(response)["status"], "completed")
         self.assertEqual(len(self.origin_hits), 1)
         method, path, forwarded = self.origin_hits[0]
@@ -218,7 +218,7 @@ class MuseCompatibilityTests(unittest.TestCase):
                 break
             time.sleep(0.05)
         receipt = json.loads(raw)
-        self.assertEqual(receipt["request_id"], headers["X-FI-Gateway-Request-ID"])
+        self.assertEqual(receipt["request_id"], headers["X-Locus-Gateway-Request-ID"])
         self.assertEqual(receipt["endpoint"], "/v1/responses")
         self.assertEqual(receipt["model"], "usable-model")
         self.assertEqual(receipt["session_id"], "muse-session-123")

@@ -58,7 +58,7 @@ _CREDENTIAL_STATUS_FALLBACK = {
 }
 
 #: Bound on the per-client usage map. The client label can be client-supplied
-#: (the X-FI-Local-Client header in cooperative identity mode), so without a
+#: (the X-Locus-Local-Client header in cooperative identity mode), so without a
 #: bound this map's cardinality would grow without limit. Eviction is LRU
 #: (least-recently-USED; recording a request refreshes the entry). Both this
 #: map and the cost-entry list are OBSERVABILITY state only — enforcement

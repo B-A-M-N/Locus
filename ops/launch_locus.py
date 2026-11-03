@@ -333,10 +333,12 @@ def configure_retry_safety_default():
 
 
 def state_directory():
+    path = os.path.join(os.path.expanduser("~"), ".local", "state", "locus")
+    if os.path.isdir(path):
+        return path
     legacy = os.path.join(os.path.expanduser("~"), ".fi-gateway")
     if os.path.isdir(legacy):
         return legacy
-    path = os.path.join(os.path.expanduser("~"), ".local", "state", "locus")
     os.makedirs(path, mode=0o700, exist_ok=True)
     os.chmod(path, 0o700)
     return path

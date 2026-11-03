@@ -108,7 +108,7 @@ def scenario():
                 body=SMALL_BODY,
                 headers={
                     "Content-Type": "application/json",
-                    "X-FI-Gateway-Credential": "wrong-secret",
+                    "X-Locus-Gateway-Credential": "wrong-secret",
                 },
             )
             check(
@@ -132,7 +132,7 @@ def scenario():
                 body=SMALL_BODY,
                 headers={
                     "Content-Type": "application/json",
-                    "X-FI-Gateway-Credential": CLIENT_SECRET,
+                    "X-Locus-Gateway-Credential": CLIENT_SECRET,
                 },
             )
             check(

@@ -317,7 +317,7 @@ class GatewayBoundaryTests(unittest.TestCase):
                 self.assertEqual(decoded["upstream_status"], redirect_status)
                 self.assertEqual(decoded["downstream_status"], 502)
                 self.assertNotIn("Location", headers)
-                self.assertFalse(any(key.lower().startswith("x-fi-served-") for key in headers))
+                self.assertFalse(any(key.lower().startswith(("x-fi-served-", "x-locus-served-")) for key in headers))
                 source_hit = source.snapshot()[-1]
                 self.assertEqual(source_hit["method"], "POST")
                 self.assertEqual(source_hit["body"], payload)

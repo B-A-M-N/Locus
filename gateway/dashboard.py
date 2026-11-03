@@ -131,8 +131,8 @@ def _local_status_key() -> str:
     if configured:
         return configured
     home = Path.home()
-    for path in (home / ".fi-gateway" / "status_secret",
-                 home / ".local" / "state" / "locus" / "status_secret"):
+    for path in (home / ".local" / "state" / "locus" / "status_secret",
+                 home / ".fi-gateway" / "status_secret"):
         try:
             if path.is_symlink() or stat.S_IMODE(path.stat().st_mode) & 0o077:
                 continue
@@ -293,40 +293,59 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
             self.wfile.write(payload)
 
         def _proxy(self, method: str, path: str, body: bytes = b""):
-            headers = {"Accept": "application/json"}
+            legacy_path = path.replace("/__locus_gateway_", "/__fi_gateway_", 1)
+            paths = (path, legacy_path) if legacy_path != path else (path,)
+            status_headers = ["X-Locus-Gateway-Status-Key"]
             if status_key:
-                headers["X-FI-Gateway-Status-Key"] = status_key
-            if body:
-                headers["Content-Type"] = "application/json"
-            req = Request(gateway_url + path, data=body or None,
-                          headers=headers, method=method)
-            try:
-                with urlopen(req, timeout=8) as response:
-                    return _validated_json_response(
-                        response.status, response.read(_MAX_BODY + 1))
-            except HTTPError as exc:
-                return _validated_json_response(
-                    exc.code, exc.read(_MAX_BODY + 1))
-            except (URLError, TimeoutError, OSError):
-                return _proxy_error(
-                    "gateway_unreachable",
-                    "The gateway could not be reached.",
-                )
+                status_headers.append("X-FI-Gateway-Status-Key")
+            last_response = None
+            for target in paths:
+                for status_header in status_headers:
+                    headers = {"Accept": "application/json"}
+                    if status_key:
+                        headers[status_header] = status_key
+                    if body:
+                        headers["Content-Type"] = "application/json"
+                    req = Request(gateway_url + target, data=body or None,
+                                  headers=headers, method=method)
+                    try:
+                        with urlopen(req, timeout=8) as response:
+                            return _validated_json_response(
+                                response.status, response.read(_MAX_BODY + 1))
+                    except HTTPError as exc:
+                        raw = exc.read(_MAX_BODY + 1)
+                        last_response = _validated_json_response(exc.code, raw)
+                        if exc.code in (401, 404):
+                            continue
+                        return last_response
+                    except (URLError, TimeoutError, OSError):
+                        return _proxy_error(
+                            "gateway_unreachable",
+                            "The gateway could not be reached.",
+                        )
+            return last_response or _proxy_error(
+                "gateway_unreachable", "The gateway could not be reached.")
 
         def _proxy_text(self, path: str):
-            headers = {"Accept": "text/plain"}
-            if status_key:
-                headers["X-FI-Gateway-Status-Key"] = status_key
-            try:
-                with urlopen(Request(gateway_url + path, headers=headers), timeout=4) as response:
-                    body = response.read(4097)
-                    if len(body) > 4096:
-                        return 502, "probe response exceeds limit"
-                    return response.status, body.decode("utf-8", "replace")
-            except HTTPError as exc:
-                return exc.code, exc.read(4096).decode("utf-8", "replace")
-            except (URLError, TimeoutError, OSError):
-                return 0, ""
+            legacy_path = path.replace("/__locus_gateway_", "/__fi_gateway_", 1)
+            paths = (path, legacy_path) if legacy_path != path else (path,)
+            for target in paths:
+                headers = {"Accept": "text/plain"}
+                if status_key:
+                    headers["X-Locus-Gateway-Status-Key"] = status_key
+                try:
+                    with urlopen(Request(gateway_url + target, headers=headers), timeout=4) as response:
+                        body = response.read(4097)
+                        if len(body) > 4096:
+                            return 502, "probe response exceeds limit"
+                        return response.status, body.decode("utf-8", "replace")
+                except HTTPError as exc:
+                    body = exc.read(4096).decode("utf-8", "replace")
+                    if exc.code != 404 or target == legacy_path:
+                        return exc.code, body
+                except (URLError, TimeoutError, OSError):
+                    return 0, ""
+            return 404, ""
 
         def _local_json(self, status: int, payload):
             try:
@@ -490,13 +509,13 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
             return {key: items[0] for key, items in values.items()}
 
         def _gateway_snapshot(self):
-            status_code, status_body = self._proxy("GET", "/__fi_gateway_status")
+            status_code, status_body = self._proxy("GET", "/__locus_gateway_status")
             try:
                 status = json.loads(status_body) if status_code == 200 else {}
             except (ValueError, TypeError):
                 status = {}
-            live_status, live_body = self._proxy_text("/__fi_gateway_liveness")
-            ready_status, ready_body = self._proxy("GET", "/__fi_gateway_readiness")
+            live_status, live_body = self._proxy_text("/__locus_gateway_liveness")
+            ready_status, ready_body = self._proxy("GET", "/__locus_gateway_readiness")
             try:
                 readiness = json.loads(ready_body) if ready_status in (200, 503) else {}
             except (ValueError, TypeError):
@@ -504,7 +523,7 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
             return status, status_code == 200, live_status, live_body, ready_status, readiness
 
         def _gateway_status_only(self):
-            status_code, status_body = self._proxy("GET", "/__fi_gateway_status")
+            status_code, status_body = self._proxy("GET", "/__locus_gateway_status")
             try:
                 status = json.loads(status_body) if status_code == 200 else {}
             except (ValueError, TypeError):
@@ -627,10 +646,10 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
             elif path == "/api/auth":
                 self._send_local_json(200, {"authenticated": _valid_session(self.headers)})
             elif path == "/api/status":
-                status, body = self._proxy("GET", "/__fi_gateway_status")
+                status, body = self._proxy("GET", "/__locus_gateway_status")
                 self._send(status, body, "application/json; charset=utf-8")
             elif path == "/api/policies":
-                status, body = self._proxy("GET", "/__fi_gateway_status")
+                status, body = self._proxy("GET", "/__locus_gateway_status")
                 if status == 200:
                     try:
                         payload = json.loads(body)
@@ -645,7 +664,7 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                 else:
                     self._send(status, body, "application/json; charset=utf-8")
             elif path == "/api/credentials":
-                status, body = self._proxy("GET", "/__fi_gateway_credentials")
+                status, body = self._proxy("GET", "/__locus_gateway_credentials")
                 if status in (200, 503):
                     try:
                         payload = json.loads(body)
@@ -711,7 +730,7 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                             or not data["environment"] or len(data["environment"]) > 96
                             or ("reason" in data and not isinstance(data["reason"], str))):
                         raise ValueError("invalid route action")
-                    status, body = self._proxy("POST", "/__fi_gateway_route",
+                    status, body = self._proxy("POST", "/__locus_gateway_route",
                         json.dumps(data, separators=(",", ":")).encode())
                     _audit("route_change", actor=_session_actor(self.headers),
                            outcome="success" if status < 400 else "failure",
@@ -723,7 +742,7 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                             or any(not isinstance(data[k], str) for k in data)
                             or not data["provider"] or not data["account"] or not data["secret"]):
                         raise ValueError("provider, account, and new key are required")
-                    status, body = self._proxy("POST", "/__fi_gateway_credentials/rotate",
+                    status, body = self._proxy("POST", "/__locus_gateway_credentials/rotate",
                         json.dumps(data, separators=(",", ":")).encode())
                     _audit("credential_rotation",
                            actor=_session_actor(self.headers),
@@ -748,7 +767,7 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                 # then let the gateway enforce the generation precondition
                 # again at publication time.
                 if "provider_limits" in config:
-                    status_code, status_body = self._proxy("GET", "/__fi_gateway_status")
+                    status_code, status_body = self._proxy("GET", "/__locus_gateway_status")
                     try:
                         active = json.loads(status_body) if status_code == 200 else {}
                     except (ValueError, TypeError):
@@ -769,7 +788,7 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                                              "message": str(exc)}).encode(),
                            "application/json; charset=utf-8")
                 return
-            status, body = self._proxy("POST", "/__fi_gateway_reload", payload)
+            status, body = self._proxy("POST", "/__locus_gateway_reload", payload)
             _audit("settings_change", actor=_session_actor(self.headers),
                    outcome="success" if status < 400 else "failure",
                    target=",".join(sorted(config))[:96])

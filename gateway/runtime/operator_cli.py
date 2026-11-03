@@ -21,8 +21,8 @@ def _status_key() -> str:
     if value:
         return value
     home = Path.home()
-    for path in (home / ".fi-gateway" / "status_secret",
-                 home / ".local" / "state" / "locus" / "status_secret"):
+    for path in (home / ".local" / "state" / "locus" / "status_secret",
+                 home / ".fi-gateway" / "status_secret"):
         try:
             if path.is_symlink():
                 continue

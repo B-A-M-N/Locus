@@ -58,6 +58,17 @@ upstream credential.
 
 ## Quick start
 
+Install Locus for the current user in an isolated virtual environment. Replace
+`/path/to/Locus` with this checkout or an unpacked source release. Add the
+venv's `bin` directory to your `PATH` to use the short `locus` commands below;
+otherwise call `~/.local/share/locus/venv/bin/locus` directly.
+
+```bash
+python3 -m venv ~/.local/share/locus/venv
+~/.local/share/locus/venv/bin/python -m pip install /path/to/Locus
+export PATH="$HOME/.local/share/locus/venv/bin:$PATH"
+```
+
 ```bash
 # Start the gateway in this terminal (Ctrl+C stops it)
 locus start
@@ -81,6 +92,9 @@ flags still work (`locus --port 18770`), and `locus help` lists the everyday
 commands. Route controls are available as `locus route pause jev` and
 `locus route resume jev`. Operator commands use the gateway's existing
 authenticated local control socket; they do not start a second service.
+Set `LOCUS_START_PAUSED=1` when launching a service that must not accept
+requests until its operator has checked startup evidence. The existing
+`locus resume` control opens admission after that check.
 
 ## Configuration
 
@@ -91,7 +105,7 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_PORT` | 18769 | Listen port |
 | `LOCUS_BIND` | 127.0.0.1 | Bind address (loopback only) |
 | `LOCUS_TRUSTED_PROXY_CIDRS` | (empty) | Optional comma-separated trusted ingress networks for X-Forwarded-For attribution; empty means forwarding headers are ignored. Does not change the local-only bind default. |
-| `LOCUS_UPSTREAM` | https://freeinference.org | FI base URL |
+| `LOCUS_UPSTREAM` | https://freeinference.org | FreeInference base URL |
 | `LOCUS_PROVIDER_ID` | freeinference | Non-secret provider identity |
 | `LOCUS_API_KEY` | (unset) | Primary upstream API key; when set, replaces client auth on forwarded requests |
 | `LOCUS_STAGING_API_KEY` | (unset) | Staging upstream API key; when set, replaces client auth on `/staging/...` requests |
@@ -134,6 +148,7 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_PROCESS_COUNT` | 1 | Declared gateway process count; enforced budgets refuse values above one because no shared cross-process reservation authority is implemented |
 | `LOCUS_STATUS_API_KEY` | (unset) | Separate credential required by status endpoint when any environment uses authenticated identity |
 | `LOCUS_CONTROL_SOCKET` | state-directory default | Authenticated Unix socket for operator status, drain, stop, and route enable/disable commands; uses `LOCUS_STATUS_API_KEY` |
+| `LOCUS_START_PAUSED` | 0 | Initialize the existing admission authority in draining state before opening the listener; only an authenticated operator `locus resume` accepts requests |
 | `LOCUS_OPERATIONAL_VIEWS` | 0 | Enable opt-in operational views and provider readiness; the deprecated gateway aliases remain accepted. |
 | `LOCUS_PROVIDER_PROBE_INTERVAL_SECONDS` | 0 | Opt-in body-free GET model-metadata probes; 60–86400 seconds, requires `LOCUS_OPERATIONAL_VIEWS=1`, max 16 routes per cycle and 2-second request timeout. Evidence is marked stale after two intervals. Probes establish metadata API reachability only, not inference readiness, and may count against provider API rate limits. |
 | `LOCUS_CREDENTIAL_HEALTH_FILE` | (unset) | Persist managed-credential quota/auth exclusions across restarts; unreadable snapshots refuse startup/reload |
@@ -343,14 +358,14 @@ runtime write failures emit one warning and set
 `LOCUS_CLIENT_IDENTITY_MODE` selects how the gateway decides who is calling.
 
 - **`cooperative` (default)** — the client must send a stable
-  `X-FI-Local-Client` label on every inference request. The gateway rejects a
+  `X-Locus-Local-Client` label on every inference request. The gateway rejects a
   missing, malformed, or oversized label with a typed 400; an API path names a
   protocol, not the application using it. There is no authentication: the
   label separates fairness buckets among cooperating local clients, and a
   caller can change it per request. Do not use labels to evade limits. The gateway refuses
   any non-loopback bind address (`LOCUS_BIND` accepts only `127.0.0.1`,
   `::1`, and `localhost`), so this mode is only reachable locally.
-- **`authenticated`** — the client MUST present `X-FI-Gateway-Credential`
+- **`authenticated`** — the client MUST present `X-Locus-Gateway-Credential`
   matching one of the `LOCUS_CLIENT_CREDENTIALS` secrets. The identity is the
   credential's configured name, not the caller's label. A missing or invalid
   credential is rejected with 401 **before the request body is read**, so an
@@ -476,8 +491,7 @@ at startup.
 What each scope is checked against:
 
 - `provider:` — checked against the configured provider id AND the selected
-  environment (`gateway/security/authorization.py::PermissionSet.allows_provider`,
-  called from `fi_gateway.py::_authorize_destination`): a grant naming either
+  environment (`gateway/security/identity.py::_authorize_destination`): a grant naming either
   satisfies the check.
 - `account:` — checked against the selected environment (production or a
   configured secondary such as `staging`), decided by the local path prefix.
@@ -547,7 +561,7 @@ All four errors are emitted as JSON through the single
 
 | Status | JSON `code` | Produced when |
 |--------|-------------|---------------|
-| 401 | `gateway_authentication_required` | Missing or invalid `X-FI-Gateway-Credential` in authenticated mode |
+| 401 | `gateway_authentication_required` | Missing or invalid `X-Locus-Gateway-Credential` in authenticated mode |
 | 403 | `gateway_forbidden` | Authenticated but not permitted: missing `traffic:use`, a provider/account scope that does not allow the destination, or a model scope that does not allow the requested model |
 | 429 | `gateway_client_quota_exceeded` | Per-minute request quota exhausted |
 | 400 | `invalid_client_identity` | A malformed cooperative client label — a client error, NOT a 401; this distinction is an established contract |
@@ -562,12 +576,17 @@ Body shape (all fields always present):
 
 Incoming client headers are NOT copied to the upstream. Only an explicit
 allowlist crosses the gateway→upstream boundary. Always stripped: every
-`X-FI-*` header (including `X-FI-Gateway-Status-Key`, the gateway status
-credential, `X-FI-Gateway-Credential`, and the `X-FI-Request-Intent` control
+`X-Locus-*` header (including `X-Locus-Gateway-Status-Key`, the gateway status
+credential, `X-Locus-Gateway-Credential`, and the `X-Locus-Request-Intent` control
 header), hop-by-hop headers (`Connection`, `Keep-Alive`,
 `Proxy-Authenticate`, `Proxy-Authorization`, `Proxy-Connection`, `TE`,
 `Trailer`, `Transfer-Encoding`, `Upgrade`), `Cookie`, and `Host` /
 `Content-Length` / `Accept-Encoding` / `Expect` (recomputed by the gateway).
+
+Clients still using the previous gateway names may send corresponding
+`X-FI-*` headers and `/__fi_gateway_*` control paths as compatibility aliases.
+New clients should use `X-Locus-*` and `/__locus_gateway_*`. Locus emits only
+Locus-prefixed gateway headers.
 
 Crossing the boundary, when the client sends them: `Accept`,
 `Accept-Language`, `Accept-Charset`, `Content-Type`, `Content-Encoding`,
@@ -638,7 +657,7 @@ upstream `Content-Length`.
 The JSONL log carries two INDEPENDENT byte counters for each request:
 
 - `upstream_bytes` — what the upstream actually sent, measured on the RAW
-  upstream body iterator (`_counting_body_iter` in `fi_gateway.py`) BEFORE
+  upstream body iterator (`counting_body_iter` in `gateway/runtime/entrypoint.py`) BEFORE
   secret redaction changes byte lengths.
 - `downstream_bytes` — what was actually committed to the client, measured at
   the downstream send path.
@@ -663,7 +682,7 @@ empty for cooperative identities. The secret itself is never logged.
 
 The JSONL log's `endpoint`, `model` and `resolved_model` fields are
 BOUNDED (`MAX_LOG_FIELD_LENGTH = 128`, prefix length 64, in
-`fi_gateway.py`): a value of at most 128 characters is written VERBATIM —
+`gateway/observability/logentry.py`): a value of at most 128 characters is written VERBATIM —
 every realistic model name and path is unchanged — while a longer value
 becomes `<first 64 characters>#<sha256 hex[:32]>` (97 characters). This is
 the same convention the admission controller uses for its bounded
@@ -690,7 +709,7 @@ client's origin. Other upstream headers (`content-type`, `retry-after`,
 deployment needs no change. Switching to `authenticated` mode requires
 setting `LOCUS_CLIENT_CREDENTIALS` (a missing credential set fails at
 startup, never at first request) and re-pointing clients at the gateway
-credential header `X-FI-Gateway-Credential`.
+credential header `X-Locus-Gateway-Credential`.
 
 ## Credential manager
 
@@ -747,7 +766,8 @@ Secret-store backends, in auto-selection order
 1. OS keyring (`KeyringSecretStore`);
 2. Fernet-encrypted file store (`EncryptedFileSecretStore`, master key from
    the `LOCUS_CREDENTIALS_MASTER_KEY` environment variable or the
-   keyring entry `fi-gateway-credentials` / `master-key`);
+   keyring entry `locus-credentials` / `master-key`; an existing
+   `fi-gateway-credentials` entry is read as a migration fallback);
 3. an opt-in plaintext file at mode `0600` (`PlaintextSecretStore`), refused
    unless explicitly enabled via `allow_plaintext=True` or the
    `LOCUS_ALLOW_PLAINTEXT_SECRETS` environment variable, and never part
@@ -1178,10 +1198,10 @@ previous valid generation active.
 > validated candidate snapshot atomically, and each accepted request pins ONE
 > generation for its whole lifetime, so an in-flight request never mixes
 > configuration generations. The opt-in switch `LOCUS_CONFIG_RELOAD` enables the
-> authenticated administrative action `POST /__fi_gateway_reload` (401 without the
+> authenticated administrative action `POST /__locus_gateway_reload` (401 without the
 > status credential, 400 with a rejected candidate that leaves the previous valid
 > generation active and unchanged, 200 with the new generation on success) and a
-> `SIGHUP` handler that reloads the same way. `fi_gateway.py` builds its configuration
+> `SIGHUP` handler that reloads the same way. `gateway/runtime/entrypoint.py` builds its configuration
 > through `gateway.config`, and `load_initial_config` supports a config file path;
 > `ConfigManager` reload is exercised by `test_gateway_config_reload.py` and by the
 > Phase 2-5 integration tests.
@@ -1222,18 +1242,18 @@ provider's route, not the whole gateway.
 > client usage, active streams, errors and cost are recorded as requests are
 > served, and the status endpoint carries the snapshot under
 > `operational_views`. `GatewayHandler.health_service` exposes two DISTINCT
-> probes: `/__fi_gateway_liveness` (process liveness) and
-> `/__fi_gateway_readiness` (serving readiness), so one failed optional
+> probes: `/__locus_gateway_liveness` (process liveness) and
+> `/__locus_gateway_readiness` (serving readiness), so one failed optional
 > provider degrades only its own route. The pre-existing
-> `/__fi_gateway_health` endpoint still returns exactly the two bytes `ok`.
+> `/__locus_gateway_health` endpoint still returns exactly the two bytes `ok`.
 >
 > Liveness and readiness answer different questions and are computed
 > independently:
 >
-> - `/__fi_gateway_liveness` answers "is the process alive?". It consults no
+> - `/__locus_gateway_liveness` answers "is the process alive?". It consults no
 >   provider state, so an upstream outage can never make the process look dead.
 >   It reports unready only while the process is explicitly marked as stopping.
-> - `/__fi_gateway_readiness` answers "can the gateway serve traffic right
+> - `/__locus_gateway_readiness` answers "can the gateway serve traffic right
 >   now?". It is seeded at startup from the configured environment table (the
 >   primary environment is CORE, the rest are OPTIONAL, all initially usable)
 >   and is then fed by the live request path: a 2xx marks the provider usable,
@@ -1312,9 +1332,9 @@ export OPENAI_BASE_URL="http://127.0.0.1:18769/v1"
 ## Client identity
 
 The gateway identifies cooperative clients via the required
-`X-FI-Local-Client` header, which is consumed locally and **stripped before
+`X-Locus-Local-Client` header, which is consumed locally and **stripped before
 sending upstream**. Set it to a stable application identity such as
-`muse-code` or `codex`. Use `X-FI-Local-Session` separately for request
+`muse-code` or `codex`. Use `X-Locus-Local-Session` separately for request
 correlation. Client labels are not authentication; use authenticated identity
 mode for enforceable quotas or privileged priority.
 
@@ -1342,20 +1362,20 @@ The status endpoint returns:
 ```
 
 If any environment uses `LOCUS_CLIENT_IDENTITY_MODE=authenticated`, status
-requests must also send `X-FI-Gateway-Status-Key` with the separate
+requests must also send `X-Locus-Gateway-Status-Key` with the separate
 `LOCUS_STATUS_API_KEY`. Client credentials cannot read status diagnostics.
 
 Every proxied response also carries non-invasive gateway headers so compatible
 clients can observe control-plane decisions without depending on gateway JSON:
 
 ```text
-X-FI-Gateway-State: healthy|degraded|cooldown
-X-FI-Gateway-Model: glm-5.3-flash
-X-FI-Gateway-Attempt: 1
-X-FI-Gateway-Retry-Count: 0
-X-FI-Gateway-Queue-Depth: 2
-X-FI-Gateway-Model-Active: 1
-X-FI-Gateway-Model-Limit: 1
+X-Locus-Gateway-State: healthy|degraded|cooldown
+X-Locus-Gateway-Model: glm-5.3-flash
+X-Locus-Gateway-Attempt: 1
+X-Locus-Gateway-Retry-Count: 0
+X-Locus-Gateway-Queue-Depth: 2
+X-Locus-Gateway-Model-Active: 1
+X-Locus-Gateway-Model-Limit: 1
 ```
 
 Provider response bodies remain unchanged. Final provider headers such as
@@ -1407,7 +1427,7 @@ its standalone tests were archived outside this release checkout.
 ## Reproducible packaging
 
 The gateway core is standard-library only. Every third-party import in the
-shipped code is lazy, so importing `fi_gateway` works on a bare CPython
+shipped code is lazy, so importing `locus_gateway` works on a bare CPython
 install with no third-party distribution present.
 
 `pyproject.toml` declares that contract:
@@ -1463,7 +1483,7 @@ shared guard disabled.
 
 - Binds to loopback (`127.0.0.1`) by default
 - Never logs raw prompts or credentials
-- `X-FI-Local-*` headers are stripped before upstream forwarding
+- `X-Locus-Local-*` headers are stripped before upstream forwarding
 - With the explicit legacy passthrough switch enabled, provider credentials
   are supplied by clients and are not stored by Locus. Managed-credential deployments can store
   provider credentials in the configured keyring or encrypted-file backend;
@@ -1481,7 +1501,7 @@ probe before increasing concurrency again.
 ## Limitations
 
 - **Machine-wide only** — coordinates clients on this machine. If the same
-  FI credential is used from other devices, only FI's own rate limits apply.
+  FreeInference credential is used from other devices, only FreeInference's own rate limits apply.
 - **Retry ownership is local** — clients should disable their own redundant
   retry loops where possible. The gateway bounds retries for each request size
   and reports final upstream errors unchanged. Large requests default to zero

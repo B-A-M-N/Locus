@@ -74,7 +74,7 @@ def _client_post(gateway):
         body=REQUEST_BODY,
         headers={
             "Content-Type": "application/json",
-            "X-FI-Gateway-Credential": CLIENT_SECRET,
+            "X-Locus-Gateway-Credential": CLIENT_SECRET,
         },
     )
 
@@ -176,7 +176,7 @@ def _disconnecting_client(gateway):
                 "POST /v1/chat/completions HTTP/1.1\r\n"
                 "Host: 127.0.0.1\r\n"
                 "Content-Type: application/json\r\n"
-                "X-FI-Gateway-Credential: %s\r\n"
+                "X-Locus-Gateway-Credential: %s\r\n"
                 "Content-Length: %d\r\n\r\n" % (CLIENT_SECRET, len(REQUEST_BODY))
             ).encode("latin-1")
             + REQUEST_BODY

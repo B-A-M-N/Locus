@@ -796,7 +796,7 @@ class TestStreamingIntegrity(unittest.TestCase):
                 with urllib.request.urlopen(request, timeout=2) as response:
                     payload = response.read()
                 elapsed_ms = (time.monotonic() - started) * 1000
-                self.assertEqual(response.headers["X-FI-Gateway-Request-ID"], response.headers["X-FI-Gateway-Request-ID"])
+                self.assertEqual(response.headers["X-Locus-Gateway-Request-ID"], response.headers["X-Locus-Gateway-Request-ID"])
             finally:
                 server.shutdown()
                 controller.close()
@@ -1415,9 +1415,9 @@ class TestMultiClientCoordination(unittest.TestCase):
             )
             with urllib.request.urlopen(request, timeout=2) as response:
                 self.assertEqual(response.status, 200)
-                self.assertEqual(response.headers["X-FI-Gateway-Model"], "glm-5.3-flash")
-                self.assertEqual(response.headers["X-FI-Gateway-Attempt"], "1")
-                self.assertEqual(response.headers["X-FI-Gateway-Retry-Count"], "0")
+                self.assertEqual(response.headers["X-Locus-Gateway-Model"], "glm-5.3-flash")
+                self.assertEqual(response.headers["X-Locus-Gateway-Attempt"], "1")
+                self.assertEqual(response.headers["X-Locus-Gateway-Retry-Count"], "0")
                 response.read()
             self.assertEqual(MockUpstreamHandler.last_path, "/anthropic/v1/messages")
             self.assertEqual(
@@ -1943,7 +1943,7 @@ class TestServedIdentityPropagation(unittest.TestCase):
 
     ``model``/``resolved_model`` stay what the client requested; the served_*
     fields name the endpoint/provider that actually served, propagated from the
-    X-FI-Served-* response headers. Absent headers stay empty — never inferred.
+    X-Locus-Served-* response headers. Absent headers stay empty — never inferred.
     """
 
     def _run_once(self, extra_upstream_headers):
@@ -1985,9 +1985,9 @@ class TestServedIdentityPropagation(unittest.TestCase):
 
     def test_served_identity_recorded_when_headers_present(self):
         entry = self._run_once({
-            "X-FI-Served-Model": "glm-5.3-flash",
-            "X-FI-Served-Endpoint": "glm-5.3-flash:zai-api",
-            "X-FI-Served-Provider": "zai",
+            "X-Locus-Served-Model": "glm-5.3-flash",
+            "X-Locus-Served-Endpoint": "glm-5.3-flash:zai-api",
+            "X-Locus-Served-Provider": "zai",
         })
         # requested model is untouched
         self.assertEqual(entry["model"], "glm-5.3-flash")
@@ -2006,9 +2006,9 @@ class TestServedIdentityPropagation(unittest.TestCase):
 
     def test_served_endpoint_distinct_for_reroute(self):
         entry = self._run_once({
-            "X-FI-Served-Model": "qwen3.6-35b",
-            "X-FI-Served-Endpoint": "qwen3.6-35b:local-12003",
-            "X-FI-Served-Provider": "sglang",
+            "X-Locus-Served-Model": "qwen3.6-35b",
+            "X-Locus-Served-Endpoint": "qwen3.6-35b:local-12003",
+            "X-Locus-Served-Provider": "sglang",
         })
         # requested stays glm-5.3-flash; served reflects the rerouted backend
         self.assertEqual(entry["model"], "glm-5.3-flash")

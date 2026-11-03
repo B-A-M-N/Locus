@@ -25,7 +25,8 @@ def startup_build_identity() -> Tuple[str, str]:
         except Exception:
             commit = "unknown"
     digest = hashlib.sha256()
-    source_paths = [os.path.join(root, "fi_gateway.py")]
+    source_paths = [os.path.join(root, "locus_gateway.py"),
+                    os.path.join(root, "fi_gateway.py")]
     gateway_root = os.path.join(root, "gateway")
     for current, _dirs, files in os.walk(gateway_root):
         for filename in files:

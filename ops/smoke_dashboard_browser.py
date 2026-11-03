@@ -78,13 +78,13 @@ class StubGateway(BaseHTTPRequestHandler):
     readiness_payload = _readiness_payload()
 
     def do_GET(self):
-        if self.path == "/__fi_gateway_liveness":
+        if self.path == "/__locus_gateway_liveness":
             body, content_type, status = b"healthy", "text/plain", 200
-        elif self.path == "/__fi_gateway_readiness":
+        elif self.path == "/__locus_gateway_readiness":
             payload = self.readiness_payload
             status = 200 if payload.get("configured") else 503
             body, content_type = json.dumps(payload).encode(), "application/json"
-        elif self.path == "/__fi_gateway_credentials":
+        elif self.path == "/__locus_gateway_credentials":
             body, content_type, status = json.dumps({
                 "available": True, "credentials": [{
                     "provider": "meta", "account": "smoke-account",

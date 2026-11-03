@@ -201,7 +201,7 @@ whose recorded proof is a real execution.
 | 127 | "host" | Immediate security issue: outbound headers | `crit_mvrhylrl_91_hkmx2226`, `crit_mvroucaq_3l_bx1nux8z`, `crit_mvroukjq_3u_ouxsm5iy` |
 | 128 | "accept-encoding"        )    ):        continue    headers[key] = value | Immediate security issue: outbound headers | `crit_mvrhylrl_91_hkmx2226`, `crit_mvroucaq_3l_bx1nux8z`, `crit_mvroukjq_3u_ouxsm5iy` |
 | 129 | ``` | Immediate security issue: outbound headers | `crit_mvrhylrl_91_hkmx2226`, `crit_mvroucaq_3l_bx1nux8z`, `crit_mvroukjq_3u_ouxsm5iy` |
-| 130 | The gateway defines `X-FI-Gateway-Status-Key` as an internal status credential | Immediate security issue: outbound headers | `crit_mvrij7gk_9f_yfzg0nsk`, `crit_mvrhyb82_90_saj6jmq1` |
+| 130 | The gateway defines `X-Locus-Gateway-Status-Key` as an internal status credential and accepts the former FI name only as a migration alias | Immediate security issue: outbound headers | `crit_mvrij7gk_9f_yfzg0nsk`, `crit_mvrhyb82_90_saj6jmq1` |
 | 131 | but that header is not excluded here | Immediate security issue: outbound headers | `crit_mvrhylrl_91_hkmx2226`, `crit_mvroucaq_3l_bx1nux8z`, `crit_mvroukjq_3u_ouxsm5iy` |
 | 132 | If a caller includes it on a proxied request | Immediate security issue: outbound headers | `crit_mvrhylrl_91_hkmx2226`, `crit_mvroucaq_3l_bx1nux8z`, `crit_mvroukjq_3u_ouxsm5iy` |
 | 133 | it can be forwarded upstream | Immediate security issue: outbound headers | `crit_mvrhylrl_91_hkmx2226`, `crit_mvroucaq_3l_bx1nux8z`, `crit_mvroukjq_3u_ouxsm5iy` |

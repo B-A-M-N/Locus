@@ -25,7 +25,7 @@ import pytest
 
 REPO = os.path.dirname(os.path.abspath(__file__))
 PROBE = os.path.join(REPO, "ops", "probe_production_state.py")
-STATUS_HEADER = "X-FI-Gateway-Status-Key"
+STATUS_HEADER = "X-Locus-Gateway-Status-Key"
 
 SERVING_READINESS = {
     "status": "healthy",
@@ -71,15 +71,15 @@ class FakeGatewayHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         mode = self.server.mode
         path = self.path.split("?", 1)[0]
-        if path == "/__fi_gateway_liveness":
+        if path == "/__locus_gateway_liveness":
             status, body = mode["liveness"]
             self._send(status, body.encode(), "text/plain")
-        elif path == "/__fi_gateway_readiness":
+        elif path == "/__locus_gateway_readiness":
             status, body = mode["readiness"]
             if not isinstance(body, str):
                 body = json.dumps(body)
             self._send(status, body.encode(), "application/json")
-        elif path == "/__fi_gateway_status":
+        elif path == "/__locus_gateway_status":
             expected = mode.get("status_key")
             if expected is None:
                 self._send(401, b"gateway_authentication_required",
@@ -362,4 +362,16 @@ def test_matching_commit_and_matching_digest_is_healthy(fake_gateway):
     assert doc["verdict"] == "HEALTHY"
     assert doc["drift"]["code_identity_compared"] is True
     assert doc["drift"]["code_identity_match"] is True
+
+
+def test_status_key_file_requires_private_permissions(tmp_path):
+    from ops.probe_production_state import read_status_key_file
+
+    key_path = tmp_path / "status-key"
+    key_path.write_text("opaque-test-value\n", encoding="utf-8")
+    os.chmod(key_path, 0o600)
+    assert read_status_key_file(str(key_path)) == "opaque-test-value"
+    os.chmod(key_path, 0o640)
+    with pytest.raises(ValueError, match="private regular file"):
+        read_status_key_file(str(key_path))
 

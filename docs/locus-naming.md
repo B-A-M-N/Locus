@@ -6,15 +6,22 @@ new state directories.
 
 ## Compatibility kept during migration
 
-- The Python `gateway/` package and `fi_gateway.py` import remain supported.
-- `fi-gateway` remains a CLI alias for `locus`.
+- `locus_gateway.py`, the `locus` CLI, and `deploy/systemd/locus.service.d/`
+  are the canonical product names.
+- `fi_gateway.py`, `fi-gateway`, and the installed `fi-gateway.service` are
+  compatibility names for existing imports, clients, and deployments.
 - `FI_GW_*` and `FI_GATEWAY_*` variables remain accepted. `LOCUS_*` takes
   precedence when both forms are present.
 - Existing `~/.fi-gateway` and `~/.local/state/fi-gateway` state stays in
-  place and is reused when present. New state uses `~/.local/state/locus`.
-- The service unit, health/status route names, wire headers, keyring IDs,
-  client labels, and third-party SeqPass application identifiers remain
-  unchanged until a separate client-by-client wire migration is qualified.
+  place and is reused as a fallback. New state uses `~/.local/state/locus`.
+- New keyring writes use `locus-credentials`; reads fall back to the former
+  `fi-gateway-credentials` service.
+- New public gateway headers and control paths use the `Locus` name. Existing
+  `X-FI-*` headers and `/__fi_gateway_*` paths remain accepted as
+  compatibility aliases; the gateway emits only `X-Locus-*` headers.
+- SeqPass application identifiers remain compatibility inputs until the
+  external SeqPass integration is migrated. This repository does not change
+  the separate SeqPass application or CLI contract.
 
 ## Rollout boundary
 

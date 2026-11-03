@@ -1,6 +1,6 @@
 """Locus configuration, environment resolution, and route selection.
 
-Extracted from ``fi_gateway.py``. Owns the :class:`GatewayConfig` data model,
+Extracted from the original gateway monolith. Owns the :class:`GatewayConfig` data model,
 per-environment resolution and overrides, request-path route resolution, and
 startup config validation. Pure route/identity helpers live in
 :mod:`gateway.routing`; this module imports from it (one direction, no cycle).
@@ -97,7 +97,7 @@ class GatewayConfig:
     #: cannot validate keys is denied unless this explicit operator policy is
     #: enabled. Compatibility profile retains the historical honest warning.
     allow_unverified_credential_rotation: bool = False
-    #: Operator-managed ``name:secret`` pairs, separate from the FI upstream key.
+    #: Operator-managed ``name:secret`` pairs, separate from the FreeInference upstream key.
     #: Never logged, and stripped before forwarding upstream.
     client_credentials: Tuple[ClientCredential, ...] = ()
     priority_clients: Tuple[str, ...] = ()
@@ -212,7 +212,7 @@ class GatewayConfig:
     # deadlines preserve healthy long streams while bounding stalls.
     upstream_timeout: float = 600.0
     # Healthy long generations can be silent for >30s while the provider works.
-    # Keep this above FI's observed ~125s shared disconnect boundary so the
+    # Keep this above FreeInference's observed ~125s shared disconnect boundary so the
     # gateway does not preempt a healthy slow stream.
     client_timeout: float = 150.0  # compatibility alias: read-idle timeout
     connect_timeout: float = 30.0
@@ -442,7 +442,7 @@ def route_provider(config: GatewayConfig, environment: str) -> str:
         raise RouteProviderConfigError(
             f"environment {environment!r} has no provider binding: "
             "LOCUS_ENVIRONMENT_PROVIDERS (legacy alias: "
-            "FI_GW_ENVIRONMENT_PROVIDERS) must map every configured "
+            "LOCUS_ENVIRONMENT_PROVIDERS) must map every configured "
             f"environment (mapped: {mapped})"
         ) from None
 
@@ -498,7 +498,8 @@ def env_rebuild_candidate(previous_key: str) -> GatewayConfig:
 from gateway.config_clients import (
     CLIENT_NAME_PATTERN, INTEGER_QUOTA_KEYS, KNOWN_PERMISSION_NAMES,
     KNOWN_QUOTA_KEYS, PERMISSION_SCOPE_PREFIXES, GATEWAY_CREDENTIAL_HEADER,
-    GATEWAY_STATUS_HEADER, ClientCredential,
+    LEGACY_GATEWAY_CREDENTIAL_HEADER,
+    GATEWAY_STATUS_HEADER, LEGACY_GATEWAY_STATUS_HEADER, ClientCredential,
     _is_known_permission, _permission_token_error, _valid_client_name,
     parse_client_credentials, parse_client_permissions, parse_client_quotas,
     parse_provider_limits,

@@ -1,6 +1,9 @@
 # Locus — production convergence: final report
 
-**Status: source-qualified, deployable, NOT activated.**
+**Historical report for an earlier qualification campaign. It is not a current
+source-qualification verdict.** The current delivery report is
+`.qualification/reports/final-delivery.md` and is written only after the
+candidate/endurance pair and staged release have been reverified.
 
 Live activation requires operator authorization and a separately approved
 cutover. No production traffic was sent, no credential was changed, no

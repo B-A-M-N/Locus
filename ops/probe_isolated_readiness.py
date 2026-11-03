@@ -36,6 +36,7 @@ import urllib.error
 import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATUS_HEADER = "X-Locus-Gateway-Status-Key"
 
 # Synthetic, non-secret placeholders. This process never talks to a real
 # provider, so these exist only to satisfy "a route has a credential".
@@ -90,12 +91,54 @@ def wait_for_port(port: int, deadline: float) -> bool:
     return False
 
 
+def release_identity_failures(manifest: dict, status_payload: dict) -> list[str]:
+    """Compare the authenticated startup receipt with a staged manifest."""
+    deployment = status_payload.get("deployment") or {}
+    expected = {
+        "deployed_commit": manifest.get("source_commit"),
+        "release_id": manifest.get("release_id"),
+        "code_identity": manifest.get("code_identity"),
+    }
+    return ["status receipt %s does not match staged manifest" % key
+            for key, value in expected.items()
+            if not value or deployment.get(key) != value]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--keep", action="store_true")
-    parser.add_argument("--python", default=sys.executable)
+    parser.add_argument("--python", default="",
+                        help="gateway Python (defaults to the staged venv when set)")
+    parser.add_argument("--release-root", default="",
+                        help="verify and launch an immutable staged release")
     args = parser.parse_args()
+
+    release_root = os.path.realpath(args.release_root or REPO)
+    launch_script = os.path.join(release_root, "ops", "launch_locus.py")
+    manifest = {}
+    if args.release_root:
+        manifest_path = os.path.join(release_root, "release_manifest.json")
+        try:
+            with open(manifest_path, encoding="utf-8") as handle:
+                manifest = json.load(handle)
+        except (OSError, ValueError) as exc:
+            print("FAIL: staged release manifest is unavailable (%s)" %
+                  type(exc).__name__)
+            return 1
+        if not isinstance(manifest, dict):
+            print("FAIL: staged release manifest is not an object")
+            return 1
+    if not os.path.isfile(launch_script):
+        print("FAIL: release launcher is unavailable")
+        return 1
+    python = args.python
+    if not python and args.release_root:
+        python = os.path.join(release_root, "venv", "bin", "python")
+    python = python or sys.executable
+    if not os.path.isfile(python):
+        print("FAIL: selected gateway Python is unavailable")
+        return 1
 
     port = args.port or free_port()
     state = tempfile.mkdtemp(prefix="locus-isolated-readiness-")
@@ -112,6 +155,8 @@ def main() -> int:
         "LOCUS_OPERATIONAL_VIEWS": "",
     }
     env.update(SYNTHETIC_ENV)
+    if args.release_root:
+        env["PYTHONPATH"] = release_root
     for leaked in ("LOCUS_CLIENT_CREDENTIALS", "LOCUS_CLIENT_PERMISSIONS"):
         env.pop(leaked, None)
     # A unix control socket path must fit the 108-byte sun_path limit.
@@ -123,8 +168,8 @@ def main() -> int:
 
     print("ISOLATED-READINESS: port=%d state=%s" % (port, state), flush=True)
     process = subprocess.Popen(
-        [args.python, os.path.join(REPO, "fi_gateway.py"), "--port", str(port)],
-        cwd=REPO, env=env,
+        [python, launch_script, "--port", str(port)],
+        cwd=release_root, env=env,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     failures = []
@@ -144,7 +189,7 @@ def main() -> int:
         base = "http://127.0.0.1:%d" % port
 
         # 1. Liveness is independent of provider health.
-        live_status, live_body = http_json(base + "/__fi_gateway_liveness")
+        live_status, live_body = http_json(base + "/__locus_gateway_liveness")
         if live_status != 200:
             failures.append("liveness returned %d (expected 200): %s"
                             % (live_status, live_body[:200]))
@@ -152,7 +197,7 @@ def main() -> int:
             print("PASS liveness: 200 %s" % live_body.strip()[:80], flush=True)
 
         # 2. Readiness status and body.
-        ready_status, ready_body = http_json(base + "/__fi_gateway_readiness")
+        ready_status, ready_body = http_json(base + "/__locus_gateway_readiness")
         try:
             ready = json.loads(ready_body)
         except ValueError:
@@ -194,12 +239,28 @@ def main() -> int:
             print("PASS readiness payload carries no credential value", flush=True)
 
         # 4. The status endpoint must remain gated (401 without credential).
-        status_status, _ = http_json(base + "/__fi_gateway_status")
+        status_status, _ = http_json(base + "/__locus_gateway_status")
         if status_status not in (401, 403):
             failures.append("status endpoint returned %d without a credential "
                             "(expected 401/403)" % status_status)
         else:
             print("PASS status endpoint gated: %d" % status_status, flush=True)
+
+        if manifest:
+            receipt_status, receipt_body = http_json(
+                base + "/__locus_gateway_status",
+                headers={STATUS_HEADER: env["LOCUS_STATUS_API_KEY"]})
+            try:
+                receipt_payload = json.loads(receipt_body)
+            except ValueError:
+                receipt_payload = {}
+            if receipt_status != 200:
+                failures.append("authenticated status returned %d" % receipt_status)
+            else:
+                failures.extend(release_identity_failures(manifest, receipt_payload))
+                if not any("status receipt" in item for item in failures):
+                    print("PASS staged release receipt: commit, release, and code identity match",
+                          flush=True)
 
         print("READINESS-BODY: %s" % json.dumps(ready)[:1200], flush=True)
     finally:

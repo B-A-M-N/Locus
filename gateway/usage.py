@@ -3,8 +3,8 @@
 First pure-function module of the gateway/ decomposition. These helpers are
 self-contained (stdlib only) and carry no scheduling or transport authority,
 so they unit-test in isolation and are reused by the admission and telemetry
-layers. Kept byte-for-byte identical to the fi_gateway.py originals, which
-re-import them for backward compatibility.
+layers. These helpers remain compatible with the original gateway behavior
+and are re-exported by both top-level launch modules.
 """  # noqa: F401  (re-export surface intentionally small)
 from __future__ import annotations
 

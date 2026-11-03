@@ -450,7 +450,7 @@ class ProviderHealthReporter:
         failure flips the provider to unusable and a later success flips it
         back. HARD failures are a transport error (``resp_status <= 0``:
         connection error, timeout, invalid upstream protocol) or an upstream
-        5xx. A 429 is a THROTTLE, not an outage — FI staging returning 429
+        5xx. A 429 is a THROTTLE, not an outage — FreeInference staging returning 429
         must never make the gateway unready — so it is NOT reported; other
         4xx are client/credential signals, not provider health. The identity
         is the CONFIGURED environment name (``route.environment``), so a

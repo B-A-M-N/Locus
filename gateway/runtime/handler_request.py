@@ -21,6 +21,22 @@ logger = logging.getLogger("locus")
 
 __all__ = ["GatewayRequestMixin", "_log_unsupported_http_method"]
 
+_LEGACY_GATEWAY_CONTROL_PATHS = {
+    "/__fi_gateway_status": "/__locus_gateway_status",
+    "/__fi_gateway_health": "/__locus_gateway_health",
+    "/__fi_gateway_liveness": "/__locus_gateway_liveness",
+    "/__fi_gateway_readiness": "/__locus_gateway_readiness",
+    "/__fi_gateway_credentials": "/__locus_gateway_credentials",
+    "/__fi_gateway_reload": "/__locus_gateway_reload",
+    "/__fi_gateway_credentials/rotate": "/__locus_gateway_credentials/rotate",
+    "/__fi_gateway_route": "/__locus_gateway_route",
+}
+
+
+def _canonical_control_path(path: str) -> str:
+    """Map the established FI control paths onto their Locus names."""
+    return _LEGACY_GATEWAY_CONTROL_PATHS.get(path, path)
+
 
 class GatewayRequestMixin(GatewayEdgeGateMixin):
     def handle_one_request(self):
@@ -192,7 +208,7 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
                     "code": "unknown_environment",
                     "message": (
                         f"Unknown FreeInference environment "
-                        f"{error.environment!r}. Configure it with FI_GW_UPSTREAMS "
+                        f"{error.environment!r}. Configure it with LOCUS_UPSTREAMS "
                         f"or remove the environment prefix from the request path."
                     ),
                 }
@@ -257,16 +273,16 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
         if not self._is_origin_form_target():
             self._send_invalid_target()
             return
-        path = self.path.split("?", 1)[0]
-        if path == "/__fi_gateway_status":
+        path = _canonical_control_path(self.path.split("?", 1)[0])
+        if path == "/__locus_gateway_status":
             self._handle_status()
-        elif path == "/__fi_gateway_health":
+        elif path == "/__locus_gateway_health":
             self._handle_health()
-        elif path == "/__fi_gateway_liveness":
+        elif path == "/__locus_gateway_liveness":
             self._handle_liveness()
-        elif path == "/__fi_gateway_readiness":
+        elif path == "/__locus_gateway_readiness":
             self._handle_readiness()
-        elif path == "/__fi_gateway_credentials":
+        elif path == "/__locus_gateway_credentials":
             self._handle_credentials(rotate=False)
         elif path == "/muse-code/models":
             self._handle_muse_catalog()
@@ -280,7 +296,7 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
         if not self._is_origin_form_target():
             self._send_invalid_target()
             return
-        path = self.path.split("?", 1)[0]
+        path = _canonical_control_path(self.path.split("?", 1)[0])
         if path == "/responses":
             # Muse's endpoint transport uses the origin path for Responses,
             # while this gateway's public OpenAI-compatible surface is /v1.
@@ -291,11 +307,11 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
             self._proxy(method="POST")
         elif self._is_proxy_path(path):
             self._proxy(method="POST")
-        elif path == "/__fi_gateway_reload":
+        elif path == "/__locus_gateway_reload":
             self._handle_reload()
-        elif path == "/__fi_gateway_credentials/rotate":
+        elif path == "/__locus_gateway_credentials/rotate":
             self._handle_credentials(rotate=True)
-        elif path == "/__fi_gateway_route":
+        elif path == "/__locus_gateway_route":
             self._handle_route_policy()
         else:
             self.send_error(404, "not found")

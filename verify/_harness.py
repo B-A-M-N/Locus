@@ -503,7 +503,7 @@ def http_request(url, method="GET", body=None, headers=None, timeout=10.0):
     request_headers = dict(headers or {})
     if not any(str(name).lower() == "x-fi-local-client"
                for name in request_headers):
-        request_headers["X-FI-Local-Client"] = "test-client"
+        request_headers["X-Locus-Local-Client"] = "test-client"
     request = urllib.request.Request(
         url, data=body, method=method, headers=request_headers
     )

@@ -35,11 +35,14 @@ def default_request_log_path(home: Optional[str] = None,
                              repo_root: Optional[str] = None) -> str:
     """Choose the operator state log; never infer the source from checkout files."""
     home = os.path.expanduser("~") if home is None else home
+    locus_path = os.path.join(home, ".local", "state", "locus",
+                              "gateway-requests.jsonl")
+    if os.path.exists(locus_path):
+        return locus_path
     legacy_path = os.path.join(home, ".fi-gateway", "gateway-requests.jsonl")
     if os.path.exists(legacy_path):
         return legacy_path
-    return os.path.join(
-        home, ".local", "state", "locus", "gateway-requests.jsonl")
+    return locus_path
 
 
 __all__ = ["_stop_receipt", "default_request_log_path"]

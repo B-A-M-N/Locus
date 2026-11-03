@@ -79,25 +79,25 @@ def parse_upstream_spec(spec: str) -> Dict[str, str]:
         url = url.strip().rstrip("/")
         if not separator:
             raise ValueError(
-                f"FI_GW_UPSTREAMS entry {chunk!r} must be 'name=url'"
+                f"LOCUS_UPSTREAMS entry {chunk!r} must be 'name=url'"
             )
         if not name:
-            raise ValueError("FI_GW_UPSTREAMS entry has a blank route name")
+            raise ValueError("LOCUS_UPSTREAMS entry has a blank route name")
         if not re.fullmatch(ROUTE_NAME_PATTERN, name):
             raise ValueError(
-                f"FI_GW_UPSTREAMS route name {name!r} is invalid "
+                f"LOCUS_UPSTREAMS route name {name!r} is invalid "
                 f"(must match {ROUTE_NAME_PATTERN})"
             )
         if not url:
-            raise ValueError(f"FI_GW_UPSTREAMS route {name!r} has a blank URL")
+            raise ValueError(f"LOCUS_UPSTREAMS route {name!r} has a blank URL")
         if name in seen_names:
-            raise ValueError(f"duplicate FI_GW_UPSTREAMS route name {name!r}")
+            raise ValueError(f"duplicate LOCUS_UPSTREAMS route name {name!r}")
         seen_names.add(name)
         try:
             endpoint_id_from_url(url)
         except ValueError as error:
             raise ValueError(
-                f"FI_GW_UPSTREAMS route {name!r} has an invalid URL: {error}"
+                f"LOCUS_UPSTREAMS route {name!r} has an invalid URL: {error}"
             ) from None
         routes[name] = url
     return routes
@@ -140,29 +140,29 @@ def parse_environment_providers(spec: str) -> Dict[str, str]:
         provider = provider.strip()
         if not separator:
             raise ValueError(
-                f"FI_GW_ENVIRONMENT_PROVIDERS entry {chunk!r} must be 'name=provider'"
+                f"LOCUS_ENVIRONMENT_PROVIDERS entry {chunk!r} must be 'name=provider'"
             )
         if not name:
             raise ValueError(
-                "FI_GW_ENVIRONMENT_PROVIDERS entry has a blank environment name"
+                "LOCUS_ENVIRONMENT_PROVIDERS entry has a blank environment name"
             )
         if not re.fullmatch(ROUTE_NAME_PATTERN, name):
             raise ValueError(
-                f"FI_GW_ENVIRONMENT_PROVIDERS environment name {name!r} is invalid "
+                f"LOCUS_ENVIRONMENT_PROVIDERS environment name {name!r} is invalid "
                 f"(must match {ROUTE_NAME_PATTERN})"
             )
         if not provider:
             raise ValueError(
-                f"FI_GW_ENVIRONMENT_PROVIDERS environment {name!r} has a blank provider"
+                f"LOCUS_ENVIRONMENT_PROVIDERS environment {name!r} has a blank provider"
             )
         if not re.fullmatch(PROVIDER_NAME_PATTERN, provider):
             raise ValueError(
-                f"FI_GW_ENVIRONMENT_PROVIDERS provider name {provider!r} is invalid "
+                f"LOCUS_ENVIRONMENT_PROVIDERS provider name {provider!r} is invalid "
                 f"(must match {PROVIDER_NAME_PATTERN})"
             )
         if name in seen_names:
             raise ValueError(
-                f"duplicate FI_GW_ENVIRONMENT_PROVIDERS environment name {name!r}"
+                f"duplicate LOCUS_ENVIRONMENT_PROVIDERS environment name {name!r}"
             )
         seen_names.add(name)
         bindings[name] = provider
@@ -403,7 +403,8 @@ def resolve_route(path: str, config: GatewayConfig) -> RouteContext:
     # falling back to the primary environment: silently serving a staging
     # request from production (or vice versa) is a cross-environment leak.
     candidate = pathname.strip("/").split("/", 1)[0]
-    if candidate and candidate not in environments and not pathname.startswith("/__fi_gateway"):
+    if (candidate and candidate not in environments
+            and not pathname.startswith(("/__locus_gateway", "/__fi_gateway"))):
         if len(candidate) <= 64 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", candidate):
             known = sorted(environments)
             raise RouteResolutionError(

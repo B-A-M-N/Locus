@@ -353,6 +353,14 @@ class SecretBackendTests(unittest.TestCase):
         with self.assertRaises(CredentialUnavailable):
             store.get("r1")
 
+    def test_keyring_store_reads_legacy_service_and_writes_locus_service(self):
+        fake = _FakeKeyring()
+        fake.set_password("fi-gateway-credentials", "r1", SECRET_A)
+        store = KeyringSecretStore(keyring_module=fake)
+        self.assertTrue(secret_equals(store.get("r1"), SECRET_A))
+        store.put("r2", SecretValue(SECRET_A))
+        self.assertEqual(fake.get_password("locus-credentials", "r2"), SECRET_A)
+
     def test_keyring_unavailable_raises_clear_error(self):
         with patch(
             "gateway.credentials.store._import_keyring", return_value=None
@@ -394,6 +402,16 @@ class SecretBackendTests(unittest.TestCase):
         )
         store.put("r1", SecretValue(SECRET_A))
         self.assertTrue(secret_equals(store.get("r1"), SECRET_A))
+
+    def test_encrypted_file_reads_legacy_keyring_service(self):
+        from cryptography.fernet import Fernet
+
+        fake = _FakeKeyring()
+        key = Fernet.generate_key().decode("ascii")
+        fake.set_password("fi-gateway-credentials", "master-key", key)
+        store = EncryptedFileSecretStore(self.dir, keyring_module=fake)
+        self.assertEqual(store._key_source,
+                         "keyring:fi-gateway-credentials/master-key")
 
     def test_encrypted_file_generates_and_persists_master_key(self):
         fake = _FakeKeyring()

@@ -94,7 +94,7 @@ def run_gateway_cli(
     if credential_socket:
         if handler.credential_manager is None:
             parser.error(
-                "FI_GW_CREDENTIAL_SOCKET requires FI_GW_CREDENTIAL_MANAGER=1"
+                "LOCUS_CREDENTIAL_SOCKET requires LOCUS_CREDENTIAL_MANAGER=1"
             )
         raw_uids = (gateway_env("CREDENTIAL_UIDS", "") or "").strip()
         try:
@@ -128,13 +128,13 @@ def run_gateway_cli(
                         return
                     previous, new_generation = result
                     print(
-                        f"[fi-gateway] SIGHUP: configuration generation "
+                        f"[locus] SIGHUP: configuration generation "
                         f"{previous} -> {new_generation}", file=sys.stderr,
                     )
                 except Exception as exc:
                     if isinstance(exc, RuntimePublicationError):
                         print(
-                            "[fi-gateway] SIGHUP installed generation "
+                            "[locus] SIGHUP installed generation "
                             f"{exc.generation}, but required publication "
                             "effects failed; dispatch is blocked until a "
                             f"successful reload ({', '.join(exc.effects)})",
@@ -142,7 +142,7 @@ def run_gateway_cli(
                         )
                     else:
                         print(
-                            "[fi-gateway] SIGHUP reload rejected; previous "
+                            "[locus] SIGHUP reload rejected; previous "
                             f"generation remains active ({exc})",
                             file=sys.stderr,
                         )

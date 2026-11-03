@@ -1,6 +1,6 @@
 """Request classification feeding retry-count and admission-priority decisions.
 
-Extracted byte-exact from ``fi_gateway.py``. Pure functions: size bucket ->
+Extracted from the original gateway monolith. Pure functions: size bucket ->
 max retries, and request kind -> admission priority. No I/O, no shared state.
 The retry *attempt orchestration* itself lives in the shared runaway guard
 (``_make_guard_bridge``); this module only classifies the request that feeds it.

@@ -45,7 +45,7 @@ class ProviderSendMixin:
             if not _loopback_plaintext_permitted(parsed.hostname or ""):
                 raise PreDispatchValidationError(
                     f"{self.name}: plain-text HTTP upstream is not allowed "
-                    "by transport policy (set FI_GW_ALLOW_LOOPBACK_HTTP=1 "
+                    "by transport policy (set LOCUS_ALLOW_LOOPBACK_HTTP=1 "
                     "to permit loopback cleartext explicitly)"
                 )
         if parsed.scheme == "http":
@@ -66,7 +66,7 @@ class ProviderSendMixin:
                         and not _insecure_upstream_auth_permitted()):
                     raise PreDispatchValidationError(
                         f"{self.name}: credential-bearing plain-text HTTP "
-                        "upstream requires FI_GW_ALLOW_INSECURE_UPSTREAM_AUTH=1"
+                        "upstream requires LOCUS_ALLOW_INSECURE_UPSTREAM_AUTH=1"
                     )
         reuse_connections = (
             _connection_reuse_enabled(self.name)

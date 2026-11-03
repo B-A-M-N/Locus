@@ -120,6 +120,10 @@ provider inference or invent a substitute model.
   clean. A genuine serving withdrawal -- drain, shutdown, incomplete
   publication, a credential-health block, or a configured-but-unusable core
   provider -- keeps readiness false regardless of whether the views are on.
+- `LOCUS_START_PAUSED=1` seeds the existing process-wide admission drain
+  before controllers and the listener are created. Requests stay rejected and
+  readiness stays false until the authenticated operator resume control clears
+  that same admission authority; do not add a second startup drain state.
 - HTTP ingress and provider execution are separate bounded pools. An admission
   WAIT holds an ingress slot but NOT an execution slot, so a request queued for
   one provider cannot starve an eligible request on another provider that has

@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 from collections import Counter
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -352,7 +353,7 @@ def _runtime_identity(root: pathlib.Path, suite_id: str, source_id: str,
         "python": sys.version,
         "packages": package_digest,
         "source_dependencies": dependency_identity,
-        "config": "clean LOCUS/FI gateway env; loopback proxy exclusions pinned",
+        "config": "clean LOCUS environment; loopback proxy exclusions pinned",
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
@@ -360,7 +361,7 @@ def _runtime_identity(root: pathlib.Path, suite_id: str, source_id: str,
 def _runaway_guard_pin(root: pathlib.Path) -> tuple[str, str]:
     """Read the pinned source dependency version and commit from pyproject."""
     text = (root / "pyproject.toml").read_text(encoding="utf-8")
-    section = text.split("[tool.fi-gateway]", 1)[-1]
+    section = text.split("[tool.locus]", 1)[-1]
     version = None
     commit = None
     for line in section.splitlines():
@@ -1103,7 +1104,7 @@ def _write_reports(report: dict, report_dir: pathlib.Path, source_id: str) -> tu
     json_path = report_dir / "reports" / f"{source_id[:16]}-{report['profile']}.json"
     md_path = report_dir / "reports" / f"{source_id[:16]}-{report['profile']}.md"
     json_path.parent.mkdir(parents=True, exist_ok=True)
-    json_path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
+    _atomic_write_text(json_path, json.dumps(report, sort_keys=True, indent=2) + "\n")
     lines = [f"# Locus qualification: {report['profile']}", "",
              f"- Level: **{report['qualification_level']}**",
              f"- Source: `{report['source_identity']}`",
@@ -1136,10 +1137,134 @@ def _write_reports(report: dict, report_dir: pathlib.Path, source_id: str) -> tu
         lines.extend(f"- {item}" for item in report["missing_or_unqualified_gates"])
     else:
         lines.append("- None")
-    md_path.write_text("\n".join(lines) + "\n")
-    latest = report_dir / "reports" / f"latest-{report['profile']}.json"
-    latest.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
+    _atomic_write_text(md_path, "\n".join(lines) + "\n")
+    # A candidate is immutable evidence, not yet an authoritative release
+    # qualification. Only an endurance run can promote a matching pair.
+    if report["profile"] == "endurance":
+        candidate_path = json_path.with_name(f"{source_id[:16]}-candidate.json")
+        if candidate_path.is_file():
+            try:
+                _promote_latest_pair(json_path.parent, candidate_path, json_path)
+            except ValueError as exc:
+                print("QUALIFICATION_PAIR_NOT_PROMOTED: %s" % exc, flush=True)
     return json_path, md_path
+
+
+@contextmanager
+def _qualification_promotion_lock(report_dir: pathlib.Path):
+    """Serialize the single owner that updates authoritative qualification pointers."""
+    import fcntl
+
+    report_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = report_dir / ".promotion.lock"
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
+def _atomic_write_text(path: pathlib.Path, contents: str) -> None:
+    """Replace one report atomically from a temporary file in its directory."""
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.",
+                                             dir=str(path.parent))
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(contents)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def _promote_latest_pair(report_dir: pathlib.Path, candidate_path: pathlib.Path,
+                         endurance_path: pathlib.Path) -> bool:
+    """Publish one matching candidate/endurance pair as the latest evidence."""
+    candidate_path = pathlib.Path(candidate_path).resolve()
+    endurance_path = pathlib.Path(endurance_path).resolve()
+    candidate = json.loads(candidate_path.read_text(encoding="utf-8"))
+    endurance = json.loads(endurance_path.read_text(encoding="utf-8"))
+    if candidate.get("profile") != "candidate" or endurance.get("profile") != "endurance":
+        raise ValueError("qualification pair has incorrect profiles")
+    if candidate.get("source_identity") != endurance.get("source_identity"):
+        raise ValueError("qualification pair source identity mismatch")
+    if candidate.get("runtime_identity") != endurance.get("runtime_identity"):
+        raise ValueError("qualification pair runtime identity mismatch")
+    candidate_artifacts = candidate.get("artifacts", {})
+    endurance_artifacts = endurance.get("artifacts", {})
+    if candidate_artifacts.get("base_commit") != endurance_artifacts.get("base_commit"):
+        raise ValueError("qualification pair base commit mismatch")
+    candidate_dependency = candidate_artifacts.get("source_dependencies", {}).get(
+        "runaway_guard")
+    endurance_dependency = endurance_artifacts.get("source_dependencies", {}).get(
+        "runaway_guard")
+    if not candidate_dependency or candidate_dependency != endurance_dependency:
+        raise ValueError("qualification pair dependency provenance mismatch")
+    if candidate.get("failed") or endurance.get("failed"):
+        raise ValueError("qualification pair contains failed gates")
+    if candidate.get("missing_or_unqualified_gates") or endurance.get(
+            "missing_or_unqualified_gates"):
+        raise ValueError("qualification pair has missing or unqualified gates")
+    if candidate.get("required_skipped_test_ids") or endurance.get(
+            "required_skipped_test_ids"):
+        raise ValueError("qualification pair has required skipped tests")
+    required_gates = {
+        "candidate": {
+            "packaging-manifest", "runaway-guard-source", "runaway-guard-wheel",
+            "pytest-full", "standalone-acceptance", "candidate-wheel",
+            "wheel-reproducibility", "installed-wheel-environment",
+            "installed-wheel-install", "installed-wheel-smoke", "browser-smoke",
+            "snapshot-integrity",
+        },
+        "endurance": {"mixed-provider-soak", "cancellation-regressions",
+                      "resource-leak-regressions"},
+    }
+    for report in (candidate, endurance):
+        gates = {gate.get("name"): gate.get("status")
+                 for gate in report.get("gates", [])}
+        missing = required_gates[report["profile"]] - gates.keys()
+        unqualified = {name for name in required_gates[report["profile"]]
+                       if gates.get(name) not in {"PASS", "PASS_WITH_OPTIONAL_SKIPS"}}
+        if missing or unqualified:
+            raise ValueError("qualification pair has missing or unqualified gates")
+        if report.get("not_run_tests") or report.get("environment_unavailable"):
+            raise ValueError("qualification pair has incomplete test evidence")
+
+    def reference(path: pathlib.Path, report: dict) -> dict:
+        raw = path.read_bytes()
+        return {
+            "path": path.name,
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "source_identity": report["source_identity"],
+        }
+
+    report_dir = pathlib.Path(report_dir).resolve()
+    if candidate_path.parent != report_dir or endurance_path.parent != report_dir:
+        raise ValueError("qualification reports must share the promotion directory")
+    with _qualification_promotion_lock(report_dir):
+        pointer = {
+            "schema_version": 1,
+            "source_identity": candidate["source_identity"],
+            "base_commit": candidate_artifacts["base_commit"],
+            "candidate": reference(candidate_path, candidate),
+            "endurance": reference(endurance_path, endurance),
+        }
+        encoded = json.dumps(pointer, sort_keys=True, indent=2) + "\n"
+        _atomic_write_text(report_dir / "latest-candidate.json",
+                           json.dumps(candidate, sort_keys=True, indent=2) + "\n")
+        _atomic_write_text(report_dir / "latest-endurance.json",
+                           json.dumps(endurance, sort_keys=True, indent=2) + "\n")
+        _atomic_write_text(report_dir / "latest-qualification.json", encoded)
+    return True
 
 
 def main(argv=None) -> int:
@@ -1248,7 +1373,7 @@ def main(argv=None) -> int:
                 selected = []
         syntax = reporter.gate("syntax-imports", lambda: _run(
             [sys.executable, "-m", "compileall", "-q", "gateway", "ops", "verify",
-             "fi_gateway.py"],
+             "locus_gateway.py", "fi_gateway.py"],
             cwd=run_root, env=env, timeout=120))
         if not syntax:
             failed = True

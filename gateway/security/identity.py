@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from typing import Optional
 
 from gateway.config import (
-    GATEWAY_CREDENTIAL_HEADER,
+    GATEWAY_CREDENTIAL_HEADER, LEGACY_GATEWAY_CREDENTIAL_HEADER,
     ClientCredential,
     RouteContext,
 )
@@ -117,7 +117,8 @@ class RequestIdentity:
         can derive a non-reversible credential id without re-reading the
         header.
         """
-        presented = self.headers.get(GATEWAY_CREDENTIAL_HEADER, "")
+        presented = (self.headers.get(GATEWAY_CREDENTIAL_HEADER, "")
+                     or self.headers.get(LEGACY_GATEWAY_CREDENTIAL_HEADER, ""))
         if not presented:
             return None
         for credential in self.config.client_credentials:
@@ -164,10 +165,11 @@ class RequestIdentity:
             return self.principal_resolver.resolve_authenticated(
                 credential.name, credential_fingerprint(credential.secret)
             )
-        explicit = self.headers.get("X-FI-Local-Client", "").strip()
+        explicit = (self.headers.get("X-Locus-Local-Client", "")
+                    or self.headers.get("X-FI-Local-Client", "")).strip()
         if not explicit:
             raise ClientIdentityError(
-                "X-FI-Local-Client is required in cooperative identity mode; "
+                "X-Locus-Local-Client is required in cooperative identity mode; "
                 "API paths identify protocols, not callers"
             )
         # Validated, never truncated: truncation collapsed two labels sharing
@@ -285,7 +287,8 @@ class RequestIdentity:
             effective.client_identity_mode == "authenticated"
             and client in effective.priority_clients
         )
-        intent = self.headers.get("X-FI-Request-Intent", "")
+        intent = (self.headers.get("X-Locus-Request-Intent", "")
+                  or self.headers.get("X-FI-Request-Intent", ""))
         if not trusted:
             intent = ""
         return kind_to_priority(classify_request_kind(

@@ -1,0 +1,15 @@
+[Unit]
+Description=Observe Locus readiness and release identity
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/bamn/Locus
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -B /home/bamn/Locus/ops/probe_production_state.py --status-key-file /home/bamn/.fi-gateway/status_secret --json
+TimeoutStartSec=150
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

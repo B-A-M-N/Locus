@@ -9,7 +9,8 @@ from dataclasses import replace
 from typing import Any, Dict
 
 from gateway.config import (
-    GenerationConflict, GATEWAY_STATUS_HEADER, active_generation_config,
+    GenerationConflict, GATEWAY_STATUS_HEADER, LEGACY_GATEWAY_STATUS_HEADER,
+    active_generation_config,
     env_rebuild_candidate,
 )
 from gateway.observability.health import credential_health_readiness
@@ -51,8 +52,8 @@ class GatewayControlMixin:
         # status credential, regardless of the ordinary client-identity
         # mode: loopback binding is not authentication. Trivial
         # liveness/readiness probes stay open on their own endpoints
-        # (/__fi_gateway_health, /__fi_gateway_liveness,
-        # /__fi_gateway_readiness).
+        # (/__locus_gateway_health, /__locus_gateway_liveness,
+        # /__locus_gateway_readiness).
         if not self._authorize_control_endpoint():
             self._send_client_error(401, "gateway_authentication_required",
                                     "A valid status credential is required.")
@@ -198,7 +199,8 @@ class GatewayControlMixin:
         or diagnostic control endpoint must never be answerable without the
         credential, whatever the identity mode.
         """
-        presented = self.headers.get(GATEWAY_STATUS_HEADER, "")
+        presented = (self.headers.get(GATEWAY_STATUS_HEADER, "")
+                     or self.headers.get(LEGACY_GATEWAY_STATUS_HEADER, ""))
         status_secret = active_generation_config(self).status_api_key
         return bool(
             presented and status_secret
@@ -336,7 +338,8 @@ class GatewayControlMixin:
                 "configuration reload is not enabled on this gateway",
             )
             return
-        presented = self.headers.get(GATEWAY_STATUS_HEADER, "")
+        presented = (self.headers.get(GATEWAY_STATUS_HEADER, "")
+                     or self.headers.get(LEGACY_GATEWAY_STATUS_HEADER, ""))
         status_secret = active_generation_config(self).status_api_key
         if not (
             presented and status_secret
@@ -344,7 +347,7 @@ class GatewayControlMixin:
         ):
             self._send_client_error(
                 401, "invalid_status_key",
-                "a valid X-FI-Gateway-Status-Key is required for reload",
+                "a valid X-Locus-Gateway-Status-Key is required for reload",
             )
             return
         # Control-plane body discipline lives in gateway/: bounded

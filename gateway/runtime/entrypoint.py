@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """
-fi_gateway.py — Universal local FreeInference gateway.
+Locus — universal local inference gateway.
 
-This is the single enforcement point for all local AI client traffic to
-FreeInference. Every physical FI request from this machine should pass
-through this gateway.
+This is the single enforcement point for local AI client traffic. Provider
+adapters, including FreeInference, own their upstream requests.
 
 Architecture:
     Claude Code ──┐
@@ -26,7 +25,7 @@ API dialects supported:
     - Models listing: GET /v1/models (both dialects)
 
 Usage:
-    python3 fi_gateway.py [--port 18769] [--upstream https://freeinference.org]
+    python3 -m locus_gateway [--port 18769]
 """
 
 from __future__ import annotations
@@ -146,7 +145,7 @@ from gateway.config import (
 )
 
 # Backward-compatible alias: this was a module-level private helper in
-# fi_gateway.py before the per-route provider identity moved to
+# legacy FI module before the per-route provider identity moved to
 # gateway.config.
 _route_provider = route_provider
 from gateway.admission import (
@@ -164,7 +163,7 @@ from gateway.credentials.resolution import (
     route_account_identity,
 )
 # Backward-compatible alias: this was a module-level private helper in
-# fi_gateway.py before credential resolution moved to gateway.credentials.
+# legacy FI module before credential resolution moved to gateway.credentials.
 _route_account_identity = route_account_identity
 from gateway.router import (
     CrossEnvironmentFallbackDenied,
@@ -192,7 +191,7 @@ from gateway.observability.logentry import (
     counting_body_iter,
 )
 # Backward-compatible aliases: these names were module-level in
-# fi_gateway.py before the log record moved to gateway.observability.logentry.
+# legacy FI module before the log record moved to gateway.observability.logentry.
 _bounded_log_field = bounded_log_field
 _counting_body_iter = counting_body_iter
 from gateway.observability.health import (
@@ -205,7 +204,7 @@ from gateway.observability.health import (
     HealthService,
 )
 
-# Backward-compatible alias: this was a module-level helper in fi_gateway.py
+# Backward-compatible alias: this was a module-level helper in the FI module
 # before readiness seeding moved to gateway.observability.health.
 _seed_health_providers = seed_provider_health
 from gateway.observability.views import OperationalViews
@@ -266,7 +265,7 @@ def build_controllers(
 
     Environments share a single GatewayConfig by default, which gives them
     separate circuits, cooldowns and rate-limit state but ONE concurrency policy.
-    ``FI_GW_<NAME>_<SETTING>`` overrides give an environment its own limits;
+    ``LOCUS_<NAME>_<SETTING>`` overrides give an environment its own limits;
     only the variables actually set are overridden, so an environment with no
     settings behaves exactly as before.
 
@@ -296,7 +295,7 @@ def build_controllers(
             account=account or name,
         )
         print(
-            f"[fi-gateway] environment={name} endpoint={route.endpoint}"
+            f"[locus] environment={name} endpoint={route.endpoint}"
             + (f" overrides={overrides}" if overrides else ""),
             file=sys.stderr,
         )
@@ -588,8 +587,8 @@ class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayMuseCatalogM
     #: data source) and no credential status is invented.
     operational_views: Optional[object] = None
     #: OPT-IN distinct liveness/readiness (gateway.observability.health.
-    #: HealthService). When None (the default) the new /__fi_gateway_liveness
-    #: and /__fi_gateway_readiness endpoints report structural defaults and
+    #: HealthService). When None (the default) the new /__locus_gateway_liveness
+    #: and /__locus_gateway_readiness endpoints report structural defaults and
     #: the plain-text health endpoint is exactly as before.
     health_service: Optional[object] = None
     #: OPT-IN configuration generation management (gateway.config.ConfigManager
@@ -608,7 +607,7 @@ class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayMuseCatalogM
         cls.log_degraded = True
         if not cls.log_failure_reported:
             print(
-                f"[fi-gateway] telemetry logging degraded ({type(exc).__name__})",
+                f"[locus] telemetry logging degraded ({type(exc).__name__})",
                 file=sys.stderr,
             )
             cls.log_failure_reported = True

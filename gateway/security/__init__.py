@@ -9,7 +9,7 @@ gateway:
 - `auth` — `PrincipalResolver` plus typed errors (AuthenticationFailed,
   AuthorizationDenied, QuotaExceeded);
 - `headers` — the deny-by-default outbound-header builder that keeps
-  gateway-control headers (notably `X-FI-Gateway-Status-Key`) away from
+  gateway-control headers (notably `X-Locus-Gateway-Status-Key`) away from
   upstreams;
 - `secrets` — redaction helpers and non-reversible credential fingerprints.
 
@@ -48,7 +48,7 @@ from gateway.security.authorization import (
 from gateway.security.identity import RequestIdentity
 from gateway.security.headers import (
     ALLOWED_CLIENT_HEADERS,
-    GATEWAY_HEADER_PREFIX,
+    GATEWAY_HEADER_PREFIX, GATEWAY_HEADER_PREFIXES,
     HOP_BY_HOP_HEADERS,
     MANAGED_HEADERS,
     build_outbound_headers,
@@ -73,6 +73,7 @@ __all__ = [
     "AuthenticationFailed",
     "AuthorizationDenied",
     "GATEWAY_HEADER_PREFIX",
+    "GATEWAY_HEADER_PREFIXES",
     "HOP_BY_HOP_HEADERS",
     "INTEGER_QUOTA_KEYS",
     "KNOWN_PERMISSIONS",

@@ -2,7 +2,7 @@
 provider adapters).
 
 Covers: per-adapter request serialization (method/url/headers/body, including
-the exact auth-header scheme per provider), outbound hygiene (no X-FI-* /
+the exact auth-header scheme per provider), outbound hygiene (no X-Locus-* /
 cookie / Proxy-Authorization headers ever sent upstream), error normalization
 into ProviderErrorKind, protocol-violation detection on malformed 200 bodies,
 usage extraction with REPORTED vs ESTIMATED provenance, per-adapter stream
@@ -274,6 +274,9 @@ class TestRequestBuilding(unittest.TestCase):
 
 class TestOutboundHygiene(unittest.TestCase):
     DIRTY_HEADERS = {
+        "X-Locus-Gateway-Status-Key": "status-secret",
+        "X-Locus-Request-Intent": "primary",
+        "X-Locus-Gateway-Request-ID": "req-123",
         "X-FI-Gateway-Status-Key": "status-secret",
         "X-FI-Request-Intent": "primary",
         "X-FI-Gateway-Request-ID": "req-123",
@@ -286,6 +289,8 @@ class TestOutboundHygiene(unittest.TestCase):
     }
 
     FORBIDDEN = {
+        "x-locus-gateway-status-key", "x-locus-request-intent",
+        "x-locus-gateway-request-id",
         "x-fi-gateway-status-key", "x-fi-request-intent", "x-fi-gateway-request-id",
         "cookie", "proxy-authorization", "authorization", "x-api-key",
         "transfer-encoding",

@@ -48,18 +48,27 @@ python3 ops/stage_release.py \
   --out /home/bamn/.local/share/locus/releases/<release-id> \
   --wheel <gateway-wheel> \
   --guard-wheel <runaway-guard-wheel> \
-  --source-identity <qualification-source-identity>
+  --qualification-pair /home/bamn/Locus/.qualification/reports/latest-qualification.json
 ```
+
+The staging command rejects a missing or mixed pair, stale source commit,
+failed or missing required gate, required skip, dependency mismatch, or wheel
+hash mismatch before it creates the destination release. Candidate reports
+are not authoritative until a matching endurance run promotes the pair.
 
 Verify the staged release on an isolated port with separate state and
 synthetic credentials. This starts a real gateway process:
 
 ```
-python3 ops/probe_isolated_readiness.py
+python3 ops/probe_isolated_readiness.py \
+  --release-root /home/bamn/.local/share/locus/releases/<release-id>
 ```
 
 Expected: liveness 200, readiness 200, `admission.state == "ready"`, no
 numeric route names, no credential in the payload, status endpoint 401.
+The probe launches the staged release's own venv and additionally verifies
+the authenticated startup receipt's commit, release ID, and code identity
+against its manifest.
 
 Record the staged identity for the cutover comparison:
 
@@ -126,6 +135,7 @@ cat > /home/bamn/.config/systemd/user/fi-gateway.service.d/30-candidate.conf <<'
 [Service]
 ExecStart=
 ExecStart=/home/bamn/.local/share/locus/releases/<release-id>/venv/bin/python /home/bamn/.local/share/locus/releases/<release-id>/ops/launch_locus.py --port 18769
+Environment=LOCUS_START_PAUSED=1
 EOF
 ```
 
@@ -136,29 +146,18 @@ systemctl --user daemon-reload
 systemctl --user restart fi-gateway.service
 ```
 
-**The drain does not survive the restart.** `locus pause` sets a
-process-global in-memory flag; it is not persisted, and the restarted
-process starts with admissions OPEN. The step-5 gate requires
-`admission.state == "ready"`, which is exactly the state in which new
-requests are admitted.
+`LOCUS_START_PAUSED=1` seeds the existing admission authority before the
+new process opens the listener. The restarted gateway rejects inference
+requests until the operator verifies its receipt and explicitly resumes it.
+The old process's `locus pause` state remains process-local and does not
+survive; the candidate's startup setting owns the new process's initial drain.
 
-So between the restart in this step and the `resume` in step 6, the
-gateway is serving with admissions open. Nothing in the gateway keeps
-local clients' traffic out during that window. If the operator must keep
-traffic out, close the listener's ingress at the boundary that owns it —
-for example by binding the unit to a different port until the window is
-closed, or by restricting access to `127.0.0.1:18769` at the host level
-— and record which control was used. Do not rely on the pause flag: it
-does not survive the restart.
-
-## 5. Readiness gate (request-free probes only)
+## 5. Verify the paused startup (request-free probes only)
 
 ```
 systemctl --user status fi-gateway.service --no-pager
-curl -s -o /dev/null -w "health=%{http_code}\n" http://127.0.0.1:18769/__fi_gateway_status
-curl -s -w "\n" http://127.0.0.1:18769/__fi_gateway_liveness
-curl -s -w "\n" http://127.0.0.1:18769/__fi_gateway_readiness
-python3 ops/probe_production_state.py
+curl -s -w "\n" http://127.0.0.1:18769/__locus_gateway_liveness
+curl -s -w "\n" http://127.0.0.1:18769/__locus_gateway_readiness
 ```
 
 `ops/probe_production_state.py` is a read-only observation probe: it GETs
@@ -171,43 +170,51 @@ result. It sends no inference traffic and mutates nothing. Add
 identity is available; without it the probe reports the identity as
 unavailable rather than guessing, and staleness cannot be assessed.
 
-The gate PASSES only when ALL of these hold:
+The paused-start check passes only when all of these hold:
 
 - exactly one PID owns `127.0.0.1:18769`
-- health is reachable and the status endpoint answers with the operator
-  credential
 - liveness returns `healthy`
-- readiness returns HTTP 200 with `admission.state == "ready"`, empty
+- readiness returns HTTP 503 with `admission.state == "draining"`, empty
   `unavailable_routes`, and route names that are environment identities
   (never `"0"`, `"1"`, ...)
 - the startup log reports `deployed_commit` equal to the staged manifest's
   `source_commit` and `release_id` equal to the manifest's `release_id`.
   A receipt reporting `unknown` for either FAILS the gate.
 - `runtime_publication.ready` is true with no `failed_effects`
-- `ops/probe_production_state.py` reports `verdict=HEALTHY` (exit 0).
-  `DEGRADED_READINESS`, `STALE_RELEASE`, `UNREACHABLE` or `UNKNOWN` all
-  fail the gate. `STALE_RELEASE` in particular means the running release
-  is not the qualified candidate.
 
-Do not send any inference request until this gate passes.
+Do not resume or send an inference request until this check passes.
 
-## 6. Resume
+## 6. Resume and serving readiness
 
 ```
 /home/bamn/.local/share/locus/releases/<release-id>/venv/bin/locus resume
+python3 ops/probe_production_state.py --status-key-file <protected-status-key-file>
 ```
 
-Observe content-free route evidence and terminal outcomes for the first
+The read-only production probe sends no inference traffic and reports
+`HEALTHY` only when liveness, readiness, admission, publication, and available
+release identity agree. Read the status key from a protected file so its value
+does not enter shell history or process arguments. After resume, readiness
+must return HTTP 200 with `admission.state == "ready"`, no unavailable routes,
+and environment names. If the probe is not `HEALTHY`, pause and follow rollback.
+
+Only after serving readiness passes, observe content-free route evidence and terminal outcomes for the first
 operator-approved bounded workload. Confirm no startup, route-publication,
 settlement, or secret-redaction failure before closing the window.
 
 ## 7. Rollback
 
-If any gate in step 5 fails, or the bounded observation in step 6 shows a
+If any gate in step 5 or 6 fails, or the bounded observation in step 6 shows a
 new failure:
 
+The preserved rollback release predates `LOCUS_START_PAUSED`. Close ingress
+at the host boundary before restarting it, keep that restriction active across
+the restart, and then pause the restored process with the staged candidate's
+installed `locus` command. The gateway cannot protect this rollback restart by
+itself; record which host ingress control was used and do not reopen it while
+readiness remains degraded.
+
 ```
-/home/bamn/.local/share/locus/releases/<release-id>/venv/bin/locus pause
 rm -f /home/bamn/.config/systemd/user/fi-gateway.service.d/30-candidate.conf
 cp -a /home/bamn/.config/systemd/user/fi-gateway.service.backup \
       /home/bamn/.config/systemd/user/fi-gateway.service
@@ -215,9 +222,13 @@ cp -a /home/bamn/.config/systemd/user/fi-gateway.service.d.backup \
       /home/bamn/.config/systemd/user/fi-gateway.service.d
 systemctl --user daemon-reload
 systemctl --user restart fi-gateway.service
+/home/bamn/.local/share/locus/releases/<release-id>/venv/bin/locus pause
 ```
 
 Verify the restored state:
+
+The rollback binary predates the Locus control-path migration, so use its
+legacy `/__fi_gateway_*` paths for these final checks.
 
 ```
 systemctl --user status fi-gateway.service --no-pager
@@ -246,6 +257,26 @@ reactivating traffic.
 - the bounded observation's request count, terminal outcome categories and
   accounting-anomaly count
 - the rollback release's receipt, unchanged
+
+## Periodic readiness observation
+
+After confirming the status secret is at
+`/home/bamn/.fi-gateway/status_secret`, the operator can install the provided
+read-only user timer:
+
+```
+install -m 0644 ops/systemd/locus-readiness-probe.service ~/.config/systemd/user/
+install -m 0644 ops/systemd/locus-readiness-probe.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now locus-readiness-probe.timer
+```
+
+Each run records readiness and release identity in the user journal. A
+non-healthy result exits nonzero and is visible as a failed oneshot; repeated
+failures show sustained degradation. The timer never restarts the gateway or
+sends inference traffic. Inspect it with
+`systemctl --user list-timers locus-readiness-probe.timer` and
+`journalctl --user -u locus-readiness-probe.service`.
 
 ## Operator-only actions this runbook cannot perform
 

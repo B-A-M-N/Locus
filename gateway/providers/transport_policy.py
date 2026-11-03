@@ -282,7 +282,7 @@ def _loopback_plaintext_permitted(
     """Explicit, well-defined loopback-plaintext policy (P1-04 item 3).
 
     Cleartext to a strict HTTPS-only adapter is permitted only when the
-    operator explicitly pins ``FI_GW_ALLOW_LOOPBACK_HTTP=1`` AND the
+    operator explicitly pins ``LOCUS_ALLOW_LOOPBACK_HTTP=1`` AND the
     destination is provably loopback (see :func:`_is_loopback_host`).
     Anything else refuses pre-dispatch with zero upstream contact.
 

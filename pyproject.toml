@@ -1,6 +1,6 @@
 # Reproducible packaging contract for Locus.
 #
-# The gateway CORE is standard-library only.  Importing fi_gateway and every
+# The gateway CORE is standard-library only. Importing locus_gateway and every
 # gateway.* module must work on a bare CPython install with no third-party
 # distribution present.  Every third-party library is an OPTIONAL extra and
 # is pinned to an exact version in requirements-lock.txt.
@@ -77,13 +77,13 @@ packages = [
     "gateway.runtime",
     "gateway.security",
 ]
-py-modules = ["fi_gateway"]
+py-modules = ["locus_gateway", "fi_gateway"]
 
 [tool.setuptools.package-data]
 gateway = ["dashboard.html", "dashboard.css", "dashboard.js",
            "dashboard_fonts/*.woff2", "dashboard_fonts/LICENSE.txt"]
 
-[tool.fi-gateway]
+[tool.locus]
 # Source dependency that is not published to a package index.  Build a
 # reproducible wheel from a checkout pinned to the commit below:
 #   python3 ops/build_runaway_guard_wheel.py --source <checkout> --outdir dist

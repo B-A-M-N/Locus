@@ -2,7 +2,7 @@
 
 Why this module exists (P0): the gateway previously copied client headers to
 upstreams nearly verbatim, which leaked gateway-control headers — notably
-`X-FI-Gateway-Status-Key`, the status credential — and let a client assert
+`X-Locus-Gateway-Status-Key`, the status credential — and let a client assert
 gateway control-plane or served-backend identity to an upstream.  The fix is
 a DENY-by-default allowlist: an incoming header crosses the boundary only if
 it is explicitly allowed, and a small set of managed headers is always
@@ -26,6 +26,7 @@ from typing import Dict, Mapping, Optional
 #: dropped: a client must never be able to assert gateway control-plane or
 #: served-backend identity to an upstream.
 GATEWAY_HEADER_PREFIX = "x-fi-"
+GATEWAY_HEADER_PREFIXES = ("x-locus-", GATEWAY_HEADER_PREFIX)
 
 HOP_BY_HOP_HEADERS = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -96,8 +97,7 @@ def build_outbound_headers(
       1. Start from an empty dict; never mutate `incoming`.
       2. Match incoming names case-insensitively but preserve the ORIGINAL
          casing of kept headers.  Drop:
-         - anything under ``x-fi-`` (gateway-control headers, including the
-           status credential `x-fi-gateway-status-key`);
+         - anything under ``x-locus-`` or the legacy ``x-fi-`` prefix;
          - hop-by-hop headers;
          - managed headers (recomputed below);
          - cookie headers;
@@ -163,7 +163,7 @@ def build_outbound_headers(
     outbound: Dict[str, str] = {}
     for name, value in incoming.items():
         lowered = name.lower()
-        if lowered.startswith(GATEWAY_HEADER_PREFIX):
+        if lowered.startswith(GATEWAY_HEADER_PREFIXES):
             continue
         if lowered in HOP_BY_HOP_HEADERS:
             continue
@@ -193,7 +193,7 @@ def build_outbound_headers(
                 lowered = str(name).lower()
             except Exception:
                 continue
-            if lowered.startswith(GATEWAY_HEADER_PREFIX):
+            if lowered.startswith(GATEWAY_HEADER_PREFIXES):
                 continue
             if lowered in _PROTECTED_OUTBOUND_HEADERS:
                 continue

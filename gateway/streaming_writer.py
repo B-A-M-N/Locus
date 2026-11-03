@@ -235,7 +235,7 @@ def _resolve_route_adapter(handler):
     an argument) and ``GatewayHandler._route_adapter`` resolve the SAME
     chain: the request route's own adapter from the per-environment map
     (``GatewayHandler.environment_adapters``, built once at startup), then
-    the global FI_GW_PROVIDER_ADAPTER binding, then None. Defensive
+    the global LOCUS_PROVIDER_ADAPTER binding, then None. Defensive
     getattr throughout (test doubles may carry none of these attributes);
     never raises.
     """

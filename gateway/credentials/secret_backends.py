@@ -14,6 +14,7 @@ from gateway.credentials.store import (
 )
 from gateway.credentials.file_secret_backends import (
     MASTER_KEY_ENV_VAR, MASTER_KEY_SERVICE, MASTER_KEY_USER,
+    LEGACY_MASTER_KEY_SERVICE,
     EncryptedFileSecretStore, PlaintextFileSecretStore,
     _PLAINTEXT_OPT_IN_ENV, _PLAINTEXT_OPT_IN_VALUES, _plaintext_opted_in,
 )
@@ -61,10 +62,12 @@ class KeyringSecretStore(SecretStore):
     def __init__(
         self,
         *,
-        service: str = "fi-gateway-credentials",
+        service: str = MASTER_KEY_SERVICE,
         keyring_module: object | None = None,
     ) -> None:
         self._service = service
+        self._legacy_service = (
+            LEGACY_MASTER_KEY_SERVICE if service == MASTER_KEY_SERVICE else "")
         if keyring_module is None:
             # Preserve the stable store-module injection seam used by tests
             # and embedders while the implementation lives in this module.
@@ -89,6 +92,8 @@ class KeyringSecretStore(SecretStore):
     def get(self, ref: str) -> SecretValue:
         try:
             value = self._keyring.get_password(self._service, ref)
+            if value is None and self._legacy_service:
+                value = self._keyring.get_password(self._legacy_service, ref)
         except Exception as exc:
             raise SecretStoreError(
                 f"keyring get_password failed for ref {ref!r}: "
@@ -104,11 +109,14 @@ class KeyringSecretStore(SecretStore):
             # idempotent deletion as success either way.
             password_delete = getattr(self._keyring, "delete_password", None)
             if password_delete is not None:
-                try:
-                    password_delete(self._service, ref)
-                except Exception:
-                    if self._keyring.get_password(self._service, ref) is not None:
-                        raise
+                for service in (self._service, self._legacy_service):
+                    if not service:
+                        continue
+                    try:
+                        password_delete(service, ref)
+                    except Exception:
+                        if self._keyring.get_password(service, ref) is not None:
+                            raise
         except Exception as exc:
             raise SecretStoreError(
                 f"keyring delete_password failed for ref {ref!r}: "

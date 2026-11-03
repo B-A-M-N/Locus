@@ -3,8 +3,8 @@
 Second pure-function extraction of the gateway/ decomposition. Every symbol
 here is stdlib-only and side-effect free: stable route/model identity,
 upstream failure classification, and Retry-After / rate-limit-scope parsing.
-No scheduling, transport, or admission authority. fi_gateway.py re-imports
-these for backward compatibility.
+No scheduling, transport, or admission authority. The canonical and legacy
+top-level launch modules re-export these helpers for compatibility.
 
 Cohesion note: retry-after parsing lives here with the other failure-
 classification helpers rather than in retries.py, because it is a pure

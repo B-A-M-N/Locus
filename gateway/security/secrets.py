@@ -107,6 +107,8 @@ SENSITIVE_HEADER_NAMES = frozenset({
     "cookie",
     "set-cookie",
     "cookie2",
+    "x-locus-gateway-credential",
+    "x-locus-gateway-status-key",
     "x-fi-gateway-credential",
     "x-fi-gateway-status-key",
 })
