@@ -363,8 +363,20 @@ require deployment configuration. When the verifier-only client-key store is
 configured, Credentials also issues, rotates, and revokes Locus inference keys
 scoped to configured production routes. Client permissions and quotas remain
 in Policies; the dashboard will not issue a key without the required explicit
-client grants. The Batches view displays job outcomes and usage provenance;
-batch submission remains disabled until explicitly enabled in policy. The
+client grants. Credentials distinguish three sources: environment/systemd
+provider keys (live deployment keys, changed only in deployment
+configuration), optional managed provider credentials (available only when
+the managed store is configured; actions are disabled with the reason
+otherwise, and nothing is auto-enabled or migrated), and application keys
+(caller credentials, not provider keys). The Batches view includes a
+composer (provider/route, account, model, execution mode, JSON/JSONL
+requests, preview-before-submit) and job inspection; batch submission
+remains disabled until explicitly enabled in policy. Submitted gateway-managed
+jobs dispatch through the admission-controlled executor and transition
+PENDING (waiting for executor) → RUNNING → terminal, never reporting a
+pending job as executing; native delegation fails closed when unsupported.
+The composer submits through the dashboard operator session to the gateway
+control endpoint under the status credential. The
 launcher stores the mode-0600 status key; the dashboard discovers it from the
 gateway state directory. The dashboard accepts only loopback binds and
 gateway URLs and uses local HTTP, so it is for local operator access rather

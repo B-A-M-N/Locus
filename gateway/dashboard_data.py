@@ -1487,7 +1487,72 @@ class DashboardData:
                 "savings": None,
             })
             output.append(data)
-        return output
+        # Clean up duplicated/ambiguous rows: the same provider measurement
+        # can appear once with an empty environment/route and once with
+        # the explicit values. Merge those duplicates by exact summation
+        # (no measurement is altered, only aggregated) under the
+        # normalized identity, and recompute derived rates from the sums.
+        merged: Dict[Tuple[str, str, str, str, str], Dict[str, Any]] = {}
+        order: List[Tuple[str, str, str, str, str]] = []
+        for row in output:
+            env = row.get("environment") or row.get("provider") or ""
+            key = (env, row.get("provider") or "", row.get("account") or "",
+                   row.get("route") or "", row.get("model") or "")
+            if key not in merged:
+                merged[key] = dict(row)
+                merged[key]["environment"] = env
+                order.append(key)
+                continue
+            acc = merged[key]
+            for field in ("requests", "measured_requests", "eligible_requests",
+                          "hit_requests", "miss_requests", "conflict_requests",
+                          "unsupported_requests", "write_measured_requests",
+                          "_valid_read_tokens", "_denominator_tokens"):
+                acc[field] = int(acc.get(field) or 0) + int(row.get(field) or 0)
+            # Raw token sums only count when the row actually measured them.
+            if row.get("read_tokens") is not None:
+                acc["read_tokens"] = (acc.get("read_tokens") or 0) + int(row["read_tokens"])
+            if row.get("write_tokens") is not None:
+                acc["write_tokens"] = (acc.get("write_tokens") or 0) + int(row["write_tokens"])
+            if row.get("anomaly") and not acc.get("anomaly"):
+                acc["anomaly"] = row["anomaly"]
+        deduped = []
+        for key in order:
+            acc = merged[key]
+            measured = int(acc.get("measured_requests") or 0)
+            eligible = int(acc.get("eligible_requests") or 0)
+            hits = int(acc.get("hit_requests") or 0)
+            misses = int(acc.get("miss_requests") or 0)
+            conflicts = int(acc.get("conflict_requests") or 0)
+            unsupported = int(acc.get("unsupported_requests") or 0)
+            total = int(acc.get("requests") or 0)
+            if unsupported == total and total:
+                state = "UNSUPPORTED"
+            elif conflicts:
+                state = "CONFLICT"
+            elif not measured:
+                state = "UNKNOWN"
+            elif hits and misses:
+                state = "MIXED"
+            elif hits:
+                state = "HIT"
+            else:
+                state = "MISS"
+            denominator = int(acc.get("_denominator_tokens") or 0)
+            acc["coverage"] = measured / eligible if eligible else None
+            acc["reuse_rate"] = (
+                int(acc.get("_valid_read_tokens") or 0) / denominator
+                if denominator > 0 and measured > 0 else None)
+            if not measured:
+                acc["read_tokens"] = None
+            if not int(acc.get("write_measured_requests") or 0):
+                acc["write_tokens"] = None
+            acc["evidence_state"] = state
+            acc["evidence_states"] = {"HIT": hits, "MISS": misses,
+                                      "UNKNOWN": max(0, eligible - measured - conflicts),
+                                      "CONFLICT": conflicts, "UNSUPPORTED": unsupported}
+            deduped.append(acc)
+        return deduped
 
     def _cache_summary(self, start: float, end: float,
                        provider: str, model: str) -> Dict[str, Any]:

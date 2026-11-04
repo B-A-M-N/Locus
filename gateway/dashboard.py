@@ -954,6 +954,47 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                 _audit("authorization_failure", outcome="failure",
                        target=urlsplit(self.path).path[:96])
                 return
+            if path == "/api/batches":
+                # Batch submission via the operator composer: same-origin,
+                # application/json, bounded at the gateway's submission
+                # ceiling, then proxied to the gateway control endpoint
+                # under the status credential. Payloads are transient.
+                if not self._same_origin():
+                    self._send(403, json.dumps({
+                        "error": {"code": "same_origin_required",
+                                  "message": "Batch submission requires a same-origin request.",
+                                  "status": 403}}).encode(),
+                        "application/json; charset=utf-8")
+                    return
+                if not self._json_content_type():
+                    self._send(415, json.dumps({
+                        "error": {"code": "application_json_required",
+                                  "message": "Batch submission requires application/json.",
+                                  "status": 415}}).encode(),
+                        "application/json; charset=utf-8")
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "-1"))
+                    if length < 0 or length > 16 * 1024 * 1024:
+                        raise ValueError("request body is not bounded")
+                    raw = self.rfile.read(length) if length else b""
+                    data = json.loads(raw, object_pairs_hook=_unique_json_object) if raw.strip() else {}
+                    if not isinstance(data, dict):
+                        raise ValueError("invalid batch submission request")
+                    body = json.dumps(data, separators=(",", ":")).encode()
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send(400, json.dumps({
+                        "error": {"code": "invalid_batch_submission",
+                                  "message": str(exc), "status": 400}}).encode(),
+                        "application/json; charset=utf-8")
+                    return
+                status, response = self._proxy(
+                    "POST", "/__locus_gateway_batches/submit", body)
+                _audit("batch_submit", actor=_session_actor(self.headers),
+                       outcome="success" if status < 400 else "failure",
+                       target=str(data.get("provider", ""))[:96])
+                self._send(status, response, "application/json; charset=utf-8")
+                return
             if path.startswith("/api/batches/") and path.endswith("/cancel"):
                 # A split mutation: requires the local operator session (above),
                 # a same-origin request, and application/json, then flows to the

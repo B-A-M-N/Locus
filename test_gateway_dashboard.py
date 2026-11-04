@@ -173,9 +173,9 @@ const start = source.indexOf('  function batchStateLabel(');
 const end = source.indexOf('  function cell(', start);
 assert(start >= 0 && end > start, 'batch state label source found');
 const batchStateLabel = new Function(`${source.slice(start, end)}; return batchStateLabel;`)();
-assert.strictEqual(batchStateLabel('pending'), 'PENDING');
+assert.strictEqual(batchStateLabel('pending'), 'PENDING — WAITING FOR EXECUTOR');
 assert.strictEqual(batchStateLabel('gateway_managed'), 'GATEWAY MANAGED');
-assert.strictEqual(batchStateLabel('uncertain'), 'UNCERTAIN');
+assert.strictEqual(batchStateLabel('uncertain'), 'UNCERTAIN — NEEDS RECONCILIATION');
 assert.strictEqual(batchStateLabel(undefined), 'UNKNOWN');
 """
         js_path = Path(__file__).parent / "gateway" / "dashboard.js"

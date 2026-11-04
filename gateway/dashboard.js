@@ -104,7 +104,16 @@
     return "$" + value;
   }
   function batchStateLabel(state) {
-    return String(state || "unknown").split("_").join(" ").toUpperCase();
+    const labels = {
+      pending: "PENDING — WAITING FOR EXECUTOR",
+      queued: "QUEUED",
+      running: "RUNNING",
+      completed: "COMPLETED",
+      failed: "FAILED",
+      cancelled: "CANCELLED",
+      uncertain: "UNCERTAIN — NEEDS RECONCILIATION",
+    };
+    return labels[String(state || "").toLowerCase()] || String(state || "unknown").split("_").join(" ").toUpperCase();
   }
   function cell(row, value, className = "") {
     const td = document.createElement("td");
@@ -1177,17 +1186,26 @@
   async function loadCache() {
     const result = await api(`/api/cache?${query(commonFilters())}`);
     const summary = result.summary || {};
-    $("cache-reads").textContent = summary.read_tokens == null ? "—" : count(summary.read_tokens);
-    $("cache-writes").textContent = summary.write_tokens == null ? "—" : count(summary.write_tokens);
-    $("cache-ratio").textContent = summary.reuse_rate == null ? "—" : percent(summary.reuse_rate);
-    $("cache-coverage").textContent = summary.coverage == null ? "—" : percent(summary.coverage);
+    // Reported, unknown, unsupported, and zero are distinct: null renders
+    // as "unknown" (or "unsupported" when the provider row says so),
+    // never as a bare 0, and a reported 0 renders as 0.
+    const fmtTokens = (v, state) => v == null
+      ? (state === "UNSUPPORTED" ? "unsupported" : "unknown")
+      : count(v);
+    const fmtRate = (v, state) => v == null
+      ? (state === "UNSUPPORTED" ? "unsupported" : "unknown")
+      : percent(v);
+    $("cache-reads").textContent = fmtTokens(summary.read_tokens, summary.evidence_state);
+    $("cache-writes").textContent = fmtTokens(summary.write_tokens, summary.evidence_state);
+    $("cache-ratio").textContent = fmtRate(summary.reuse_rate, summary.evidence_state);
+    $("cache-coverage").textContent = fmtRate(summary.coverage, summary.evidence_state);
     $("cache-coverage-note").textContent = `${count(summary.measured_requests)} measured / ${count(summary.eligible_requests)} eligible requests`;
     applyRows(result.providers, $("cache-rows"), 9, (item) => {
       const row = document.createElement("tr");
       cell(row, [item.environment, item.route, item.provider].filter(Boolean).join(" / ")); cell(row, item.account); cell(row, item.model);
-      cell(row, item.read_tokens == null ? "—" : count(item.read_tokens)); cell(row, item.write_tokens == null ? "—" : count(item.write_tokens));
-      cell(row, item.reuse_rate == null ? "—" : percent(item.reuse_rate));
-      cell(row, item.coverage == null ? "—" : percent(item.coverage));
+      cell(row, fmtTokens(item.read_tokens, item.evidence_state)); cell(row, fmtTokens(item.write_tokens, item.evidence_state));
+      cell(row, fmtRate(item.reuse_rate, item.evidence_state));
+      cell(row, fmtRate(item.coverage, item.evidence_state));
       const stateCell = document.createElement("td"); stateCell.append(badge(item.evidence_state || "UNKNOWN", toneFor(item.evidence_state))); row.append(stateCell);
       const savings = item.savings;
       cell(row, savings?.value == null ? "Unavailable" : `${text(savings.currency, "$")}${numberFmt.format(savings.value)} · ${text(savings.basis)}`);
@@ -1539,6 +1557,8 @@
       $(id).addEventListener("change", () => { state.policyDirty = true; });
     });
     $("batches-refresh").addEventListener("click", () => loadBatches(true));
+    $("batch-preview").addEventListener("click", () => batchComposerParse());
+    $("batch-composer-form").addEventListener("submit", submitBatchComposer);
     $("batch-more").addEventListener("click", () => loadBatches(false));
     $("credentials-refresh").addEventListener("click", loadCredentials);
     $("credential-create-form").addEventListener("submit", submitCredentialCreation);
@@ -1766,6 +1786,22 @@
       await loadPolicies();
     } catch (error) { $("policy-message").textContent = error.message; }
   }
+  function setManagedFormsEnabled(enabled, reason) {
+    ["credential-create-form", "rotation-form"].forEach((id) => {
+      const form = $(id);
+      if (!form) return;
+      form.querySelectorAll("input, button").forEach((el) => { el.disabled = !enabled; });
+      const msg = $(id === "credential-create-form" ? "credential-create-message" : "rotation-message");
+      if (msg && !enabled) msg.textContent = reason;
+    });
+  }
+  function setClientKeyFormEnabled(enabled, reason) {
+    const form = $("client-key-create-form");
+    if (!form) return;
+    form.querySelectorAll("input, button").forEach((el) => { el.disabled = !enabled; });
+    const msg = $("client-key-create-message");
+    if (msg && !enabled) msg.textContent = reason;
+  }
   async function loadCredentials() {
     const status = $("credentials-status");
     const body = $("credential-rows");
@@ -1788,16 +1824,20 @@
       }
     } catch (error) { status.textContent = error.message; emptyRow(body, 6, "Credential status unavailable."); await loadClientKeys(); return; }
     if (result.available) {
-      status.textContent = "Managed credential store is available.";
+      status.textContent = "Managed credential store is available. Managed keys are optional; environment/systemd keys remain the deployment keys.";
       status.className = "";
+      setManagedFormsEnabled(true, "");
     } else {
       // An unavailable store is not an empty store. Say which capability
       // is missing and what enables it, so the operator is not left
-      // staring at a blank table with no explanation.
+      // staring at a blank table with no explanation. Actions are
+      // disabled with the reason so they cannot be attempted blindly,
+      // and nothing is auto-enabled or migrated.
       status.textContent = result.remediation
         ? `Managed credential storage is not configured. ${result.remediation}`
         : (result.message || "Managed credential storage is not configured.");
       status.className = "footnote";
+      setManagedFormsEnabled(false, status.textContent);
     }
     body.replaceChildren();
     const providerCaps = (result.provider_capabilities || {});
@@ -1827,6 +1867,7 @@
       if (!response.ok || !result || result.schema_version !== 1) {
         status.textContent = text(result && (result.message || (result.error && result.error.message)), `Application key store unavailable (${response.status}).`);
         status.className = "footnote";
+        setClientKeyFormEnabled(false, status.textContent);
         if (forceEnvironmentRefresh || !state.clientKeyEnvDirty) {
           populateClientKeyEnvironments([]);
           if (forceEnvironmentRefresh) state.clientKeyEnvDirty = false;
@@ -1835,8 +1876,9 @@
         $("client-keys-scope").textContent = text(result && result.remediation);
         return;
       }
-      status.textContent = "Application key store is available. Plaintext keys are never listed.";
+      status.textContent = "Application key store is available. Plaintext keys are never listed. Application keys authorize callers; they are not provider keys.";
       status.className = "";
+      setClientKeyFormEnabled(true, "");
       $("client-keys-scope").textContent = `New keys default to these explicitly configured production environments: ${(result.production_environments || []).join(", ") || "none"}. Staging is always denied.`;
       if (forceEnvironmentRefresh || !state.clientKeyEnvDirty) {
         populateClientKeyEnvironments(result.production_environments || []);
@@ -2002,6 +2044,107 @@
       $("rotation-message").textContent = result.success ? `Rotation complete. Validation: ${result.validation_performed ? "performed" : "not supported"}; provider revocation: ${result.provider_revocation_performed ? "performed" : "not performed"}.` : `Rotation rejected: ${text(result.failure_reason)}`;
       await loadCredentials();
     } catch (error) { form.elements.namedItem("secret").value = ""; $("rotation-message").textContent = error.message; }
+  }
+  // ---- Batch composer (preview, validate, submit) -----------------------
+  let batchComposerRequests = null;
+  function batchComposerError(message) {
+    const el = $("batch-composer-message");
+    el.className = "form-message error"; el.textContent = message;
+    $("batch-submit").disabled = true;
+    $("batch-preview-output").textContent = "";
+    batchComposerRequests = null;
+  }
+  async function batchComposerParse() {
+    const form = $("batch-composer-form");
+    const formData = new FormData(form);
+    const provider = String(formData.get("provider") || "").trim();
+    const environment = String(formData.get("environment") || "").trim();
+    const account = String(formData.get("account") || "").trim();
+    const model = String(formData.get("model") || "").trim();
+    const mode = String(formData.get("mode") || "gateway_managed");
+    const idempotencyKey = String(formData.get("idempotency_key") || "").trim();
+    if (!provider || !environment || !account || !model) {
+      batchComposerError("Provider, route/environment, account, and model are required.");
+      return null;
+    }
+    let requests = null;
+    const fileInput = form.elements.namedItem("jsonl");
+    const file = fileInput && fileInput.files && fileInput.files[0];
+    if (file) {
+      const text = await file.text();
+      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      try {
+        requests = lines.map((l) => JSON.parse(l));
+      } catch (error) {
+        batchComposerError(`JSONL import failed: ${error.message}`);
+        return null;
+      }
+    } else {
+      const raw = String(formData.get("requests") || "").trim();
+      if (!raw) { batchComposerError("Paste a JSON array of requests or import a JSONL file."); return null; }
+      try {
+        requests = JSON.parse(raw);
+      } catch (error) {
+        batchComposerError(`Requests JSON is invalid: ${error.message}`);
+        return null;
+      }
+    }
+    if (!Array.isArray(requests) || !requests.length) {
+      batchComposerError("Requests must be a non-empty JSON array.");
+      return null;
+    }
+    if (requests.some((r) => !r || typeof r !== "object" || Array.isArray(r))) {
+      batchComposerError("Every request must be a JSON object.");
+      return null;
+    }
+    // Inject the selected model into requests that do not name one, so a
+    // single targeted job always executes the intended model.
+    requests = requests.map((r) => (r.model ? r : { ...r, model }));
+    const totalBytes = new TextEncoder().encode(JSON.stringify(requests)).length;
+    if (totalBytes > 16 * 1024 * 1024) {
+      batchComposerError("Requests exceed the 16MB submission bound.");
+      return null;
+    }
+    for (const r of requests) {
+      const size = new TextEncoder().encode(JSON.stringify(r)).length;
+      if (size > 1_000_000) {
+        batchComposerError("Each request must be at most 1MB serialized.");
+        return null;
+      }
+    }
+    batchComposerRequests = { provider, environment, account, model, mode, idempotencyKey, requests };
+    $("batch-composer-message").className = "form-message";
+    $("batch-composer-message").textContent = "";
+    $("batch-preview-output").textContent =
+      `Preview: ${requests.length} request(s) · provider ${provider} · route ${environment} · account ${account} · model ${model} · mode ${mode} · ${totalBytes} bytes total. Contents are not shown or stored.`;
+    $("batch-submit").disabled = false;
+    return batchComposerRequests;
+  }
+  async function submitBatchComposer(event) {
+    event.preventDefault();
+    const parsed = batchComposerRequests || await batchComposerParse();
+    if (!parsed) return;
+    if (!window.confirm(`Submit batch job: ${parsed.requests.length} request(s) to ${parsed.provider}/${parsed.account} (${parsed.model}) via ${parsed.environment}?`)) return;
+    const body = {
+      provider: parsed.provider,
+      environment: parsed.environment,
+      account: parsed.account,
+      mode: parsed.mode,
+      requests: parsed.requests,
+    };
+    if (parsed.idempotencyKey) body.idempotency_key = parsed.idempotencyKey;
+    const msg = $("batch-composer-message");
+    msg.className = "form-message"; msg.textContent = "Submitting…";
+    try {
+      const result = await api("/api/batches", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      msg.className = "form-message success";
+      msg.textContent = `Submitted job ${String(result.job_id || "").slice(0, 12)} — state ${text(result.status, "pending")}. It is pending until the executor starts it.`;
+      $("batch-submit").disabled = true;
+      await loadBatches(true);
+    } catch (error) { msg.className = "form-message error"; msg.textContent = error.message; }
   }
   // ---- Batch inference job views -----------------------------------------
   // Jobs come from the gateway's batch control endpoint (observational read)
