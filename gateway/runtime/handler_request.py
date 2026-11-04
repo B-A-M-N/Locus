@@ -328,6 +328,8 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
         path = _canonical_control_path(self.path.split("?", 1)[0])
         if path == "/v1/batches":
             self._handle_batch_submit()
+        elif path == "/__locus_gateway_batches/submit":
+            self._handle_batch_control_submit()
         elif path.startswith("/__locus_gateway_batches/"):
             job_id = path[len("/__locus_gateway_batches/"): -len("/cancel")] \
                 if path.endswith("/cancel") else path[len("/__locus_gateway_batches/"):]

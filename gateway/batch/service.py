@@ -230,9 +230,10 @@ class BatchSubmissionService:
         job_id: str,
         *,
         requests: Sequence[Mapping[str, Any]],
-        adapter: Any,
-        target: Any,
-        credential: Any,
+        adapter: Any = None,
+        target: Any = None,
+        credential: Any = None,
+        execution_resolver: Optional[Callable[[int, Mapping[str, Any]], Tuple[Any, Any, Any]]] = None,
         request_builder: Optional[Callable[[int, Mapping[str, Any]], Any]] = None,
         runner: Optional[Callable[..., Any]] = None,
         admission_controller: Any = None,
@@ -278,9 +279,28 @@ class BatchSubmissionService:
         results: List[BatchRequestResult] = []
         try:
             for index, item in enumerate(requests):
+                # Cancellation is reconciled at request boundaries: a job
+                # flagged while RUNNING stops before the next upstream
+                # dispatch and is marked CANCELLED only for the unexecuted
+                # remainder. Already-recorded results stand.
+                current_job = self.store.get_job(job_id)
+                if current_job is not None and current_job.cancel_requested:
+                    for remaining in range(index, len(requests)):
+                        results.append(BatchRequestResult(
+                            index=remaining, outcome=RequestOutcome.CANCELLED,
+                            error_kind="cancelled", evidence="cancelled_before_dispatch"))
+                        self.store.record_result(job_id, results[-1])
+                    usage = self._aggregate_usage(results)
+                    self.store.set_usage(job_id, usage)
+                    self._transition(job_id, BatchJobState.CANCELLED)
+                    return self.store.get_job(job_id)  # type: ignore[return-value]
+                if execution_resolver is not None:
+                    req_adapter, req_target, req_credential = execution_resolver(index, item)
+                else:
+                    req_adapter, req_target, req_credential = adapter, target, credential
                 result = self._run_one(
                     controller, job_id, index, item, builder, execute,
-                    adapter, target, credential, queue_wait, model_for_admission)
+                    req_adapter, req_target, req_credential, queue_wait, model_for_admission)
                 results.append(result)
                 self.store.record_result(job_id, result)
             usage = self._aggregate_usage(results)
