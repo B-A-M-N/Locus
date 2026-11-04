@@ -21,16 +21,17 @@ runbook is its executable form.
 | Live PID | verify with `systemctl --user show fi-gateway.service -p MainPID` immediately before acting; the value changes when the host reboots or the unit restarts |
 | Active release | capture live: `systemctl --user show fi-gateway.service -p ExecStart,ExecMainPID` plus the authenticated startup receipt (release path/ID, source commit, code identity, PID, exact route inventory, sanitized config). Historical releases named in this document are not authoritative. |
 | Active release state | record live liveness/readiness, admission state, and runtime publication; reject the cutover on any mismatch with the checkpoint route inventory |
-| Preserved rollback | `/home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8` (known readiness defect; historical) |
+| Candidate | `/home/bamn/.local/share/locus/releases/locus-rc-664880990b8a` (`locus-rc-664880990b8a`, source `f30ac82…`) |
+| Rollback target (known-good) | `/home/bamn/.local/share/locus/releases/locus-rc-58265f1d7deb` — the currently healthy release; isolated readiness PASS at preflight. Never roll back to `e41b70da…` (historically defective, readiness 503, no release manifest). |
+| Dashboard unit | `locus-dashboard.service`, `127.0.0.1:18800`, ExecStart must name the same candidate release venv as the gateway after cutover |
 | Candidate source | the commit recorded in the qualification report for the candidate you are activating |
 | Candidate release directory | the path you pass to `ops/stage_release.py --out` |
 | Operator credential sources | systemd `LoadCredential=` files; unchanged by this runbook |
 
-The rollback release was 87 commits behind the candidate. Its readiness 503 is
-a known defect in that release (a `MappingProxyType` admission map mis-read
-as a non-dict, so route names were reported as integer indices). It is fixed
-in the candidate source. The rollback remains a valid restoration point but
-is NOT a readiness-qualified release.
+The rollback target is the currently healthy release (`locus-rc-58265f1d7deb`),
+which passed isolated readiness at preflight and is readiness-qualified. The
+historically defective `e41b70da…` release (readiness 503, no release
+manifest) is NOT a restoration target and must never be selected automatically.
 
 ## 1. Pre-cutover verification (no live traffic, safe to run)
 
@@ -90,6 +91,8 @@ cp -a /home/bamn/.config/systemd/user/fi-gateway.service \
       /home/bamn/.config/systemd/user/fi-gateway.service.backup
 cp -a /home/bamn/.config/systemd/user/fi-gateway.service.d \
       /home/bamn/.config/systemd/user/fi-gateway.service.d.backup
+cp -a /home/bamn/.config/systemd/user/locus-dashboard.service \
+      /home/bamn/.config/systemd/user/locus-dashboard.service.backup
 cp -a /home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8/deployment_receipt.json \
       /home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8/deployment_receipt.json.backup
 ```
@@ -105,10 +108,16 @@ ls -la /home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386
 
 ## 3. Drain
 
-Before draining, record the current PID, executable, release ID, candidate ID,
-and the exact named route set in a private transaction checkpoint. Advance the
-checkpoint to `drained` after authenticated status confirms every route is
-draining and idle. The checkpoint contains no credentials:
+Before draining, derive the route inventory once from authenticated live
+status — the controller names reported by the active release's operator CLI
+(`<active-release-venv>/bin/locus status`) or by an authenticated
+`probe_production_state.py` status read. Record that exact list, in that
+order, in a private transaction checkpoint. Every later checkpoint in the
+transaction must repeat the identical list: `deployment_recovery.py
+checkpoint` now rejects a mismatched route set or changed previous/candidate
+identity and leaves the previous checkpoint untouched. Advance the checkpoint
+to `drained` after authenticated status confirms every route is draining and
+idle. The checkpoint contains no credentials:
 
 ```
 python3 ops/deployment_recovery.py checkpoint \
@@ -183,9 +192,11 @@ python3 ops/deployment_recovery.py checkpoint \
   --previous-pid <pid> --previous-executable <absolute-python-path> \
   --previous-release-id <release-id> \
   --candidate-release-id <candidate-release-id> \
-  --expected-route freeinference --expected-route freetheai \
-  --expected-route jev --expected-route meta --expected-route nvidia-nim \
-  --expected-route openrouter --expected-route staging
+  --expected-route <route-from-authenticated-status> \
+  --expected-route <route-from-authenticated-status>
+```
+Use the exact same route list as the prepared/drained checkpoints; the
+checkpoint command rejects any mismatch.
 ```
 
 Then reload and restart:
@@ -297,17 +308,71 @@ Only after serving readiness passes, observe content-free route evidence and ter
 operator-approved bounded workload. Confirm no startup, route-publication,
 settlement, or secret-redaction failure before closing the window.
 
+## 6a. Coordinated dashboard cutover (same release, same transaction)
+
+The unified dashboard (`locus-dashboard.service`, `127.0.0.1:18800`) must
+run the same qualified release as the gateway. Do not leave it on the
+previous release after the gateway cutover.
+
+1. After gateway serving readiness passes (section 6), update only the
+   dashboard ExecStart target to the candidate release venv, keeping the
+   gateway URL, bind address, and port unchanged:
+
+```
+ExecStart=/home/bamn/.local/share/locus/releases/locus-rc-664880990b8a/venv/bin/locus-dashboard --gateway http://127.0.0.1:18769 --bind 127.0.0.1 --port 18800
+```
+
+2. Reload and restart the dashboard unit, then verify all of the following
+   before declaring success:
+
+```
+systemctl --user daemon-reload
+systemctl --user restart locus-dashboard.service
+systemctl --user show locus-dashboard.service -p ExecStart,ActiveState,ExecMainPID
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:18800/
+curl -s http://127.0.0.1:18800/api/auth
+curl -s http://127.0.0.1:18800/api/live
+```
+
+   - dashboard PID is the only listener on `127.0.0.1:18800`, ExecStart names
+     the candidate release, unit active
+   - `/` returns 200; unauthenticated `/api/live` returns 401
+     `dashboard_auth_required` (authentication gate intact)
+   - after operator sign-in, SSE reports `Live stream connected` with real
+     metrics and provenance, telemetry freshness reads current against the
+     live log size, and configuration controls (policies, credentials)
+     render with unsaved-edit preservation
+   - if any dashboard check fails, roll back both units (section 7)
+
+## 6b. Canary plan (minimal, individually authorized)
+
+Admission pressure is tested synthetically, never with a live FI burst:
+use the loopback acceptance/benchmark fixtures and the isolated-release
+probe, which exercise queueing, ceilings, and `Retry-After` without
+metered traffic.
+
+Real-provider canaries are minimal and each requires individual explicit
+authorization before it is sent:
+
+1. One Meta chat completion with a small `max_tokens` cap; assert HTTP 200,
+   a recorded terminal outcome, and no credential material in telemetry.
+2. One FI request; assert routing, terminal outcome, and admission
+   accounting. No concurrency burst — pressure evidence comes from the
+   synthetic tests above.
+3. One controlled failure (invalid model); assert a typed error and no
+   retry storm, then confirm readiness returns to 200.
+
+Do not send any canary without that explicit authorization.
+
 ## 7. Rollback
 
 If any gate in step 5 or 6 fails, or the bounded observation in step 6 shows a
 new failure:
 
-The preserved rollback release predates `LOCUS_START_PAUSED`. Close ingress
-at the host boundary before restarting it, keep that restriction active across
-the restart, and then pause the restored process with the staged candidate's
-installed `locus` command. The gateway cannot protect this rollback restart by
-itself; record which host ingress control was used and do not reopen it while
-readiness remains degraded.
+The rollback target is the known-good healthy release
+`locus-rc-58265f1d7deb` (isolated readiness PASS at preflight). It supports
+`LOCUS_START_PAUSED` and the current control-path CLI. Never roll back to
+the historically defective `e41b70da…` release.
 
 ```
 rm -f /home/bamn/.config/systemd/user/fi-gateway.service.d/30-candidate.conf
@@ -315,28 +380,32 @@ cp -a /home/bamn/.config/systemd/user/fi-gateway.service.backup \
       /home/bamn/.config/systemd/user/fi-gateway.service
 cp -a /home/bamn/.config/systemd/user/fi-gateway.service.d.backup \
       /home/bamn/.config/systemd/user/fi-gateway.service.d
+cp -a /home/bamn/.config/systemd/user/locus-dashboard.service.backup \
+      /home/bamn/.config/systemd/user/locus-dashboard.service
 systemctl --user daemon-reload
 systemctl --user restart fi-gateway.service
-/home/bamn/.local/share/locus/releases/<release-id>/venv/bin/locus pause
+systemctl --user restart locus-dashboard.service
+/home/bamn/.local/share/locus/releases/locus-rc-58265f1d7deb/venv/bin/locus pause
 ```
 
 Verify the restored state:
 
-The rollback binary predates the Locus control-path migration, so use its
-legacy `/__fi_gateway_*` paths for these final checks.
+The restored release is readiness-qualified, so the current
+`/__locus_gateway_*` paths apply:
 
 ```
 systemctl --user status fi-gateway.service --no-pager
-curl -s -o /dev/null -w "health=%{http_code}\n" http://127.0.0.1:18769/__fi_gateway_status
-curl -s -w "\n" http://127.0.0.1:18769/__fi_gateway_liveness
-curl -s -w "\n" http://127.0.0.1:18769/__fi_gateway_readiness
+systemctl --user show locus-dashboard.service -p ExecStart,ActiveState
+curl -s -w "\n" http://127.0.0.1:18769/__locus_gateway_liveness
+curl -s -w "\n" http://127.0.0.1:18769/__locus_gateway_readiness
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:18800/
 ```
 
-The restored rollback release answers health 200 and liveness healthy, and
-readiness 503 with `admission_state_unavailable`. That 503 is the KNOWN
-state of the rollback release, not a new failure. Keep traffic paused unless
-the operator accepts that limitation explicitly, or unless a separately
-qualified recovery release is available.
+The restored release answers liveness healthy and readiness 200 with
+`admission.state == "ready"` after an explicit resume, and the dashboard
+returns 200 on the restored release. Keep traffic paused until the operator
+confirms resume. If readiness is not 200, do not accept the rollback as
+known-good — pause and escalate.
 
 Do not delete either immutable release directory. Record the candidate
 failure evidence (startup log, readiness body, status body) before
