@@ -30,6 +30,16 @@ to test its changes.
   release/artifact ID, config fingerprint, dependency revision, PID.
   The running commit must match the qualified release before traffic.
 
+## Current-state capture (required before any cutover)
+
+The active release, PID, and route inventory below are historical
+records. Before any cutover, capture the live values from
+`systemctl --user show fi-gateway.service -p ExecStart,ExecMainPID` and
+the authenticated startup receipt, and record them in the transaction
+checkpoint. Reject the cutover on a route-inventory mismatch. Validate
+any rollback artifact independently on an isolated port/state; never
+fall back automatically to the historically defective rollback release.
+
 ## Last qualified release (historical)
 
 - Frozen source: `/home/bamn/Locus`, branch `feat/security-principal`,

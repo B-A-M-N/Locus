@@ -1,10 +1,11 @@
 # Locus production activation — operator runbook
 
-Status: candidate `f44738f5510fdb32234e9ced2533655e66d904be` is active and
-passed request-free production readiness qualification on 2026-11-03. The
-procedure below records the controlled activation; live provider canary
-traffic was not sent. Any future activation still requires explicit
-authorization for the target release and operation.
+Status: historical activation record (2026-11-03). The active release,
+PID, and route inventory captured below are historical and must be
+re-captured live before any future activation; never use them as a gate
+without re-capture. Live provider canary traffic was not sent. Any future
+activation still requires explicit authorization for the target release
+and operation.
 
 This runbook is the concrete command sequence for activating the qualified
 release candidate and rolling back to the preserved rollback release. It
@@ -18,8 +19,8 @@ runbook is its executable form.
 | Live unit | `fi-gateway.service` (user unit) |
 | Live listener | `127.0.0.1:18769` |
 | Live PID | verify with `systemctl --user show fi-gateway.service -p MainPID` immediately before acting; the value changes when the host reboots or the unit restarts |
-| Active release | `/home/bamn/.local/share/locus/releases/locus-rc-e8cd61b679dc` (`locus-f44738f5510f`) |
-| Active release state | one service PID, liveness 200 healthy, readiness 200 with admission ready and runtime publication ready; seven configured controllers |
+| Active release | capture live: `systemctl --user show fi-gateway.service -p ExecStart,ExecMainPID` plus the authenticated startup receipt (release path/ID, source commit, code identity, PID, exact route inventory, sanitized config). Historical releases named in this document are not authoritative. |
+| Active release state | record live liveness/readiness, admission state, and runtime publication; reject the cutover on any mismatch with the checkpoint route inventory |
 | Preserved rollback | `/home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8` (known readiness defect; historical) |
 | Candidate source | the commit recorded in the qualification report for the candidate you are activating |
 | Candidate release directory | the path you pass to `ops/stage_release.py --out` |
@@ -116,10 +117,13 @@ python3 ops/deployment_recovery.py checkpoint \
   --previous-executable <absolute-python-path> \
   --previous-release-id <release-id> \
   --candidate-release-id <candidate-release-id> \
-  --expected-route freeinference --expected-route freetheai \
-  --expected-route jev --expected-route meta --expected-route nvidia-nim \
-  --expected-route openrouter --expected-route staging
+  --expected-route <route-from-authenticated-status> \
+  --expected-route <route-from-authenticated-status>
 ```
+
+The prepared and drained checkpoints must use the identical route list,
+derived from the authenticated status route inventory. Reject the cutover
+on any mismatch between the two checkpoints or the live inventory.
 
 Pause new admissions and wait for in-flight work to settle. The operator CLI
 authenticates with the local status credential and talks to the control
@@ -128,7 +132,7 @@ socket; it resolves the credential from the local status secret file (or
 line:
 
 ```
-/home/bamn/.local/share/locus/releases/locus-rc-e8cd61b679dc/venv/bin/locus pause
+<active-release-venv>/bin/locus pause   # venv discovered from the live ExecStart above
 ```
 
 Once authenticated status confirms every expected route is draining with zero
@@ -142,10 +146,11 @@ python3 ops/deployment_recovery.py checkpoint \
   --previous-executable <absolute-python-path> \
   --previous-release-id <release-id> \
   --candidate-release-id <candidate-release-id> \
-  --expected-route jev --expected-route freeinference \
-  --expected-route openrouter --expected-route nim \
-  --expected-route together --expected-route groq --expected-route staging
+  --expected-route <route-from-authenticated-status> \
+  --expected-route <route-from-authenticated-status>
 ```
+
+Use the exact same route list as the prepared checkpoint.
 
 If the CLI reports that operator access is not configured, the control
 socket path or the status credential is not what the running service is

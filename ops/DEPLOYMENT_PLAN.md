@@ -1,19 +1,28 @@
 # Locus controlled deployment plan
 
-Status: release `f44738f5510fdb32234e9ced2533655e66d904be` is deployed,
-passed request-free readiness qualification, and has content-free completed
-inference evidence from existing agent workload. No new provider canary was
+Status: the active release, PID, route inventory, and configuration must be
+captured live at cutover time (see Current state below). Any release ID
+recorded in this document is historical evidence only and must never be
+used as a cutover gate without re-capturing it. No new provider canary was
 sent as part of qualification.
 
 ## Current state and release inputs
 
 - Service: user unit `fi-gateway.service`, listener `127.0.0.1:18769`.
-- Active release: immutable candidate
-  `/home/bamn/.local/share/locus/releases/locus-rc-e8cd61b679dc`,
-  release ID `locus-f44738f5510f`.
+- Active release: capture live before cutover with
+  `systemctl --user show fi-gateway.service -p ExecStart,ExecMainPID`
+  and the authenticated startup receipt. Record the release path, release
+  ID, source commit, code identity, PID, exact route inventory, and
+  sanitized effective configuration in the transaction checkpoint.
+  Reject the cutover if the checkpoint route inventory does not match
+  the authenticated status route inventory.
 - The preserved `e41b70da...` rollback is historical and has a known
-  admission-readiness defect. It is not the active release or a
-  readiness-qualified restoration target.
+  admission-readiness defect. It is not the active release, not a
+  readiness-qualified restoration target, and must never be selected
+  automatically. Validate any rollback artifact independently on an
+  isolated port/state before cutover; an operator must explicitly
+  choose a separately qualified recovery release, or explicitly accept
+  the degraded rollback with traffic paused.
 - Deploy only a committed candidate whose source identity, gateway wheel,
   pinned `runaway_guard` wheel, and full qualification report match. Record
   the candidate release ID and artifact digests from that report before cutover.
@@ -128,11 +137,12 @@ endpoint still gated (401/403) without the status credential.
 
 If startup receipt identity, health, readiness, route publication, or bounded
 observation fails, pause admissions and stop the candidate. Restore the backed
-up unit target and operator-managed configuration exactly, then start the
-preserved `e41b70da...` release and verify its PID, port, startup receipt,
-health 200, and content-free status. Its known readiness result is 503, so keep
-traffic paused unless the operator accepts that existing limitation or a
-separately qualified recovery release is available. Record the candidate
-failure evidence and do not overwrite either immutable release. Resume only
-after the operator chooses the service state and confirms the appropriate
-readiness gate.
+up unit target and operator-managed configuration exactly. Do not fall back
+automatically to the preserved `e41b70da...` release: its known readiness
+result is 503. The operator must either (a) restore a separately qualified
+recovery release that passes the readiness gate, or (b) explicitly accept
+the degraded rollback, keep traffic paused, and record that acceptance.
+Verify PID, port, startup receipt, health 200, and content-free status for
+whichever release is chosen. Record the candidate failure evidence and do
+not overwrite any immutable release. Resume only after the operator chooses
+the service state and confirms the appropriate readiness gate.
