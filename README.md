@@ -149,7 +149,7 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_REQUIRE_PRICING` | 0 | Refuse startup if pricing is required but no price table is configured |
 | `LOCUS_GLOBAL_DAILY_SPEND_USD` | (unset) | Optional gateway-wide daily USD limit; applies in `enforce` mode |
 | `LOCUS_PROCESS_COUNT` | 1 | Declared gateway process count; enforced budgets refuse values above one because no shared cross-process reservation authority is implemented |
-| `LOCUS_STATUS_API_KEY` | (unset) | Separate credential required by status endpoint when any environment uses authenticated identity |
+| `LOCUS_STATUS_API_KEY` | (unset) | Separate credential required by detailed status and mutating operator control endpoints |
 | `LOCUS_CONTROL_SOCKET` | state-directory default | Authenticated Unix socket for operator status, drain, stop, and route enable/disable commands; uses `LOCUS_STATUS_API_KEY` |
 | `LOCUS_START_PAUSED` | 0 | Initialize the existing admission authority in draining state before opening the listener; only an authenticated operator `locus resume` accepts requests |
 | `LOCUS_OPERATIONAL_VIEWS` | 0 | Enable opt-in operational views and provider readiness; the deprecated gateway aliases remain accepted. |
@@ -337,13 +337,19 @@ admission/retry and provider limits. Policies also edits client permissions,
 quotas, priority grants, provider/model routing data, and route enablement;
 config changes publish through the authenticated, generation-checked reload
 path, which requires `LOCUS_CONFIG_RELOAD`. Credentials lists safe metadata
-for managed provider keys and can rotate a key when the managed credential
-store is configured. Provider validation and revocation are reported only
-when the provider adapter supports them. Environment-based keys still require
-deployment configuration. The launcher stores the mode-0600 status key; the
-dashboard discovers it from the gateway state directory. The dashboard
-accepts only loopback binds and gateway URLs and uses local HTTP, so it is for
-local operator access rather than exposure through a network proxy. IBM Plex
+for managed provider keys, creates a provider/account key, and rotates keys in
+the managed credential store. Provider validation and revocation are reported
+only when the provider adapter supports them. Environment-based keys still
+require deployment configuration. When the verifier-only client-key store is
+configured, Credentials also issues, rotates, and revokes Locus inference keys
+scoped to configured production routes. Client permissions and quotas remain
+in Policies; the dashboard will not issue a key without the required explicit
+client grants. The Batches view displays job outcomes and usage provenance;
+batch submission remains disabled until explicitly enabled in policy. The
+launcher stores the mode-0600 status key; the dashboard discovers it from the
+gateway state directory. The dashboard accepts only loopback binds and
+gateway URLs and uses local HTTP, so it is for local operator access rather
+than exposure through a network proxy. IBM Plex
 Sans and Mono are self-hosted with the dashboard; their OFL license ships in
 the gateway package, so the UI does not load fonts from a third-party host.
 
@@ -547,17 +553,15 @@ What each scope is checked against:
   (with a trailing `[decorator]` stripped) and the raw requested model
   second, so an operator may grant either spelling. `model:*` covers both.
 
-Three further permission names are **reserved but not enforced**:
-`diagnostics:read`, `credentials:manage`, and `admin:reload`. They are
-accepted (so an operator's configuration does not fail at startup) but grant
-nothing today: the gateway exposes no credential-management or
-configuration-reload endpoint yet. `diagnostics:read` in particular is not a
-gap: the status endpoint is gated by its own separate credential
-(`LOCUS_STATUS_API_KEY`, compared with `hmac.compare_digest`), not by the
-permission, and it fails closed — with no status key configured, the status
-endpoint returns 401 even for a legitimate operator. The permission name is
-reserved for a future authorization model; today's control is the separate
-status credential. The bare `*` wildcard is NOT in that reserved list: as a
+Three permission names are **reserved but not enforced as client grants**:
+`diagnostics:read`, `credentials:manage`, and `admin:reload`. They are accepted
+for compatibility but do not authorize access to operator controls. Detailed
+status, credential management, route changes, and config reload use the
+separate `LOCUS_STATUS_API_KEY` credential; dashboard mutations also require
+the local dashboard administrator session. Config reload is available only
+when `LOCUS_CONFIG_RELOAD` is enabled. The status credential is compared with
+`hmac.compare_digest`, and missing or invalid credentials receive 401.
+The bare `*` wildcard is NOT in that reserved list: as a
 *permission name*, `*` is a FULL grant that is enforced — it satisfies
 `traffic:use` and every scope family. A wildcard used as a *scope value*
 (e.g. `provider:*`) is honoured within its own family only: `provider:*`
