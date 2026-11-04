@@ -273,6 +273,36 @@ def main(argv: list[str] | None = None) -> int:
                          help="resume only after fresh live evidence passes every gate")
     args = parser.parse_args(argv)
     if args.command == "checkpoint":
+        # The route inventory is derived once from authenticated live
+        # status at the prepared stage and must remain identical through
+        # every later checkpoint in the transaction. A mismatch fails
+        # closed and leaves the previous checkpoint untouched.
+        target = Path(args.path)
+        if target.exists():
+            try:
+                previous = json.loads(target.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                print("checkpoint route validation failed: existing "
+                      "transaction is unreadable", file=sys.stderr)
+                return 1
+            previous_routes = previous.get("expected_routes")
+            if (not isinstance(previous_routes, list)
+                    or set(previous_routes) != set(args.expected_route)
+                    or len(previous_routes) != len(args.expected_route)):
+                print("checkpoint route validation failed: expected routes "
+                      "must match the prepared route inventory exactly",
+                      file=sys.stderr)
+                return 1
+            if (previous.get("previous") != {
+                    "pid": args.previous_pid,
+                    "executable": args.previous_executable,
+                    "release_id": args.previous_release_id}
+                    or previous.get("candidate") != {
+                        "release_id": args.candidate_release_id}):
+                print("checkpoint identity validation failed: previous and "
+                      "candidate identity must not change mid-transaction",
+                      file=sys.stderr)
+                return 1
         write_transaction(args.path, {
             "stage": args.stage,
             "candidate_override_written": args.stage in {

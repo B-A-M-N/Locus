@@ -3,6 +3,7 @@ import os
 
 from ops.deployment_recovery import (
     candidate_dropin,
+    main as deployment_recovery_main,
     recovery_decision,
     reconcile_live,
     write_transaction,
@@ -135,6 +136,34 @@ def test_checkpoint_is_atomic_private_and_round_trips(tmp_path):
     assert json.loads(target.read_text()) == record
     assert os.stat(target).st_mode & 0o777 == 0o600
     assert list(target.parent.iterdir()) == [target]
+
+
+def test_checkpoint_rejects_mismatched_route_inventory(tmp_path):
+    target = str(tmp_path / "deployment.json")
+    base = ["checkpoint", "--path", target, "--stage", "prepared",
+            "--previous-pid", "1499",
+            "--previous-executable", "/releases/rollback/venv/bin/python",
+            "--previous-release-id", "rollback-release",
+            "--candidate-release-id", "candidate-release",
+            "--expected-route", "jev", "--expected-route", "meta"]
+    assert deployment_recovery_main(base) == 0
+    # Identical route set (any order) advances the stage.
+    drained = ["checkpoint", "--path", target, "--stage", "drained",
+               "--previous-pid", "1499",
+               "--previous-executable", "/releases/rollback/venv/bin/python",
+               "--previous-release-id", "rollback-release",
+               "--candidate-release-id", "candidate-release",
+               "--expected-route", "meta", "--expected-route", "jev"]
+    assert deployment_recovery_main(drained) == 0
+    # A changed route set fails closed and leaves the checkpoint intact.
+    mismatched = ["checkpoint", "--path", target, "--stage",
+                  "candidate_override_written", "--previous-pid", "1499",
+                  "--previous-executable", "/releases/rollback/venv/bin/python",
+                  "--previous-release-id", "rollback-release",
+                  "--candidate-release-id", "candidate-release",
+                  "--expected-route", "jev"]
+    assert deployment_recovery_main(mismatched) == 1
+    assert json.loads(open(target).read())["stage"] == "drained"
 
 
 def test_next_candidate_override_replaces_stale_environment_and_execstart():
