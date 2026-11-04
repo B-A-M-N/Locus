@@ -797,7 +797,12 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
             elif path == "/api/auth":
                 self._send_local_json(200, {"authenticated": _valid_session(self.headers)})
             elif path == "/api/live":
-                self._send_local_json(200, live_publisher.refresh_once())
+                # Serve the shared publisher's fresh snapshot; only a
+                # stale/missing snapshot triggers one coalesced refresh.
+                # Per-request refresh_once() would re-query the gateway
+                # and re-advance telemetry indexing for every fallback
+                # poll during an SSE outage.
+                self._send_local_json(200, live_publisher.latest_or_refresh())
             elif path == "/api/events":
                 self._serve_live_events()
             elif path == "/api/status":

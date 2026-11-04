@@ -401,6 +401,39 @@ class DashboardProxyTests(unittest.TestCase):
         self.assertGreater(second["sequence"], first["sequence"])
         self.assertLessEqual(publisher.client_count, 2)
 
+    def test_live_fallback_reuses_fresh_shared_snapshot_and_coalesces_stale_refresh(self):
+        import threading
+        import time
+        from gateway.dashboard_live import DashboardLivePublisher
+
+        calls = []
+        def snapshot():
+            calls.append(1)
+            return {"schema_version": 1, "dashboard_connected": True,
+                    "gateway_connected": True, "telemetry_current": True}
+
+        publisher = DashboardLivePublisher(snapshot, interval=10.0)
+        self.addCleanup(publisher.close)
+        first = publisher.latest_or_refresh()
+        second = publisher.latest_or_refresh()
+        self.assertEqual(first["sequence"], second["sequence"])
+        self.assertEqual(len(calls), 1)
+        # Stale latest triggers exactly one refresh even for concurrent
+        # fallback callers.
+        with publisher._condition:
+            publisher._latest["generated_at"] = time.time() - 100
+        results = []
+        threads = [threading.Thread(
+            target=lambda: results.append(
+                publisher.latest_or_refresh()["sequence"]))
+            for _ in range(5)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(set(results), {first["sequence"] + 1})
+
     def test_gateway_status_key_is_not_a_dashboard_password_and_login_is_throttled(self):
         import json
         from urllib.request import Request

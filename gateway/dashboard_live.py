@@ -43,21 +43,52 @@ class DashboardLivePublisher:
                 target=self._run, name="locus-dashboard-live", daemon=True)
             self._thread.start()
 
+    def _build_snapshot(self) -> Dict[str, Any]:
+        try:
+            value = self._snapshot()
+            if not isinstance(value, dict):
+                value = {"dashboard_connected": True,
+                         "gateway_connected": False,
+                         "telemetry_current": False}
+        except Exception:
+            value = {"dashboard_connected": True,
+                     "gateway_connected": False,
+                     "telemetry_current": False,
+                     "error": "live_snapshot_unavailable"}
+        return value
+
     def refresh_once(self) -> Dict[str, Any]:
         """Build a current snapshot for the polling fallback or first event."""
         with self._refresh_lock:
+            return self._publish(self._build_snapshot())
+
+    def latest_or_refresh(self, max_age_seconds: float = 2.0) -> Dict[str, Any]:
+        """Serve the shared latest snapshot when fresh, else refresh once.
+
+        HTTP fallback clients must not each re-query the gateway and
+        re-advance telemetry indexing when the shared publisher already
+        has a sufficiently fresh snapshot. Concurrent stale callers are
+        coalesced into one refresh by the refresh lock double-check.
+        """
+        def fresh(value: Optional[Dict[str, Any]]) -> bool:
+            if value is None:
+                return False
             try:
-                value = self._snapshot()
-                if not isinstance(value, dict):
-                    value = {"dashboard_connected": True,
-                             "gateway_connected": False,
-                             "telemetry_current": False}
-            except Exception:
-                value = {"dashboard_connected": True,
-                         "gateway_connected": False,
-                         "telemetry_current": False,
-                         "error": "live_snapshot_unavailable"}
-            return self._publish(value)
+                return (time.time() - float(value.get("generated_at") or 0)
+                        <= max_age_seconds)
+            except (TypeError, ValueError):
+                return False
+
+        with self._condition:
+            latest = self._latest
+            if fresh(latest):
+                return dict(latest)  # type: ignore[arg-type]
+        with self._refresh_lock:
+            with self._condition:
+                latest = self._latest
+                if fresh(latest):
+                    return dict(latest)  # type: ignore[arg-type]
+            return self._publish(self._build_snapshot())
 
     def _publish(self, value: Dict[str, Any]) -> Dict[str, Any]:
         with self._condition:
