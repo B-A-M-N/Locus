@@ -153,6 +153,13 @@ provider inference or invent a substitute model.
   attribution category per logical request. Provider failures, client
   disconnects, uncertain execution, precommit failures, delivery failures,
   admission denials, verified success, and unknown outcomes remain distinct.
+- Batch jobs are owned by `gateway/batch/` for durable job state, caller
+  ownership, idempotent submission, cancellation, and result projection.
+  Gateway-managed batch execution must reuse the existing request authorization,
+  target binding, admission, provider dispatch, and accounting owners; it must
+  not create a second provider-routing or retry policy. Dashboard job controls
+  remain status-credential gated and observational except for explicit
+  cancellation.
 - Required generation-publication effects run after the manager/runtime swap.
   If health activation or route-set synchronization fails, retain the
   installed generation but block new dispatch and report readiness as 503

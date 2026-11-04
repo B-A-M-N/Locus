@@ -43,6 +43,21 @@ must not duplicate that state.
 - The `max_input_tokens_per_request` quota is a pre-dispatch ceiling. Resolve
   it from the authenticated principal after executable target binding; never
   infer it from a caller-supplied label in authenticated mode.
+- A Locus application key is a caller credential for one existing configured
+  client identity. Verify it through the verifier-only client-key store, then
+  apply that identity's current permissions and quotas on every request. Its
+  route scope is checked before body processing and must remain an explicitly
+  configured production environment; staging is excluded. Revalidate grants
+  at issuance and rotation. Application-key failures must not become
+  cooperative identity, and a store outage must remain distinguishable from
+  an invalid key.
+- Gateway authentication headers and `Authorization: Bearer locus_...` belong
+  to Locus. Ordinary provider Bearer credentials belong to upstream auth and
+  must not participate in Locus identity conflict checks. Conflicting explicit
+  Locus credentials or a Locus bearer that disagrees with an explicit Locus
+  credential fail before dispatch. Strip Locus keys from every outbound path,
+  including legacy provider-key passthrough. The operator status credential
+  remains separate from all inference client keys.
 
 ## Verification
 
