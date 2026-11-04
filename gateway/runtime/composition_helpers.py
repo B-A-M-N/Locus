@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any, Dict
+from typing import Any, Dict, Mapping
 
 from gateway.admission import AdmissionController
 from gateway.config import (
@@ -107,8 +107,15 @@ _SECRET_DECLARATION_KEYS = frozenset({
 
 
 def _scrub_declared(value: Any) -> Any:
-    """Recursively copy declared-table data minus secret material."""
-    if isinstance(value, dict):
+    """Recursively copy declared-table data minus secret material.
+
+    Every Mapping is handled, not just ``dict``: the installed configuration
+    is deeply frozen, so a nested table such as ``client_quotas`` arrives as
+    a ``MappingProxyType`` -- a Mapping that is NOT a dict. Copying only
+    ``dict`` would leave those proxies in the manifest, and the startup
+    receipt would fail to serialize them.
+    """
+    if isinstance(value, Mapping):
         scrubbed = {}
         for key, item in value.items():
             lowered = str(key).lower()
@@ -321,7 +328,7 @@ def admission_policy_snapshot(controllers: Dict[str, AdmissionController]) -> di
             "effective_account_limit": (
                 budget.effective_account_limit(account)
                 if budget is not None else None),
-            "client_quotas": dict(
+            "client_quotas": _scrub_declared(
                 getattr(config, "client_quotas", {}) or {}),
             "shared_global": (budget.config.max_concurrent_global
                               if budget is not None else None),

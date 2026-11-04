@@ -315,13 +315,18 @@ def _validate_environment_config(config: GatewayConfig, environment: str) -> Non
     # override can flip a single environment to authenticated even when the base
     # is cooperative with no credentials -- which would otherwise reject every
     # request at runtime with no credential ever accepted.
+    # A Locus-issued application key is an equally valid credential source: the
+    # base validation already accepts the client-key store INSTEAD of
+    # LOCUS_CLIENT_CREDENTIALS, so requiring only the static credential list
+    # here would refuse to start a key-store-only deployment.
     if (
         config.client_identity_mode == "authenticated"
         and not config.client_credentials
+        and not config.client_key_store_path
     ):
         raise ValueError(
             f"environment={environment} client_identity_mode='authenticated' "
-            "requires LOCUS_CLIENT_CREDENTIALS"
+            "requires LOCUS_CLIENT_CREDENTIALS or LOCUS_CLIENT_KEY_STORE"
         )
 
 
