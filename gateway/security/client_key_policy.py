@@ -15,8 +15,17 @@ from gateway.config import route_provider
 
 
 def application_key_grant_error(config, name: str,
-                                environments: Iterable[str]) -> str:
-    """Return a safe reason when an app key lacks explicit scoped grants."""
+                                environments: Iterable[str],
+                                applications: Iterable[str] = ()) -> str:
+    """Return a safe reason when an app key lacks explicit scoped grants.
+
+    ``applications`` names the applications a SHARED credential fronts. A
+    shared credential owns ONE shared principal and ONE shared quota bucket
+    under its own ``name``, so it needs its own explicit grants, and every
+    application it fronts must itself be a configured client with explicit
+    grants: a shared secret must never become a way to reach an application
+    that has no grants of its own.
+    """
     permissions = getattr(config, "client_permissions", {}) or {}
     raw_grants = permissions.get(name)
     if not raw_grants:
@@ -79,4 +88,20 @@ def application_key_grant_error(config, name: str,
             break
     if not bounded:
         return "application keys require at least one nonzero client quota"
+
+    # A shared credential fronts real applications. Each one must be a
+    # configured client with its own explicit grants and quota, so sharing a
+    # secret can never widen an application's access beyond what that
+    # application already holds. An APPLICATION credential names only itself
+    # and is not subject to this check.
+    served = tuple(application for application in tuple(applications or ())
+                   if application != name)
+    for application in served:
+        if not permissions.get(application):
+            return ("shared credentials require every served application to "
+                    "have explicit client permissions")
+        application_quotas = quotas.get(application)
+        if not isinstance(application_quotas, Mapping) or not application_quotas:
+            return ("shared credentials require every served application to "
+                    "have an explicit client quota")
     return ""

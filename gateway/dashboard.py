@@ -851,12 +851,17 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                     action = path.rsplit("/", 1)[-1]
                     required = {"name"} if action in ("rotate", "revoke") else None
                     if action == "create":
-                        if (set(data) - {"name", "environments"}
+                        if (set(data) - {"name", "environments", "applications"}
                                 or not isinstance(data.get("name"), str)
                                 or ("environments" in data and
                                     (not isinstance(data["environments"], list)
                                      or any(not isinstance(v, str)
-                                            for v in data["environments"])))):
+                                            for v in data["environments"])))
+                                or ("applications" in data and
+                                    (not isinstance(data["applications"], list)
+                                     or not data["applications"]
+                                     or any(not isinstance(v, str)
+                                            for v in data["applications"])))):
                             raise ValueError("invalid application key request")
                     elif action in ("rotate", "revoke"):
                         if (set(data) != required
