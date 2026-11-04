@@ -10,6 +10,143 @@ route configuration.
 Current release status, qualification evidence, and the operator activation
 boundary are recorded in `docs/production-convergence-report.md`.
 
+## Documentation map
+
+- [Architecture](docs/ARCHITECTURE.md) — components, ownership, and request flow
+- [Getting started](docs/GETTING_STARTED.md) — clean-checkout setup and first run
+- [Configuration](docs/CONFIGURATION.md) — where settings live and how to verify them
+- [Usage](docs/USAGE.md) — operator CLI, API dialects, and worked examples
+- [Development](docs/DEVELOPMENT.md) — local workflow, impact groups, and debugging
+- [Testing](docs/TESTING.md) — suites, qualification, and what a pass proves
+- [Limitations](docs/LIMITATIONS.md) — known constraints and unsupported scenarios
+- [Troubleshooting](docs/TROUBLESHOOTING.md) — common failures and remedies
+- [Full index](docs/README.md) — every document in the repository, current and historical
+
+The configuration table in [Configuration](#configuration) below is the
+canonical reference for `LOCUS_*` settings and their defaults; the docs
+above link to it instead of copying it, so there is one source of truth.
+
+## Submission summary
+
+Locus is the production control plane for a local AI engineering stack: it
+coordinates many coding agents on one machine, isolates provider credentials
+and quotas, protects fragile upstream inference behind bounded admission, and
+records content-free evidence for every settled request. It is built to be
+reviewed: every behavior is pinned by tests, every release is qualified on
+the exact commit that ships, and the dashboard shows live capacity and
+history without exposing prompts or credentials.
+
+What judges can run in minutes:
+
+```bash
+# 1. Install (isolated venv, standard-library-only core)
+python3 -m venv ~/.local/share/locus/venv
+~/.local/share/locus/venv/bin/python -m pip install /path/to/Locus
+export PATH="$HOME/.local/share/locus/venv/bin:$PATH"
+
+# 2. Full test suite (evidence, not a claim)
+PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider
+
+# 3. Start locally and observe
+locus start
+locus status
+locus dashboard   # http://127.0.0.1:18800
+locus stop
+```
+
+The qualification harness is deterministic and reproducible:
+
+```bash
+python3 ops/qualify.py --profile candidate --no-reuse
+python3 ops/qualify.py --profile endurance --endurance-check mixed-provider-soak --endurance-check cancellation --endurance-check resource-leak --no-reuse
+python3 ops/probe_isolated_readiness.py --release-root ~/.local/share/locus/releases/<release-id>
+```
+
+## Meta technology usage
+
+Locus ships a Meta provider surface alongside its other adapters:
+
+- **`Meta` adapter** (`gateway/providers/meta.py`) — Meta's OpenAI-compatible
+  chat-completions surface (`https://api.meta.com/v1`, bearer auth). It is a
+  first-class adapter, not a special case: it inherits the shared
+  `OpenAICompatibleAdapter` stream/error/usage parsing, declares its own
+  terminal-event vocabulary, and registers under `meta` with its own
+  provider identity so health, limits, and accounting stay separate from
+  every other route.
+- **Substantive contribution:** Meta is not a token passthrough. Requests
+  bound to the Meta environment flow through the same admission, retry,
+  circuit-breaker, and usage-evidence owners as every other route, so a
+  Meta outage degrades one route instead of every client, and Meta usage is
+  recorded with the same reported-vs-estimated provenance discipline.
+- **Routing evidence:** `tests` cover Meta URL composition, bearer auth,
+  capability refusal, error classification, and streamed text/tool/usage —
+  see `test_gateway_providers_meta.py`.
+
+## Integrated architecture
+
+Locus is the local inference gateway and control plane. It owns request
+admission, provider routing, credential selection, stream delivery, usage and
+failure accounting, and operational status. Providers own inference. Locus is
+deliberately not a model selector or an autonomous orchestration agent.
+
+```text
+ coding agents (Claude Code, Codex, OpenCode, Hermes, ...)
+        |  OpenAI / Anthropic / Responses dialects
+        v
+      Locus  -- admission (shared budgets, per-client fairness,
+        |      per-model pacing, 429/5xx + latency + circuit policy)
+        |      routing to provider/account/model targets
+        |      credential isolation (one key per provider/account)
+        |      stream delivery + terminal-outcome evidence
+        v
+   provider adapters (FreeInference, Anthropic, OpenRouter, Meta,
+   NVIDIA NIM, Gemini, Bedrock, Groq, Cerebras, 20+ hosted adapters)
+        |
+        v
+      providers (inference)
+```
+
+Related components in the same stack (separate repositories): the operator
+dashboard ships inside this repository (`gateway/dashboard*.py`, served on
+`127.0.0.1:18800`); the runaway guard is a pinned sibling project
+(`runaway_guard`, version + commit pinned, byte-reproducible wheel). There is
+no umbrella repository to link yet — when one exists, it will be linked here
+alongside per-component deep links.
+
+## Demonstrated vs experimental
+
+**Demonstrated (tested and qualified on the shipped commit):**
+
+- Shared admission with per-client fairness, per-model pacing, 429/5xx
+  circuit-breaking, gateway-owned bounded retries, and UNCERTAIN instead of
+  replay for ambiguous outcomes.
+- OpenAI-compatible, Anthropic Messages, and Responses dialects; SSE
+  streaming with text/tool/reasoning/usage and `[DONE]`; in-stream errors
+  never count as terminal.
+- 21 hosted OpenAI-compatible aggregator adapters (OpenCode Zen/Go, Kilo,
+  Cline, Gemini, Bedrock, Groq, Cerebras, and more) plus Meta, OpenRouter,
+  NVIDIA NIM, and Anthropic — each with URL/auth/error/stream/usage tests.
+- Gateway-managed batch execution dispatched through admission control
+  (select route → execute → recorded results), with cross-provider
+  authorization tests and restart reconciliation to UNCERTAIN.
+- Operations dashboard with live SSE, polling fallback, telemetry that only
+  reports current when the index has actually caught up, and honest
+  PENDING/UNCERTAIN labels.
+- Full candidate qualification + endurance (mixed-provider soak,
+  cancellation, resource-leak) on the exact shipped commit; staged immutable
+  release with isolated-readiness probe.
+
+**Experimental / incomplete (documented as such, never claimed as
+production):**
+
+- Batch budget enforcement does not exist — positive `LOCUS_BATCH_BUDGET_USD`
+  is rejected instead of being advertised as enforced.
+- Native provider batch delegation fails closed where the provider does not
+  declare native batch support.
+- Connection reuse is opt-in and disabled by default.
+- Telemetry retention is an explicit host log-rotation policy; there is no
+  built-in retention pruner.
+
 ## Architecture
 
 ```
@@ -55,6 +192,20 @@ The Jev route accepts the typed Jev request schema and forwards to
 environment with provider `openrouter`; its managed OpenRouter credential is
 scoped to `LOCUS_JEV_API_KEY`. Gateway client identity is separate from that
 upstream credential.
+
+## Requirements
+
+- Python 3.9 or newer (`requires-python = ">=3.9"` in `pyproject.toml`). The
+  gateway core imports only the Python standard library, so no third-party
+  package is needed to run it.
+- A POSIX-like local machine. Locus binds to loopback (`127.0.0.1`) by
+  default and uses a Unix control socket for operator commands.
+- Optional, only if you use them: `cryptography` and `keyring` for
+  encrypted-at-rest credentials (`pip install '.[credentials]'`), `tomli` on
+  Python below 3.11 for TOML config files (`pip install '.[toml]'`), and
+  `pytest` for the test suite (`pip install '.[dev]'`).
+- An upstream provider account and key for live inference. Setup, status,
+  and the test suite all run without one; actual completions do not.
 
 ## Quick start
 
@@ -211,7 +362,7 @@ resolver. Every default below is the value the code actually applies.
 | `LOCUS_BATCH_MAX_JOB_SIZE` | 1000 | Hard ceiling on the number of requests one batch job may carry |
 | `LOCUS_BATCH_MAX_ACTIVE_JOBS` | 4 | Ceiling on simultaneous active (pending/queued/running/uncertain) jobs; 0 is unlimited |
 | `LOCUS_BATCH_SCHEDULING_PRIORITY` | 2 | Admission priority the gateway-managed executor uses per request (0=primary .. 2=background, 3=lowest) so batch work yields to interactive traffic |
-| `LOCUS_BATCH_BUDGET_USD` | 0 | Optional spend ceiling in USD; 0 is unbounded. Enforced locally against a real price; billed cost is only ever booked against KNOWN pricing |
+| `LOCUS_BATCH_BUDGET_USD` | 0 | Not enforced. Positive values are rejected at reload because batch has no budget enforcement path; 0 is the only accepted value. |
 | `LOCUS_BATCH_RETENTION_SECONDS` | 0 | Retention window for terminal (completed/cancelled/failed) jobs before a list/read prunes them; 0 keeps them indefinitely |
 | `LOCUS_BATCH_CLIENT_PERMISSIONS` | (empty) | Per-client batch allow/deny grants as `name:allow,name:deny`; `deny` rejects a client's submissions even when batch is enabled |
 | `LOCUS_BATCH_PROVIDER_PERMISSIONS` | (empty) | Per-provider batch allow/deny grants as `name:allow,name:deny`; `deny` rejects submissions against that provider |
@@ -1555,7 +1706,80 @@ without queue-entry evidence remain unknown.
 
 Circuits and cooldowns recover as their configured probe and expiry windows allow.
 
+## Repository structure
+
+    gateway/          The gateway itself (see docs/ARCHITECTURE.md)
+      runtime/        Request lifecycle, entry point, operator CLI, HTTP delivery
+      admission*.py   Bounded admission, queueing, reservations, release accounting
+      providers/      Provider adapters (FreeInference, Anthropic, OpenRouter,
+                      Meta, NVIDIA NIM, Gemini, Bedrock, Groq, Cerebras, ...)
+      router/         Destination selection and fallback rules
+      credentials/    Managed credentials, client API keys, rotation, isolation
+      security/       Caller identity, authorization, secret handling
+      accounting/     Usage provenance, budgets, settlement, SQLite records
+      observability/  Content-free request evidence and redaction
+      batch/          Gateway-managed batch jobs
+      control/        Authenticated local operator control plane
+    ops/              Qualification, release staging, probes, packaging checks
+    benchmarks/       Synthetic transport/throughput benchmarks and their
+                      recorded results (labelled synthetic; see Performance)
+    verify/           Standalone acceptance checks (not shipped in the wheel)
+    docs/             Current documentation (see docs/README.md). Historical
+                      audits, ledgers, and qualification reports that live at
+                      the repository root or in audit/ and release-candidates/
+                      are preserved as evidence and are not current docs.
+    deploy/           systemd unit snippets
+    test_*.py         Test suite, at the root by design: the packaging
+                      contract ships the gateway package only (see
+                      pyproject.toml), and ops/test_impact.py plus the
+                      qualification harness select these files by name.
+                      Moving them would break both, so they stay at the root.
+    locus_gateway.py  Canonical entry point; fi_gateway.py is a compatibility
+                      shim. Both delegate to gateway/runtime/entrypoint.py.
+
+## Performance
+
+No live latency or throughput claim is made in this README. Two kinds of
+measurement exist and must not be confused:
+
+- **Synthetic benchmarks** (`benchmarks/benchmark_*.py`, results in
+  `benchmarks/results/`): local fixtures only. They qualify transport and
+  admission behavior, not real provider latency.
+- **Live comparison** (`benchmarks/compare_fi_latency.py`): sends one direct
+  provider request and one through the local gateway, consumes inference
+  quota, and prints timings only. Run it only for an explicitly authorized,
+  bounded canary (see docs/TESTING.md).
+
+Per-request gateway phase evidence (admission wait, transport setup, first
+byte, first semantic output, total duration) is recorded in request
+evidence; prefer repeated comparable samples over a single
+direct-versus-gateway difference, which conflates upstream variation.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the short version and
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for the full workflow.
+`AGENTS.md` (and `gateway/AGENTS.md` within its subtree) is the binding
+engineering contract for changes and must be followed.
+
+## Licensing
+
+No `LICENSE` file ships with this repository yet, so no open-source license
+is granted by this checkout. If you plan to use or redistribute Locus,
+confirm licensing with the maintainer before doing so. See
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Security reporting
+
+See [SECURITY.md](SECURITY.md). In short: Locus is a loopback control
+plane that brokers provider credentials, so treat credential-bearing
+configuration as sensitive, never paste real keys into issues or logs,
+and report suspected vulnerabilities privately to the maintainer rather
+than opening a public issue.
+
 ## Running tests
+
+Full methodology and qualification profiles: [docs/TESTING.md](docs/TESTING.md).
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider

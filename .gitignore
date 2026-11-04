@@ -41,3 +41,18 @@ venv/
 *.swp
 .DS_Store
 .worktrees/
+
+# Local gateway state and databases. Admission, ledger, and credential
+# metadata live outside the repository in the operator state directory;
+# anything matching these patterns inside a checkout is local runtime
+# output, not source.
+.locus/
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# Coverage artifacts beyond the summary file.
+.coverage.*
+coverage.xml
