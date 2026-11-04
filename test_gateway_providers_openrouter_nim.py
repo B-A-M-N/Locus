@@ -196,6 +196,18 @@ class TestOpenRouterUrls(unittest.TestCase):
             "questions": {"choice": {"type": "choice"}},
         })
 
+    def test_jev_latest_alias_is_canonicalized_for_openrouter(self):
+        request = self.adapter.build_request(
+            CanonicalRequest(endpoint="decisions", payload={
+                "model": "typesafe/jev-latest",
+                "state": {"candidate": "A"},
+                "questions": [{"id": "choice", "type": "choice"}],
+            }),
+            ProviderTarget(base_url="https://openrouter.ai/api/v1"),
+            CREDENTIAL,
+        )
+        self.assertEqual(json.loads(request.body)["model"], "~typesafe/jev-latest")
+
     def test_jev_decisions_strip_openrouter_api_v1_base_prefix(self):
         request = self.adapter.build_request(
             CanonicalRequest(endpoint="decisions", payload={

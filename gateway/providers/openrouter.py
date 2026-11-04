@@ -369,7 +369,11 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
                     feature="payload",
                 )
             payload["questions"] = _normalize_jev_questions(payload.get("questions"))
-            payload["model"] = model
+            payload["model"] = (
+                "~typesafe/jev-latest"
+                if model == "typesafe/jev-latest"
+                else model
+            )
             body = serialize_json(payload)
             headers = self._headers(
                 target, credential, body=body,

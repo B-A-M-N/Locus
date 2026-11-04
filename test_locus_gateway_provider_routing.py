@@ -473,7 +473,7 @@ class TestTwoProvidersOneProcess(ProviderRoutingTestCase):
             )
             self.assertNotIn("x-fi-gateway-credential", hit["headers"])
             forwarded = json.loads(hit["body"])
-            self.assertEqual(forwarded["model"], "typesafe/jev-latest")
+            self.assertEqual(forwarded["model"], "~typesafe/jev-latest")
             self.assertEqual(list(forwarded["questions"]), ["question-alpha"])
             self.assertEqual(
                 forwarded["questions"]["question-alpha"]["type"], "choice"
