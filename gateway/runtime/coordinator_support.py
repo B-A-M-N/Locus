@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from gateway.admission_route_state import CIRCUIT_PROBE_RECHECK_FLOOR_SECONDS
 from gateway.runtime.context import AdmissionRejection
 
 @dataclass(frozen=True)
@@ -154,8 +155,30 @@ def map_admission_rejection(diagnostic: Any,
     rate_limited = reason == "rate_limit_backoff"
     circuit_open = reason == "provider_circuit_open"
     model_paused = reason == "model_paused"
-    retry_after = max(
-        1, int(float(diagnostic.get("retry_after_seconds", 0)) + 0.999))
+    raw_retry = float(diagnostic.get("retry_after_seconds", 0) or 0.0)
+    retry_after = max(1, int(raw_retry + 0.999))
+    # An outstanding recovery probe has no knowable completion time, so the
+    # gateway cannot promise an instant. It still owes the caller a usable
+    # hint, and the hint must not be the fabricated one-second value: a
+    # client that obeys a one-second Retry-After against a route that cannot
+    # admit it for minutes turns one blocked route into a retry storm.
+    #
+    # A KNOWN deadline is the one case where the advertised instant is a
+    # promise the gateway keeps -- the circuit will attempt its probe then --
+    # so that value is published exactly. Every other circuit rejection,
+    # INCLUDING one whose diagnostic carries no typed signal at all, falls
+    # back to the bounded recheck floor. Absent evidence of a keepable
+    # schedule must never be read as "come back in one second".
+    #
+    # The admission owner owns the floor value; this mapping only refuses
+    # to advertise less than that floor.
+    circuit_deadline_known = bool(
+        diagnostic.get("circuit_retry_deadline_known", False))
+    if circuit_open and not circuit_deadline_known:
+        retry_after = max(
+            int(CIRCUIT_PROBE_RECHECK_FLOOR_SECONDS),
+            int(raw_retry + 0.999),
+        )
     model_rate_limited = (
         model_paused and diagnostic.get("model_pause_reason") == "429")
     upstream_rate_limited = rate_limited or model_rate_limited

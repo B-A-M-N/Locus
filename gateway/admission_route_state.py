@@ -8,6 +8,41 @@ from dataclasses import dataclass
 
 from gateway.config import GatewayConfig
 
+#: Circuit retry signalling vocabulary. These are wire-visible strings; a
+#: client reads them to tell a KNOWN recovery deadline from an UNKNOWN one.
+CIRCUIT_RETRY_OPEN = "provider_circuit_open"
+CIRCUIT_RETRY_PROBE_IN_FLIGHT = "provider_circuit_probe_in_flight"
+
+#: The shortest interval the gateway will advertise while a recovery probe is
+#: outstanding. One second is not a hint, it is a lie that callers obey in a
+#: tight loop: the outstanding probe may run for minutes, and the caller
+#: re-submitting every second turns one blocked route into a retry storm.
+#: This is a FLOOR on how often a caller should ask, not a promise that the
+#: route will admit anyone then.
+CIRCUIT_PROBE_RECHECK_FLOOR_SECONDS = 5.0
+
+
+@dataclass(frozen=True)
+class CircuitRetrySignal:
+    """What the gateway can honestly say about retrying a blocked route.
+
+    ``not_before`` is the instant a caller should re-check. ``deadline_known``
+    is False when that instant is a bounded recheck floor rather than a
+    scheduled recovery deadline -- the two must never be conflated, because
+    only the second one promises that admission will succeed then.
+
+    The floor does NOT grow with how long the probe has been running. A
+    growing floor would postpone the caller's re-check further every time it
+    asks, which delays noticing that the probe actually succeeded: the
+    recovery latency would then be bounded by the floor instead of by the
+    provider. The floor is a rate limit on the caller, so it is a constant.
+    """
+
+    not_before: float
+    deadline_known: bool
+    state: str
+
+
 #: Maximum length and retained prefix for model-state keys.
 MAX_MODEL_KEY_LENGTH = 128
 MODEL_KEY_PREFIX_LENGTH = 64
@@ -131,6 +166,36 @@ class RouteCircuit:
     def cancel_attempt(self, now: float):
         """Compatibility alias for releasing a cancelled half-open probe."""
         self.release_probe(now)
+
+    def retry_signal(self, now: float) -> CircuitRetrySignal:
+        """Describe what a blocked caller may be told about retrying this route.
+
+        Two conditions share the ``provider_circuit_open`` rejection reason
+        and must never be conflated:
+
+        * OPEN with a scheduled recovery deadline. ``next_probe_at`` is a
+          real instant at which this circuit will attempt a probe, so the
+          deadline is KNOWN and the caller can be told exactly when to come
+          back.
+        * HALF_OPEN with every probe slot occupied. The outstanding probe's
+          completion time is unknown -- it finishes on its own schedule, not
+          ours, and it may succeed or fail. There is no deadline to publish,
+          only a floor on how often the caller should ask, so the deadline is
+          reported as UNKNOWN.
+        """
+        if (self.state == "HALF_OPEN"
+                and self.half_open_probes
+                >= self.config.circuit_breaker_probe_max):
+            return CircuitRetrySignal(
+                not_before=now + CIRCUIT_PROBE_RECHECK_FLOOR_SECONDS,
+                deadline_known=False,
+                state=CIRCUIT_RETRY_PROBE_IN_FLIGHT,
+            )
+        return CircuitRetrySignal(
+            not_before=max(now, self.next_probe_at),
+            deadline_known=True,
+            state=CIRCUIT_RETRY_OPEN,
+        )
 
     def record_success(self, now: float):
         self.last_success_at = now

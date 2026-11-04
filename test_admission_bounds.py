@@ -13,6 +13,7 @@ from gateway.admission import (
     MAX_TRACKED_CLIENTS,
     MAX_TRACKED_MODELS,
 )
+from gateway.admission_route_state import CIRCUIT_PROBE_RECHECK_FLOOR_SECONDS
 from gateway.config import GatewayConfig
 
 
@@ -127,7 +128,23 @@ class TestCircuitAdmissionDeadline(unittest.TestCase):
             self.assertEqual(
                 second_diagnostic["rejection_reason"], "provider_circuit_open"
             )
-            self.assertEqual(second_diagnostic["retry_after_seconds"], 1.0)
+            # The outstanding probe has no knowable completion time, so the
+            # gateway advertises a bounded recheck floor, never a schedule.
+            self.assertEqual(
+                second_diagnostic["circuit_retry_state"],
+                "provider_circuit_probe_in_flight",
+            )
+            self.assertFalse(
+                second_diagnostic["circuit_retry_deadline_known"]
+            )
+            self.assertEqual(
+                second_diagnostic["retry_after_seconds"],
+                CIRCUIT_PROBE_RECHECK_FLOOR_SECONDS,
+            )
+            # A one-second hint is the lie that produced the retry storm.
+            self.assertGreater(
+                second_diagnostic["retry_after_seconds"], 1.0
+            )
             self.assertEqual(controller.get_status()["queued"], 0)
             self.assertEqual(route.half_open_probes, 1)
         finally:
@@ -152,13 +169,237 @@ class TestCircuitAdmissionDeadline(unittest.TestCase):
 
             self.assertIsNone(ticket)
             self.assertEqual(diagnostic["rejection_reason"], "provider_circuit_open")
-            self.assertEqual(diagnostic["retry_after_seconds"], 1.0)
             self.assertEqual(
-                diagnostic["retry_not_before_monotonic"], clock.now + 1.0
+                diagnostic["retry_after_seconds"],
+                CIRCUIT_PROBE_RECHECK_FLOOR_SECONDS,
             )
+            self.assertEqual(
+                diagnostic["retry_not_before_monotonic"],
+                clock.now + CIRCUIT_PROBE_RECHECK_FLOOR_SECONDS,
+            )
+            # The stale OPEN deadline must not be published as a schedule.
+            self.assertFalse(diagnostic["circuit_retry_deadline_known"])
+            self.assertEqual(
+                diagnostic["circuit_retry_state"],
+                "provider_circuit_probe_in_flight",
+            )
+            # The gateway cannot prove the cooldown outlives the budget when
+            # the probe's completion time is unknown.
+            self.assertFalse(diagnostic["cooldown_exceeds_retry_budget"])
             self.assertEqual(controller.get_status()["queued"], 0)
             readiness = controller.retry_readiness("client-b", 1, "m")
-            self.assertEqual(readiness["retry_after_seconds"], 1.0)
+            self.assertEqual(
+                readiness["retry_after_seconds"],
+                CIRCUIT_PROBE_RECHECK_FLOOR_SECONDS,
+            )
+            self.assertFalse(readiness["circuit_retry_deadline_known"])
+        finally:
+            controller.close()
+
+    def test_open_circuit_publishes_its_scheduled_probe_deadline(self):
+        """A KNOWN recovery deadline stays an exact, keepable schedule."""
+        clock = self.Clock(now=140.0)
+        controller = AdmissionController(
+            _config(circuit_breaker_probe_max=1), clock=clock,
+        )
+        try:
+            route = controller._route("m")
+            route.state = "OPEN"
+            route.next_probe_at = 165.0
+            diagnostic = {}
+
+            ticket = controller.request_admission(
+                client="client-b", priority=1, timeout=25.0, model="m",
+                result_diagnostic=diagnostic,
+            )
+
+            self.assertIsNone(ticket)
+            self.assertEqual(diagnostic["rejection_reason"], "provider_circuit_open")
+            self.assertEqual(diagnostic["retry_after_seconds"], 25.0)
+            self.assertTrue(diagnostic["circuit_retry_deadline_known"])
+            self.assertEqual(
+                diagnostic["circuit_retry_state"], "provider_circuit_open"
+            )
+            self.assertTrue(diagnostic["cooldown_exceeds_retry_budget"])
+            readiness = controller.retry_readiness("client-b", 1, "m")
+            self.assertEqual(readiness["retry_after_seconds"], 25.0)
+            self.assertTrue(readiness["circuit_retry_deadline_known"])
+        finally:
+            controller.close()
+
+    def test_recheck_floor_does_not_grow_with_probe_age(self):
+        """A long-running probe must not push the caller's re-check later.
+
+        A floor that grew with probe age would postpone every re-check
+        further, so recovery latency would be bounded by the floor rather
+        than by the provider. The floor is a rate limit on the caller, so
+        it stays constant.
+        """
+        clock = self.Clock(now=140.0)
+        controller = AdmissionController(
+            _config(circuit_breaker_probe_max=1), clock=clock,
+        )
+        try:
+            route = controller._route("m")
+            route.state = "HALF_OPEN"
+            route.next_probe_at = 130.0
+            route.half_open_probes = 1
+
+            first = {}
+            controller.request_admission(
+                client="client-b", priority=1, timeout=25.0, model="m",
+                result_diagnostic=first,
+            )
+            # The probe has now been outstanding for a long time.
+            clock.now = 140.0 + 600.0
+            second = {}
+            controller.request_admission(
+                client="client-c", priority=1, timeout=25.0, model="m",
+                result_diagnostic=second,
+            )
+
+            self.assertEqual(
+                second["retry_after_seconds"],
+                CIRCUIT_PROBE_RECHECK_FLOOR_SECONDS,
+            )
+            self.assertEqual(
+                second["retry_after_seconds"],
+                first["retry_after_seconds"],
+            )
+            self.assertFalse(second["circuit_retry_deadline_known"])
+        finally:
+            controller.close()
+
+    def test_cancelled_probe_releases_its_slot_and_restores_admission(self):
+        """A cancelled recovery probe must free the single probe slot."""
+        clock = self.Clock(now=140.0)
+        controller = AdmissionController(
+            _config(circuit_breaker_probe_max=1), clock=clock,
+        )
+        try:
+            route = controller._route("m")
+            route.state = "HALF_OPEN"
+            route.next_probe_at = 130.0
+            route.half_open_probes = 1
+
+            blocked = {}
+            ticket = controller.request_admission(
+                client="client-b", priority=1, timeout=25.0, model="m",
+                result_diagnostic=blocked,
+            )
+            self.assertIsNone(ticket)
+
+            # The outstanding probe is cancelled: the slot is released.
+            route.release_probe(clock.now)
+            self.assertEqual(route.half_open_probes, 0)
+
+            recovered = controller.request_admission(
+                client="client-c", priority=1, timeout=25.0, model="m",
+            )
+            self.assertIsNotNone(recovered)
+            self.assertTrue(recovered.is_set())
+            self.assertEqual(route.half_open_probes, 1)
+        finally:
+            controller.close()
+
+    def test_concurrent_callers_get_one_probe_and_bounded_floor_for_the_rest(self):
+        """Concurrent callers must not multiply probe slots or retry hints."""
+        clock = self.Clock(now=140.0)
+        controller = AdmissionController(
+            _config(circuit_breaker_probe_max=1), clock=clock,
+        )
+        try:
+            route = controller._route("m")
+            route.state = "HALF_OPEN"
+            route.next_probe_at = 130.0
+            route.half_open_probes = 1
+
+            diagnostics = []
+            tickets = []
+            for index in range(5):
+                diagnostic = {}
+                tickets.append(controller.request_admission(
+                    client="client-%d" % index, priority=1, timeout=25.0,
+                    model="m", result_diagnostic=diagnostic,
+                ))
+                diagnostics.append(diagnostic)
+
+            self.assertTrue(all(ticket is None for ticket in tickets))
+            for diagnostic in diagnostics:
+                self.assertEqual(
+                    diagnostic["rejection_reason"], "provider_circuit_open"
+                )
+                self.assertFalse(diagnostic["circuit_retry_deadline_known"])
+                self.assertEqual(
+                    diagnostic["retry_after_seconds"],
+                    CIRCUIT_PROBE_RECHECK_FLOOR_SECONDS,
+                )
+            # Probe protection is intact: still exactly one outstanding probe.
+            self.assertEqual(route.half_open_probes, 1)
+            self.assertEqual(controller.get_status()["queued"], 0)
+        finally:
+            controller.close()
+
+    def test_probe_success_closes_the_circuit_and_restores_admission(self):
+        """Actual provider recovery must still work after the signalling fix."""
+        clock = self.Clock(now=140.0)
+        controller = AdmissionController(
+            _config(circuit_breaker_probe_max=1), clock=clock,
+        )
+        try:
+            route = controller._route("m")
+            route.state = "HALF_OPEN"
+            route.next_probe_at = 130.0
+            route.half_open_probes = 1
+
+            blocked = {}
+            self.assertIsNone(controller.request_admission(
+                client="client-b", priority=1, timeout=25.0, model="m",
+                result_diagnostic=blocked,
+            ))
+
+            # The outstanding probe succeeds: the circuit closes.
+            route.release_probe(clock.now)
+            controller.report_success(model="m")
+            self.assertEqual(route.state, "CLOSED")
+
+            admitted = controller.request_admission(
+                client="client-c", priority=1, timeout=25.0, model="m",
+            )
+            self.assertIsNotNone(admitted)
+            self.assertTrue(admitted.is_set())
+        finally:
+            controller.close()
+
+    def test_failed_probe_reopens_the_circuit_with_a_known_deadline(self):
+        """A failed probe must reopen the circuit with a real schedule."""
+        clock = self.Clock(now=140.0)
+        controller = AdmissionController(
+            _config(circuit_breaker_probe_max=1), clock=clock,
+        )
+        try:
+            route = controller._route("m")
+            route.state = "HALF_OPEN"
+            route.next_probe_at = 130.0
+            route.half_open_probes = 1
+
+            route.release_probe(clock.now)
+            controller.report_5xx(status=503, model="m")
+
+            self.assertEqual(route.state, "OPEN")
+            self.assertGreater(route.next_probe_at, clock.now)
+
+            diagnostic = {}
+            self.assertIsNone(controller.request_admission(
+                client="client-c", priority=1, timeout=25.0, model="m",
+                result_diagnostic=diagnostic,
+            ))
+            # A reopened circuit has a scheduled probe: a KNOWN deadline.
+            self.assertTrue(diagnostic["circuit_retry_deadline_known"])
+            self.assertEqual(
+                diagnostic["circuit_retry_state"], "provider_circuit_open"
+            )
+            self.assertGreater(diagnostic["retry_after_seconds"], 0.0)
         finally:
             controller.close()
 

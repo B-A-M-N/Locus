@@ -33,7 +33,11 @@ from gateway.routing import (
 #: reservation, an active cooldown, or a circuit that is not CLOSED.
 MAX_MODEL_KEY_LENGTH = 128
 
-from gateway.admission_route_state import RouteCircuit, RateLimitState
+from gateway.admission_route_state import (
+    RouteCircuit,
+    CircuitRetrySignal,
+)
+
 from gateway.admission_diagnostics import AdmissionDiagnosticsMixin
 from gateway.admission_shared import (
     MAX_MODEL_KEY_LENGTH, MAX_TRACKED_MODELS, MAX_TRACKED_CLIENTS,
@@ -288,21 +292,18 @@ class AdmissionStateMixin(AdmissionDiagnosticsMixin):
         return datetime.fromtimestamp(time.time() + remaining).astimezone().isoformat()
 
     @staticmethod
-    def _circuit_retry_not_before(route: RouteCircuit, now: float) -> float:
-        """Return the earliest useful recheck time for a blocked circuit.
+    def _circuit_retry_signal(route: RouteCircuit, now: float) -> CircuitRetrySignal:
+        """Return the circuit's typed retry signal.
 
-        OPEN circuits have a scheduled probe time. A HALF_OPEN circuit with
-        all probe slots occupied has no scheduled next-probe time because its
-        existing probe is still running; advertise a one-second recheck
-        interval instead of the stale, already elapsed ``next_probe_at``.
-        This is a retry hint, not a claim that the current probe will finish
-        within one second.
+        A scheduled OPEN-circuit recovery deadline and an occupied
+        HALF_OPEN recovery probe are different facts. The first has a known
+        deadline; the second has an outstanding attempt whose completion
+        time is unknown. Advertising one second for the second case told
+        the caller "come back in a second" for a probe that may run for
+        minutes, and the caller obeyed it -- producing a retry storm against
+        a route that could not admit it. The signal keeps the two apart.
         """
-        if route.state == "HALF_OPEN" and (
-            route.half_open_probes >= route.config.circuit_breaker_probe_max
-        ):
-            return now + 1.0
-        return max(now, route.next_probe_at)
+        return route.retry_signal(now)
 
     def retry_readiness(self, client: str, priority: int, model: str = "",
                         retry_deadline: Optional[float] = None) -> Dict[str, Any]:
@@ -337,13 +338,14 @@ class AdmissionStateMixin(AdmissionDiagnosticsMixin):
                     scope = "model"
                     scope_source = state.scope_source if state else "header"
                     known_cooldown = True
+            circuit_retry_state = ""
+            circuit_retry_deadline_known = True
             if reason == "provider_circuit_open":
-                circuit_not_before = max(
-                    circuit_not_before,
-                    self._circuit_retry_not_before(route, now),
-                )
-                not_before = max(not_before, route.next_probe_at)
-                not_before = max(not_before, circuit_not_before)
+                signal = self._circuit_retry_signal(route, now)
+                circuit_retry_state = signal.state
+                circuit_retry_deadline_known = signal.deadline_known
+                circuit_not_before = max(circuit_not_before, signal.not_before)
+                not_before = max(not_before, signal.not_before)
             retry_after = max(0.0, not_before - now)
             return {
                 "rejection_reason": reason,
@@ -352,6 +354,13 @@ class AdmissionStateMixin(AdmissionDiagnosticsMixin):
                 "retry_not_before_monotonic": not_before,
                 "cooldown_not_before_monotonic": cooldown_not_before,
                 "circuit_not_before_monotonic": circuit_not_before,
+                # A KNOWN circuit deadline is a promise the gateway keeps: the
+                # circuit will attempt a probe then. An UNKNOWN one is only a
+                # bounded recheck floor, so a caller must not read it as a
+                # schedule. The two are distinct facts and are reported as
+                # such.
+                "circuit_retry_state": circuit_retry_state,
+                "circuit_retry_deadline_known": circuit_retry_deadline_known,
                 "retry_not_before": self._wall_time_for_deadline(not_before) if not_before > now else "",
                 "rate_limit_scope": scope,
                 "rate_limit_scope_source": scope_source,
@@ -370,6 +379,7 @@ class AdmissionStateMixin(AdmissionDiagnosticsMixin):
                         known_cooldown
                         and cooldown_not_before >= retry_deadline
                         or reason == "provider_circuit_open"
+                        and circuit_retry_deadline_known
                         and circuit_not_before >= retry_deadline
                     )
                 ),

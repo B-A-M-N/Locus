@@ -50,7 +50,8 @@ class AdmissionQueueWaitMixin(
                 if reason == "provider_circuit_open":
                     route = self._route(getattr(entry, "_model", ""))
                     now = self._clock()
-                    retry_not_before = self._circuit_retry_not_before(route, now)
+                    signal = self._circuit_retry_signal(route, now)
+                    retry_not_before = signal.not_before
                     retry_after = max(0.0, retry_not_before - now)
                     diagnostic.update({
                         "retry_admission_reason": reason,
@@ -63,8 +64,15 @@ class AdmissionQueueWaitMixin(
                             0, int((deadline - now) * 1000)
                         ),
                         "cooldown_exceeds_retry_budget": (
-                            route.next_probe_at >= deadline
+                            signal.deadline_known
+                            and retry_not_before >= deadline
                         ),
+                        # A KNOWN circuit deadline is a schedule the gateway
+                        # keeps. An occupied probe slot has no completion
+                        # deadline, so only a bounded recheck floor is
+                        # reported.
+                        "circuit_retry_state": signal.state,
+                        "circuit_retry_deadline_known": signal.deadline_known,
                     })
 
         with self._condition:

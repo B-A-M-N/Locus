@@ -1,6 +1,7 @@
 """Wave 1: runtime context — pinning, plans, scoped resource cleanup."""
 
 import fi_gateway
+from gateway.admission_route_state import CIRCUIT_PROBE_RECHECK_FLOOR_SECONDS
 from gateway.config import GatewayConfig
 from gateway.runtime.context import (
     RequestPlan,
@@ -525,6 +526,38 @@ class TestMapAdmissionRejection:
             "GATEWAY_QUEUE_TIMEOUT")
         assert self._map("at_capacity").error_code == "GATEWAY_AT_CAPACITY"
         assert self._map("").downstream_status == 503
+
+    def test_unknown_circuit_deadline_never_advertises_one_second(self):
+        """A one-second Retry-After is what produced the retry storm.
+
+        An outstanding recovery probe has no knowable completion time, so
+        the gateway cannot publish an instant. The advertised value must be
+        the bounded recheck floor, never a fabricated one second -- and a
+        diagnostic that carries no typed signal at all must not be read as
+        permission to advertise one.
+        """
+        floor = int(CIRCUIT_PROBE_RECHECK_FLOOR_SECONDS)
+
+        unknown = self._map(
+            "provider_circuit_open",
+            retry_after_seconds=0.0,
+            circuit_retry_state="provider_circuit_probe_in_flight",
+            circuit_retry_deadline_known=False,
+        )
+        assert unknown.retry_after == floor
+
+        missing_signal = self._map("provider_circuit_open")
+        assert missing_signal.retry_after == floor
+
+    def test_known_circuit_deadline_is_published_exactly(self):
+        """A scheduled probe is a promise the gateway keeps."""
+        known = self._map(
+            "provider_circuit_open",
+            retry_after_seconds=25.0,
+            circuit_retry_state="provider_circuit_open",
+            circuit_retry_deadline_known=True,
+        )
+        assert known.retry_after == 25
 
     def test_terminal_drain_and_shutdown_override_stale_readiness(self):
         draining = self._map(

@@ -92,6 +92,14 @@ class ProxyAdmissionResponseMixin:
             "rate_limit_scope_source": diagnostic.get("rate_limit_scope_source", ""),
             "retry_not_before": diagnostic.get("retry_not_before", ""),
             "retry_admission_reason": retry_reason,
+            # A KNOWN circuit deadline is a schedule the gateway keeps. An
+            # UNKNOWN one (an outstanding recovery probe whose completion time
+            # is not knowable) is only a bounded recheck floor. A client that
+            # cannot tell them apart will read the floor as a promise.
+            "circuit_retry_state": diagnostic.get("circuit_retry_state", ""),
+            "circuit_retry_deadline_known": bool(
+                diagnostic.get("circuit_retry_deadline_known", False)
+            ),
             "request_fingerprint": large_request_diagnostic.get("fingerprint", ""),
             "repeated_submission_count": large_request_diagnostic.get("repeat_count", 0),
             "incoming_request_id": _safe_provider_identifier(incoming_request_id, 160),

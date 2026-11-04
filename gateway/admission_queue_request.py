@@ -241,7 +241,8 @@ class AdmissionQueueRequestMixin:
             route = self._route(model)
             now = self._clock()
             if initial_reason == "provider_circuit_open":
-                retry_not_before = self._circuit_retry_not_before(route, now)
+                signal = self._circuit_retry_signal(route, now)
+                retry_not_before = signal.not_before
                 retry_after = max(0.0, retry_not_before - now)
                 # A live HALF_OPEN probe has no known completion time. Fail
                 # fast rather than queue behind an uncertain operation and
@@ -262,7 +263,22 @@ class AdmissionQueueRequestMixin:
                         "remaining_retry_budget_ms": max(
                             0, int((deadline - now) * 1000)
                         ),
-                        "cooldown_exceeds_retry_budget": True,
+                        # Honest only when the gateway can prove it. A KNOWN
+                        # circuit deadline beyond this request's budget is
+                        # provable. An outstanding recovery probe has no
+                        # known completion time, so the claim is unknown and
+                        # must not be asserted: a caller that reads it as
+                        # "the cooldown outlives my budget" stops trying,
+                        # while the route may actually recover first.
+                        "cooldown_exceeds_retry_budget": (
+                            signal.deadline_known
+                            and retry_not_before >= deadline
+                        ),
+                        # An occupied probe slot has no completion deadline.
+                        # The caller is told a bounded recheck floor, not a
+                        # schedule it can trust to be admitted on.
+                        "circuit_retry_state": signal.state,
+                        "circuit_retry_deadline_known": signal.deadline_known,
                     }
                     return reject("provider_circuit_open", circuit_diagnostic)
 
