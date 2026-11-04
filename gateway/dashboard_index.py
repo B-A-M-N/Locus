@@ -1207,10 +1207,26 @@ class SQLiteTelemetryIndex:
         # unverified, never as caught-up. Only basename identities leave
         # this boundary (no sensitive filesystem paths).
         verification_failures: List[Dict[str, Any]] = []
+        # Fully consumed historical sources that have since rotated away
+        # are retained as informational warnings only: they carry no
+        # unindexed bytes, so they must not invalidate a verified,
+        # caught-up current source. Missing sources with unindexed
+        # bytes (lost) and unread/unverifiable sources remain failures.
+        consumed_missing_sources: List[Dict[str, Any]] = []
         verified_sources = 0
         for row in source_rows:
             identity = os.path.basename(str(row["path"]))
             if row["missing"]:
+                try:
+                    fully_consumed = (int(row["offset"])
+                                      >= int(row["last_size"]))
+                except (TypeError, ValueError):
+                    fully_consumed = False
+                if fully_consumed:
+                    consumed_missing_sources.append({
+                        "source_identity": identity,
+                        "reason": "fully_consumed_missing"})
+                    continue
                 verification_failures.append({
                     "source_identity": identity, "reason": "source_missing"})
                 continue
@@ -1297,10 +1313,12 @@ class SQLiteTelemetryIndex:
             "live_sources": live_sources,
             "bytes_behind": bytes_behind,
             # Caught-up (backlog/partial above) is distinct from verified:
-            # every tracked non-missing source must have passed stat+inode.
+            # every tracked source that is not a fully consumed missing
+            # historical source must have passed stat+inode.
             "verification_state": ("verified" if verified_sources > 0
                                    and not verification_failures else "unverified"),
             "verification_failures": verification_failures,
+            "consumed_missing_sources": consumed_missing_sources,
             "verified_sources": verified_sources,
             "partial": partial,
             "partial_line": partial_line,

@@ -612,6 +612,61 @@ class DashboardTelemetryIndexTests(unittest.TestCase):
             gateway_status=gateway_status, status_connected=True)
         self.assertTrue(snap["telemetry_current"], snap["telemetry"])
 
+    def test_fully_consumed_missing_sources_do_not_invalidate_current(self):
+        # Active caught-up source plus two missing, fully consumed
+        # historical rotated sources: the historical rows must be
+        # retained as informational warnings, not verification
+        # failures, and telemetry must read current.
+        self.append(record("active", time.time() - 5))
+        self.index.ingest_once()
+        self.assertFalse(self.index.completeness()["backlog"])
+        conn = self.index._connect()
+        try:
+            for index, name in enumerate(("requests.jsonl.1", "requests.jsonl.2")):
+                conn.execute(
+                    "INSERT INTO source_files(device,inode,path,offset,"
+                    "last_size,last_ingested,last_seen,missing) "
+                    "VALUES(?,?,?,?,?,?,?,1)",
+                    (9000 + index, 9000 + index,
+                     os.path.join(self.tmp.name, name), 128, 128,
+                     time.time() - 60, time.time() - 60))
+            conn.commit()
+        finally:
+            conn.close()
+        completeness = self.index.completeness()
+        self.assertEqual(completeness["verification_state"], "verified")
+        self.assertEqual(completeness["verification_failures"], [])
+        self.assertEqual(completeness["lost_rotated_sources"], 0)
+        self.assertEqual(
+            sorted(item["source_identity"]
+                   for item in completeness["consumed_missing_sources"]),
+            ["requests.jsonl.1", "requests.jsonl.2"])
+        self.assertTrue(all(
+            item["reason"] == "fully_consumed_missing"
+            for item in completeness["consumed_missing_sources"]))
+        self.index.gateway_source_match = True
+        snap = DashboardData(self.index).live_snapshot(
+            gateway_status={"request_log_source": {
+                "configured": True, "path": str(self.log)}},
+            status_connected=True)
+        self.assertTrue(snap["telemetry_current"], snap["telemetry"])
+        # A missing source with unindexed bytes (lost) is retained as
+        # a failure and blocks verified/current.
+        conn = self.index._connect()
+        try:
+            conn.execute(
+                "UPDATE source_files SET offset=0, last_size=99 "
+                "WHERE path LIKE '%.1'")
+            conn.commit()
+        finally:
+            conn.close()
+        lost = self.index.completeness()
+        self.assertEqual(lost["lost_rotated_sources"], 1)
+        self.assertEqual(lost["verification_state"], "unverified")
+        self.assertTrue(any(
+            item["reason"] == "source_missing"
+            for item in lost["verification_failures"]))
+
     def test_ingestion_integrity_classifies_schema_and_oversized_records(self):
         self.index.max_line_bytes = 128
         bad_schema = {"timestamp_completed": time.time(), "final_gateway_outcome": "success"}
