@@ -48,6 +48,23 @@ def test_rotate_revokes_old_key_and_keeps_scope():
                     if key.name == "muse" and key.revoked_at is None]) == 1
 
 
+def test_one_shared_identity_or_separate_application_keys():
+    with tempfile.TemporaryDirectory() as temp:
+        store = ClientAPIKeyStore(Path(temp) / "keys.json")
+        _shared, shared_secret = store.create(
+            "muse", ["freeinference"], ["freeinference"])
+        _separate, separate_secret = store.create(
+            "codex", ["freeinference"], ["freeinference"])
+
+        # Multiple tools or provider profiles can use the same Muse secret;
+        # separate client names receive distinct credentials and principals.
+        assert store.verify(shared_secret).name == "muse"
+        assert store.verify(separate_secret).name == "codex"
+        assert shared_secret != separate_secret
+        with pytest.raises(ClientAPIKeyError, match="already exists"):
+            store.create("muse", ["freeinference"], ["freeinference"])
+
+
 def test_revoke_is_immediate_and_staging_is_never_issuable():
     with tempfile.TemporaryDirectory() as temp:
         store = ClientAPIKeyStore(Path(temp) / "keys.json")

@@ -394,11 +394,13 @@ runtime write failures emit one warning and set
 
 Application keys authenticate an existing configured client identity; they do
 not create grants or quotas. To use one shared access key, issue a key for one
-client name and distribute it to the tools that should share that identity and
-its policy. To isolate applications, configure a separate client name with its
-own explicit permissions and quotas, then issue a key for each name. The store
-allows one active key per name, so rotation replaces that name's key and
-revocation disables it. Application keys authorize inference only; dashboard
+client name and distribute it to the tools or provider profiles that should
+share that identity and its policy. MuseFI is a Muse provider profile and can
+use the `muse` identity; it does not need a separate client name. To isolate a
+separate application, configure a distinct client name with its own explicit
+permissions and quotas, then issue a key for that name. The store allows one
+active key per name, so rotation replaces that name's key and revocation
+disables it. Application keys authorize inference only; dashboard
 administration uses the separate operator session and gateway status key.
 
 For two Hermes fleets in the default cooperative mode, give each profile a

@@ -407,7 +407,8 @@ class DashboardProxyTests(unittest.TestCase):
         self.assertIn('id="client-key-create-form"', html)
         self.assertIn('id="client-key-issued-value"', html)
         self.assertIn('id="client-key-rows"', html)
-        self.assertIn("Use one client name when several tools should share", html)
+        self.assertIn("provider profiles should share", html)
+        self.assertIn("MuseFI can use the Muse identity", html)
         self.assertIn("distinct name and configured grants", html)
         self.assertIn("not dashboard administration", html)
         for endpoint in ("/api/client-keys/create", "/api/client-keys/rotate",

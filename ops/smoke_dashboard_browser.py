@@ -94,6 +94,7 @@ class StubGateway(BaseHTTPRequestHandler):
     generation = 7
     forwarded_settings = []
     forwarded_client_keys = []
+    client_keys = []
 
     def do_GET(self):
         if self.path == "/__locus_gateway_liveness":
@@ -117,7 +118,7 @@ class StubGateway(BaseHTTPRequestHandler):
             body, content_type, status = json.dumps({
                 "available": True,
                 "production_environments": ["freeinference"],
-                "keys": [],
+                "keys": self.__class__.client_keys,
             }).encode(), "application/json", 200
         else:
             body, content_type, status = json.dumps({
@@ -154,22 +155,52 @@ class StubGateway(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path not in ("/__locus_gateway_reload",
-                             "/__locus_gateway_client_keys/create"):
+        client_key_prefix = "/__locus_gateway_client_keys/"
+        is_client_key_action = self.path.startswith(client_key_prefix)
+        if self.path != "/__locus_gateway_reload" and not is_client_key_action:
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length))
-        if self.path == "/__locus_gateway_client_keys/create":
+        if is_client_key_action:
+            action = self.path.removeprefix(client_key_prefix)
             self.__class__.forwarded_client_keys.append({
                 "path": self.path,
                 "status_key_present": bool(self.headers.get(
                     "X-Locus-Gateway-Status-Key")),
                 "payload": payload,
             })
+            name = payload.get("name")
+            active = next((key for key in self.__class__.client_keys
+                           if key.get("name") == name and not key.get("revoked")), None)
+            if action == "create" and active:
+                self.send_error(409)
+                return
+            secret = ""
+            if action in ("create", "rotate"):
+                if action == "rotate" and active:
+                    active["revoked"] = True
+                key_id = f"smoke-key-{len(self.__class__.client_keys) + 1}"
+                secret = ("locus_browser_smoke_rotated_once_only"
+                          if action == "rotate"
+                          else "locus_browser_smoke_once_only_" + str(name))
+                key = {
+                    "name": name, "key_id": key_id,
+                    "environments": payload.get(
+                        "environments", ["freeinference"]),
+                    "created_at": time.time(), "revoked": False,
+                }
+                self.__class__.client_keys.append(key)
+            elif action == "revoke" and active:
+                active["revoked"] = True
+                key = active
+            else:
+                self.send_error(400)
+                return
             body = json.dumps({
-                "success": True, "secret": "locus_browser_smoke_once_only",
-                "key": {"name": payload.get("name"), "key_id": "smoke-key-id"},
+                "success": True, "secret": secret,
+                "key": {k: v for k, v in key.items()
+                        if k not in ("created_at", "revoked")},
             }).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -544,7 +575,7 @@ def main():
                 }, 25)["result"].get("value")
                 key_requests = list(StubGateway.forwarded_client_keys)
                 if (not key_issue or
-                        key_issue["value"] != "locus_browser_smoke_once_only" or
+                        key_issue["value"] != "locus_browser_smoke_once_only_muse" or
                         "Issued a key for muse" not in key_issue["message"] or
                         not key_requests or
                         key_requests[-1]["path"] != "/__locus_gateway_client_keys/create" or
@@ -554,6 +585,41 @@ def main():
                     raise RuntimeError(
                         "application key issuance did not reach the authenticated, "
                         f"scoped gateway path: {key_issue!r} {key_requests!r}")
+                separate_key_issue = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const form = document.getElementById('client-key-create-form'); form.elements.namedItem('name').value = 'codex'; form.requestSubmit(); const start = Date.now(); const poll = () => { const value = document.getElementById('client-key-issued-value')?.textContent || ''; const message = document.getElementById('client-key-create-message')?.textContent || ''; const rows = document.getElementById('client-key-rows')?.textContent || ''; if ((value && rows.includes('codex')) || Date.now() - start > 5000) resolve({value, message, rows}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 26)["result"].get("value")
+                key_requests = list(StubGateway.forwarded_client_keys)
+                if (not separate_key_issue or
+                        separate_key_issue["value"] != "locus_browser_smoke_once_only_codex" or
+                        "codex" not in separate_key_issue["rows"] or
+                        "muse" not in separate_key_issue["rows"] or
+                        len(key_requests) != 2 or
+                        key_requests[-1]["payload"] != {
+                            "name": "codex", "environments": ["freeinference"]}):
+                    raise RuntimeError(
+                        "dashboard did not issue distinct client identities for "
+                        f"per-application keys: {separate_key_issue!r} {key_requests!r}")
+                lifecycle = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { window.confirm = () => true; const row = [...document.querySelectorAll('#client-key-rows tr')].find(item => item.textContent.includes('muse')); const rotate = [...(row?.querySelectorAll('button') || [])].find(button => button.textContent === 'Rotate'); rotate?.click(); const start = Date.now(); const poll = () => { const value = document.getElementById('client-key-issued-value')?.textContent || ''; if (value.includes('rotated_once_only') || Date.now() - start > 5000) { const rows = [...document.querySelectorAll('#client-key-rows tr')].map(item => item.textContent); const codex = [...document.querySelectorAll('#client-key-rows tr')].find(item => item.textContent.includes('codex')); const revoke = [...(codex?.querySelectorAll('button') || [])].find(button => button.textContent === 'Revoke'); revoke?.click(); const finishStart = Date.now(); const finish = () => { const finalRows = [...document.querySelectorAll('#client-key-rows tr')].map(item => item.textContent); if (finalRows.some(text => text.includes('codex') && text.includes('revoked')) || Date.now() - finishStart > 5000) resolve({value, rows, finalRows}); else setTimeout(finish, 50); }; finish(); } else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 27)["result"].get("value")
+                key_requests = list(StubGateway.forwarded_client_keys)
+                if (not lifecycle or
+                        lifecycle["value"] != "locus_browser_smoke_rotated_once_only" or
+                        not any("muse" in row and "active" in row
+                                for row in lifecycle["rows"]) or
+                        not any("codex" in row and "revoked" in row
+                                for row in lifecycle["finalRows"]) or
+                        len(key_requests) != 4 or
+                        key_requests[-2]["path"] != "/__locus_gateway_client_keys/rotate" or
+                        key_requests[-2]["payload"] != {"name": "muse"} or
+                        key_requests[-1]["path"] != "/__locus_gateway_client_keys/revoke" or
+                        key_requests[-1]["payload"] != {"name": "codex"} or
+                        not all(item["status_key_present"] for item in key_requests)):
+                    raise RuntimeError(
+                        "application key rotation/revocation UI did not reach the "
+                        f"authenticated gateway paths: {lifecycle!r} {key_requests!r}")
                 route_view = _cdp(ws, "Runtime.evaluate", {
                     "expression": "new Promise(resolve => { document.querySelector('[data-view=providers]').click(); const start = Date.now(); const poll = () => { const row = [...document.querySelectorAll('#provider-rows tr')].find(item => item.textContent.includes('staging')); if (row && row.children.length === 17) resolve({cells: row.children.length, state: row.children[5].textContent, admission: row.children[6].textContent}); else if (Date.now() - start > 5000) resolve({cells: row?.children.length || 0, state: row?.children[5]?.textContent || '', admission: row?.children[6]?.textContent || ''}); else setTimeout(poll, 50); }; poll(); })",
                     "awaitPromise": True, "returnByValue": True,
