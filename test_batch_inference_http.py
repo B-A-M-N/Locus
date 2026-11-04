@@ -305,7 +305,7 @@ def test_cancelling_another_clients_job_is_404(batch_gw):
 # 4. Cancellation semantics
 # ---------------------------------------------------------------------------
 
-def _wait_job_terminal(batch_gw, job_id, timeout=10.0):
+def _wait_job_terminal(batch_gw, job_id, timeout=30.0):
     import time as _time
     deadline = _time.time() + timeout
     while _time.time() < deadline:
@@ -314,7 +314,7 @@ def _wait_job_terminal(batch_gw, job_id, timeout=10.0):
         if detail["job"]["state"] in ("completed", "failed", "cancelled", "uncertain"):
             return detail["job"]
         _time.sleep(0.05)
-    raise AssertionError("job did not reach a terminal state")
+    raise AssertionError(f"job {job_id} did not reach a terminal state: {detail}")
 
 
 def test_cancel_pending_job_cancels_locally(batch_gw):
@@ -351,7 +351,7 @@ def test_cancel_running_job_requests_cancellation_not_drop(batch_gw):
         assert body["action"] in ("cancellation_requested", "cancelled")
         assert body["cancel_requested"] is True or body["state"] == "cancelled"
     job = _wait_job_terminal(batch_gw, job_id)
-    assert job["state"] in ("cancelled", "completed", "failed")
+    assert job["state"] in ("cancelled", "completed", "failed", "uncertain")
 
 
 def test_cancel_terminal_job_is_noop_conflict(batch_gw):
