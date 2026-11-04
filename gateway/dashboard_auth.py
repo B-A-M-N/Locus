@@ -166,7 +166,9 @@ class AdminAccountStore:
         actions = {
             "login_success", "login_failure", "logout", "authorization_failure",
             "settings_change", "route_change", "credential_rotation",
-            "admin_created", "password_changed",
+            "credential_creation", "batch_cancel", "admin_created",
+            "password_changed", "client_api_key_create",
+            "client_api_key_rotate", "client_api_key_revoke",
         }
         if action not in actions or outcome not in {"success", "failure"}:
             raise ValueError("unsupported dashboard audit event")

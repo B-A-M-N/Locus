@@ -235,6 +235,119 @@ class DashboardData:
     def __init__(self, index: SQLiteTelemetryIndex) -> None:
         self.index = index
 
+    def live_snapshot(self, *, gateway_status: Optional[Mapping[str, Any]] = None,
+                      liveness_status: int = 0, liveness_body: str = "",
+                      readiness_status: int = 0,
+                      readiness: Optional[Mapping[str, Any]] = None,
+                      status_connected: bool = False,
+                      batches: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """Join current gateway capacity to settled, provenance-aware history."""
+        # Unlike the historical endpoints, this snapshot does not pass through
+        # _range(); advance the incremental index before reading its 60-second
+        # history so SSE and polling reflect newly settled records.
+        self.index.ingest_once()
+        now = time.time()
+        overview = self.overview(
+            window="15m", gateway_status=gateway_status,
+            liveness_status=liveness_status, liveness_body=liveness_body,
+            readiness_status=readiness_status, readiness=readiness,
+            status_connected=status_connected)
+        summary = self.index.query(
+            "SELECT COUNT(*) AS requests,COALESCE(SUM(retry_count),0) AS retries "
+            "FROM requests WHERE completed>=? AND completed<=?",
+            (now - 60.0, now))[0]
+        outcome_rows = self.index.query(
+            "SELECT outcome_category,COUNT(*) AS requests FROM requests "
+            "WHERE completed>=? AND completed<=? GROUP BY outcome_category",
+            (now - 60.0, now))
+        rows = self.index.query(
+            "SELECT payload,retry_count,completed FROM requests "
+            "WHERE completed>=? AND completed<=? ORDER BY completed DESC LIMIT 5000",
+            (now - 60.0, now))
+        input_reported = input_estimated = output_reported = output_estimated = 0
+        input_reported_count = input_estimated_count = 0
+        output_reported_count = output_estimated_count = 0
+        estimated_cost = 0.0
+        estimated_cost_count = 0
+        outcomes = {str(row["outcome_category"]): int(row["requests"] or 0)
+                    for row in outcome_rows}
+        for row in rows:
+            payload = {}
+            try:
+                payload = json.loads(row.get("payload") or "{}")
+            except (ValueError, TypeError):
+                pass
+            if not isinstance(payload, dict):
+                payload = {}
+            for field, total_name in (
+                    ("input_tokens", "input_reported"),
+                    ("estimated_input_tokens", "input_estimated"),
+                    ("output_tokens", "output")):
+                value = payload.get(field)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    if total_name == "input_reported":
+                        input_reported += value
+                        input_reported_count += 1
+                    elif total_name == "input_estimated":
+                        input_estimated += value
+                        input_estimated_count += 1
+                    elif payload.get("output_tokens_provenance") == "reported":
+                        output_reported += value
+                        output_reported_count += 1
+                    else:
+                        if payload.get("output_tokens_provenance") == "estimated":
+                            output_estimated += value
+                            output_estimated_count += 1
+            cost = payload.get("estimated_request_cost_usd")
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+                estimated_cost += float(cost)
+                estimated_cost_count += 1
+        kpis = overview.get("kpis") or {}
+        completed = int(summary.get("requests") or 0)
+        history = {
+            "window_seconds": 60,
+            "completed_requests": completed,
+            "sampled_requests": len(rows),
+            "sample_truncated": completed > len(rows),
+            "requests_per_second": completed / 60.0,
+            "reported_input_tokens_per_second": input_reported / 60.0,
+            "reported_input_token_requests": input_reported_count,
+            "estimated_input_tokens_per_second": input_estimated / 60.0,
+            "estimated_input_token_requests": input_estimated_count,
+            "reported_output_tokens_per_second": output_reported / 60.0,
+            "reported_output_token_requests": output_reported_count,
+            "estimated_output_tokens_per_second": output_estimated / 60.0,
+            "estimated_output_token_requests": output_estimated_count,
+            "retries": int(summary.get("retries") or 0),
+            "outcomes": outcomes,
+            "reported_cost_usd": None,
+            "reported_cost_provenance": "unavailable",
+            "estimated_cost_usd": estimated_cost if estimated_cost_count else None,
+            "estimated_cost_requests": estimated_cost_count,
+            "cost_unavailable_requests": max(0, completed - estimated_cost_count),
+            "cache_reuse_rate": kpis.get("cache_reuse_rate"),
+            "cache_evidence_coverage": kpis.get("cache_evidence_coverage"),
+            "cache_window_seconds": 900,
+        }
+        return {
+            "schema_version": 1,
+            "generated_at": now,
+            "dashboard_connected": True,
+            "gateway_connected": bool(status_connected),
+            "telemetry_current": bool((overview.get("completeness") or {}).get("available")),
+            "gateway": overview.get("gateway") or {},
+            "runtime": overview.get("runtime") or {},
+            "live_capacity": {
+                "active": kpis.get("active"), "queued": kpis.get("queued"),
+                "capacity": kpis.get("capacity"),
+                "runtime_capacity": (overview.get("runtime") or {}).get("runtime_capacity") or {},
+                "providers": overview.get("providers") or [],
+            },
+            "settled_history": history,
+            "batches": dict(batches or {"available": False}),
+            "telemetry": overview.get("completeness") or {},
+        }
+
     def _caller_attribution(self, start: float, end: float) -> Dict[str, Any]:
         """Attribute exact window outcome splits to the calling client.
 
@@ -969,12 +1082,13 @@ class DashboardData:
         # aggregates; sample completeness is explicit when the cap is hit.
         latency_rows = self.index.query(
             "SELECT environment,provider,account,route,model,credential_ref,"
-            "outcome,duration_ms,admission_wait_ms,upstream_service_ms "
+            "outcome,duration_ms,admission_wait_ms,upstream_service_ms,payload "
             "FROM requests WHERE completed>=? AND completed<=? "
             "ORDER BY completed DESC,logical_id DESC LIMIT ?",
             (start, end, _LATENCY_SAMPLE_LIMIT),
         )
         latency_samples: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+        credential_fingerprints: Dict[Tuple[str, ...], str] = {}
         for sample in latency_rows:
             identity = tuple(sample.get(name) or "" for name in (
                 "environment", "provider", "account", "route", "model",
@@ -985,6 +1099,15 @@ class DashboardData:
                 "upstream_service_ms": [],
             })
             bucket["rows"] += 1
+            if identity not in credential_fingerprints:
+                try:
+                    sample_payload = json.loads(sample.get("payload") or "{}")
+                except (TypeError, ValueError):
+                    sample_payload = {}
+                fingerprint = (sample_payload.get("upstream_credential_fingerprint")
+                               if isinstance(sample_payload, dict) else None)
+                if isinstance(fingerprint, str) and fingerprint:
+                    credential_fingerprints[identity] = fingerprint
             for field, column in (
                     ("request_total_ms", "duration_ms"),
                     ("admission_wait_ms", "admission_wait_ms"),
@@ -1049,6 +1172,7 @@ class DashboardData:
             identity = tuple(str(data.get(name) or "") for name in (
                 "environment", "provider", "account", "route", "model")) + (
                     str(data.get("credential_reference") or ""),)
+            data["credential_fingerprint"] = credential_fingerprints.get(identity)
             sample = latency_samples.get(identity, {})
             data["completed_requests_per_second"] = (
                 data["requests"] / window_seconds if window_seconds else None)
@@ -1112,6 +1236,8 @@ class DashboardData:
                     result.append({
                         "environment": environment, "provider": provider_name,
                         "account": account, "route": str(route_key), "model": str(model_name),
+                        "credential_reference": None,
+                        "credential_fingerprint": None,
                         "requests": 0, "successes": 0, "errors": 0,
                         "downstream_disconnects": 0, "uncertain_outcomes": 0,
                         "delivery_failures": 0, "closed_after_delivery": 0,

@@ -315,10 +315,14 @@ Install the package and start the dashboard in another terminal:
 locus-dashboard --gateway http://127.0.0.1:18769 --port 18800
 ```
 
-Open `http://127.0.0.1:18800`. Live gateway capacity and status refresh every
-five seconds; indexed charts and request history refresh every 30 seconds. The
-dashboard shows request activity, route and model capacity, request outcomes,
-and available cost data. Final request outcomes are grouped by attribution
+Open `http://127.0.0.1:18800`. An authenticated shared event stream publishes
+live gateway capacity and indexed telemetry every two seconds; HTTP snapshot
+polling remains available when the stream is disconnected. The active page
+refreshes its detailed data every five seconds, while charts and request
+history refresh every 30 seconds. The Overview keeps current gateway capacity
+separate from settled request, token, retry, cache, and cost history. Reported
+and estimated usage remain distinct, and estimated cost is never labeled as
+billed cost. Final request outcomes are grouped by attribution
 into verified success, upstream failure, client
 disconnect, uncertain execution, precommit failure, delivery failure,
 admission denial, and other or unknown outcomes. Selecting a category opens
@@ -362,7 +366,8 @@ locus-dashboard --dev --gateway http://127.0.0.1:18769 --port 18800
 ```
 
 Edits to `gateway/dashboard.html` reload in the open browser automatically;
-live status refreshes every five seconds and historical panels every 30 seconds.
+the shared live event stream refreshes every two seconds, active-page detail
+refreshes every five seconds, and historical panels refresh every 30 seconds.
 
 The JSONL writer detects rename-and-create log rotation and reopens the new
 file. Configure retention with the host's log rotation policy. If logging is

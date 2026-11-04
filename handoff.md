@@ -136,3 +136,19 @@ Added/updated this pass: `gateway/config.py`, `gateway/config_env.py`, `gateway/
 - The running process has upstream connection reuse disabled under its inherited legacy setting; no config or environment value was changed. Do not infer that reuse would resolve multi-minute generations.
 - Strengthened `test_gateway_runtime_streaming.py` to assert timing fields and ordering on valid chat-completions SSE through the real local handler. An initial assertion used the message-style fixture on a chat route; that fixture mismatch was removed. The corrected test passed: **1 passed**.
 - No credentialed FI request, restart, or configuration mutation. Direct-versus-Locus FI latency remains **INCONCLUSIVE** until authorized; current local source is not what the active process is running.
+
+## Dashboard live wiring and qualification (2026-11-04)
+
+- Added one shared, bounded publisher for authenticated `/api/live` snapshots and `/api/events` SSE. Browser tabs share the same snapshot sequence and publisher; polling remains the fallback. Live gateway capacity stays separate from settled telemetry history.
+- Wired the Overview to current capacity, settled request/token/retry/cost evidence, and freshness status. Reported, estimated, and unavailable usage remain distinct. Provider rows now include safe managed upstream credential status/fingerprint metadata and preserve configured idle routes.
+- NVIDIA NIM is route `nvidia-nim`, provider `nvidia_nim`. Live status reports the route but no model capacity entries. It is currently idle and live inference is **UNQUALIFIED**; a model must be configured before a NIM inference check can run.
+- Fixed live snapshot ingestion so newly appended settled records enter the incremental index before the shared snapshot is published. Fixed the Providers table's missing NIM display label. Added allowed audit events for client-key create/rotate/revoke, credential creation, and batch cancellation after browser qualification exposed rejected audit writes.
+- Updated `ops/smoke_dashboard_browser.py` to verify shared two-tab updates, exactly-once settled history, gateway disconnect vs telemetry status, stale/missing telemetry, preserved unsaved policy/key selections, provider refresh, idle NIM visibility, and mobile navigation. Browser run passed on local loopback fixtures; no live provider was contacted.
+- Qualification: `dashboard_telemetry` impact group **251 passed, 38 subtests passed**; focused dashboard audit test **1 passed**; compileall, `node --check gateway/dashboard.js`, `git diff --check`, and Chrome browser smoke passed. This is local synthetic/dashboard qualification, not deployment or provider qualification.
+- Changed dashboard contracts and README claims were updated. Changes are committed in the accompanying dashboard commit.
+
+### Remaining dashboard work
+
+1. Deploy the committed dashboard to the single authoritative dashboard process/port, then verify its process identity, login, live stream, telemetry freshness, and NIM row. Do not start a second dashboard instance. No dashboard deployment or restart was performed in this pass.
+2. Configure the intended NVIDIA NIM model and any required managed provider credential. Verify the route's model capacity and health status; only then run a bounded authorized NIM inference check.
+3. Keep live provider latency and inference behavior **UNQUALIFIED** until exercised. The browser smoke and impact tests use synthetic/local fixtures only.

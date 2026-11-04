@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
 import stat
@@ -79,6 +80,45 @@ def _valid_provider_limits(value) -> bool:
                 or not 0 <= limit <= 512):
             return False
     return True
+
+
+def _attach_managed_credentials(provider_rows, credential_payload):
+    """Join safe managed-key metadata to the same provider/account rows."""
+    credentials = (credential_payload.get("credentials")
+                   if isinstance(credential_payload, dict) else None)
+    if not isinstance(credentials, list):
+        return
+    grouped = {}
+    for credential in credentials[:512]:
+        if not isinstance(credential, dict):
+            continue
+        provider = credential.get("provider")
+        account = credential.get("account")
+        if not isinstance(provider, str) or not isinstance(account, str):
+            continue
+        fingerprint = credential.get("fingerprint")
+        version = credential.get("version")
+        status = credential.get("status")
+        inflight = credential.get("inflight")
+        safe = {
+            "fingerprint": (fingerprint.lower()
+                            if isinstance(fingerprint, str) and
+                            re.fullmatch(r"[0-9a-f]{12,64}", fingerprint.lower())
+                            else None),
+            "version": version if isinstance(version, (str, int)) else None,
+            "status": status if status in {
+                "active", "staged", "retired", "revoked", "pending",
+                "rotation_pending", "unknown"} else "unknown",
+            "in_flight": inflight if isinstance(inflight, int) and not isinstance(inflight, bool) and inflight >= 0 else None,
+        }
+        grouped.setdefault((provider[:96], account[:96]), []).append(safe)
+    if not isinstance(provider_rows, list):
+        return
+    for row in provider_rows:
+        if not isinstance(row, dict):
+            continue
+        identity = (row.get("provider"), row.get("account"))
+        row["managed_credentials"] = list(grouped.get(identity, ()))
 
 
 def _loopback_url(value: str) -> str:
@@ -159,7 +199,7 @@ def _local_status_key() -> str:
 def make_handler(gateway_url: str, status_key: str, page: bytes,
                  dev_page_path: Optional[str] = None, *,
                  telemetry=None, asset_dir: Optional[str] = None,
-                 admin_store=None):
+                 admin_store=None, live_publisher=None):
     from gateway.dashboard_auth import (
         AdminAccountStore, LoginLimiter, SessionStore,
     )
@@ -239,7 +279,97 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
         telemetry.index.gateway_source_match = True
         return True
 
+    def live_snapshot():
+        """One read-only gateway + indexed-history snapshot shared by SSE clients."""
+        nonlocal telemetry
+        from gateway.dashboard_data import DashboardData
+
+        def gateway_json(path):
+            headers = {"Accept": "application/json"}
+            if status_key:
+                headers["X-Locus-Gateway-Status-Key"] = status_key
+            request = Request(gateway_url + path, headers=headers)
+            try:
+                with urlopen(request, timeout=4) as response:
+                    raw = response.read(_MAX_GATEWAY_BODY + 1)
+                    if len(raw) > _MAX_GATEWAY_BODY:
+                        return 502, {}
+                    payload = json.loads(raw)
+                    return response.status, payload if isinstance(payload, dict) else {}
+            except HTTPError as exc:
+                try:
+                    payload = json.loads(exc.read(_MAX_GATEWAY_BODY + 1))
+                except (ValueError, TypeError):
+                    payload = {}
+                return exc.code, payload if isinstance(payload, dict) else {}
+            except (URLError, TimeoutError, OSError, ValueError):
+                return 0, {}
+
+        status_code, status = gateway_json("/__locus_gateway_status")
+        live_code, live_body = 0, ""
+        try:
+            headers = {"Accept": "text/plain"}
+            if status_key:
+                headers["X-Locus-Gateway-Status-Key"] = status_key
+            with urlopen(Request(gateway_url + "/__locus_gateway_liveness",
+                                headers=headers), timeout=3) as response:
+                live_code = response.status
+                live_body = response.read(4097).decode("utf-8", "replace")
+                if len(live_body) > 4096:
+                    live_code, live_body = 502, ""
+        except (HTTPError, URLError, TimeoutError, OSError):
+            pass
+        ready_code, readiness = gateway_json("/__locus_gateway_readiness")
+        select_telemetry_source(status)
+        batches = {"available": False}
+        batch_code, batch_payload = gateway_json(
+            "/__locus_gateway_batches?limit=50")
+        if batch_code == 200:
+            jobs = batch_payload.get("jobs")
+            jobs = jobs if isinstance(jobs, list) else []
+            states = {}
+            for job in jobs:
+                if isinstance(job, dict):
+                    state = job.get("state")
+                    if isinstance(state, str) and len(state) <= 32:
+                        states[state] = states.get(state, 0) + 1
+            batches = {
+                "available": True,
+                "enabled": batch_payload.get("enabled"),
+                "reported_job_count": (batch_payload.get("count")
+                                        if isinstance(batch_payload.get("count"), int)
+                                        and not isinstance(batch_payload.get("count"), bool)
+                                        and batch_payload.get("count") >= 0 else None),
+                "listed_jobs": len(jobs),
+                "has_more": bool(batch_payload.get("has_more")),
+                "states": states,
+            }
+        if telemetry is None:
+            return {
+                "schema_version": 1, "generated_at": __import__("time").time(),
+                "dashboard_connected": True, "gateway_connected": status_code == 200,
+                "telemetry_current": False,
+                "error": "telemetry_unavailable", "batches": batches,
+            }
+        snapshot = telemetry.live_snapshot(
+            gateway_status=status, liveness_status=live_code,
+            liveness_body=live_body, readiness_status=ready_code,
+            readiness=readiness, status_connected=status_code == 200,
+            batches=batches)
+        credential_code, credential_payload = gateway_json(
+            "/__locus_gateway_credentials")
+        if credential_code == 200:
+            _attach_managed_credentials(
+                snapshot.get("live_capacity", {}).get("providers"),
+                credential_payload)
+        return snapshot
+
+    if live_publisher is None:
+        from gateway.dashboard_live import DashboardLivePublisher
+        live_publisher = DashboardLivePublisher(live_snapshot)
+
     class DashboardHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
         server_version = "LocusDashboard/1"
 
         def _valid_host(self) -> bool:
@@ -585,6 +715,15 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                         ready = {"status": "unknown"}
                     result = telemetry.providers(window=window, provider=provider,
                         model=model, readiness=ready, gateway_status=status)
+                    credential_status, credential_body = self._proxy(
+                        "GET", "/__locus_gateway_credentials")
+                    if credential_status == 200:
+                        try:
+                            _attach_managed_credentials(
+                                result.get("providers"),
+                                json.loads(credential_body))
+                        except (TypeError, ValueError):
+                            pass
                 elif path == "/api/cache":
                     result = telemetry.cache(window=window, provider=provider, model=model)
                 elif path == "/api/diagnostics":
@@ -657,6 +796,10 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                 self._send(200, version.encode(), "text/plain; charset=utf-8")
             elif path == "/api/auth":
                 self._send_local_json(200, {"authenticated": _valid_session(self.headers)})
+            elif path == "/api/live":
+                self._send_local_json(200, live_publisher.refresh_once())
+            elif path == "/api/events":
+                self._serve_live_events()
             elif path == "/api/status":
                 status, body = self._proxy("GET", "/__locus_gateway_status")
                 self._send(status, body, "application/json; charset=utf-8")
@@ -738,6 +881,56 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                 self._telemetry_api(path)
             else:
                 self._send(404, b"Not found", "text/plain; charset=utf-8")
+
+        def _serve_live_events(self):
+            if not live_publisher.subscribe():
+                self._send_local_json(503, {
+                    "error": {"code": "dashboard_live_capacity",
+                              "message": "The live dashboard subscriber limit has been reached.",
+                              "status": 503}})
+                return
+            try:
+                raw_last = self.headers.get("Last-Event-ID", "")
+                try:
+                    last_epoch, raw_sequence = raw_last.split(":", 1)
+                    last_sequence = int(raw_sequence)
+                    if last_epoch != live_publisher.epoch:
+                        last_sequence = 0
+                    if last_sequence < 0 or last_sequence > 2**63 - 1:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    last_sequence = 0
+                live_publisher.start()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(b"retry: 2000\n\n")
+                self.wfile.flush()
+                sequence = last_sequence
+                while True:
+                    if not _valid_session(self.headers):
+                        break
+                    value = live_publisher.latest_after(sequence, timeout=12.0)
+                    if value is None:
+                        break
+                    if not value:
+                        self.wfile.write(b": heartbeat\n\n")
+                        self.wfile.flush()
+                        continue
+                    sequence = int(value.get("sequence") or sequence)
+                    event = json.dumps(value, separators=(",", ":"),
+                                       ensure_ascii=True)
+                    self.wfile.write(("id: %s:%d\nevent: snapshot\ndata: %s\n\n"
+                                      % (live_publisher.epoch, sequence, event)).encode("utf-8"))
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                live_publisher.unsubscribe()
 
         def do_POST(self):
             if not self._valid_host():
@@ -954,6 +1147,7 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
             # Do not log query strings, headers, request bodies, or credentials.
             return
 
+    DashboardHandler.live_publisher = live_publisher
     return DashboardHandler
 
 
@@ -998,6 +1192,9 @@ def main(argv=None):
         pass
     finally:
         server.server_close()
+        publisher = getattr(server.RequestHandlerClass, "live_publisher", None)
+        if publisher is not None:
+            publisher.close()
 
 
 if __name__ == "__main__":

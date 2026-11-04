@@ -205,7 +205,33 @@ class DashboardProxyTests(unittest.TestCase):
     _admin_username = "operator"
     _admin_password = "Cedar7!bridge-lantern-Quartz"
 
-    def _start_proxy(self, state, *, telemetry=None, asset_dir=None):
+    def test_provider_rows_join_only_safe_matching_managed_key_metadata(self):
+        from gateway.dashboard import _attach_managed_credentials
+        rows = [
+            {"environment": "nvidia-nim", "provider": "nvidia_nim",
+             "account": "default"},
+            {"environment": "other", "provider": "nvidia_nim",
+             "account": "different"},
+        ]
+        _attach_managed_credentials(rows, {"credentials": [{
+            "provider": "nvidia_nim", "account": "default",
+            "fingerprint": "a" * 12, "version": 3,
+            "status": "active", "inflight": 2,
+            "secret": "must-never-escape",
+        }, {
+            "provider": "nvidia_nim", "account": "different",
+            "fingerprint": "plaintext-secret-value", "version": 4,
+            "status": "active", "inflight": 0,
+        }]})
+        self.assertEqual(rows[0]["managed_credentials"], [{
+            "fingerprint": "a" * 12, "version": 3,
+            "status": "active", "in_flight": 2,
+        }])
+        self.assertIsNone(rows[1]["managed_credentials"][0]["fingerprint"])
+        self.assertNotIn("secret", str(rows))
+
+    def _start_proxy(self, state, *, telemetry=None, asset_dir=None,
+                     live_publisher=None):
         import tempfile
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -254,7 +280,8 @@ class DashboardProxyTests(unittest.TestCase):
             make_handler("http://127.0.0.1:%d" % upstream.server_address[1],
                          "operator-secret", b"<html>locus</html>",
                          telemetry=telemetry, asset_dir=asset_dir,
-                         admin_store=admin_store),
+                         admin_store=admin_store,
+                         live_publisher=live_publisher),
         )
         threading.Thread(target=dashboard.serve_forever, daemon=True).start()
         self.addCleanup(dashboard.server_close)
@@ -309,6 +336,70 @@ class DashboardProxyTests(unittest.TestCase):
         status, body = self._read_response(Request(root + "/api/status"), auth=False)
         self.assertEqual(status, 401)
         self.assertEqual(json.loads(body)["error"]["code"], "dashboard_auth_required")
+
+    def test_live_snapshot_and_sse_require_session_and_publish_reconnectable_sequence(self):
+        import json
+        import time
+        from urllib.request import Request, urlopen
+        from gateway.dashboard_live import DashboardLivePublisher
+
+        publisher = DashboardLivePublisher(lambda: {
+            "schema_version": 1, "dashboard_connected": True,
+            "gateway_connected": True, "telemetry_current": True,
+            "live_capacity": {"active": 2, "queued": 1},
+            "settled_history": {"completed_requests": 4},
+        }, interval=0.25, max_clients=2)
+        self.addCleanup(publisher.close)
+        root = self._start_proxy({}, live_publisher=publisher)
+        status, body = self._read_response(Request(root + "/api/live"), auth=False)
+        self.assertEqual(status, 401)
+
+        import urllib.error
+        login = Request(root + "/api/login", data=json.dumps({
+            "username": self._admin_username,
+            "password": self._admin_password,
+        }).encode(), method="POST", headers={
+            "Content-Type": "application/json", "Origin": root,
+        })
+        with urlopen(login, timeout=3) as response:
+            cookie = response.headers.get("Set-Cookie", "").split(";", 1)[0]
+        status, body = self._read_response(Request(
+            root + "/api/live", headers={"Cookie": cookie}))
+        self.assertEqual(status, 200)
+        snapshot = json.loads(body)
+        self.assertEqual(snapshot["gateway_connected"], True)
+        self.assertGreater(snapshot["sequence"], 0)
+
+        def next_event(last_event_id=None):
+            headers = {"Cookie": cookie}
+            if last_event_id is not None:
+                headers["Last-Event-ID"] = str(last_event_id)
+            request = Request(root + "/api/events", headers=headers)
+            response = urlopen(request, timeout=4)
+            self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+            self.assertIn("text/event-stream", response.headers.get("Content-Type", ""))
+            try:
+                lines = []
+                event_id = None
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    line = response.readline().decode().strip()
+                    if line:
+                        lines.append(line)
+                    if line.startswith("id: "):
+                        event_id = line[4:]
+                    if line.startswith("data: "):
+                        return json.loads(line[6:]), event_id
+                self.fail(f"SSE snapshot missing: {lines!r}")
+            finally:
+                response.close()
+
+        first, first_id = next_event()
+        second, second_id = next_event(first_id)
+        self.assertTrue(first_id.startswith(publisher.epoch + ":"))
+        self.assertTrue(second_id.startswith(publisher.epoch + ":"))
+        self.assertGreater(second["sequence"], first["sequence"])
+        self.assertLessEqual(publisher.client_count, 2)
 
     def test_gateway_status_key_is_not_a_dashboard_password_and_login_is_throttled(self):
         import json

@@ -776,12 +776,31 @@ class DashboardTelemetryIndexTests(unittest.TestCase):
         })
         same_model = [row for row in rows if row["model"] == "same-model"]
         self.assertEqual(len(same_model), 2)
+        self.assertTrue(all(row["credential_fingerprint"] == "c" * 12
+                            for row in same_model))
         self.assertEqual(len({row["model_key"] for row in same_model}), 2)
         self.assertNotEqual(identity_key("staging", "meta", "a", "same-model", "meta-primary"),
                             identity_key("staging", "meta", "a", "same-model", "meta-secondary"))
         first = identity_key("staging", "meta", "a", "same-model", "meta-primary")
         filtered = DashboardData(self.index).requests(window="24h", model=first)
         self.assertEqual(len(filtered["requests"]), 1)
+
+    def test_idle_nvidia_nim_route_remains_visible_without_inventing_a_model(self):
+        result = DashboardData(self.index).providers(
+            gateway_status={
+                "route_environments": ["nvidia-nim"],
+                "environments": {"nvidia-nim": {
+                    "provider_ids": ["nvidia_nim"],
+                    "endpoint_id": "nvidia-nim",
+                    "model_capacity": {},
+                }},
+            })
+        row = next(item for item in result["providers"]
+                   if item["environment"] == "nvidia-nim")
+        self.assertEqual(row["provider"], "nvidia_nim")
+        self.assertEqual(row["model"], "")
+        self.assertEqual(row["requests"], 0)
+        self.assertEqual(row["availability"]["state"], "not monitored")
 
     def test_provider_availability_notice_distinguishes_monitoring_from_outcomes(self):
         result = DashboardData(self.index).providers(window="24h")
@@ -1384,6 +1403,32 @@ class DashboardTelemetryIndexTests(unittest.TestCase):
                          "upstream_error")
         self.assertEqual(by_id["provider_5xx"]["failure_category"],
                          "provider_5xx")
+
+    def test_live_snapshot_separates_gateway_capacity_from_settled_history(self):
+        now = time.time()
+        item = record("live-snapshot-one", now - 30, read=None,
+                      cache_state="UNKNOWN")
+        item["estimated_request_cost_usd"] = 0.0123
+        item["request_cost_provenance"] = "estimated"
+        self.append(item)
+
+        result = DashboardData(self.index).live_snapshot(
+            gateway_status={"shared_budget": {"gateway_active": 2,
+                                                "limits": {"gateway_wide": 8}},
+                            "queued": 1,
+                            "max_concurrent_global": 8},
+            status_connected=True)
+        self.assertEqual(result["live_capacity"]["active"], 2)
+        self.assertEqual(result["live_capacity"]["queued"], 1)
+        history = result["settled_history"]
+        self.assertEqual(history["completed_requests"], 1)
+        self.assertEqual(history["reported_input_token_requests"], 1)
+        self.assertEqual(history["estimated_input_token_requests"], 1)
+        self.assertEqual(history["reported_output_token_requests"], 1)
+        self.assertIsNone(history["reported_cost_usd"])
+        self.assertEqual(history["estimated_cost_usd"], 0.0123)
+        self.assertIsNone(history["cache_reuse_rate"])
+        self.assertEqual(result["gateway_connected"], True)
 
 
 class GatewayStatusPayloadBoundTests(unittest.TestCase):

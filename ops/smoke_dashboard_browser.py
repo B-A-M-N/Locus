@@ -95,8 +95,12 @@ class StubGateway(BaseHTTPRequestHandler):
     forwarded_settings = []
     forwarded_client_keys = []
     client_keys = []
+    status_hits = 0
+    live_active = 1
 
     def do_GET(self):
+        if self.path == "/__locus_gateway_status":
+            self.__class__.status_hits += 1
         if self.path == "/__locus_gateway_liveness":
             body, content_type, status = b"healthy", "text/plain", 200
         elif self.path == "/__locus_gateway_readiness":
@@ -108,7 +112,7 @@ class StubGateway(BaseHTTPRequestHandler):
                 "available": True, "credentials": [{
                     "provider": "meta", "account": "smoke-account",
                     "version": 2, "status": "active",
-                    "fingerprint": "sha256:smoke-only", "inflight": 0,
+                    "fingerprint": "abcd1234abcd", "inflight": 0,
                 }], "provider_capabilities": {"meta": {
                     "validation_supported": False,
                     "revocation_supported": False,
@@ -125,28 +129,36 @@ class StubGateway(BaseHTTPRequestHandler):
                 "generation": self.generation, "environment": "staging",
                 "provider_id": "meta", "provider_ids": ["meta"],
                 "settings": self.settings,
-                "route_environments": ["staging"], "disabled_routes": {},
+                "route_environments": ["staging", "nvidia-nim"], "disabled_routes": {},
                 "route_policies": {"staging": {
                     "environment": "staging", "runtime_disabled": False,
                     "static_disabled": False, "effective_enabled": True,
                     "reason": "", "version": 0,
                 }},
                 "deployment": {"commit": "wheel-smoke", "code_identity": "installed-wheel"},
-                "gateway_active": 1, "queued": 0, "max_concurrent_global": 24,
-                "environments": {"staging": {"provider_id": "meta",
-                                                "health_state": "healthy",
-                                                "availability_state": "CLOSED",
-                                                "cooldown": "no", "draining": False,
-                                                "account_rate_limit": {"active": False},
-                                                "model_rate_limits": {},
-                                                "queued_by_model": {"same-model": 3},
-                                                "model_capacity": {"same-model": {
-                                                    "active": 2, "concurrency_limit": 1,
-                                                    "ceiling": 8, "paused": True,
-                                                    "paused_remaining_seconds": 4.5,
-                                                    "pause_reason": "429",
-                                                    "latency_basis": "seconds_per_output_token",
-                                                    "latency_contractions": 1}}}},
+                "gateway_active": self.live_active, "queued": 0, "max_concurrent_global": 24,
+                "shared_budget": {"gateway_active": self.live_active,
+                                  "limits": {"gateway_wide": 24}},
+                "environments": {
+                    "staging": {"provider_id": "meta",
+                                 "health_state": "healthy",
+                                 "availability_state": "CLOSED",
+                                 "cooldown": "no", "draining": False,
+                                 "account_rate_limit": {"active": False},
+                                 "model_rate_limits": {},
+                                 "queued_by_model": {"same-model": 3},
+                                 "model_capacity": {"same-model": {
+                                     "active": 2, "concurrency_limit": 1,
+                                     "ceiling": 8, "paused": True,
+                                     "paused_remaining_seconds": 4.5,
+                                     "pause_reason": "429",
+                                     "latency_basis": "seconds_per_output_token",
+                                     "latency_contractions": 1}}},
+                    "nvidia-nim": {"provider_id": "nvidia_nim",
+                                   "provider_ids": ["nvidia_nim"],
+                                   "endpoint_id": "nvidia-nim",
+                                   "model_capacity": {}},
+                },
             }).encode(), "application/json", 200
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -424,6 +436,9 @@ def main():
                 _cdp(ws, "Page.enable")
                 _cdp(ws, "Runtime.enable")
                 _cdp(ws, "Accessibility.enable")
+                _cdp(ws, "Page.addScriptToEvaluateOnNewDocument", {
+                    "source": "const NativeEventSource = window.EventSource; window.EventSource = class extends NativeEventSource { constructor(...args) { super(...args); window.__smokeEventSource = this; } };",
+                })
                 _cdp(ws, "Emulation.setDeviceMetricsOverride", {
                     "width": 1440, "height": 1000, "deviceScaleFactor": 1,
                     "mobile": False,
@@ -435,6 +450,145 @@ def main():
                 }, 15)["result"].get("value")
                 if not login:
                     raise RuntimeError("dashboard operator sign-in did not complete")
+                live_start = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const start = Date.now(); const poll = () => { const seq = document.documentElement.dataset.liveSequence; if (seq && document.getElementById('live-capacity')?.textContent === '1 / 0') resolve({seq, indexed: document.documentElement.dataset.liveIndexedRequests, capacity: document.getElementById('live-capacity').textContent, gateway: document.getElementById('gateway-connection-label')?.textContent}); else if (Date.now() - start > 9000) resolve(null); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 11)["result"].get("value")
+                if not live_start or live_start.get("gateway") != "Gateway connected":
+                    raise RuntimeError(f"authenticated live snapshot did not arrive: {live_start!r}")
+                StubGateway.live_active = 4
+                live_activity = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const start = Date.now(); const previous = document.documentElement.dataset.liveSequence; const poll = () => { const seq = document.documentElement.dataset.liveSequence; const capacity = document.getElementById('live-capacity')?.textContent; if (seq && seq !== previous && capacity === '4 / 0') resolve({seq, capacity}); else if (Date.now() - start > 9000) resolve(null); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 11)["result"].get("value")
+                if not live_activity:
+                    raise RuntimeError("synthetic live gateway activity did not update without refresh")
+                second_tab = __import__("urllib.request", fromlist=["Request"]).Request(
+                    f"http://127.0.0.1:{port}/json/new?http://127.0.0.1:{dashboard.server_address[1]}/",
+                    method="PUT")
+                with urlopen(second_tab, timeout=5) as response:
+                    second_target = json.loads(response.read())
+                ws2 = websocket.create_connection(
+                    second_target["webSocketDebuggerUrl"], timeout=20,
+                    suppress_origin=True)
+                try:
+                    _cdp(ws2, "Page.enable")
+                    _cdp(ws2, "Runtime.enable")
+                    synced = False
+                    sync_deadline = time.monotonic() + 8
+                    while time.monotonic() < sync_deadline:
+                        first_state = _cdp(ws, "Runtime.evaluate", {
+                            "expression": "({sequence: document.documentElement.dataset.liveSequence, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
+                            "returnByValue": True,
+                        }, 5)["result"].get("value")
+                        second_state = _cdp(ws2, "Runtime.evaluate", {
+                            "expression": "({sequence: document.documentElement.dataset.liveSequence, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
+                            "returnByValue": True,
+                        }, 5)["result"].get("value")
+                        if (first_state and second_state and
+                                first_state.get("sequence") == second_state.get("sequence") and
+                                first_state.get("capacity") == second_state.get("capacity") == "4 / 0"):
+                            synced = True
+                            break
+                        time.sleep(0.1)
+                    if not synced:
+                        raise RuntimeError(
+                            f"two dashboard tabs did not converge on one live snapshot: {first_state!r} {second_state!r}")
+                    StubGateway.live_active = 6
+                    updated = False
+                    update_deadline = time.monotonic() + 8
+                    while time.monotonic() < update_deadline:
+                        first_state = _cdp(ws, "Runtime.evaluate", {
+                            "expression": "({sequence: document.documentElement.dataset.liveSequence, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
+                            "returnByValue": True,
+                        }, 5)["result"].get("value")
+                        second_state = _cdp(ws2, "Runtime.evaluate", {
+                            "expression": "({sequence: document.documentElement.dataset.liveSequence, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
+                            "returnByValue": True,
+                        }, 5)["result"].get("value")
+                        if (first_state and second_state and
+                                first_state.get("sequence") == second_state.get("sequence") and
+                                first_state.get("capacity") == second_state.get("capacity") == "6 / 0"):
+                            updated = True
+                            break
+                        time.sleep(0.1)
+                    if not updated:
+                        raise RuntimeError(
+                            f"live activity did not reach both dashboard tabs: {first_state!r} {second_state!r}")
+                    indexed_before = int(first_state.get("indexed") or 0)
+                    completed_before = int(first_state.get("completed") or 0)
+                    if telemetry.index.query(
+                            "SELECT logical_id FROM requests "
+                            "WHERE logical_id='browser-live-completed-once'"):
+                        raise RuntimeError("live completion fixture ID already exists before append")
+                    completed_at = time.time()
+                    completed_record = {
+                        "logical_request_id": "browser-live-completed-once",
+                        "timestamp_started": completed_at - 0.2,
+                        "timestamp_completed": completed_at,
+                        "environment": "staging", "served_provider": "meta",
+                        "served_model": "same-model", "final_gateway_outcome": "success",
+                        "actual_input_tokens": 100,
+                        "estimated_actual_input_tokens": 110,
+                        "estimated_request_cost_usd": 0.05,
+                        "request_cost_provenance": "estimated",
+                        "physical_attempt_count": 1,
+                        "physical_attempts": [{
+                            "request_id": "browser-live-completed-once-attempt",
+                            "environment": "staging", "served_provider": "meta",
+                            "served_model": "same-model", "upstream_status": 200,
+                            "downstream_status": 200, "output_tokens": 20,
+                            "output_tokens_provenance": "reported",
+                        }],
+                    }
+                    with log.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(completed_record) + "\n")
+                        stream.write(json.dumps(completed_record) + "\n")
+                    completed_once = False
+                    completion_deadline = time.monotonic() + 8
+                    while time.monotonic() < completion_deadline:
+                        first_state = _cdp(ws, "Runtime.evaluate", {
+                            "expression": "({sequence: document.documentElement.dataset.liveSequence, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
+                            "returnByValue": True,
+                        }, 5)["result"].get("value")
+                        second_state = _cdp(ws2, "Runtime.evaluate", {
+                            "expression": "({sequence: document.documentElement.dataset.liveSequence, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
+                            "returnByValue": True,
+                        }, 5)["result"].get("value")
+                        if (first_state and second_state and
+                                first_state.get("sequence") == second_state.get("sequence") and
+                                int(first_state.get("completed") or 0) == completed_before + 1 and
+                                int(first_state.get("indexed") or 0) >= indexed_before + 1 and
+                                first_state.get("indexed") == second_state.get("indexed") and
+                                first_state.get("completed") == second_state.get("completed") and
+                                first_state.get("capacity") == second_state.get("capacity") == "6 / 0"):
+                            completed_once = True
+                            break
+                        time.sleep(0.1)
+                    if not completed_once:
+                        completion_rows = telemetry.index.query(
+                            "SELECT logical_id FROM requests "
+                            "WHERE logical_id='browser-live-completed-once'")
+                        ingestion_issues = telemetry.index.query(
+                            "SELECT reason,COUNT(*) AS n FROM ingestion_issues "
+                            "GROUP BY reason")
+                        raise RuntimeError(
+                            "a completed logical request did not update both tabs exactly once: "
+                            f"{first_state!r} {second_state!r}; "
+                            f"baseline_indexed={indexed_before}; baseline_completed={completed_before}; "
+                            f"index_poll={telemetry.index._last_poll!r}; "
+                            f"index_source_matches_fixture={telemetry.index.log_path == str(log.resolve())}; "
+                            f"fixture_size={log.stat().st_size}; "
+                            f"indexed_source_offsets={telemetry.index.query('SELECT path,offset,last_size FROM source_files')!r}; "
+                            f"completion_rows={completion_rows!r}; "
+                            f"ingestion_issues={ingestion_issues!r}; "
+                            f"indexed={telemetry.index.query('SELECT COUNT(*) AS n FROM requests')[0]['n']}")
+                finally:
+                    try:
+                        _cdp(ws2, "Page.close")
+                    except Exception:
+                        pass
+                    ws2.close()
                 _cdp(ws, "Runtime.evaluate", {
                     "expression": "document.fonts.ready.then(() => true)",
                     "awaitPromise": True, "returnByValue": True,
@@ -525,7 +679,7 @@ def main():
                         "request reliability unverified" not in (state.get("providerEvidence") or "")):
                     raise RuntimeError(f"unmonitored gateway state failed: {state!r}")
                 source_warning = _cdp(ws, "Runtime.evaluate", {
-                    "expression": "new Promise(resolve => { window.__originalFetch = window.fetch.bind(window); window.fetch = (input, ...args) => window.__originalFetch(input, ...args).then(async response => { if (!String(input).startsWith('/api/')) return response; const payload = await response.clone().json().catch(() => null); if (!payload?.completeness) return response; payload.completeness.gateway_source_match = false; const headers = new Headers(response.headers); headers.delete('content-length'); return new Response(JSON.stringify(payload), {status: response.status, statusText: response.statusText, headers}); }); document.getElementById('refresh').click(); const start = Date.now(); const poll = () => { const notice = document.getElementById('evidence-notice')?.textContent || ''; if (notice.includes('not reading the active gateway request log') && notice.includes('historical record')) resolve({notice, connected: document.getElementById('connection-label')?.textContent}); else if (Date.now() - start > 7000) resolve({notice, connected: document.getElementById('connection-label')?.textContent}); else setTimeout(poll, 50); }; poll(); })",
+                    "expression": "new Promise(resolve => { window.__smokeEventSource?.close(); window.__smokeEventSource?.dispatchEvent(new Event('error')); window.__originalFetch = window.fetch.bind(window); window.fetch = (input, ...args) => window.__originalFetch(input, ...args).then(async response => { if (!String(input).startsWith('/api/')) return response; const payload = await response.clone().json().catch(() => null); const completeness = payload?.completeness || payload?.telemetry; if (!completeness) return response; completeness.gateway_source_match = false; const headers = new Headers(response.headers); headers.delete('content-length'); return new Response(JSON.stringify(payload), {status: response.status, statusText: response.statusText, headers}); }); document.getElementById('refresh').click(); const start = Date.now(); const poll = () => { const notice = document.getElementById('evidence-notice')?.textContent || ''; if (notice.includes('not reading the active gateway request log') && notice.includes('historical record')) resolve({notice, connected: document.getElementById('connection-label')?.textContent}); else if (Date.now() - start > 7000) resolve({notice, connected: document.getElementById('connection-label')?.textContent}); else setTimeout(poll, 50); }; poll(); })",
                     "awaitPromise": True, "returnByValue": True,
                 }, 9)["result"]["value"]
                 if (not source_warning or
@@ -621,7 +775,7 @@ def main():
                         "application key rotation/revocation UI did not reach the "
                         f"authenticated gateway paths: {lifecycle!r} {key_requests!r}")
                 route_view = _cdp(ws, "Runtime.evaluate", {
-                    "expression": "new Promise(resolve => { document.querySelector('[data-view=providers]').click(); const start = Date.now(); const poll = () => { const row = [...document.querySelectorAll('#provider-rows tr')].find(item => item.textContent.includes('staging')); if (row && row.children.length === 17) resolve({cells: row.children.length, state: row.children[5].textContent, admission: row.children[6].textContent}); else if (Date.now() - start > 5000) resolve({cells: row?.children.length || 0, state: row?.children[5]?.textContent || '', admission: row?.children[6]?.textContent || ''}); else setTimeout(poll, 50); }; poll(); })",
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=providers]').click(); const start = Date.now(); const poll = () => { const rows = [...document.querySelectorAll('#provider-rows tr')]; const row = rows.find(item => item.textContent.includes('staging')); const nim = rows.find(item => item.textContent.includes('NVIDIA NIM')); if (row && row.children.length === 17 && nim) resolve({cells: row.children.length, state: row.children[5].textContent, admission: row.children[6].textContent, nim: nim.textContent}); else if (Date.now() - start > 5000) resolve({cells: row?.children.length || 0, state: row?.children[5]?.textContent || '', admission: row?.children[6]?.textContent || '', nim: nim?.textContent || ''}); else setTimeout(poll, 50); }; poll(); })",
                     "awaitPromise": True, "returnByValue": True,
                 }, 19)["result"].get("value")
                 if (not route_view or route_view["cells"] != 17 or
@@ -631,6 +785,20 @@ def main():
                         "3 queued" not in route_view["admission"] or
                         "paused: 429" not in route_view["admission"]):
                     raise RuntimeError(f"provider route state view failed: {route_view!r}")
+                if ("nvidia-nim" not in route_view["nim"] or
+                        "No model observed" not in route_view["nim"] or
+                        not any(state in route_view["nim"] for state in
+                                ("Not monitored", "Configured · unverified")) or
+                        "Recent request OK" in route_view["nim"] or
+                        "API reachable" in route_view["nim"]):
+                    raise RuntimeError(f"idle Nvidia NIM route was not visible and explicitly unverified: {route_view!r}")
+                status_hits_before_poll = StubGateway.status_hits
+                poll_deadline = time.monotonic() + 6.5
+                while (StubGateway.status_hits <= status_hits_before_poll
+                       and time.monotonic() < poll_deadline):
+                    time.sleep(0.05)
+                if StubGateway.status_hits <= status_hits_before_poll:
+                    raise RuntimeError("provider view did not refresh automatically")
                 token_view = _cdp(ws, "Runtime.evaluate", {
                     "expression": "new Promise(resolve => { document.querySelector('[data-view=traffic]').click(); const start = Date.now(); const poll = () => { const row = [...document.querySelectorAll('#token-investigation-rows tr')].find(item => item.textContent.includes('browser-smoke-client')); if (row || Date.now() - start > 7000) resolve({text: row?.textContent || '', cells: row?.children.length || 0, title: document.querySelector('#view-traffic h2')?.textContent || ''}); else setTimeout(poll, 50); }; poll(); })",
                     "awaitPromise": True, "returnByValue": True,
@@ -725,13 +893,14 @@ def main():
                     raise RuntimeError(f"chart failure affected gateway status: {failure_isolated!r}")
                 _cdp(ws, "Emulation.setDeviceMetricsOverride", {
                     "width": 390, "height": 844, "deviceScaleFactor": 1,
-                    "mobile": True,
-                }, 4)
+                    "screenWidth": 390, "screenHeight": 844, "mobile": True,
+                }, 41)
+                _cdp(ws, "Page.reload", {}, 43)
                 mobile = _cdp(ws, "Runtime.evaluate", {
-                    "expression": "({navVisible: getComputedStyle(document.getElementById('nav-toggle')).display !== 'none', width: innerWidth})",
-                    "returnByValue": True,
-                }, 5)["result"]["value"]
-                if not mobile["navVisible"] or mobile["width"] != 390:
+                    "expression": "new Promise(resolve => { const start = Date.now(); const poll = () => { const value = {navVisible: getComputedStyle(document.getElementById('nav-toggle')).display !== 'none', width: innerWidth, authenticated: document.getElementById('login-gate')?.hidden}; if (value.width === 390 && value.authenticated) resolve(value); else if (Date.now() - start > 5000) resolve(value); else setTimeout(poll, 25); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 42)["result"]["value"]
+                if not mobile["navVisible"] or mobile["width"] != 390 or not mobile["authenticated"]:
                     raise RuntimeError(f"mobile navigation failed: {mobile!r}")
                 mobile_overview = _cdp(ws, "Runtime.evaluate", {
                     "expression": "new Promise(resolve => { document.querySelector('[data-view=overview]').click(); setTimeout(() => resolve({title: document.getElementById('page-title').textContent, navOpen: document.body.classList.contains('nav-open'), viewport: innerWidth, documentWidth: document.documentElement.scrollWidth, outcomePanelWidth: Math.round(document.getElementById('outcome-breakdown').getBoundingClientRect().width)}), 300); })",
@@ -750,12 +919,56 @@ def main():
                 if navigation != "Cache":
                     raise RuntimeError(f"mobile view navigation failed: {navigation!r}")
                 time.sleep(0.25)
+                unsaved_policy = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=policies]').click(); const start = Date.now(); const poll = () => { const field = document.querySelector('#policy-fields input:not([type=checkbox])'); if (field) { const original = field.value; const generation = document.getElementById('policy-generation').textContent; field.value = `${original}-unsaved`; field.dispatchEvent(new Event('input', {bubbles:true})); const pending = field.value; setTimeout(() => resolve({pending, afterPoll: field.value, generation, afterGeneration: document.getElementById('policy-generation').textContent}), 5600); } else if (Date.now() - start > 5000) resolve(null); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 9)["result"].get("value")
+                if (not unsaved_policy or
+                        unsaved_policy["pending"] != unsaved_policy["afterPoll"] or
+                        unsaved_policy["generation"] != unsaved_policy["afterGeneration"]):
+                    raise RuntimeError(f"policy polling overwrote unsaved edits: {unsaved_policy!r}")
+                unsaved_credentials = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=credentials]').click(); const start = Date.now(); const poll = () => { const checkbox = document.querySelector('#client-key-environments input[name=environments]'); if (checkbox) { checkbox.checked = false; checkbox.dispatchEvent(new Event('change', {bubbles:true})); setTimeout(() => resolve({checked: checkbox.checked}), 5600); } else if (Date.now() - start > 5000) resolve(null); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 9)["result"].get("value")
+                if not unsaved_credentials or unsaved_credentials["checked"]:
+                    raise RuntimeError(f"credential polling overwrote an unsaved environment selection: {unsaved_credentials!r}")
+                upstream.shutdown()
+                upstream.server_close()
+                disconnect_state = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const start = Date.now(); const poll = () => { const gateway = document.getElementById('gateway-connection-label')?.textContent; const telemetry = document.getElementById('telemetry-freshness-label')?.textContent; if (gateway === 'Gateway unavailable' && telemetry.startsWith('Telemetry current')) resolve({gateway, telemetry}); else if (Date.now() - start > 8000) resolve({gateway, telemetry}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 10)["result"].get("value")
+                if (disconnect_state.get("gateway") != "Gateway unavailable" or
+                        not disconnect_state.get("telemetry", "").startswith("Telemetry current")):
+                    raise RuntimeError(f"gateway disconnect was not separated from current telemetry: {disconnect_state!r}")
+                index._last_poll["checked_at"] = time.time() - 30
+                index.ingest_once = lambda: {"checked_at": time.time() - 30}
+                stale_age_state = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const start = Date.now(); const poll = () => { const gateway = document.getElementById('gateway-connection-label')?.textContent; const telemetry = document.getElementById('telemetry-freshness-label')?.textContent; if (telemetry === 'Telemetry snapshot stale') resolve({gateway, telemetry}); else if (Date.now() - start > 8000) resolve({gateway, telemetry}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 10)["result"].get("value")
+                if stale_age_state.get("telemetry") != "Telemetry snapshot stale":
+                    raise RuntimeError(f"stale telemetry age was not surfaced: {stale_age_state!r}")
+                log.unlink()
+                stale_state = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const start = Date.now(); const poll = () => { const gateway = document.getElementById('gateway-connection-label')?.textContent; const telemetry = document.getElementById('telemetry-freshness-label')?.textContent; if (telemetry === 'Telemetry unavailable') resolve({gateway, telemetry}); else if (Date.now() - start > 8000) resolve({gateway, telemetry}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 10)["result"].get("value")
+                if stale_state.get("telemetry") != "Telemetry unavailable":
+                    raise RuntimeError(f"missing telemetry source was not surfaced: {stale_state!r}")
                 print(json.dumps({"result": "PASS", "browser": "Chrome headless",
                                   "dashboard": state, "mobile": mobile,
                                   "settings_update": settings_update,
                                   "mobile_overview": mobile_overview,
                                   "failure_isolated": failure_isolated,
                                   "integrity": integrity,
+                                  "disconnect_state": disconnect_state,
+                                  "stale_age_state": stale_age_state,
+                                  "stale_state": stale_state,
+                                  "unsaved_policy": unsaved_policy,
+                                  "unsaved_credentials": unsaved_credentials,
+                                  "completed_once": completed_once,
                                   "mobile_navigation": navigation,
                                   "screenshots": [str(desktop_screenshot),
                                                   str(mobile_screenshot)]}, sort_keys=True))

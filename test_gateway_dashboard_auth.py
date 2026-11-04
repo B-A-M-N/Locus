@@ -111,11 +111,17 @@ def test_dashboard_audit_is_private_and_secret_free():
         store.create("operator", PASSWORD)
         store.record_audit("login_success", actor="operator")
         store.record_audit("login_failure", outcome="failure")
+        for action in ("client_api_key_create", "client_api_key_rotate",
+                       "client_api_key_revoke", "credential_creation",
+                       "batch_cancel"):
+            store.record_audit(action, actor="operator")
         audit_path = Path(str(path) + ".audit.jsonl")
         assert stat.S_IMODE(audit_path.stat().st_mode) == 0o600
         records = [json.loads(line) for line in audit_path.read_text().splitlines()]
         assert [record["action"] for record in records] == [
-            "login_success", "login_failure"]
+            "login_success", "login_failure", "client_api_key_create",
+            "client_api_key_rotate", "client_api_key_revoke",
+            "credential_creation", "batch_cancel"]
         assert records[0]["actor"] == "operator"
         assert records[1]["actor"] == "anonymous"
         assert PASSWORD not in audit_path.read_text()

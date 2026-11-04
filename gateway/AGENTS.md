@@ -102,6 +102,13 @@ provider inference or invent a substitute model.
   existing owners. Never expose provider or client credential values in
   dashboard responses. Unverified configured routes must remain visibly
   unverified.
+- The dashboard's `/api/live` and `/api/events` use the same authenticated,
+  bounded live snapshot publisher. SSE subscribers share one poller and one
+  latest-value buffer; reconnects use sequence IDs, and snapshot polling is
+  the fallback. Current admission/capacity values come from gateway status;
+  settled usage and outcomes come from the incremental telemetry index. Keep
+  reported, estimated, and unavailable usage/cost distinct, and never count
+  settled history as active gateway work.
 - In the hardened security profile, managed credential rotation requires a
   provider validation result unless `LOCUS_ALLOW_UNVERIFIED_CREDENTIAL_ROTATION=1`
   is explicitly configured. Compatibility mode retains the honest unverified

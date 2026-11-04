@@ -9,10 +9,14 @@
     provider: "", model: "", outcome: "", sourceIp: "", caller: "",
     busy: false, latest: null,
     panelLoadedAt: {}, gatewayStatusConnected: null, resourceSucceeded: false,
+    dashboardEverSucceeded: false,
     refreshAgain: false,
     refreshSuccesses: 0,
     evidenceNotices: {},
-    authenticated: false, policyGeneration: null,
+    authenticated: false, policyGeneration: null, policyDirty: false,
+    clientKeyEnvDirty: false,
+    liveSource: null, liveSnapshot: null, liveLastReceived: 0,
+    liveFeedConnected: false,
     batchCursor: null, batchMore: false, batchPolicyGeneration: null,
   };
   const settingFields = [
@@ -172,6 +176,7 @@
       await work();
       state.panelLoadedAt[id] = Date.now();
       state.resourceSucceeded = true;
+      state.dashboardEverSucceeded = true;
       state.refreshSuccesses += 1;
       setPanelStatus(id, "");
       return true;
@@ -184,37 +189,135 @@
     return !state.panelLoadedAt[id] || Date.now() - state.panelLoadedAt[id] >= 30000;
   }
   function updateConnectionLabel() {
-    const connected = state.gatewayStatusConnected;
-    const signal = $("connection-signal");
-    const label = $("connection-label");
-    if (connected === false) {
-      signal.className = "signal warn";
-      label.textContent = state.refreshSuccesses
-        ? "Gateway status unavailable · history available" : "Gateway status unavailable";
-    } else if (connected === true) {
-      signal.className = "signal good";
-      label.textContent = "Dashboard connected";
-    } else if (state.refreshSuccesses) {
-      signal.className = "signal warn";
-      label.textContent = "Dashboard connected · gateway status unknown";
-    } else {
-      signal.className = "signal bad";
-      label.textContent = "Dashboard data unavailable";
-    }
-  }
-  function updateConnectionLabel() {
     const signal = $("connection-signal");
     if (state.gatewayStatusConnected === false) {
       signal.className = "signal warn";
       $("connection-label").textContent = state.resourceSucceeded
         ? "Gateway status unavailable · history available"
         : "Gateway status unavailable";
-    } else if (state.resourceSucceeded) {
+    } else if (state.resourceSucceeded || state.dashboardEverSucceeded) {
       signal.className = "signal good";
       $("connection-label").textContent = "Dashboard connected";
     } else {
       signal.className = "signal unknown";
       $("connection-label").textContent = "Waiting for dashboard data";
+    }
+    updateLiveConnectionLabels();
+  }
+  function updateLiveConnectionLabels() {
+    const age = state.liveLastReceived ? Date.now() - state.liveLastReceived : Infinity;
+    const gatewaySignal = $("gateway-connection-signal");
+    const gatewayLabel = $("gateway-connection-label");
+    if (state.liveSnapshot?.gateway_connected === true) {
+      gatewaySignal.className = "signal good";
+      gatewayLabel.textContent = "Gateway connected";
+    } else if (state.liveSnapshot?.gateway_connected === false) {
+      gatewaySignal.className = "signal bad";
+      gatewayLabel.textContent = "Gateway unavailable";
+    } else {
+      gatewaySignal.className = "signal unknown";
+      gatewayLabel.textContent = "Gateway status unknown";
+    }
+    const feedSignal = $("live-feed-signal");
+    const feedLabel = $("live-feed-label");
+    if (state.liveFeedConnected && age <= 10000) {
+      feedSignal.className = "signal good";
+      feedLabel.textContent = "Live stream connected";
+    } else if (age > 10000) {
+      feedSignal.className = "signal bad";
+      feedLabel.textContent = "Live stream stale";
+    } else {
+      feedSignal.className = "signal warn";
+      feedLabel.textContent = "Live stream disconnected · polling fallback";
+    }
+    const telemetrySignal = $("telemetry-freshness-signal");
+    const telemetryLabel = $("telemetry-freshness-label");
+    const checkedAt = Number(state.liveSnapshot?.telemetry?.last_checked_at);
+    const indexAge = Number.isFinite(checkedAt) && checkedAt > 0
+      ? Date.now() - checkedAt * 1000 : Infinity;
+    if (state.liveSnapshot && state.liveSnapshot.telemetry_current === false) {
+      telemetrySignal.className = "signal bad";
+      telemetryLabel.textContent = "Telemetry unavailable";
+    } else if (age > 10000 || indexAge > 10000 || !state.liveSnapshot) {
+      telemetrySignal.className = "signal warn";
+      telemetryLabel.textContent = "Telemetry snapshot stale";
+    } else if (state.liveSnapshot.telemetry_current === true) {
+      telemetrySignal.className = "signal good";
+      telemetryLabel.textContent = state.liveSnapshot.telemetry?.partial
+        ? "Telemetry current · history gaps recorded" : "Telemetry current";
+    } else { telemetrySignal.className = "signal unknown"; telemetryLabel.textContent = "Telemetry freshness unknown"; }
+  }
+  function renderLiveSnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return;
+    state.liveSnapshot = snapshot;
+    state.liveLastReceived = Date.now();
+    document.documentElement.dataset.liveSequence = String(snapshot.sequence ?? "");
+    document.documentElement.dataset.liveIndexedRequests = String(snapshot.telemetry?.indexed_requests ?? "");
+    document.documentElement.dataset.liveCompletedRequests = String(snapshot.settled_history?.completed_requests ?? "");
+    const history = snapshot.settled_history || {};
+    const capacity = snapshot.live_capacity || {};
+    $("live-capacity").textContent = capacity.active == null && capacity.queued == null
+      ? "—" : `${count(capacity.active)} / ${count(capacity.queued)}`;
+    $("live-rps").textContent = history.requests_per_second == null
+      ? "—" : numberFmt.format(history.requests_per_second);
+    const reported = Number(history.reported_input_tokens_per_second || 0)
+      + Number(history.reported_output_tokens_per_second || 0);
+    const estimated = Number(history.estimated_input_tokens_per_second || 0);
+    const estimatedOutput = Number(history.estimated_output_tokens_per_second || 0);
+    const estimatedTotal = estimated + estimatedOutput;
+    const sampleNote = history.sample_truncated
+      ? "Newest 5,000 settled requests sampled" : "Settled usage only";
+    $("live-tokens").textContent = reported > 0
+      ? `${numberFmt.format(reported)} reported tok/s`
+      : estimatedTotal > 0 ? `~${numberFmt.format(estimatedTotal)} estimated tok/s` : "—";
+    $("live-tokens-note").textContent = estimatedTotal > 0 && reported > 0
+      ? `~${numberFmt.format(estimatedTotal)} estimated tok/s, including ${numberFmt.format(estimated)} estimated input · ${sampleNote}`
+      : `${sampleNote}; input estimates are labeled separately`;
+    const outcomes = history.outcomes || {};
+    const completed = Number(history.completed_requests || 0);
+    const successes = Number(outcomes.verified_success || 0);
+    const failures = Math.max(0, completed - successes);
+    $("live-retries").textContent = `${count(history.retries || 0)} / ${count(failures)}`;
+    const cost = history.estimated_cost_usd;
+    $("live-cost").textContent = cost == null ? "—" : `~$${Number(cost).toFixed(4)}`;
+    $("live-cost-note").textContent = cost == null
+      ? `Reported billed cost unavailable; no estimate in window · ${sampleNote}`
+      : `${count(history.estimated_cost_requests)} estimated request costs · billed cost unavailable · ${sampleNote}`;
+    renderReadiness(snapshot.gateway || {});
+    renderProviders(capacity.providers || [], $("overview-providers"), true);
+    renderLiveActivity(snapshot.runtime || {}, snapshot.generated_at);
+    freshness(snapshot.telemetry || {});
+    updateLiveConnectionLabels();
+  }
+  function connectLiveFeed() {
+    if (!state.authenticated || !window.EventSource) return;
+    if (state.liveSource) state.liveSource.close();
+    const source = new EventSource("/api/events");
+    state.liveSource = source;
+    source.onopen = () => {
+      state.liveFeedConnected = true;
+      updateLiveConnectionLabels();
+    };
+    source.addEventListener("snapshot", (event) => {
+      try { renderLiveSnapshot(JSON.parse(event.data)); }
+      catch (_) { state.liveFeedConnected = false; }
+    });
+    source.onerror = () => {
+      state.liveFeedConnected = false;
+      updateLiveConnectionLabels();
+    };
+  }
+  async function pollLiveFallback() {
+    if (!state.authenticated || (state.liveFeedConnected &&
+        Date.now() - state.liveLastReceived < 10000)) return;
+    try {
+      const response = await fetch("/api/live", { cache: "no-store" });
+      const snapshot = await response.json();
+      if (response.ok) renderLiveSnapshot(snapshot);
+      else throw new Error("live snapshot unavailable");
+    } catch (_) {
+      state.liveLastReceived = 0;
+      updateLiveConnectionLabels();
     }
   }
   function query(values) {
@@ -348,7 +451,10 @@
       const main = document.createElement("div");
       main.className = "provider-line-main";
       const name = document.createElement("strong");
-      name.textContent = [item.environment, item.route, item.provider, item.account, item.model].filter(Boolean).join(" / ") || "Provider identity unavailable";
+      const providerName = item.provider === "nvidia_nim"
+        ? "NVIDIA NIM (nvidia_nim)" : item.provider;
+      const modelName = item.model || "No model observed";
+      name.textContent = [item.environment, item.route, providerName, item.account, modelName].filter(Boolean).join(" / ") || "Provider identity unavailable";
       main.append(name);
       const sub = document.createElement("small");
       const percentiles = item.latency_percentiles_ms || {};
@@ -813,10 +919,13 @@
     table.append(body); wrap.append(table); target.replaceChildren(wrap);
   }
   async function loadOverview(poll = false) {
-    const tasks = [loadPanel("overview-summary-status", "Overview summary", async () => {
-      const result = await api(`/api/overview?${query({ window: state.window })}`);
-      renderOverview(result);
-    })];
+    const tasks = [];
+    if (!poll || panelStale("overview-summary-status")) {
+      tasks.push(loadPanel("overview-summary-status", "Overview summary", async () => {
+        const result = await api(`/api/overview?${query({ window: state.window })}`);
+        renderOverview(result);
+      }));
+    }
     if (!poll || panelStale("overview-chart-status")) {
       tasks.push(loadPanel("overview-chart-status", "Request activity", () => loadSeries("overview-chart", "overview-series-meta")));
     }
@@ -826,12 +935,15 @@
     await Promise.all(tasks);
   }
   async function loadTraffic(reset = false, poll = false) {
-    const tasks = [loadPanel("traffic-live-status", "Live gateway status", async () => {
-      const live = await api(`/api/overview?${query({ window: state.window })}`);
-      renderReadiness(live.gateway || {});
-      renderLiveActivity(live.runtime || {}, live.generated_at);
-      freshness(live.completeness);
-    })];
+    const tasks = [];
+    if (!poll || panelStale("traffic-live-status")) {
+      tasks.push(loadPanel("traffic-live-status", "Live gateway status", async () => {
+        const live = await api(`/api/overview?${query({ window: state.window })}`);
+        renderReadiness(live.gateway || {});
+        renderLiveActivity(live.runtime || {}, live.generated_at);
+        freshness(live.completeness);
+      }));
+    }
     if (!poll || panelStale("traffic-chart-status")) {
       tasks.push(loadPanel("traffic-chart-status", "Traffic chart", () => loadSeries("traffic-chart", "traffic-series-meta")));
     }
@@ -986,7 +1098,14 @@
     const result = await api(`/api/providers?${query(commonFilters())}`);
     applyRows(result.providers, $("provider-rows"), 17, (item) => {
       const row = document.createElement("tr");
-      cell(row, [item.environment, item.route].filter(Boolean).join(" / ")); cell(row, item.provider); cell(row, item.account); cell(row, item.model); cell(row, item.credential_reference);
+      const providerName = item.provider === "nvidia_nim"
+        ? "NVIDIA NIM (nvidia_nim)" : item.provider;
+      const managedKeys = (item.managed_credentials || []).map((key) =>
+        `${text(key.status, "unknown")} · ${key.fingerprint || "fingerprint unavailable"} · ${key.in_flight == null ? "in-flight unknown" : `${count(key.in_flight)} in flight`}`);
+      const observedFingerprint = item.credential_fingerprint
+        ? `request fingerprint ${item.credential_fingerprint}` : "request fingerprint unavailable";
+      const credentialEvidence = `${text(item.credential_reference, "provider key ref unavailable")} · ${managedKeys.join("; ") || observedFingerprint}`;
+      cell(row, [item.environment, item.route].filter(Boolean).join(" / ")); cell(row, providerName); cell(row, item.account); cell(row, item.model || "No model observed"); cell(row, credentialEvidence);
       cell(row, routeRuntimeText(item.route_runtime));
       const stateCell = document.createElement("td");
       const availability = item.availability || {};
@@ -1293,9 +1412,13 @@
         renderOverview(result);
       });
     }
-    if (state.view === "policies") return loadPolicies();
+    if (state.view === "policies") {
+      // Keep the operator's in-progress policy edits intact during polling.
+      if (poll && state.policyDirty) return;
+      return loadPolicies();
+    }
     if (state.view === "credentials") return loadCredentials();
-    if (state.view === "batches") return loadPanel("batches-status-row", "Batch data", () => loadBatches(poll ? false : true));
+    if (state.view === "batches") return loadPanel("batches-status-row", "Batch data", () => loadBatches(true));
   }
   async function refresh(poll = false) {
     if (!state.authenticated) return;
@@ -1398,12 +1521,19 @@
     $("policy-form").addEventListener("submit", submitPolicies);
     $("batch-policy-reload").addEventListener("click", loadPolicies);
     $("batch-policy-form").addEventListener("submit", submitBatchPolicy);
+    ["policy-form", "batch-policy-form"].forEach((id) => {
+      $(id).addEventListener("input", () => { state.policyDirty = true; });
+      $(id).addEventListener("change", () => { state.policyDirty = true; });
+    });
     $("batches-refresh").addEventListener("click", () => loadBatches(true));
     $("batch-more").addEventListener("click", () => loadBatches(false));
     $("credentials-refresh").addEventListener("click", loadCredentials);
     $("credential-create-form").addEventListener("submit", submitCredentialCreation);
     $("rotation-form").addEventListener("submit", submitRotation);
-    $("client-keys-refresh").addEventListener("click", loadClientKeys);
+    $("client-keys-refresh").addEventListener("click", () => loadClientKeys(true));
+    $("client-key-environments").addEventListener("change", (event) => {
+      if (event.target.matches('input[name="environments"]')) state.clientKeyEnvDirty = true;
+    });
     $("client-key-create-form").addEventListener("submit", submitClientKey);
     $("client-key-issued-dismiss").addEventListener("click", () => {
       clearIssuedClientKey();
@@ -1567,6 +1697,7 @@
     $("policy-generation").textContent = `Generation ${text(result.generation)}`;
     renderPolicyFields(result.settings || {});
     renderBatchPolicy(result.settings || {}, result.batch_policy || {}, result.generation);
+    state.policyDirty = false;
     const host = $("route-controls"); host.replaceChildren();
     if (!result.routes?.length) host.textContent = "No configured environment routes were reported.";
     (result.routes || []).forEach((environment) => {
@@ -1664,7 +1795,7 @@
     populateCredentialHints(result.credentials || []);
     await loadClientKeys();
   }
-  async function loadClientKeys() {
+  async function loadClientKeys(forceEnvironmentRefresh = false) {
     const status = $("client-keys-status");
     const body = $("client-key-rows");
     try {
@@ -1673,7 +1804,10 @@
       if (!response.ok || !result || result.schema_version !== 1) {
         status.textContent = text(result && (result.message || (result.error && result.error.message)), `Application key store unavailable (${response.status}).`);
         status.className = "footnote";
-        populateClientKeyEnvironments([]);
+        if (forceEnvironmentRefresh || !state.clientKeyEnvDirty) {
+          populateClientKeyEnvironments([]);
+          if (forceEnvironmentRefresh) state.clientKeyEnvDirty = false;
+        }
         emptyRow(body, 6, "Application keys unavailable.");
         $("client-keys-scope").textContent = text(result && result.remediation);
         return;
@@ -1681,7 +1815,10 @@
       status.textContent = "Application key store is available. Plaintext keys are never listed.";
       status.className = "";
       $("client-keys-scope").textContent = `New keys default to these explicitly configured production environments: ${(result.production_environments || []).join(", ") || "none"}. Staging is always denied.`;
-      populateClientKeyEnvironments(result.production_environments || []);
+      if (forceEnvironmentRefresh || !state.clientKeyEnvDirty) {
+        populateClientKeyEnvironments(result.production_environments || []);
+        state.clientKeyEnvDirty = false;
+      }
       body.replaceChildren();
       (result.keys || []).forEach((key) => {
         const row = document.createElement("tr");
@@ -1706,7 +1843,10 @@
     } catch (error) {
       status.textContent = error.message;
       status.className = "footnote";
-      populateClientKeyEnvironments([]);
+      if (forceEnvironmentRefresh || !state.clientKeyEnvDirty) {
+        populateClientKeyEnvironments([]);
+        if (forceEnvironmentRefresh) state.clientKeyEnvDirty = false;
+      }
       emptyRow(body, 6, "Application keys unavailable.");
     }
   }
@@ -1762,6 +1902,7 @@
       });
       displayIssuedClientKey(result.secret);
       message.textContent = `Issued a key for ${name}; copy it now.`;
+      state.clientKeyEnvDirty = false;
       await loadClientKeys();
     } catch (error) { message.className = "form-message error"; message.textContent = error.message; }
   }
@@ -2074,10 +2215,13 @@
       const response = await fetch("/api/login", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }) });
       const result = await response.json(); $("login-password").value = "";
       if (!response.ok) throw new Error(result.error?.message || "Sign-in failed.");
-      state.authenticated = true; $("login-gate").hidden = true; await refresh();
+      state.authenticated = true; $("login-gate").hidden = true;
+      connectLiveFeed(); await refresh();
     } catch (error) { $("login-password").value = ""; message.textContent = error.message; }
   }
   async function logout() {
+    if (state.liveSource) { state.liveSource.close(); state.liveSource = null; }
+    state.liveFeedConnected = false;
     clearIssuedClientKey();
     try { await fetch("/api/logout", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch (_) {}
     state.authenticated = false; $("login-gate").hidden = false; $("login-password").focus();
@@ -2087,11 +2231,14 @@
     try { const response = await fetch("/api/auth", { cache: "no-store" }); const result = await response.json(); state.authenticated = Boolean(result.authenticated); }
     catch (_) { state.authenticated = false; }
     $("login-gate").hidden = state.authenticated;
-    if (state.authenticated) refresh(); else $("login-username").focus();
+    if (state.authenticated) { connectLiveFeed(); refresh(); } else $("login-username").focus();
   }
   bind();
   initializeAuth();
   window.setInterval(() => {
-    if (document.visibilityState === "visible" && ["overview", "traffic"].includes(state.view)) refresh(true);
+    if (document.visibilityState === "visible") {
+      refresh(true);
+      pollLiveFallback();
+    }
   }, 5000);
 })();

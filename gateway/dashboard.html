@@ -32,6 +32,9 @@
       </nav>
       <div class="sidebar-bottom">
         <div class="connection-line"><span class="signal unknown" id="connection-signal"></span><span id="connection-label">Connecting</span></div>
+        <div class="connection-line"><span class="signal unknown" id="gateway-connection-signal"></span><span id="gateway-connection-label">Gateway status unknown</span></div>
+        <div class="connection-line"><span class="signal unknown" id="live-feed-signal"></span><span id="live-feed-label">Live stream connecting</span></div>
+        <div class="connection-line"><span class="signal unknown" id="telemetry-freshness-signal"></span><span id="telemetry-freshness-label">Telemetry freshness unknown</span></div>
         <div class="source-label" id="source-label">Source not available</div>
         <div class="source-label" id="coverage-label">Telemetry coverage pending</div>
       </div>
@@ -91,6 +94,13 @@
           <article class="metric-card"><div class="metric-label">Active / queued</div><div class="metric-value" id="kpi-active">—</div><div class="metric-note" id="kpi-active-note">Capacity unavailable</div></article>
           <article class="metric-card"><div class="metric-label">Cache reuse</div><div class="metric-value" id="kpi-cache">—</div><div class="metric-note" id="kpi-cache-note">No valid cache observations</div></article>
           <article class="metric-card"><div class="metric-label">Non-success requests</div><div class="metric-value" id="kpi-errors">—</div><div class="metric-note" id="kpi-errors-note">All significant outcomes, not only provider failures</div></article>
+        </div>
+        <div class="metric-grid live-metric-grid" aria-label="Live settled usage">
+          <article class="metric-card"><div class="metric-label">Requests / sec</div><div class="metric-value" id="live-rps">—</div><div class="metric-note">Settled requests in trailing 60 seconds</div></article>
+          <article class="metric-card"><div class="metric-label">In flight / queued</div><div class="metric-value" id="live-capacity">—</div><div class="metric-note">Current gateway counters</div></article>
+          <article class="metric-card"><div class="metric-label">Token throughput</div><div class="metric-value" id="live-tokens">—</div><div class="metric-note" id="live-tokens-note">Reported usage, with estimates separated</div></article>
+          <article class="metric-card"><div class="metric-label">Retries / failures</div><div class="metric-value" id="live-retries">—</div><div class="metric-note">Settled history, trailing 60 seconds</div></article>
+          <article class="metric-card"><div class="metric-label">Estimated cost</div><div class="metric-value" id="live-cost">—</div><div class="metric-note" id="live-cost-note">Reported billed cost unavailable</div></article>
         </div>
         <div class="content-grid overview-grid">
           <article class="panel chart-panel">
@@ -204,7 +214,7 @@
         <div class="view-heading"><div><h2 id="providers-heading">Providers</h2><p>Route and model identities stay separate even when providers expose the same model name.</p></div></div>
         <div class="panel-resource-status" id="providers-status" role="status" aria-live="polite" hidden></div>
         <article class="panel table-panel"><div class="panel-heading"><div><h2>Provider and model health</h2><p>Latency percentiles use up to the 2,000 newest requests in the selected window.</p></div></div>
-          <div class="table-scroll"><table><thead><tr><th>Route</th><th>Provider</th><th>Account</th><th>Model</th><th>Client auth ref</th><th>Routing state</th><th>Availability</th><th>Requests</th><th>Provider errors</th><th>Client disconnects</th><th>Uncertain</th><th>Delivery failures</th><th>Completed / s</th><th>Total p50 / p95 / p99</th><th>Admission p50 / p95 / p99</th><th>Upstream p50 / p95 / p99</th><th>Upstream avg</th></tr></thead><tbody id="provider-rows"><tr><td colspan="17" class="empty-cell">Provider telemetry is unavailable.</td></tr></tbody></table></div>
+          <div class="table-scroll"><table><thead><tr><th>Route</th><th>Provider</th><th>Account</th><th>Model</th><th>Upstream key ref / fingerprint</th><th>Routing state and utilization</th><th>Availability</th><th>Requests</th><th>Provider errors</th><th>Client disconnects</th><th>Uncertain</th><th>Delivery failures</th><th>Completed / s</th><th>Total p50 / p95 / p99</th><th>Admission p50 / p95 / p99</th><th>Upstream p50 / p95 / p99</th><th>Upstream avg</th></tr></thead><tbody id="provider-rows"><tr><td colspan="17" class="empty-cell">Provider telemetry is unavailable.</td></tr></tbody></table></div>
         </article>
         <div class="coverage-strip" id="provider-coverage">Provider reporting coverage is unknown.</div>
       </section>
