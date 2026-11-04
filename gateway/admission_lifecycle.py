@@ -259,6 +259,7 @@ class AdmissionLifecycleMixin:
                         "latency_raw_observations": self._latency_observation_count(
                             model, "raw"),
                         "latency_contractions": self._latency_contractions.get(model, 0),
+                        "latency_contraction_noops": self._latency_contraction_noops.get(model, 0),
                         "last_contraction_detail": dict(
                             self._model_last_contraction_detail.get(model, {})),
                         # Observability-only raw service series (never a

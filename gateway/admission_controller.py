@@ -127,7 +127,13 @@ class AdmissionController(AdmissionStateMixin, AdmissionQueueMixin, AdmissionOut
         #: Count of latency-triggered contractions, per model. Observable so a
         #: test (or an operator) can tell "the limit never moved" from "it moved
         #: and came back"; without it the contraction is invisible in telemetry.
+        #: Only counts when the limit actually decreased; a degraded signal
+        #: evaluated at the floor of 1 is a no-op (see _latency_contraction_noops).
         self._latency_contractions: Dict[str, int] = defaultdict(int)
+        #: Degraded-signal evaluations that could not reduce the limit (already
+        #: at 1). Tracked separately so _latency_contractions never reports a
+        #: no-op as a capacity reduction.
+        self._latency_contraction_noops: Dict[str, int] = defaultdict(int)
         #: Last latency-triggered contraction time per model, for the hold-down.
         #: ``-inf`` means "never", so the first contraction is never blocked by
         #: the hold-down regardless of where the clock starts.
@@ -157,7 +163,13 @@ class AdmissionController(AdmissionStateMixin, AdmissionQueueMixin, AdmissionOut
         #: Basis + counts captured at the most recent latency-triggered
         #: contraction, so every adaptive limit change carries its metric
         #: basis. {"basis": str, "normalized_observations": int, "at": float}
+        #: Only real capacity reductions write here; floor no-ops write the
+        #: separate _model_last_contraction_noop_detail so a later recovery
+        #: plus real contraction is not masked by overwritten metadata.
         self._model_last_contraction_detail: Dict[str, Dict[str, Any]] = {}
+        #: Last floor no-op evaluation metadata (separate from the last real
+        #: contraction above; a no-op never overwrites the real contraction).
+        self._model_last_contraction_noop_detail: Dict[str, Dict[str, Any]] = {}
         self._model_last_recovery: Dict[str, float] = defaultdict(float)
 
         # Health state is account/admission pressure. Per-route availability

@@ -393,17 +393,41 @@ class AdmissionOutcomesMixin:
                         # limit at 1 against a ceiling of 8 and never recovered.
                         # Thresholds unchanged: only the signal was fixed
                         # (token-normalized congestion, never raw seconds).
-                        self._model_limits[model_key] = max(1, self._model_limit(model) // 2)
-                        self._model_last_contraction[model_key] = now
-                        self._latency_contractions[model_key] = (
-                            self._latency_contractions.get(model_key, 0) + 1
-                        )
-                        self._model_last_contraction_detail[model_key] = {
-                            "basis": "seconds_per_output_token",
-                            "normalized_observations": self._latency_observation_count(
-                                model_key, "normalized"),
-                            "at": now,
-                        }
+                        # A contraction that cannot reduce the limit (already
+                        # at the floor of 1) is NOT a capacity reduction:
+                        # counting it would inflate _latency_contractions with
+                        # no-ops and refreshing the hold-down would defer a
+                        # subsequent real contraction. Record the no-op
+                        # separately and leave the hold/counter untouched.
+                        current = self._model_limit(model)
+                        contracted = max(1, current // 2)
+                        if contracted < current:
+                            self._model_limits[model_key] = contracted
+                            self._model_last_contraction[model_key] = now
+                            self._latency_contractions[model_key] = (
+                                self._latency_contractions.get(model_key, 0) + 1
+                            )
+                            self._model_last_contraction_detail[model_key] = {
+                                "basis": "seconds_per_output_token",
+                                "normalized_observations": self._latency_observation_count(
+                                    model_key, "normalized"),
+                                "at": now,
+                            }
+                        else:
+                            self._latency_contraction_noops[model_key] = (
+                                self._latency_contraction_noops.get(model_key, 0) + 1
+                            )
+                            # Separate detail map: a floor no-op must never
+                            # overwrite the last real contraction's timestamp
+                            # or metadata above.
+                            self._model_last_contraction_noop_detail[model_key] = {
+                                "basis": "seconds_per_output_token",
+                                "normalized_observations": self._latency_observation_count(
+                                    model_key, "normalized"),
+                                "at": now,
+                                "noop_at_limit": True,
+                                "noop_contractions": self._latency_contraction_noops[model_key],
+                            }
                 self._model_successes[model_key] = (
                     self._model_successes.get(model_key, 0) + 1
                 )

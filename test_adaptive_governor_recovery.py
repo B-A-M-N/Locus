@@ -258,6 +258,129 @@ class AdaptiveGovernorRecoveryTests(unittest.TestCase):
         finally:
             ctl.close()
 
+    def test_contraction_at_floor_is_noop_not_counted(self):
+        """A degraded signal at limit 1 must not inflate _latency_contractions.
+
+        Halving 1 stays 1: no capacity was reduced, so it is not a
+        contraction. The hold-down must also not be refreshed by a no-op,
+        so the next real contraction after a later growth is not blocked
+        by a phantom hold. No-ops are tracked separately.
+        """
+        clock = Clock()
+        # hold=0 so every degraded observation evaluates contraction.
+        ctl = AdmissionController(
+            _config(latency_contraction_hold_seconds=0.0), clock=clock)
+        try:
+            model = "muse"
+            key = ctl._model_key(model)
+            self._healthy_series(clock, ctl, model=model, n=8)
+            # Drive limit to floor: 8 -> 4 -> 2 -> 1 (3 real contractions).
+            for _ in range(12):
+                ctl.report_success(model=model, latency_seconds=20.0,
+                                   output_tokens=100)
+                clock.advance(1.0)
+            self.assertEqual(ctl._model_limit(model), 1)
+            real = ctl._latency_contractions.get(key, 0)
+            self.assertEqual(real, 3)
+            noops_before = ctl._latency_contraction_noops.get(key, 0)
+            self.assertGreater(noops_before, 0)
+            last_before = ctl._model_last_contraction.get(key)
+            # More degraded observations at the floor: no new counted
+            # contractions, no hold refresh.
+            for _ in range(5):
+                ctl.report_success(model=model, latency_seconds=20.0,
+                                   output_tokens=100)
+                clock.advance(1.0)
+            self.assertEqual(ctl._model_limit(model), 1)
+            self.assertEqual(ctl._latency_contractions.get(key, 0), real)
+            self.assertGreater(ctl._latency_contraction_noops.get(key, 0),
+                               noops_before)
+            self.assertEqual(ctl._model_last_contraction.get(key), last_before)
+            # No-op must NOT overwrite the last real contraction metadata.
+            real_detail = ctl._model_last_contraction_detail.get(key, {})
+            self.assertNotIn("noop_at_limit", real_detail)
+            noop_detail = ctl._model_last_contraction_noop_detail.get(key, {})
+            self.assertTrue(noop_detail.get("noop_at_limit"))
+            # Status surface exposes the split honestly.
+            status = ctl.get_status()
+            cap = status["model_capacity"][key]
+            self.assertEqual(cap["latency_contractions"], real)
+            self.assertGreater(cap["latency_contraction_noops"], 0)
+        finally:
+            ctl.close()
+
+    def test_repeated_floor_noops_with_nonzero_hold_then_recovery_contracts(self):
+        """Nonzero hold: repeated floor no-ops must not refresh the hold,
+        so recovery followed by degradation still contracts for real."""
+        clock = Clock()
+        # hold=10s: a phantom refresh would block the post-recovery
+        # contraction for 10s; without the bug it contracts immediately.
+        ctl = AdmissionController(
+            _config(latency_contraction_hold_seconds=10.0,
+                    adaptive_recovery_interval_seconds=0.0), clock=clock)
+        try:
+            model = "muse"
+            key = ctl._model_key(model)
+            self._healthy_series(clock, ctl, model=model, n=8)
+            # Hold is 10s and observations are spaced 6s, so a real
+            # contraction fires roughly every other observation.
+            for _ in range(30):
+                ctl.report_success(model=model, latency_seconds=20.0,
+                                   output_tokens=100)
+                clock.advance(6.0)
+            self.assertEqual(ctl._model_limit(model), 1)
+            real = ctl._latency_contractions.get(key, 0)
+            self.assertGreater(real, 0)
+            last_real = ctl._model_last_contraction.get(key)
+            real_detail_at = ctl._model_last_contraction_detail[key]["at"]
+            # Repeated floor no-ops inside the hold window.
+            for _ in range(5):
+                ctl.report_success(model=model, latency_seconds=20.0,
+                                   output_tokens=100)
+                clock.advance(6.0)
+            self.assertEqual(ctl._latency_contractions.get(key, 0), real)
+            self.assertEqual(ctl._model_last_contraction.get(key), last_real)
+            self.assertEqual(
+                ctl._model_last_contraction_detail[key]["at"], real_detail_at)
+            # Recovery: healthy series grows the limit back up.
+            for _ in range(30):
+                ctl.report_success(model=model, latency_seconds=2.0,
+                                   output_tokens=100)
+                clock.advance(1.0)
+            self.assertGreater(ctl._model_limit(model), 1)
+            # Degrade again: must be a real counted contraction.
+            degraded_before = ctl._latency_contractions.get(key, 0)
+            ctl.report_success(model=model, latency_seconds=20.0,
+                               output_tokens=100)
+            clock.advance(1.0)
+            self.assertEqual(ctl._latency_contractions.get(key, 0),
+                             degraded_before + 1)
+        finally:
+            ctl.close()
+
+    def test_noop_state_is_lru_evicted_with_model_state(self):
+        """_latency_contraction_noops evicts with the other per-model state."""
+        clock = Clock()
+        ctl = AdmissionController(
+            _config(latency_contraction_hold_seconds=0.0), clock=clock)
+        try:
+            model = "muse"
+            key = ctl._model_key(model)
+            self._healthy_series(clock, ctl, model=model, n=8)
+            for _ in range(12):
+                ctl.report_success(model=model, latency_seconds=20.0,
+                                   output_tokens=100)
+                clock.advance(1.0)
+            self.assertIn(key, ctl._latency_contraction_noops)
+            self.assertIn(key, ctl._model_last_contraction_noop_detail)
+            # Force eviction past MAX_TRACKED_MODELS.
+            for i in range(600):
+                ctl._touch_model("other-%d" % i)
+            self.assertNotIn(key, ctl._latency_contraction_noops)
+            self.assertNotIn(key, ctl._model_last_contraction_noop_detail)
+        finally:
+            ctl.close()
+
     def test_recovery_after_sustained_degradation_regrows(self):
         """(g) Once the signal genuinely returns to healthy, capacity grows
         again -- the held baseline must not make recovery unreachable."""
