@@ -329,7 +329,15 @@ compares each tracked source's indexed offset against the file's current
 size, and an explicit stat/inode verification must pass. An explicit gateway
 log-source mismatch blocks current; a gateway disconnect or an older gateway
 that does not report its log source (unknown source) does not by itself make
-readable local telemetry unavailable. Final request outcomes are grouped by attribution
+readable local telemetry unavailable. Fully consumed historical
+rotated/missing sources (indexed offset at or beyond the last recorded
+size) are reported as informational warnings only and do not invalidate
+verified current-source telemetry; missing sources with unindexed bytes
+and unread/unverifiable sources remain failures. The dashboard tracks
+SSE event freshness separately from HTTP fallback snapshot freshness, so
+a successful poll cannot report a stalled stream as connected, and
+user-initiated policy Add/Remove edits are preserved across polling
+(server-driven rendering does not mark the form dirty). Final request outcomes are grouped by attribution
 into verified success, upstream failure, client
 disconnect, uncertain execution, precommit failure, delivery failure,
 admission denial, and other or unknown outcomes. Selecting a category opens

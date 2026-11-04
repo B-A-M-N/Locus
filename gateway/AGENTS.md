@@ -111,10 +111,19 @@ provider inference or invent a substitute model.
   settled history as active gateway work. `telemetry_current` requires the
   index to be available, caught up (no live backlog or lost rotated
   sources), and explicitly verified against its tracked sources, and is
-  blocked by an explicit gateway log-source mismatch. An unknown gateway
-  log source (older gateway, or a disconnected gateway) does not by itself
-  make readable local telemetry unavailable; gateway connectivity and
-  telemetry freshness remain separate signals.
+  blocked by an explicit gateway log-source mismatch. Fully consumed
+  historical rotated/missing sources (indexed offset at or beyond the
+  last recorded size) are retained as informational warnings only and do
+  not invalidate verified current-source telemetry; missing sources with
+  unindexed bytes and unread/unverifiable sources remain failures. An
+  unknown gateway log source (older gateway, or a disconnected gateway)
+  does not by itself make readable local telemetry unavailable; gateway
+  connectivity and telemetry freshness remain separate signals. SSE
+  event freshness and HTTP fallback snapshot freshness are tracked
+  separately: a successful fallback poll must never report a stalled
+  stream as connected. User-initiated policy Add/Remove edits mark the
+  policy form dirty so polling preserves them; server-driven rendering
+  does not mark dirty.
 - In the hardened security profile, managed credential rotation requires a
   provider validation result unless `LOCUS_ALLOW_UNVERIFIED_CREDENTIAL_ROTATION=1`
   is explicitly configured. Compatibility mode retains the honest unverified
