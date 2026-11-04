@@ -148,7 +148,20 @@ def test_next_candidate_override_replaces_stale_environment_and_execstart():
 def test_candidate_override_atomically_replaces_existing_stale_content(tmp_path):
     target = tmp_path / "systemd" / "30-candidate.conf"
     target.parent.mkdir()
-    target.write_text("Environment=OLD_RELEASE=rollback\nExecStart=/old\n")
+    target.write_text(
+        "Environment=OLD_RELEASE=rollback\n"
+        "LoadCredential=jev-api-key:/run/credentials/jev\n"
+        "LoadCredential=meta-api-key:/run/credentials/meta\n"
+        "Environment=LOCUS_API_KEY=do-not-copy\n"
+        "ExecStart=/old\n")
     write_candidate_dropin(target, "/releases/new-candidate")
-    assert target.read_text() == candidate_dropin("/releases/new-candidate")
+    rendered = target.read_text()
+    assert rendered == candidate_dropin(
+        "/releases/new-candidate",
+        credential_directives=(
+            "LoadCredential=jev-api-key:/run/credentials/jev",
+            "LoadCredential=meta-api-key:/run/credentials/meta",
+        ),
+    )
+    assert "LOCUS_API_KEY=do-not-copy" not in rendered
     assert list(target.parent.iterdir()) == [target]

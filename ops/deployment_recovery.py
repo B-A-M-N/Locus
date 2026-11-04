@@ -47,11 +47,15 @@ def write_transaction(path: str | os.PathLike[str], transaction: dict) -> None:
             pass
 
 
-def candidate_dropin(release_root: str) -> str:
-    """Render a complete candidate override, replacing stale prior values."""
+def candidate_dropin(
+    release_root: str, *, credential_directives: tuple[str, ...] = (),
+) -> str:
+    """Render a candidate override while retaining systemd credential sources."""
     root = str(Path(release_root))
+    credentials = "".join(line.rstrip() + "\n" for line in credential_directives)
     return (
         "[Service]\n"
+        f"{credentials}"
         "ExecStart=\n"
         f"ExecStart={root}/venv/bin/python {root}/ops/launch_locus.py --port 18769\n"
         "Environment=LOCUS_START_PAUSED=1\n"
@@ -59,14 +63,24 @@ def candidate_dropin(release_root: str) -> str:
 
 
 def write_candidate_dropin(path: str | os.PathLike[str], release_root: str) -> None:
-    """Atomically replace a candidate drop-in with the complete safe unit."""
+    """Atomically replace ExecStart while preserving credential source references."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    credential_directives = []
+    try:
+        existing_lines = target.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        existing_lines = []
+    for line in existing_lines:
+        directive = line.strip().partition("=")[0]
+        if directive in {"LoadCredential", "LoadCredentialEncrypted", "ImportCredential"}:
+            credential_directives.append(line.strip())
     fd, temporary = tempfile.mkstemp(prefix=target.name + ".", dir=target.parent)
     try:
         os.fchmod(fd, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(candidate_dropin(release_root))
+            handle.write(candidate_dropin(
+                release_root, credential_directives=tuple(credential_directives)))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, target)
