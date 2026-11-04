@@ -224,6 +224,7 @@ from gateway.runtime.handler_muse_catalog import GatewayMuseCatalogMixin
 from gateway.runtime.handler_request import GatewayRequestMixin
 from gateway.runtime.handler_logging import GatewayLoggingMixin
 from gateway.runtime.handler_proxy import GatewayProxyMixin
+from gateway.runtime.handler_batch import GatewayBatchMixin
 from gateway.runtime.schema import find_unsupported_schema_patterns
 
 logger = logging.getLogger("locus")
@@ -476,7 +477,7 @@ BoundedThreadingHTTPServer = _RuntimeBoundedServer
 WatchedLogFile = _RuntimeWatchedLogFile
 
 
-class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayMuseCatalogMixin, GatewayControlMixin, GatewayLoggingMixin, AdmissionCoordinator, LifecycleCoordinator,
+class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayMuseCatalogMixin, GatewayControlMixin, GatewayLoggingMixin, GatewayBatchMixin, AdmissionCoordinator, LifecycleCoordinator,
                    StreamResponseWriter, RequestIdentity,
                    ProviderHealthReporter, BaseHTTPRequestHandler):
     """HTTP handler for Locus."""

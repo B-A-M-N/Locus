@@ -122,6 +122,10 @@ def test_control_status_uses_published_generation_transport_policy(monkeypatch):
     }
     assert status["client_identity"]["environments"]["freeinference"] == {
         "mode": "authenticated", "configured_credential_count": 1,
+            "client_key_store": {
+                "configured": False, "health": "not_configured",
+                "active_key_count": 0,
+            },
         "independently_authenticated": True,
     }
     assert "private-value" not in json.dumps(status)

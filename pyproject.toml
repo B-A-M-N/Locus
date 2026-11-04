@@ -68,6 +68,7 @@ locus-dashboard = "gateway.dashboard:main"
 packages = [
     "gateway",
     "gateway.accounting",
+    "gateway.batch",
     "gateway.control",
     "gateway.credentials",
     "gateway.models",

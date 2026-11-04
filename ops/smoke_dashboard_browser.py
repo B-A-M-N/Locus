@@ -93,6 +93,7 @@ class StubGateway(BaseHTTPRequestHandler):
                 "declared_providers": [], "declared_accounts": []}
     generation = 7
     forwarded_settings = []
+    forwarded_client_keys = []
 
     def do_GET(self):
         if self.path == "/__locus_gateway_liveness":
@@ -111,6 +112,12 @@ class StubGateway(BaseHTTPRequestHandler):
                     "validation_supported": False,
                     "revocation_supported": False,
                 }},
+            }).encode(), "application/json", 200
+        elif self.path == "/__locus_gateway_client_keys":
+            body, content_type, status = json.dumps({
+                "available": True,
+                "production_environments": ["freeinference"],
+                "keys": [],
             }).encode(), "application/json", 200
         else:
             body, content_type, status = json.dumps({
@@ -131,7 +138,14 @@ class StubGateway(BaseHTTPRequestHandler):
                                                 "cooldown": "no", "draining": False,
                                                 "account_rate_limit": {"active": False},
                                                 "model_rate_limits": {},
-                                                "model_capacity": {"same-model": {"concurrency_limit": 8}}}},
+                                                "queued_by_model": {"same-model": 3},
+                                                "model_capacity": {"same-model": {
+                                                    "active": 2, "concurrency_limit": 1,
+                                                    "ceiling": 8, "paused": True,
+                                                    "paused_remaining_seconds": 4.5,
+                                                    "pause_reason": "429",
+                                                    "latency_basis": "seconds_per_output_token",
+                                                    "latency_contractions": 1}}}},
             }).encode(), "application/json", 200
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -140,11 +154,29 @@ class StubGateway(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path != "/__locus_gateway_reload":
+        if self.path not in ("/__locus_gateway_reload",
+                             "/__locus_gateway_client_keys/create"):
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length", "0"))
         payload = json.loads(self.rfile.read(length))
+        if self.path == "/__locus_gateway_client_keys/create":
+            self.__class__.forwarded_client_keys.append({
+                "path": self.path,
+                "status_key_present": bool(self.headers.get(
+                    "X-Locus-Gateway-Status-Key")),
+                "payload": payload,
+            })
+            body = json.dumps({
+                "success": True, "secret": "locus_browser_smoke_once_only",
+                "key": {"name": payload.get("name"), "key_id": "smoke-key-id"},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.__class__.forwarded_settings.append({
             "path": self.path,
             "status_key_present": bool(self.headers.get(
@@ -488,6 +520,12 @@ def main():
                     raise RuntimeError(f"independent provider evidence state failed: {active_state!r}")
                 state["readiness"] = active_state["readiness"]
                 state["providerEvidence"] = active_state["evidence"]
+                if ("adaptive model cap 1 / 8" not in state["providerEvidence"] or
+                        "3 queued" not in state["providerEvidence"] or
+                        "paused: 429" not in state["providerEvidence"]):
+                    raise RuntimeError(
+                        "overview omitted live model admission evidence: "
+                        f"{state['providerEvidence']!r}")
                 controls = _cdp(ws, "Runtime.evaluate", {
                     "expression": "new Promise(resolve => { document.querySelector('[data-view=policies]').click(); setTimeout(() => { const rows = document.querySelector('[data-policy-rows=client_permissions]'); const readRows = rows ? [...rows.querySelectorAll('.policy-row')].map(row => [...row.querySelectorAll('input,textarea')].map(input => input.value).join('=')).join('; ') : ''; const policy = {generation: document.getElementById('policy-generation').textContent, route: document.getElementById('route-controls').textContent, permissions: readRows, policyRows: document.querySelectorAll('[data-policy-rows] .policy-row').length}; document.querySelector('[data-view=credentials]').click(); setTimeout(() => resolve({...policy, credentials: document.getElementById('credential-rows').textContent, credentialStatus: document.getElementById('credentials-status').textContent}), 300); }, 300); })",
                     "awaitPromise": True, "returnByValue": True,
@@ -500,12 +538,32 @@ def main():
                         "smoke-account" not in controls["credentials"] or
                         "available" not in controls["credentialStatus"]):
                     raise RuntimeError(f"operator policy/credential views failed: {controls!r}")
+                key_issue = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { window.confirm = () => true; const start = Date.now(); const form = document.getElementById('client-key-create-form'); if (!form) return resolve(null); form.requestSubmit(); const poll = () => { const value = document.getElementById('client-key-issued-value')?.textContent || ''; const message = document.getElementById('client-key-create-message')?.textContent || ''; if (value || Date.now() - start > 5000) resolve({value, message, row: document.getElementById('client-key-rows')?.textContent || ''}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 25)["result"].get("value")
+                key_requests = list(StubGateway.forwarded_client_keys)
+                if (not key_issue or
+                        key_issue["value"] != "locus_browser_smoke_once_only" or
+                        "Issued a key for muse" not in key_issue["message"] or
+                        not key_requests or
+                        key_requests[-1]["path"] != "/__locus_gateway_client_keys/create" or
+                        not key_requests[-1]["status_key_present"] or
+                        key_requests[-1]["payload"] != {
+                            "name": "muse", "environments": ["freeinference"]}):
+                    raise RuntimeError(
+                        "application key issuance did not reach the authenticated, "
+                        f"scoped gateway path: {key_issue!r} {key_requests!r}")
                 route_view = _cdp(ws, "Runtime.evaluate", {
-                    "expression": "new Promise(resolve => { document.querySelector('[data-view=providers]').click(); const start = Date.now(); const poll = () => { const row = [...document.querySelectorAll('#provider-rows tr')].find(item => item.textContent.includes('staging')); if (row && row.children.length === 17) resolve({cells: row.children.length, state: row.children[5].textContent}); else if (Date.now() - start > 5000) resolve({cells: row?.children.length || 0, state: row?.children[5]?.textContent || ''}); else setTimeout(poll, 50); }; poll(); })",
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=providers]').click(); const start = Date.now(); const poll = () => { const row = [...document.querySelectorAll('#provider-rows tr')].find(item => item.textContent.includes('staging')); if (row && row.children.length === 17) resolve({cells: row.children.length, state: row.children[5].textContent, admission: row.children[6].textContent}); else if (Date.now() - start > 5000) resolve({cells: row?.children.length || 0, state: row?.children[5]?.textContent || '', admission: row?.children[6]?.textContent || ''}); else setTimeout(poll, 50); }; poll(); })",
                     "awaitPromise": True, "returnByValue": True,
                 }, 19)["result"].get("value")
                 if (not route_view or route_view["cells"] != 17 or
-                        "route-level eligible" not in route_view["state"]):
+                        "route-level blocked" not in route_view["state"] or
+                        "throttled" not in route_view["state"] or
+                        "adaptive model cap 1 / 8" not in route_view["admission"] or
+                        "3 queued" not in route_view["admission"] or
+                        "paused: 429" not in route_view["admission"]):
                     raise RuntimeError(f"provider route state view failed: {route_view!r}")
                 token_view = _cdp(ws, "Runtime.evaluate", {
                     "expression": "new Promise(resolve => { document.querySelector('[data-view=traffic]').click(); const start = Date.now(); const poll = () => { const row = [...document.querySelectorAll('#token-investigation-rows tr')].find(item => item.textContent.includes('browser-smoke-client')); if (row || Date.now() - start > 7000) resolve({text: row?.textContent || '', cells: row?.children.length || 0, title: document.querySelector('#view-traffic h2')?.textContent || ''}); else setTimeout(poll, 50); }; poll(); })",

@@ -303,6 +303,14 @@ def relay_buffered_response(context: HTTPWireContext, status: int,
         H.close_connection = True
         return
     redacted = redact_bytes(raw, context.downstream_secrets)
+    # Apply tool-name translation after secret redaction
+    adapter = getattr(H, "_route_adapter", lambda: None)()
+    if adapter is not None:
+        get_translator = getattr(adapter, "current_tool_name_translator", None)
+        translator = get_translator() if callable(get_translator) else None
+        if translator is not None:
+            from gateway.providers.tool_name_buffered import translate_buffered_body
+            redacted = translate_buffered_body(redacted, translator)
     filtered = {
         key: value for key, value in state["headers"].items()
         if key.lower() not in (

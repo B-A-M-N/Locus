@@ -13,6 +13,7 @@
     refreshSuccesses: 0,
     evidenceNotices: {},
     authenticated: false, policyGeneration: null,
+    batchCursor: null, batchMore: false, batchPolicyGeneration: null,
   };
   const settingFields = [
     "max_concurrent_per_client", "max_concurrent_per_credential",
@@ -30,6 +31,7 @@
     settings: ["Settings", "Review active policy and explicitly apply supported changes."],
     policies: ["Policies", "Manage route availability, client access, quotas, and routing rules."],
     credentials: ["Credentials", "Rotate managed provider keys and inspect safe credential status."],
+    batches: ["Batches", "Inspect asynchronous batch inference jobs and their usage provenance."],
   };
   const outcomeSeries = [
     ["verified_success", "Verified success", "#55bca9"],
@@ -79,6 +81,26 @@
     if (!value) return "—";
     const d = new Date(typeof value === "number" ? value * 1000 : value);
     return Number.isNaN(d.valueOf()) ? "—" : dateFmt.format(d);
+  }
+  // Usage figures carry explicit provenance (known/estimated/unknown). An
+  // unknown or estimated value is never rendered as a bare known number:
+  // unknown prints "unknown", an estimate is visibly prefixed with "~".
+  function batchUsageText(figure) {
+    if (!figure || typeof figure !== "object") return "unknown";
+    const prov = figure.provenance;
+    const val = figure.value;
+    if (prov === "unknown" || val === null || val === undefined) return "unknown";
+    if (prov === "estimated") return "~" + integerFmt.format(Number(val));
+    if (prov === "known") return integerFmt.format(Number(val));
+    return "unknown";
+  }
+  function batchCostText(figure) {
+    const value = batchUsageText(figure);
+    if (value === "unknown") return "unknown";
+    return "$" + value;
+  }
+  function batchStateLabel(state) {
+    return String(state || "unknown").split("_").join(" ").toUpperCase();
   }
   function cell(row, value, className = "") {
     const td = document.createElement("td");
@@ -217,7 +239,7 @@
       const error = payload && payload.error;
       throw new Error(typeof error === "object" ? text(error.message, `Request failed (${response.status})`) : text(error, `Request failed (${response.status})`));
     }
-    const controlResponse = ["/api/settings", "/api/policies", "/api/routes", "/api/credentials/rotate", "/api/credentials/create"].includes(String(path).split("?", 1)[0]);
+    const controlResponse = ["/api/settings", "/api/policies", "/api/routes", "/api/credentials/rotate", "/api/credentials/create", "/api/client-keys/create", "/api/client-keys/rotate", "/api/client-keys/revoke"].includes(String(path).split("?", 1)[0]);
     if (!payload || (!controlResponse && payload.schema_version !== 1)) throw new Error("Unsupported telemetry response schema.");
     return payload;
   }
@@ -339,7 +361,7 @@
       const probeText = metadataProbeText(availability.probe);
       const latestFailure = item.last_failure_at ? ` · last non-success ${time(item.last_failure_at)}` : "";
       const routeState = routeRuntimeText(item.route_runtime);
-      sub.textContent = `${count(item.requests)} observed requests · ${count(item.successes)} successful · upstream p50/p95 ${duration(upstream.p50)} / ${duration(upstream.p95)} · total p95 ${duration(total.p95)} · ${availabilityText} · ${probeText} · ${routeState}${latestFailure}`;
+      sub.textContent = `${count(item.requests)} observed requests · ${count(item.successes)} successful · upstream p50/p95 ${duration(upstream.p50)} / ${duration(upstream.p95)} · total p95 ${duration(total.p95)} · ${availabilityText} · ${probeText} · ${routeState} · ${modelAdmissionText(item.model_admission)}${latestFailure}`;
       main.append(sub);
       line.append(main);
       const availabilityState = item.availability?.state || item.outcome_state || "Unknown";
@@ -367,6 +389,28 @@
     if (route.route_eligible === false) states.push("route-level blocked");
     if (route.route_eligible == null) states.push("route eligibility unknown");
     return `${states.join(" · ")} (caller/model checks are request-specific)`;
+  }
+  function modelAdmissionText(admission) {
+    if (!admission || admission.observed !== true) {
+      return "Model admission capacity unavailable";
+    }
+    const active = count(admission.active);
+    const limit = count(admission.concurrency_limit);
+    const waiting = count(admission.queued ?? 0);
+    const ceiling = admission.ceiling == null ? null : Number(admission.ceiling);
+    const currentLimit = Number(admission.concurrency_limit);
+    const cap = Number.isFinite(ceiling) && Number.isFinite(currentLimit)
+      && currentLimit < ceiling
+      ? `adaptive model cap ${limit} / ${count(ceiling)}`
+      : `model cap ${limit}`;
+    let result = `${active} active · ${cap} · ${waiting} queued`;
+    if (admission.paused === true) {
+      const reason = text(admission.pause_reason, "provider throttle").replaceAll("_", " ");
+      const remaining = Number(admission.paused_remaining_seconds);
+      result += ` · paused: ${reason}${Number.isFinite(remaining) && remaining > 0
+        ? ` for ${duration(remaining * 1000)}` : ""}`;
+    }
+    return result;
   }
   function renderOutcomeBreakdown(breakdown = {}) {
     const target = $("outcome-breakdown");
@@ -966,6 +1010,10 @@
         : "request reliability unverified";
       evidence.textContent = `${metadataProbeText(availability.probe)} · ${requestEvidence}`;
       stateCell.append(evidence); row.append(stateCell);
+      const admission = document.createElement("small");
+      admission.className = "model-admission-evidence";
+      admission.textContent = modelAdmissionText(item.model_admission);
+      stateCell.append(admission);
       cell(row, item.requests); cell(row, item.errors);
       cell(row, item.downstream_disconnects);
       cell(row, item.uncertain_outcomes);
@@ -1247,6 +1295,7 @@
     }
     if (state.view === "policies") return loadPolicies();
     if (state.view === "credentials") return loadCredentials();
+    if (state.view === "batches") return loadPanel("batches-status-row", "Batch data", () => loadBatches(poll ? false : true));
   }
   async function refresh(poll = false) {
     if (!state.authenticated) return;
@@ -1347,9 +1396,18 @@
     $("logout-button").addEventListener("click", logout);
     $("policy-reload").addEventListener("click", loadPolicies);
     $("policy-form").addEventListener("submit", submitPolicies);
+    $("batch-policy-reload").addEventListener("click", loadPolicies);
+    $("batch-policy-form").addEventListener("submit", submitBatchPolicy);
+    $("batches-refresh").addEventListener("click", () => loadBatches(true));
+    $("batch-more").addEventListener("click", () => loadBatches(false));
     $("credentials-refresh").addEventListener("click", loadCredentials);
     $("credential-create-form").addEventListener("submit", submitCredentialCreation);
     $("rotation-form").addEventListener("submit", submitRotation);
+    $("client-keys-refresh").addEventListener("click", loadClientKeys);
+    $("client-key-create-form").addEventListener("submit", submitClientKey);
+    $("client-key-issued-dismiss").addEventListener("click", () => {
+      clearIssuedClientKey();
+    });
     window.addEventListener("resize", () => {
       const overviewSeries = state.seriesByView["overview-chart"];
       const trafficSeries = state.seriesByView["traffic-chart"];
@@ -1508,6 +1566,7 @@
     state.policyGeneration = result.generation;
     $("policy-generation").textContent = `Generation ${text(result.generation)}`;
     renderPolicyFields(result.settings || {});
+    renderBatchPolicy(result.settings || {}, result.batch_policy || {}, result.generation);
     const host = $("route-controls"); host.replaceChildren();
     if (!result.routes?.length) host.textContent = "No configured environment routes were reported.";
     (result.routes || []).forEach((environment) => {
@@ -1573,7 +1632,7 @@
       if (response.ok && (!result || result.schema_version !== 1)) {
         throw new Error("Unsupported telemetry response schema.");
       }
-    } catch (error) { status.textContent = error.message; emptyRow(body, 6, "Credential status unavailable."); return; }
+    } catch (error) { status.textContent = error.message; emptyRow(body, 6, "Credential status unavailable."); await loadClientKeys(); return; }
     if (result.available) {
       status.textContent = "Managed credential store is available.";
       status.className = "";
@@ -1587,12 +1646,149 @@
       status.className = "footnote";
     }
     body.replaceChildren();
+    const providerCaps = (result.provider_capabilities || {});
     (result.credentials || []).forEach((credential) => {
+      const caps = providerCaps[credential.provider] || {};
       const row = document.createElement("tr");
-      [credential.provider, credential.account, credential.version, credential.status, credential.fingerprint, credential.inflight].forEach((value) => cell(row, value)); body.append(row);
+      cell(row, credential.provider);
+      cell(row, credential.account);
+      cell(row, credential.version);
+      cell(row, credential.status);
+      cell(row, caps.native_batch ? "yes" : "no");
+      cell(row, caps.batch_mode || "unknown");
+      cell(row, credential.fingerprint);
+      cell(row, credential.inflight);
+      body.append(row);
     });
-    if (!body.children.length) emptyRow(body, 6, result.available ? "No managed provider keys." : "Managed credential storage is unavailable, so no keys can be listed.");
+    if (!body.children.length) emptyRow(body, 8, result.available ? "No managed provider keys." : "Managed credential storage is unavailable, so no keys can be listed.");
     populateCredentialHints(result.credentials || []);
+    await loadClientKeys();
+  }
+  async function loadClientKeys() {
+    const status = $("client-keys-status");
+    const body = $("client-key-rows");
+    try {
+      const response = await fetch("/api/client-keys", { cache: "no-store" });
+      const result = await response.json();
+      if (!response.ok || !result || result.schema_version !== 1) {
+        status.textContent = text(result && (result.message || (result.error && result.error.message)), `Application key store unavailable (${response.status}).`);
+        status.className = "footnote";
+        populateClientKeyEnvironments([]);
+        emptyRow(body, 6, "Application keys unavailable.");
+        $("client-keys-scope").textContent = text(result && result.remediation);
+        return;
+      }
+      status.textContent = "Application key store is available. Plaintext keys are never listed.";
+      status.className = "";
+      $("client-keys-scope").textContent = `New keys default to these explicitly configured production environments: ${(result.production_environments || []).join(", ") || "none"}. Staging is always denied.`;
+      populateClientKeyEnvironments(result.production_environments || []);
+      body.replaceChildren();
+      (result.keys || []).forEach((key) => {
+        const row = document.createElement("tr");
+        cell(row, key.name);
+        cell(row, key.key_id);
+        cell(row, (key.environments || []).join(", "));
+        cell(row, time(key.created_at));
+        cell(row, key.revoked ? "revoked" : "active");
+        const actions = document.createElement("td");
+        if (!key.revoked) {
+          const rotate = document.createElement("button");
+          rotate.type = "button"; rotate.className = "button secondary"; rotate.textContent = "Rotate";
+          rotate.addEventListener("click", () => rotateClientKey(key.name));
+          const revoke = document.createElement("button");
+          revoke.type = "button"; revoke.className = "button danger"; revoke.textContent = "Revoke";
+          revoke.addEventListener("click", () => revokeClientKey(key.name));
+          actions.append(rotate, revoke);
+        }
+        row.append(actions); body.append(row);
+      });
+      if (!body.children.length) emptyRow(body, 6, "No Locus application keys.");
+    } catch (error) {
+      status.textContent = error.message;
+      status.className = "footnote";
+      populateClientKeyEnvironments([]);
+      emptyRow(body, 6, "Application keys unavailable.");
+    }
+  }
+  function populateClientKeyEnvironments(environments) {
+    const container = $("client-key-environments");
+    container.replaceChildren();
+    if (!environments.length) {
+      const note = document.createElement("span");
+      note.className = "footnote";
+      note.textContent = "No production routes are configured for application keys.";
+      container.append(note);
+      return;
+    }
+    environments.forEach((environment) => {
+      const label = document.createElement("label");
+      label.className = "check-field";
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.name = "environments";
+      checkbox.value = environment;
+      checkbox.checked = true;
+      const text = document.createElement("span");
+      text.textContent = environment;
+      label.append(checkbox, text);
+      container.append(label);
+    });
+  }
+  function displayIssuedClientKey(secret) {
+    $("client-key-issued-value").textContent = secret;
+    $("client-key-issued").hidden = false;
+  }
+  function clearIssuedClientKey() {
+    $("client-key-issued-value").textContent = "";
+    $("client-key-issued").hidden = true;
+  }
+  async function submitClientKey(event) {
+    event.preventDefault();
+    const form = $("client-key-create-form");
+    const formData = new FormData(form);
+    const name = String(formData.get("name") || "").trim();
+    const environments = formData.getAll("environments").map((value) => String(value));
+    if (!environments.length) {
+      $("client-key-create-message").textContent = "Select at least one production environment.";
+      return;
+    }
+    if (!window.confirm(`Issue a production-scoped Locus application key for “${name}”?`)) return;
+    const message = $("client-key-create-message");
+    message.textContent = "Issuing key…";
+    try {
+      const result = await api("/api/client-keys/create", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, environments }),
+      });
+      displayIssuedClientKey(result.secret);
+      message.textContent = `Issued a key for ${name}; copy it now.`;
+      await loadClientKeys();
+    } catch (error) { message.className = "form-message error"; message.textContent = error.message; }
+  }
+  async function rotateClientKey(name) {
+    if (!window.confirm(`Rotate ${name} now? The current key is revoked immediately and cannot be restored.`)) return;
+    clearIssuedClientKey();
+    try {
+      const result = await api("/api/client-keys/rotate", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      displayIssuedClientKey(result.secret);
+      $("client-key-create-message").textContent = `Rotated ${name}; copy the new key now.`;
+      await loadClientKeys();
+    } catch (error) { $("client-key-create-message").textContent = error.message; }
+  }
+  async function revokeClientKey(name) {
+    if (!window.confirm(`Revoke ${name}'s active Locus application key immediately?`)) return;
+    clearIssuedClientKey();
+    try {
+      await api("/api/client-keys/revoke", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      $("client-key-create-message").textContent = `Revoked ${name}'s active key.`;
+      await loadClientKeys();
+    } catch (error) { $("client-key-create-message").textContent = error.message; }
   }
   function populateCredentialHints(credentials) {
     const providers = new Set(); const accounts = new Set();
@@ -1643,6 +1839,234 @@
       await loadCredentials();
     } catch (error) { form.elements.namedItem("secret").value = ""; $("rotation-message").textContent = error.message; }
   }
+  // ---- Batch inference job views -----------------------------------------
+  // Jobs come from the gateway's batch control endpoint (observational read)
+  // under the same authenticated session as every other operator view.
+  async function loadBatches(reset) {
+    if (reset) { state.batchCursor = null; state.batchMore = false; }
+    const q = query({ limit: 50, cursor: state.batchCursor || "" });
+    const result = await api(`/api/batches?${q}`);
+    const tbody = $("batch-rows");
+    if (reset) tbody.replaceChildren();
+    (result.jobs || []).forEach((job) => tbody.append(renderBatchRow(job)));
+    if (!tbody.children.length) emptyRow(tbody, 11, "No batch jobs.");
+    state.batchMore = Boolean(result.has_more);
+    state.batchCursor = result.next_cursor || null;
+    $("batch-more").disabled = !state.batchMore;
+    const total = Number(result.count) || 0;
+    $("batch-pagination-note").textContent = state.batchMore
+      ? `${total} listed · more available`
+      : `${total} job${total === 1 ? "" : "s"}`;
+    $("batches-status").textContent = result.enabled ? "Enabled" : "Disabled by policy";
+    $("batches-meta").textContent = result.enabled
+      ? `Batch inference enabled · default mode ${text(result.mode)}`
+      : `Batch inference is disabled by policy`;
+  }
+  function renderBatchRow(job) {
+    const row = document.createElement("tr");
+    row.dataset.job = job.job_id;
+    cell(row, text(job.job_id, "—").slice(0, 12));
+    cell(row, text(job.client, "—"));
+    cell(row, [job.provider, job.account].filter(Boolean).join("/") || "—");
+    cell(row, text(job.mode, "—"));
+    const st = document.createElement("td");
+    st.append(badge(batchStateLabel(job.state), toneFor(job.state)));
+    row.append(st);
+    cell(row, count(job.request_count));
+    const results = job.results || {};
+    cell(row, `${count(results.completed)} / ${count(results.total)} done`);
+    cell(row, batchUsageText(job.usage && job.usage.input_tokens), "mono");
+    cell(row, batchCostText(job.usage && job.usage.cost_usd), "mono");
+    cell(row, time(job.created_at));
+    const act = document.createElement("td");
+    const view = document.createElement("button");
+    view.type = "button"; view.className = "button secondary"; view.textContent = "View";
+    view.addEventListener("click", () => loadBatchDetail(job.job_id));
+    act.append(view);
+    row.append(act);
+    return row;
+  }
+  async function loadBatchDetail(id) {
+    $("batch-detail-meta").textContent = `Loading ${id.slice(0, 12)}…`;
+    try {
+      const result = await api(`/api/batches/${encodeURIComponent(id)}`);
+      renderBatchDetail(result.job || result);
+    } catch (error) {
+      $("batch-detail-meta").textContent = "Could not load job detail.";
+      $("batch-detail").replaceChildren(); const node = document.createElement("div");
+      node.className = "empty-state"; node.textContent = error.message; $("batch-detail").append(node);
+    }
+  }
+  function renderBatchDetail(job) {
+    const host = $("batch-detail"); host.replaceChildren();
+    const summary = document.createElement("p");
+    summary.className = "coverage-strip";
+    const results = job.result_summary || job.results || {};
+    summary.textContent = [
+      `State ${batchStateLabel(job.state)}`,
+      `Mode ${text(job.mode, "—")}`,
+      `${count(results.total)} request${results.total === 1 ? "" : "s"}`,
+      `completed ${count(results.completed)} failed ${count(results.failed)} uncertain ${count(results.uncertain)} cancelled ${count(results.cancelled)}`,
+      job.cancel_requested ? "cancellation requested" : null,
+    ].filter(Boolean).join(" · ");
+    host.append(summary);
+    const usage = job.usage || {};
+    const usageTable = document.createElement("table"); usageTable.className = "usage-table";
+    const head = document.createElement("thead"); const hr = document.createElement("tr");
+    ["Input tokens", "Output tokens", "Cost"].forEach((h) => { const th = document.createElement("th"); th.textContent = h; hr.append(th); });
+    head.append(hr); usageTable.append(head);
+    const body = document.createElement("tbody"); const tr = document.createElement("tr");
+    [usage.input_tokens, usage.output_tokens, usage.cost_usd].forEach((fig) => {
+      const td = document.createElement("td");
+      const v = document.createElement("div"); v.textContent = fig && fig.provenance === "known" ? count(fig.value) : batchUsageText(fig);
+      const p = document.createElement("div"); p.className = "footnote"; p.textContent = `provenance ${text(fig && fig.provenance, "unknown")}`;
+      td.append(v, p); tr.append(td);
+    });
+    body.append(tr); usageTable.append(body); host.append(usageTable);
+    const actions = document.createElement("div"); actions.className = "form-actions";
+    const cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "button secondary";
+    cancel.textContent = ["pending", "queued", "running", "uncertain"].includes(job.state) ? "Cancel job" : "Job is terminal";
+    if (!["pending", "queued", "running", "uncertain"].includes(job.state)) cancel.disabled = true;
+    cancel.addEventListener("click", () => cancelBatch(job.job_id));
+    actions.append(cancel);
+    const exportBtn = document.createElement("button"); exportBtn.type = "button"; exportBtn.className = "button secondary";
+    exportBtn.textContent = "Export results (JSON)"; exportBtn.addEventListener("click", () => exportBatch(job));
+    actions.append(exportBtn);
+    host.append(actions);
+    if (results.total > 0) {
+      const outcomes = document.createElement("div"); outcomes.className = "table-scroll";
+      const table = document.createElement("table");
+      const thead = document.createElement("thead"); const thr = document.createElement("tr");
+      ["#", "Outcome", "Status", "Provider", "Model", "Duration", "Usage"].forEach((h) => { const th = document.createElement("th"); th.textContent = h; thr.append(th); });
+      thead.append(thr); table.append(thead);
+      const tb = document.createElement("tbody");
+      (job.results || []).forEach((r) => {
+        const trw = document.createElement("tr");
+        const d = document.createElement("td"); d.textContent = r.index; trw.append(d);
+        const os = document.createElement("td"); os.append(badge(batchStateLabel(r.outcome), toneFor(r.outcome))); trw.append(os);
+        const s = document.createElement("td"); s.textContent = r.status; trw.append(s);
+        const p = document.createElement("td"); p.textContent = text(r.provider, "—"); trw.append(p);
+        const m = document.createElement("td"); m.textContent = text(r.model, "—"); trw.append(m);
+        const du = document.createElement("td"); du.textContent = duration(r.duration_ms); trw.append(du);
+        const u = document.createElement("td"); u.textContent = batchUsageText(r.usage && r.usage.input_tokens); trw.append(u);
+        tb.append(trw);
+      });
+      table.append(tb); outcomes.append(table); host.append(outcomes);
+      if (job.results_truncated) { const n = document.createElement("p"); n.className = "footnote"; n.textContent = "Only the newest per-request results are shown."; host.append(n); }
+    }
+    const frag = document.createElement("p"); frag.className = "footnote";
+    frag.textContent = `Job ${text(job.job_id)}${job.cancel_requested ? " · cancellation requested — will reconcile at the next execution boundary" : ""}`;
+    host.append(frag);
+  }
+  async function cancelBatch(id) {
+    if (!window.confirm(`Cancel batch job ${id.slice(0, 12)}? A running or uncertain job is flagged for cancellation and reconciled; it is never assumed silently cancelled.`)) return;
+    try {
+      const result = await api(`/api/batches/${encodeURIComponent(id)}/cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
+      setNotice(result.action === "cancelled"
+        ? `Batch job ${id.slice(0, 12)} cancelled.`
+        : result.action === "cancellation_requested"
+          ? `Cancellation requested for ${id.slice(0, 12)}; it will reconcile before completing.`
+          : `Batch job ${id.slice(0, 12)} is ${text(result.state, result.action)}.`, result.action !== "cancelled");
+      await loadBatches(true); await loadBatchDetail(id);
+    } catch (error) { setNotice(error.message, true); }
+  }
+  function exportBatch(job) {
+    const payload = JSON.stringify({ schema_version: 1, job }, null, 2);
+    const blob = new Blob([payload], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a"); a.href = url; a.download = `batch-${job.job_id || "job"}.json`;
+    document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  // ---- Batch inference policy (generation-checked) ------------------------
+  const batchPolicyFields = [
+    ["batch_enabled", "checkbox", "Enable batch inference", "Master switch; batch is disabled by default and there is no implicit enablement."],
+    ["batch_execution_mode", "select", "Execution mode", "Default resolution when a submission does not declare one: provider_default / native / gateway_managed."],
+    ["batch_max_job_size", "number", "Max requests per job", "Ceiling on the number of requests a single batch job may carry."],
+    ["batch_max_active_jobs", "number", "Max active jobs", "Ceiling on pending/queued/running/uncertain jobs; 0 is unlimited."],
+    ["batch_scheduling_priority", "number", "Scheduling priority", "Admission priority used by the gateway-managed executor (0..3; 2 = background)."],
+    ["batch_budget_usd", "number", "Budget (USD)", "Optional spend ceiling in USD; 0 is unbounded. Enforced locally against a real price."],
+    ["batch_retention_seconds", "number", "Retention (seconds)", "Seconds to keep a terminal job before pruning; 0 keeps it indefinitely."],
+    ["batch_client_permissions", "text", "Client permissions", "Comma-separated name:allow or name:deny entries."],
+    ["batch_provider_permissions", "text", "Provider permissions", "Comma-separated provider:allow or provider:deny entries."],
+  ];
+  function renderBatchPolicy(settings, batchPolicy, generation) {
+    state.batchPolicyGeneration = generation;
+    $("batch-policy-generation").textContent = `Generation ${text(generation)}`;
+    const host = $("batch-policy-fields"); host.replaceChildren();
+    const enforcement = (batchPolicy && batchPolicy.enforcement) || {};
+    batchPolicyFields.forEach(([name, kind, label, help]) => {
+      const wrap = document.createElement("label"); wrap.className = "batch-policy-field";
+      const title = document.createElement("span"); title.textContent = label;
+      wrap.append(title);
+      const eff = document.createElement("span"); eff.className = "footnote";
+      const enforcementScope = enforcement[name] || "local";
+      eff.textContent = `enforced ${enforcementScope === "local" ? "locally" : enforcementScope}`;
+      let input;
+      if (kind === "checkbox") {
+        input = document.createElement("input"); input.type = "checkbox"; input.name = name;
+        input.checked = Boolean(settings && settings[name]);
+      } else if (kind === "select") {
+        input = document.createElement("select"); input.name = name;
+        ["provider_default", "native", "gateway_managed"].forEach((opt) => {
+          const o = document.createElement("option"); o.value = opt; o.textContent = opt;
+          if (settings && settings[name] === opt) o.selected = true;
+          input.append(o);
+        });
+      } else if (kind === "number") {
+        input = document.createElement("input"); input.type = "number"; input.name = name;
+        input.step = "any"; input.min = "0"; input.value = settings ? String(settings[name] ?? 0) : "0";
+      } else {
+        input = document.createElement("input"); input.type = "text"; input.name = name;
+        input.placeholder = name === "batch_client_permissions" || name === "batch_provider_permissions" ? "name:allow,name:deny" : "";
+        const v = settings && settings[name];
+        input.value = v && typeof v === "object" ? Object.entries(v).map(([k, fl]) => `${k}:${fl}`).join(", ") : (v ? String(v) : "");
+      }
+      wrap.append(input, eff);
+      const note = document.createElement("p"); note.className = "footnote"; note.textContent = help;
+      wrap.append(note);
+      host.append(wrap);
+    });
+  }
+  function collectBatchPolicy() {
+    const config = {};
+    batchPolicyFields.forEach(([name, kind]) => {
+      const input = $("batch-policy-fields").querySelector(`[name="${CSS.escape(name)}"]`);
+      if (!input) return;
+      if (kind === "checkbox") { config[name] = input.checked; return; }
+      if (kind === "number") {
+        if (name === "batch_budget_usd" || name === "batch_retention_seconds") { const n = Number(input.value); config[name] = Number.isFinite(n) ? n : 0; }
+        else { const n = Number(input.value); if (!Number.isInteger(n) || n < 0) throw new Error(`${name} must be a non-negative integer.`); config[name] = n; }
+        return;
+      }
+      if (name === "batch_client_permissions" || name === "batch_provider_permissions") {
+        const map = {};
+        (input.value || "").split(",").map((item) => item.trim()).filter(Boolean).forEach((entry) => {
+          const idx = entry.indexOf(":");
+          if (idx < 1) throw new Error(`“${entry}” must be written as name:allow or name:deny.`);
+          const key = entry.slice(0, idx).trim(); const flag = entry.slice(idx + 1).trim().toLowerCase();
+          if (flag !== "allow" && flag !== "deny") throw new Error(`“${entry}” flag must be allow or deny.`);
+          map[key] = flag;
+        });
+        config[name] = map; return;
+      }
+      config[name] = input.value;
+    });
+    return config;
+  }
+  async function submitBatchPolicy(event) {
+    event.preventDefault();
+    let config;
+    try { config = collectBatchPolicy(); }
+    catch (error) { $("batch-policy-message").className = "form-message error"; $("batch-policy-message").textContent = error.message; return; }
+    if (!window.confirm(`Validate and publish the batch policy against generation ${state.batchPolicyGeneration}?`)) return;
+    $("batch-policy-message").className = "form-message"; $("batch-policy-message").textContent = "Applying batch policy…";
+    try {
+      const result = await api("/api/policies", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ config, expected_generation: state.batchPolicyGeneration }) });
+      $("batch-policy-message").className = "form-message success";
+      $("batch-policy-message").textContent = `Applied as generation ${result.generation}.`;
+      await loadPolicies();
+    } catch (error) { $("batch-policy-message").className = "form-message error"; $("batch-policy-message").textContent = error.message; }
+  }
   async function submitLogin(event) {
     event.preventDefault(); const username = $("login-username").value; const password = $("login-password").value;
     const message = $("login-message"); message.textContent = "Signing in…";
@@ -1654,6 +2078,7 @@
     } catch (error) { $("login-password").value = ""; message.textContent = error.message; }
   }
   async function logout() {
+    clearIssuedClientKey();
     try { await fetch("/api/logout", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch (_) {}
     state.authenticated = false; $("login-gate").hidden = false; $("login-password").focus();
   }

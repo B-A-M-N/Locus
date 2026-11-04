@@ -144,11 +144,54 @@ class GatewayControlMixin:
             "provider_limits", "client_permissions", "client_quotas",
             "priority_clients", "environment_providers", "routing_policy",
             "declared_models", "declared_providers", "declared_accounts",
+            "batch_enabled", "batch_execution_mode",
+            "batch_max_job_size", "batch_max_active_jobs",
+            "batch_scheduling_priority", "batch_budget_usd",
+            "batch_retention_seconds",
+            "batch_client_permissions", "batch_provider_permissions",
         )
         status["settings"] = {}
         for name in setting_names:
             value = _jsonable_control_value(getattr(active_config, name))
             status["settings"][name] = value
+        # Batch inference is an operator-visible policy block: report each
+        # effective value AND where it is enforced so the interface never
+        # mints an enforcement claim of its own. Most batch controls are
+        # enforced by the gateway's local job store/executor; an execution
+        # mode that resolves to native delegates the schedule to the provider.
+        from gateway.providers.capabilities import native_batch_mode
+        from gateway.providers import get as _provider_get
+        from gateway.providers.types import FEATURE_NATIVE_BATCH
+        per_provider: Dict[str, Any] = {}
+        if getattr(active_config, "batch_enabled", False):
+            provider_ids = {str(getattr(active_config, "provider_id", ""))}
+            provider_ids.update(str(v) for v in
+                                (getattr(active_config, "environment_providers", {}) or {}).values())
+            for pname in sorted(item for item in provider_ids if item):
+                try:
+                    caps = _provider_get(pname).capabilities()
+                    per_provider[pname] = {
+                        "native_batch": bool(caps.has_feature(FEATURE_NATIVE_BATCH)),
+                        "mode": native_batch_mode(caps),
+                    }
+                except Exception:
+                    per_provider[pname] = {
+                        "native_batch": False, "mode": "gateway_managed"}
+        status["batch_policy"] = {
+            "enabled": bool(getattr(active_config, "batch_enabled", False)),
+            "enforcement": {
+                "batch_enabled": "local",
+                "batch_execution_mode": "local",
+                "batch_max_job_size": "local",
+                "batch_max_active_jobs": "local",
+                "batch_scheduling_priority": "local",
+                "batch_budget_usd": "local",
+                "batch_retention_seconds": "local",
+                "batch_client_permissions": "local",
+                "batch_provider_permissions": "local",
+            },
+            "provider_modes": per_provider,
+        }
         # Classify every published setting so an operator interface can
         # say whether a value can be changed live, needs a restart, or is
         # read-only. The classification is derived from the same
@@ -578,11 +621,22 @@ class GatewayControlMixin:
                     "fingerprint", "expires_at", "expired_now", "inflight")})
             providers = sorted({row["provider"] for row in credentials if row.get("provider")})
             capabilities = {}
+            from gateway.providers.capabilities import native_batch_mode
+            from gateway.providers.types import FEATURE_NATIVE_BATCH
             for provider in providers:
                 adapter = manager.provider_adapter(provider)
+                caps = None
+                try:
+                    caps = adapter.capabilities()
+                except Exception:
+                    caps = None
                 capabilities[provider] = {
                     "validation_supported": bool(adapter.supports_validate()),
                     "revocation_supported": bool(adapter.supports_revoke()),
+                    "native_batch": bool(
+                        caps is not None and caps.has_feature(FEATURE_NATIVE_BATCH)),
+                    "batch_mode": native_batch_mode(caps) if caps is not None
+                        else "gateway_managed",
                 }
             self._send_control_json(200, {"available": True,
                 "credentials": credentials, "provider_capabilities": capabilities})
@@ -709,6 +763,105 @@ class GatewayControlMixin:
                 "fingerprint", "expires_at")},
             "existing_for_identity": existing,
         })
+
+    def _handle_client_api_keys(self, action: str):
+        """List and manage verifier-only Locus application keys."""
+        if not self._authorize_control_endpoint():
+            self._send_client_error(401, "gateway_authentication_required",
+                                    "A valid status credential is required.")
+            return
+        config = self._active_config()
+        if not getattr(config, "client_key_store_path", ""):
+            self._send_control_json(503, {
+                "available": False,
+                "message": "Locus application key storage is not configured.",
+                "remediation": (
+                    "Set LOCUS_CLIENT_KEY_STORE and an explicit "
+                    "LOCUS_PRODUCTION_ENVIRONMENTS inventory, then restart."),
+            })
+            return
+        try:
+            from gateway.credentials.client_api_keys import client_api_key_store
+            store = client_api_key_store(config.client_key_store_path)
+            if action == "list":
+                self._send_control_json(200, {
+                    "available": True,
+                    "production_environments": list(config.production_environments),
+                    "keys": [key.public_dict() for key in store.list_keys()],
+                })
+                return
+            raw = _runtime_http_mod.read_control_body(self)
+            payload = json.loads(raw, object_pairs_hook=_unique_control_json)
+            if not isinstance(payload, dict):
+                raise ValueError("request body must be an object")
+            if action == "create":
+                if set(payload) - {"name", "environments"} \
+                        or not isinstance(payload.get("name"), str):
+                    raise ValueError("name and optional environments are required")
+                environments = payload.get(
+                    "environments", list(config.production_environments))
+                if not isinstance(environments, list) or any(
+                        not isinstance(item, str) for item in environments):
+                    raise ValueError("environments must be a list of route names")
+                name = payload["name"]
+                from gateway.security.client_key_policy import (
+                    application_key_grant_error,
+                )
+                grant_error = application_key_grant_error(
+                    config, name, environments)
+                if grant_error:
+                    raise ValueError(grant_error)
+                key, secret = store.create(
+                    name, environments, config.production_environments)
+            elif action == "rotate":
+                if set(payload) != {"name"} or not isinstance(payload.get("name"), str):
+                    raise ValueError("name is required")
+                active_key = next((item for item in store.list_keys()
+                                   if item.name == payload["name"]
+                                   and item.revoked_at is None), None)
+                if active_key is None:
+                    raise ValueError("no active key exists for this client")
+                from gateway.security.client_key_policy import (
+                    application_key_grant_error,
+                )
+                grant_error = application_key_grant_error(
+                    config, payload["name"], active_key.environments)
+                if grant_error:
+                    raise ValueError(grant_error)
+                key, secret = store.rotate(
+                    payload["name"], config.production_environments)
+            elif action == "revoke":
+                if set(payload) != {"name"} or not isinstance(payload.get("name"), str):
+                    raise ValueError("name is required")
+                key = store.revoke(payload["name"])
+                self._send_control_json(200, {
+                    "success": True, "key": key.public_dict()})
+                return
+            else:
+                self._send_client_error(404, "not_found", "not found")
+                return
+        except _runtime_http_mod.ControlBodyError as exc:
+            self._send_client_error(exc.status, exc.code, str(exc))
+            return
+        except Exception as exc:
+            from gateway.credentials.client_api_keys import ClientAPIKeyStoreUnavailable
+            if isinstance(exc, ClientAPIKeyStoreUnavailable):
+                self._send_client_error(
+                    503, "client_api_key_store_unavailable",
+                    "Locus application key storage is unavailable.")
+                return
+            if isinstance(exc, (ValueError, TypeError, json.JSONDecodeError)):
+                self._send_client_error(
+                    400, "invalid_client_api_key_request", str(exc))
+                return
+            self._send_client_error(
+                503, "client_api_key_store_unavailable",
+                "Locus application key storage is unavailable.")
+            return
+        # The only response containing plaintext is creation or rotation; it
+        # is returned exactly once and never written to persistent metadata.
+        self._send_control_json(200, {
+            "success": True, "key": key.public_dict(), "secret": secret})
 
     def _handle_route_policy(self):
         """Toggle an existing environment route through the shared registry."""

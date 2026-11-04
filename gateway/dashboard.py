@@ -40,6 +40,12 @@ _RELOADABLE_SETTINGS = {
     "client_permissions", "client_quotas", "priority_clients",
     "environment_providers", "routing_policy", "declared_models",
     "declared_providers", "declared_accounts",
+    # Batch inference policy (generation-checked like every other setting).
+    "batch_enabled", "batch_execution_mode",
+    "batch_max_job_size", "batch_max_active_jobs",
+    "batch_scheduling_priority", "batch_budget_usd",
+    "batch_retention_seconds",
+    "batch_client_permissions", "batch_provider_permissions",
 }
 _SESSION_COOKIE = "locus_dashboard_session"
 _DASHBOARD_FONTS = frozenset({
@@ -666,7 +672,8 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                             "restart_required_settings": payload.get("restart_required_settings", []),
                             "routes": payload.get("route_environments", []),
                             "disabled_routes": payload.get("disabled_routes", {}),
-                            "route_policies": payload.get("route_policies", {})})
+                            "route_policies": payload.get("route_policies", {}),
+                            "batch_policy": payload.get("batch_policy", {})})
                     except (TypeError, ValueError):
                         self._send(status, body, "application/json; charset=utf-8")
                 else:
@@ -704,6 +711,29 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                     except (TypeError, ValueError):
                         pass
                 self._send(status, body, "application/json; charset=utf-8")
+            elif path == "/api/client-keys":
+                status, body = self._proxy("GET", "/__locus_gateway_client_keys")
+                if status in (200, 503):
+                    try:
+                        payload = json.loads(body)
+                        payload["schema_version"] = 1
+                        body = json.dumps(payload, separators=(",", ":")).encode()
+                    except (TypeError, ValueError):
+                        pass
+                self._send(status, body, "application/json; charset=utf-8")
+            elif path == "/api/batches":
+                query = urlsplit(self.path).query
+                target = "/__locus_gateway_batches" + (("?" + query) if query else "")
+                status, body = self._proxy("GET", target)
+                self._send(status, body, "application/json; charset=utf-8")
+            elif path.startswith("/api/batches/"):
+                job_id = path[len("/api/batches/"):].rstrip("/")
+                if not job_id or "/" in job_id:
+                    self._send(404, b"Not found", "text/plain; charset=utf-8")
+                    return
+                status, body = self._proxy(
+                    "GET", "/__locus_gateway_batches/" + job_id)
+                self._send(status, body, "application/json; charset=utf-8")
             elif path.startswith("/api/"):
                 self._telemetry_api(path)
             else:
@@ -726,8 +756,56 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                 _audit("authorization_failure", outcome="failure",
                        target=urlsplit(self.path).path[:96])
                 return
+            if path.startswith("/api/batches/") and path.endswith("/cancel"):
+                # A split mutation: requires the local operator session (above),
+                # a same-origin request, and application/json, then flows to the
+                # gateway's batch control endpoint under the status credential.
+                job_id = path[len("/api/batches/"): -len("/cancel")]
+                if not job_id or "/" in job_id:
+                    self._send(404, b"Not found", "text/plain; charset=utf-8")
+                    return
+                if not self._same_origin():
+                    self._send(403, json.dumps({
+                        "error": {"code": "same_origin_required",
+                                  "message": "Batch cancellation requires a same-origin request.",
+                                  "status": 403}}).encode(),
+                        "application/json; charset=utf-8")
+                    return
+                if not self._json_content_type():
+                    self._send(415, json.dumps({
+                        "error": {"code": "application_json_required",
+                                  "message": "Batch cancellation requires application/json.",
+                                  "status": 415}}).encode(),
+                        "application/json; charset=utf-8")
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "-1"))
+                    if length < 0 or length > _MAX_BODY:
+                        raise ValueError("request body is not bounded")
+                    raw = self.rfile.read(length) if length else b""
+                    data = json.loads(raw, object_pairs_hook=_unique_json_object) if raw.strip() else {}
+                    if not isinstance(data, dict) or set(data) - {"reason"} \
+                            or ("reason" in data and not isinstance(data["reason"], str)):
+                        raise ValueError("invalid batch cancel request")
+                    body = json.dumps({"reason": str(data.get("reason", ""))[:256]},
+                                      separators=(",", ":")).encode()
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send(400, json.dumps({
+                        "error": {"code": "invalid_batch_cancel",
+                                  "message": str(exc), "status": 400}}).encode(),
+                        "application/json; charset=utf-8")
+                    return
+                status, response = self._proxy(
+                    "POST", "/__locus_gateway_batches/" + job_id + "/cancel", body)
+                _audit("batch_cancel", actor=_session_actor(self.headers),
+                       outcome="success" if status < 400 else "failure",
+                       target=job_id[:96])
+                self._send(status, response, "application/json; charset=utf-8")
+                return
             if path not in ("/api/settings", "/api/policies", "/api/credentials/rotate",
-                            "/api/credentials/create", "/api/routes"):
+                            "/api/credentials/create", "/api/client-keys/create",
+                            "/api/client-keys/rotate", "/api/client-keys/revoke",
+                            "/api/routes"):
                 self._send(404, b"Not found", "text/plain; charset=utf-8")
                 return
             if not self._same_origin():
@@ -767,6 +845,31 @@ def make_handler(gateway_url: str, status_key: str, page: bytes,
                     _audit("route_change", actor=_session_actor(self.headers),
                            outcome="success" if status < 400 else "failure",
                            target=data["environment"])
+                    self._send(status, body, "application/json; charset=utf-8")
+                    return
+                elif path.startswith("/api/client-keys/"):
+                    action = path.rsplit("/", 1)[-1]
+                    required = {"name"} if action in ("rotate", "revoke") else None
+                    if action == "create":
+                        if (set(data) - {"name", "environments"}
+                                or not isinstance(data.get("name"), str)
+                                or ("environments" in data and
+                                    (not isinstance(data["environments"], list)
+                                     or any(not isinstance(v, str)
+                                            for v in data["environments"])))):
+                            raise ValueError("invalid application key request")
+                    elif action in ("rotate", "revoke"):
+                        if (set(data) != required
+                                or not isinstance(data.get("name"), str)):
+                            raise ValueError("invalid application key request")
+                    target = "/__locus_gateway_client_keys/" + action
+                    status, body = self._proxy(
+                        "POST", target,
+                        json.dumps(data, separators=(",", ":")).encode())
+                    _audit("client_api_key_" + action,
+                           actor=_session_actor(self.headers),
+                           outcome="success" if status < 400 else "failure",
+                           target=str(data.get("name", ""))[:64])
                     self._send(status, body, "application/json; charset=utf-8")
                     return
                 else:

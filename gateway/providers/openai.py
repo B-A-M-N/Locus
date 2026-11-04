@@ -119,6 +119,11 @@ class OpenAIAdapter(FramedStreamAdapter):
         }
         if self.config.supports_reasoning:
             features.add(FEATURE_REASONING)
+        # Native batch delegation is intentionally NOT declared here: this
+        # adapter surface has no documented, capability-gated /v1/batches API
+        # confirmed on this deployment, so batch jobs resolve to the
+        # gateway-managed strategy. The chat_completions branch above likewise
+        # carries only the shared adapter's declared features (no native batch).
         return ProviderCapabilities(
             provider=self.name,
             protocol_family="openai-responses",

@@ -829,13 +829,20 @@ class DashboardTelemetryIndexTests(unittest.TestCase):
                 "cooldown": "yes", "availability_state": "OPEN",
                 "account_rate_limit": {"active": True},
                 "model_rate_limits": {"model-ref": {"active": True}},
-                "model_capacity": {"same-model": {"paused": True}},
+                "queued_by_model": {"same-model": 3},
+                "model_capacity": {"same-model": {
+                    "active": 1, "concurrency_limit": 1, "ceiling": 32,
+                    "paused": True, "paused_remaining_seconds": 4.5,
+                    "pause_reason": "429", "latency_basis": "seconds_per_output_token",
+                    "latency_contractions": 5,
+                }},
             }},
         }
         rows = DashboardData(self.index).providers(
             window="24h", gateway_status=runtime)["providers"]
-        route = next(item["route_runtime"] for item in rows
+        item = next(item for item in rows
                      if item["provider"] == "meta")
+        route = item["route_runtime"]
         self.assertTrue(route["configured"])
         self.assertTrue(route["disabled"])
         self.assertTrue(route["cooling_down"])
@@ -844,6 +851,13 @@ class DashboardTelemetryIndexTests(unittest.TestCase):
         self.assertEqual(route["circuit_state"], "open")
         self.assertFalse(route["route_eligible"])
         self.assertIn("request-specific", route["eligibility_scope"])
+        self.assertEqual(item["model_admission"], {
+            "observed": True, "active": 1, "concurrency_limit": 1,
+            "ceiling": 32, "queued": 3, "paused": True,
+            "paused_remaining_seconds": 4.5, "pause_reason": "429",
+            "latency_basis": "seconds_per_output_token",
+            "latency_contractions": 5,
+        })
 
     def test_provider_latency_percentiles_and_completed_rate(self):
         now = time.time()

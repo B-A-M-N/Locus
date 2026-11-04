@@ -105,6 +105,11 @@ api('/api/timeseries?window=15m&provider=secret-filter').then(() => {
             "client_permissions", "client_quotas", "priority_clients",
             "environment_providers", "routing_policy", "declared_models",
             "declared_providers", "declared_accounts",
+            "batch_enabled", "batch_execution_mode",
+            "batch_max_job_size", "batch_max_active_jobs",
+            "batch_scheduling_priority", "batch_budget_usd",
+            "batch_retention_seconds",
+            "batch_client_permissions", "batch_provider_permissions",
         })
 
     def test_provider_limit_overrides_are_bounded_typed_and_provider_named(self):
@@ -131,6 +136,70 @@ api('/api/timeseries?window=15m&provider=secret-filter').then(() => {
         self.assertIn("SIL OPEN FONT LICENSE Version 1.1",
                       (font_dir / "LICENSE.txt").read_text(encoding="utf-8"))
 
+    def test_dashboard_renders_unknown_batch_usage_as_unknown_not_number(self):
+        import subprocess
+
+        script = r"""
+const fs = require('fs');
+const assert = require('assert');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const start = source.indexOf('  function batchUsageText(');
+const end = source.indexOf('  function batchCostText(', start);
+assert(start >= 0 && end > start, 'batch usage formatter source found');
+const batchUsageText = new Function('integerFmt', `${source.slice(start, end)}; return batchUsageText;`)(
+  { format: v => String(v) });
+// Unknown provenance (or a missing value) must render as the word "unknown",
+// never as a number.
+assert.strictEqual(batchUsageText({ provenance: 'unknown', value: null }), 'unknown');
+assert.strictEqual(batchUsageText({ provenance: 'unknown', value: 1234 }), 'unknown');
+assert.strictEqual(batchUsageText({ value: 99 }), 'unknown');
+assert.strictEqual(batchUsageText(undefined), 'unknown');
+// Known is a number; estimated is visibly marked, never presented as known.
+assert.strictEqual(batchUsageText({ provenance: 'known', value: 1234 }), '1234');
+assert.strictEqual(batchUsageText({ provenance: 'estimated', value: 1234 }), '~1234');
+"""
+        js_path = Path(__file__).parent / "gateway" / "dashboard.js"
+        subprocess.run(["node", "-e", script, str(js_path)], check=True,
+                       capture_output=True, text=True, timeout=5)
+
+    def test_dashboard_renders_batch_job_state_label(self):
+        import subprocess
+
+        script = r"""
+const fs = require('fs');
+const assert = require('assert');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const start = source.indexOf('  function batchStateLabel(');
+const end = source.indexOf('  function cell(', start);
+assert(start >= 0 && end > start, 'batch state label source found');
+const batchStateLabel = new Function(`${source.slice(start, end)}; return batchStateLabel;`)();
+assert.strictEqual(batchStateLabel('pending'), 'PENDING');
+assert.strictEqual(batchStateLabel('gateway_managed'), 'GATEWAY MANAGED');
+assert.strictEqual(batchStateLabel('uncertain'), 'UNCERTAIN');
+assert.strictEqual(batchStateLabel(undefined), 'UNKNOWN');
+"""
+        js_path = Path(__file__).parent / "gateway" / "dashboard.js"
+        subprocess.run(["node", "-e", script, str(js_path)], check=True,
+                       capture_output=True, text=True, timeout=5)
+
+    def test_dashboard_ships_batches_view_and_batch_policy_controls(self):
+        import subprocess
+        html = (Path(__file__).parent / "gateway" / "dashboard.html").read_text(
+            encoding="utf-8")
+        self.assertIn('data-view="batches"', html)
+        self.assertIn('id="view-batches"', html)
+        self.assertIn('id="batch-rows"', html)
+        self.assertIn('id="batch-policy-form"', html)
+        # Batch policy is generation-presented on the Policies page.
+        self.assertIn('id="batch-policy-generation"', html)
+        # Credentials table exposes native-batch capability.
+        self.assertIn("Native batch", html)
+        self.assertIn("Batch mode", html)
+        js = (Path(__file__).parent / "gateway" / "dashboard.js").read_text(
+            encoding="utf-8")
+        self.assertIn('state.view === "batches"', js)
+        self.assertIn("batchUsageText", js)
+
 
 class DashboardProxyTests(unittest.TestCase):
     _admin_username = "operator"
@@ -151,6 +220,9 @@ class DashboardProxyTests(unittest.TestCase):
                 self.wfile.write(body)
 
             def do_GET(self):
+                state["get_path"] = self.path
+                state["get_key"] = self.headers.get(
+                    "X-Locus-Gateway-Status-Key")
                 status, body = state.get("get", (200, b'{"ok":true}'))
                 self._reply(status, body)
 
@@ -290,6 +362,58 @@ class DashboardProxyTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(state["post_path"], "/__locus_gateway_route")
         self.assertEqual(json.loads(state["post_body"]), route)
+
+    def test_application_key_controls_are_same_origin_and_proxy_to_gateway(self):
+        import json
+        from urllib.request import Request
+
+        state = {
+            "get": (200, b'{"available":true,"production_environments":["freeinference"],"keys":[]}'),
+            "post": (200, b'{"success":true,"secret":"locus_one_time_secret"}'),
+        }
+        root = self._start_proxy(state)
+        create = Request(
+            root + "/api/client-keys/create",
+            data=json.dumps({"name": "muse"}).encode(), method="POST",
+            headers={"Content-Type": "application/json", "Origin": root})
+        status, body = self._read_response(create)
+        self.assertEqual(status, 200)
+        self.assertEqual(state["post_path"],
+                         "/__locus_gateway_client_keys/create")
+        self.assertEqual(json.loads(state["post_body"]), {"name": "muse"})
+        self.assertEqual(json.loads(body)["secret"], "locus_one_time_secret")
+
+        status, body = self._read_response(Request(root + "/api/client-keys"))
+        self.assertEqual(status, 200)
+        self.assertEqual(state["get_path"], "/__locus_gateway_client_keys")
+        self.assertEqual(state["get_key"], "operator-secret")
+        self.assertEqual(json.loads(body)["schema_version"], 1)
+
+        rejected = Request(
+            root + "/api/client-keys/revoke",
+            data=json.dumps({"name": "muse"}).encode(), method="POST",
+            headers={"Content-Type": "application/json"})
+        status, body = self._read_response(rejected)
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(body)["error"]["code"],
+                         "same_origin_required")
+        self.assertEqual(state["post_calls"], 1)
+
+    def test_client_key_controls_are_present_in_credentials_view(self):
+        html = (Path(__file__).parent / "gateway" / "dashboard.html").read_text(
+            encoding="utf-8")
+        js = (Path(__file__).parent / "gateway" / "dashboard.js").read_text(
+            encoding="utf-8")
+        self.assertIn('id="client-key-create-form"', html)
+        self.assertIn('id="client-key-issued-value"', html)
+        self.assertIn('id="client-key-rows"', html)
+        self.assertIn("Use one client name when several tools should share", html)
+        self.assertIn("distinct name and configured grants", html)
+        self.assertIn("not dashboard administration", html)
+        for endpoint in ("/api/client-keys/create", "/api/client-keys/rotate",
+                         "/api/client-keys/revoke"):
+            self.assertIn(endpoint, js)
+        self.assertIn('textContent = ""', js)
 
     def test_status_proxy_returns_typed_error_for_oversized_json(self):
         import json

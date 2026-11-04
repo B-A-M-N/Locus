@@ -28,6 +28,16 @@ GROUPS = {
             "test_gateway_runtime_lifecycle.py",
             "test_locus_stub_runaway.py",
             "test_locus_stub_integration.py",
+            "test_batch_inference.py",
+        ),
+    },
+    "batch": {
+        "gate": "B + focused high-risk verification",
+        "focus": "asynchronous batch inference: HTTP surface, ownership, cancellation, operator controls",
+        "tests": (
+            "test_batch_inference.py",
+            "test_batch_inference_http.py",
+            "test_gateway_dashboard.py",
         ),
     },
     "http_delivery": {
@@ -35,6 +45,7 @@ GROUPS = {
         "focus": "stream transport, response delivery, and SSE semantics",
         "tests": (
             "test_gateway_runtime_streaming.py",
+            "test_tool_name_streaming.py",
             "test_sse_unification.py",
             "test_gateway_runtime_coordinator_execute.py",
         ),
@@ -61,8 +72,10 @@ GROUPS = {
         "gate": "B + focused high-risk verification",
         "focus": "caller identity, authorization, outbound secrets, and credential isolation",
         "tests": (
+            "test_client_api_keys.py",
             "test_security_principal.py",
             "test_security_config.py",
+            "test_gateway_runtime_security.py",
             "test_security_integration.py",
             "test_security_model_scope.py",
             "test_gateway_transport_security.py",
@@ -86,6 +99,8 @@ GROUPS = {
             "test_gateway_providers_meta.py",
             "test_gateway_providers_openrouter_nim.py",
             "test_gateway_providers_typesafe.py",
+            "test_freeinference_namespace_tools.py",
+            "test_tool_name_translation.py",
             "test_locus_stub_runaway.py",
             "test_locus_stub_integration.py",
         ),

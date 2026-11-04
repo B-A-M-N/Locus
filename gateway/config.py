@@ -100,6 +100,13 @@ class GatewayConfig:
     #: Operator-managed ``name:secret`` pairs, separate from the FreeInference upstream key.
     #: Never logged, and stripped before forwarding upstream.
     client_credentials: Tuple[ClientCredential, ...] = ()
+    #: Optional verifier-only store for dashboard-issued application keys.
+    #: Empty disables Locus key issuance; configured keys authenticate through
+    #: the same principal resolver as static client credentials.
+    client_key_store_path: str = ""
+    #: Explicit production environment inventory for application-key scopes.
+    #: Empty is fail-closed when client key management is enabled.
+    production_environments: Tuple[str, ...] = ()
     priority_clients: Tuple[str, ...] = ()
     #: Per-client permission grants, parsed from ``LOCUS_CLIENT_PERMISSIONS``.
     #: Format: ``name:perm,perm;other:perm``. Stored as plain tuples so this
@@ -134,6 +141,42 @@ class GatewayConfig:
     #: Bound on the historical per-client request-total dictionary. Statistics
     #: may be evicted to honour this; active admission state never is.
     max_client_history: int = 256
+
+    # --- Batch inference (LOCUS_BATCH_*) ---
+    #: Master switch. Batch inference is DISABLED by default; the /v1/batches
+    #: surface and the gateway-managed executor only function when an operator
+    #: explicitly enables this. There is no implicit enablement anywhere.
+    batch_enabled: bool = False
+    #: Default execution mode for a submission that does not declare one.
+    #: ``provider_default`` resolves to the provider's declared capability
+    #: (native when declared, else gateway-managed); ``native`` requires a
+    #: provider-declared native batch API; ``gateway_managed`` always runs
+    #: through the gateway's existing inference path under admission control.
+    batch_execution_mode: str = "provider_default"
+    #: Hard ceiling on the number of requests a single batch job may carry.
+    batch_max_job_size: int = 1000
+    #: Ceiling on the number of jobs that may be simultaneously active
+    #: (pending, queued, running, or uncertain). Zero means unlimited.
+    batch_max_active_jobs: int = 4
+    #: Admission priority the gateway-managed executor uses per request so
+    #: batch work competes for the shared bounded admission at background
+    #: priority and cannot starve interactive traffic (0=primary, 2=background).
+    batch_scheduling_priority: int = 2
+    #: Optional operator budget in USD for submitted batch jobs. Zero means
+    #: unset (unbounded). Enforced locally as a spend ceiling; billed cost is
+    #: only ever booked against a real price.
+    batch_budget_usd: float = 0.0
+    #: Seconds to retain a terminal (completed/cancelled/failed) job before a
+    #: list/operator read prunes it. Zero keeps terminal jobs indefinitely.
+    batch_retention_seconds: float = 0.0
+    #: Per-client batch allow/deny grants keyed by client identity. A value of
+    #: ``"deny"`` rejects a client's submissions even when batch is enabled;
+    #: ``"allow"`` (and an absent entry) permit it. This is a batch-specific
+    #: gate layered on the shared traffic/provider/account scope checks.
+    batch_client_permissions: Dict[str, str] = field(default_factory=dict)
+    #: Per-provider batch allow/deny grants keyed by provider name. A ``"deny"``
+    #: rejects submissions against that provider; ``"allow"``/absent permit it.
+    batch_provider_permissions: Dict[str, str] = field(default_factory=dict)
 
     # --- 429 cooldown ---
     cooldown_base_seconds: float = 5.0

@@ -682,8 +682,10 @@ class TestAuthenticatedModeFailClosed:
     def test_invalid_credential_is_401_never_cooperative(self):
         from gateway.config_clients import ClientCredential
         identity = self._identity({"X-FI-Gateway-Credential": "wrong"})
-        identity.config = SimpleNamespace(client_credentials=(
-            ClientCredential(name="alice", secret="right"),))
+        effective = identity._ctl().config
+        effective.client_credentials = (
+            ClientCredential(name="alice", secret="right"),)
+        identity._ctl = lambda: SimpleNamespace(config=effective)
         with pytest.raises(AuthenticationFailed):
             identity._identify_client()
 

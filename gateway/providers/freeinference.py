@@ -29,6 +29,7 @@ FI specifics owned here:
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -263,6 +264,7 @@ class FIConfig:
     # (Cloudflare 1010). Identify this provider client explicitly instead.
     user_agent: str = "Locus/1.0 (BAMNLABS GATEWAY)"
     extra_default_headers: Mapping[str, str] = field(default_factory=dict)
+    translate_tool_names: bool = False
 
 
 from gateway.providers.freeinference_streaming import (
@@ -283,6 +285,13 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
     def __init__(self, config: Optional[FIConfig] = None) -> None:
         self.config = config or FIConfig()
         self.adaptive_signals = FIAdaptiveSignals()
+        # Provider adapters are shared across concurrent requests. Keep the
+        # response mapping in request-thread-local state; never put per-request
+        # data on the shared adapter instance.
+        self._request_context = threading.local()
+
+    def current_tool_name_translator(self):
+        return getattr(self._request_context, "tool_name_translator", None)
 
     def outbound_extra_headers(self) -> Dict[str, str]:
         """Identify FI traffic on adapter and verbatim passthrough paths."""
@@ -303,6 +312,10 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
             FEATURE_MULTIMODAL,
             FEATURE_USAGE_IN_STREAM,
         }
+        # Native batch delegation is intentionally NOT declared (FEATURE_NATIVE_BATCH
+        # is absent). FreeInference's documented /v1/batches endpoint returns 404
+        # on this gateway deployment, so native delegation must never be attempted;
+        # batch jobs against FreeInference resolve to the gateway-managed strategy.
         if self.config.supports_reasoning:
             features.add(FEATURE_REASONING)
         return ProviderCapabilities(
@@ -332,6 +345,7 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
         target: ProviderTarget,
         credential: ProviderCredential,
     ) -> ProviderRequest:
+        self._request_context.tool_name_translator = None
         check_feature_request(self.capabilities(), request)
         if request.endpoint == "models":
             url = join_upstream_url(target.base_url, MODELS_PATH)
@@ -364,6 +378,13 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
                 # AdapterCapabilitiesError pre-dispatch (no socket opened).
                 # Flat requests fall through untouched.
                 payload["tools"] = flatten_namespace_tools(tools)
+            # Apply bidirectional tool-name translation after flattening.
+            # Dotted canonical names (muse.write_file) become provider-legal
+            # aliases (muse_write_file) upstream, and responses are translated
+            # back so the client-visible contract is unchanged.
+            if self.config.translate_tool_names:
+                payload, translator = self._apply_tool_name_translation(payload)
+                self._request_context.tool_name_translator = translator
             body = serialize_json(payload)
             return ProviderRequest(
                 "POST", join_upstream_url(target.base_url, path),
@@ -417,6 +438,89 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
             if name.lower() != "user-agent" and provider_extra_headers_allowed(name):
                 headers.setdefault(name, value)
         return headers
+
+    # -- tool name translation ------------------------------------------------
+
+    def _apply_tool_name_translation(
+        self, payload: Dict[str, Any]
+    ) -> Tuple[Dict[str, Any], Optional[Any]]:
+        """Apply provider-safe aliases at the FI request boundary."""
+        from gateway.providers.tool_names import ToolNameTranslator
+
+        translator = ToolNameTranslator()
+        tools = payload.get("tools")
+        if isinstance(tools, list):
+            for tool in tools:
+                if isinstance(tool, dict) and tool.get("type") == "function":
+                    name = tool.get("name")
+                    if isinstance(name, str) and name:
+                        translator.add_canonical(name)
+        if not translator.has_translations():
+            return payload, None
+
+        def alias(name):
+            return translator.get_alias(name) if isinstance(name, str) else name
+
+        result = dict(payload)
+        if isinstance(tools, list):
+            result["tools"] = [
+                ({**tool, "name": alias(tool.get("name"))}
+                 if isinstance(tool, dict)
+                 and tool.get("type") == "function"
+                 and isinstance(tool.get("name"), str)
+                 else tool)
+                for tool in tools
+            ]
+
+        tool_choice = payload.get("tool_choice")
+        if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+            func = tool_choice.get("function")
+            if isinstance(func, dict) and "name" in func:
+                result["tool_choice"] = {
+                    **tool_choice,
+                    "function": {**func, "name": alias(func["name"])},
+                }
+            elif isinstance(tool_choice.get("name"), str):
+                result["tool_choice"] = {
+                    **tool_choice, "name": alias(tool_choice["name"]),
+                }
+
+        messages = payload.get("messages")
+        if isinstance(messages, list):
+            new_messages = []
+            for msg in messages:
+                if isinstance(msg, dict):
+                    mapped = dict(msg)
+                    if isinstance(msg.get("name"), str):
+                        mapped["name"] = alias(msg["name"])
+                    tool_calls = msg.get("tool_calls")
+                    if isinstance(tool_calls, list):
+                        mapped["tool_calls"] = [
+                            ({**call, "function": {
+                                **call["function"],
+                                "name": alias(call["function"].get("name")),
+                            }} if isinstance(call, dict)
+                                and isinstance(call.get("function"), dict)
+                                else call)
+                            for call in tool_calls
+                        ]
+                    new_messages.append(mapped)
+                else:
+                    new_messages.append(msg)
+            result["messages"] = new_messages
+
+        input_items = payload.get("input")
+        if isinstance(input_items, list):
+            result["input"] = [
+                ({**item, "name": alias(item.get("name"))}
+                 if isinstance(item, dict)
+                 and item.get("type") == "function_call"
+                 and isinstance(item.get("name"), str)
+                 else item)
+                for item in input_items
+            ]
+
+        return result, translator
 
     # -- errors: FI-specific interpretation ------------------------------------
 

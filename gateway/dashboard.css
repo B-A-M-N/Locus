@@ -111,6 +111,8 @@ select, input { min-height: 36px; border: 1px solid #34465e; border-radius: 7px;
 .button.secondary:hover { border-color: #4f8cff; }
 .button.primary { border: 0; background: #3475d2; color: #f0f4fa; }
 .button.primary:hover:not(:disabled) { background: #4f8cff; }
+.button.danger { border: 1px solid #74404a; background: #3a2027; color: #ffd9df; }
+.button.danger:hover:not(:disabled) { border-color: #dc697d; background: #502630; }
 .button:disabled { opacity: .48; cursor: not-allowed; }
 .text-button { border: 0; background: transparent; color: var(--green); cursor: pointer; font-size: 12px; font-weight: 650; }
 .notice { margin: -8px 0 16px; padding: 11px 13px; border: 1px solid #71413b; border-radius: 8px; background: #321f1d; color: #f3b0a6; font-size: 12px; }
@@ -169,6 +171,7 @@ canvas { display: block; width: 100%; height: 100%; }
 .live-activity[data-state="busy"] { border-color: #4f8cff; }
 .live-activity[data-state="unknown"] { color: var(--muted); }
 .provider-list { display: grid; gap: 7px; }
+.model-admission-evidence { display: block; margin-top: 4px; color: var(--muted); font-variant-numeric: tabular-nums; line-height: 1.45; }
 .provider-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 10px; border-radius: 7px; background: #18263a; }
 .provider-line-main { min-width: 0; }
 .provider-line strong { display: block; overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
@@ -208,6 +211,10 @@ tbody tr[data-request-id]:hover { background: #1b2b40; }
 .settings-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .settings-fields label { display: grid; gap: 5px; color: #c3d0c6; font-size: 12px; }
 .settings-fields input { width: 100%; min-width: 0; }
+.settings-fields .span-all { grid-column: 1 / -1; min-width: 0; border: 1px solid var(--line); border-radius: 7px; padding: 10px; }
+.settings-fields .span-all legend { padding: 0 5px; color: var(--muted); font-size: 12px; }
+.settings-fields label.check-field { display: flex; align-items: center; gap: 8px; }
+.settings-fields label.check-field input { width: auto; }
 .subsection-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 22px 0 10px; }
 .subsection-heading h3 { margin: 0; font-size: 12px; }
 .subsection-heading span, .footnote { color: var(--faint); font-size: 12px; }

@@ -301,6 +301,8 @@ RESTART_REQUIRED_FIELDS = (
     "max_inbound_connections",
     "request_header_timeout",
     "log_file",
+    "client_key_store_path",
+    "production_environments",
 )
 
 

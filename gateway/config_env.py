@@ -4,6 +4,33 @@ from __future__ import annotations
 from gateway.environment import gateway_env
 
 
+def _parse_allow_deny(raw: str) -> dict:
+    """Parse ``name:allow,name:deny`` into a name->flag map.
+
+    Unknown flag spellings are rejected so a typo cannot silently default to
+    the permissive "allow". Names tolerate the same broad charset as client
+    labels; empty entries are dropped.
+    """
+    result: dict = {}
+    for token in (raw or "").split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if ":" not in token:
+            raise ValueError(
+                "each batch permission entry must be written as name:allow or "
+                f"name:deny (got {token!r})")
+        name, _, flag = token.partition(":")
+        name = name.strip()
+        flag = flag.strip().lower()
+        if not name or flag not in ("allow", "deny"):
+            raise ValueError(
+                "each batch permission entry must be written as name:allow or "
+                f"name:deny (got {token!r})")
+        result[name] = flag
+    return result
+
+
 def gateway_config_from_env(config_type, max_queue_wait_seconds: float):
     """Build a config snapshot from the normalized LOCUS_* environment."""
     from gateway.environment import normalize_gateway_environment
@@ -55,6 +82,12 @@ def gateway_config_from_env(config_type, max_queue_wait_seconds: float):
             gateway_env("LOCUS_ALLOW_UNVERIFIED_CREDENTIAL_ROTATION", "0") == "1"),
         client_credentials=parse_client_credentials(
             gateway_env("LOCUS_CLIENT_CREDENTIALS", "")
+        ),
+        client_key_store_path=gateway_env("LOCUS_CLIENT_KEY_STORE", "").strip(),
+        production_environments=tuple(
+            item.strip() for item in gateway_env(
+                "LOCUS_PRODUCTION_ENVIRONMENTS", "").split(",")
+            if item.strip()
         ),
         priority_clients=tuple(
             item.strip() for item in gateway_env("LOCUS_PRIORITY_CLIENTS", "").split(",")
@@ -117,6 +150,22 @@ def gateway_config_from_env(config_type, max_queue_wait_seconds: float):
         allow_legacy_credential_passthrough=(
             gateway_env(
                 "LOCUS_ALLOW_LEGACY_CREDENTIAL_PASSTHROUGH", "0") == "1"),
+        batch_enabled=gateway_env("LOCUS_BATCH_ENABLED", "0") == "1",
+        batch_execution_mode=gateway_env(
+            "LOCUS_BATCH_EXECUTION_MODE", "provider_default").strip().lower(),
+        batch_max_job_size=int(
+            gateway_env("LOCUS_BATCH_MAX_JOB_SIZE", "1000")),
+        batch_max_active_jobs=int(
+            gateway_env("LOCUS_BATCH_MAX_ACTIVE_JOBS", "4")),
+        batch_scheduling_priority=int(
+            gateway_env("LOCUS_BATCH_SCHEDULING_PRIORITY", "2")),
+        batch_budget_usd=float(gateway_env("LOCUS_BATCH_BUDGET_USD", "0")),
+        batch_retention_seconds=float(
+            gateway_env("LOCUS_BATCH_RETENTION_SECONDS", "0")),
+        batch_client_permissions=_parse_allow_deny(
+            gateway_env("LOCUS_BATCH_CLIENT_PERMISSIONS", "")),
+        batch_provider_permissions=_parse_allow_deny(
+            gateway_env("LOCUS_BATCH_PROVIDER_PERMISSIONS", "")),
         request_header_timeout=float(gateway_env("LOCUS_REQUEST_HEADER_TIMEOUT", "15")),
         request_body_timeout=float(gateway_env("LOCUS_REQUEST_BODY_TIMEOUT", "120")),
         downstream_write_timeout=float(gateway_env("LOCUS_DOWNSTREAM_WRITE_TIMEOUT", "30")),

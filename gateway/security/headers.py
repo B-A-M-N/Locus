@@ -192,6 +192,11 @@ def build_outbound_headers(
             continue
         if lowered in _COOKIE_HEADERS:
             continue
+        if lowered == "authorization" and value[:7].lower() == "bearer " \
+                and value[7:].lstrip().startswith("locus_"):
+            # Locus-issued application keys are never upstream credentials,
+            # including on legacy pass-through routes.
+            continue
         if lowered in _CLIENT_CREDENTIAL_HEADERS and strip_client_credentials:
             continue
         # Client credentials survive only in pass-through mode, where they

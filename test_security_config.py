@@ -236,6 +236,43 @@ class ValidateGatewayConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CLIENT_CREDENTIALS"):
             validate_gateway_config(config)
 
+    def test_client_key_store_can_supply_authenticated_identity(self):
+        config = self._config(
+            client_identity_mode="authenticated",
+            client_key_store_path="/tmp/locus-client-keys.json",
+            production_environments=("freeinference",),
+        )
+        validate_gateway_config(config)
+
+    def test_client_key_store_requires_explicit_production_route_inventory(self):
+        config = self._config(
+            client_identity_mode="authenticated",
+            client_key_store_path="/tmp/locus-client-keys.json",
+        )
+        with self.assertRaisesRegex(ValueError, "PRODUCTION_ENVIRONMENTS"):
+            validate_gateway_config(config)
+
+    def test_client_key_store_rejects_staging_as_production(self):
+        config = self._config(
+            client_identity_mode="authenticated",
+            client_key_store_path="/tmp/locus-client-keys.json",
+            production_environments=("staging",),
+        )
+        with self.assertRaisesRegex(ValueError, "staging"):
+            validate_gateway_config(config)
+
+    def test_client_key_store_requires_authenticated_identity_on_each_route(self):
+        config = self._config(
+            client_identity_mode="authenticated",
+            client_key_store_path="/tmp/locus-client-keys.json",
+            production_environments=("freeinference",),
+            upstreams={"staging": "http://127.0.0.1:2"},
+        )
+        with patch.dict(os.environ,
+                        {"LOCUS_STAGING_CLIENT_IDENTITY_MODE": "cooperative"}):
+            with self.assertRaisesRegex(ValueError, "every route"):
+                validate_gateway_config(config)
+
     def test_hardened_security_profile_rejects_broad_scopes(self):
         config = self._config(
             security_profile="hardened",

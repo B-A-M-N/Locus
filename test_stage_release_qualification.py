@@ -159,6 +159,39 @@ def test_concurrent_latest_publication_never_mixes_incompatible_reports(tmp_path
     assert json.loads(endurance_path.read_text())["source_identity"] == latest["source_identity"]
 
 
+def test_promotion_pairs_candidate_pending_endurance_with_complete_soak(tmp_path):
+    candidate = _report("candidate")
+    candidate["missing_or_unqualified_gates"] = [qualify.ENDURANCE_PENDING_GATE]
+    candidate["endurance_required_before_deployment"] = True
+    candidate["qualification_level"] = "locally-qualified-with-open-gates"
+    pair = _write_pair(tmp_path, candidate=candidate)
+
+    assert qualify._promote_latest_pair(tmp_path, *pair[:2])
+
+    pointer = json.loads((tmp_path / "latest-qualification.json").read_text())
+    assert pointer["candidate_run"]["path"] == pair[0].name
+    qualified_path, endurance_path, _ = stage_release.load_promoted_pair(
+        tmp_path / "latest-qualification.json")
+    qualified = json.loads(qualified_path.read_text())
+    original = json.loads(pair[0].read_text())
+    assert qualified["qualification_level"] == "locally release-qualified"
+    assert qualified["missing_or_unqualified_gates"] == []
+    assert qualified["paired_endurance"]["report"]["path"] == endurance_path.name
+    assert original["missing_or_unqualified_gates"] == [qualify.ENDURANCE_PENDING_GATE]
+    assert json.loads((tmp_path / "latest-candidate.json").read_text()) == qualified
+
+
+def test_promotion_does_not_ignore_other_candidate_open_gates(tmp_path):
+    candidate = _report("candidate")
+    candidate["missing_or_unqualified_gates"] = [
+        qualify.ENDURANCE_PENDING_GATE, "browser smoke unavailable"]
+    candidate["endurance_required_before_deployment"] = True
+    pair = _write_pair(tmp_path, candidate=candidate)
+
+    with pytest.raises(ValueError, match="missing or unqualified gates"):
+        qualify._promote_latest_pair(tmp_path, *pair[:2])
+
+
 def test_commit_digest_changes_after_a_tracked_source_edit(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()

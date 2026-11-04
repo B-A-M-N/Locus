@@ -4,9 +4,9 @@ from __future__ import annotations
 from typing import Any
 
 from gateway.providers.types import (
-    FEATURE_MULTIMODAL, FEATURE_REASONING, FEATURE_STREAMING,
-    FEATURE_STRUCTURED_OUTPUT, FEATURE_TOOLS, AdapterCapabilitiesError,
-    CanonicalRequest, ProviderCapabilities,
+    FEATURE_MULTIMODAL, FEATURE_NATIVE_BATCH, FEATURE_REASONING,
+    FEATURE_STREAMING, FEATURE_STRUCTURED_OUTPUT, FEATURE_TOOLS,
+    AdapterCapabilitiesError, CanonicalRequest, ProviderCapabilities,
 )
 
 
@@ -35,6 +35,29 @@ def require_feature(capabilities: ProviderCapabilities, feature: str) -> None:
             "refusing instead of silently degrading",
             feature=feature,
         )
+
+
+def require_native_batch(capabilities: ProviderCapabilities) -> None:
+    """Refuse native batch delegation unless the provider declares support.
+
+    Native delegation is opt-in per adapter (``FEATURE_NATIVE_BATCH``). A
+    provider that has not declared it must never receive a native batch
+    submission: the gateway-managed strategy is the only permitted path.
+    """
+    require_feature(capabilities, FEATURE_NATIVE_BATCH)
+
+
+def native_batch_mode(capabilities: ProviderCapabilities) -> str:
+    """Resolve a provider's batch execution mode from its declared capability.
+
+    Returns ``"native"`` when the provider declares a native asynchronous
+    batch API, otherwise ``"gateway_managed"``. This is the ONLY authority
+    for deciding how a job against a provider is executed; the mode is
+    enforced at submission time before any upstream traffic.
+    """
+    if capabilities.has_feature(FEATURE_NATIVE_BATCH):
+        return "native"
+    return "gateway_managed"
 
 
 def check_feature_request(

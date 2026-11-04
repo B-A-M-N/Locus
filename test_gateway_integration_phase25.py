@@ -377,6 +377,288 @@ class Phase25IntegrationTestCase(unittest.TestCase):
 
     # -- managed credentials ------------------------------------------------
 
+    def test_conflicting_locus_application_key_is_rejected_before_dispatch(self):
+        from gateway.credentials.client_api_keys import ClientAPIKeyStore
+
+        with tempfile.TemporaryDirectory() as temp:
+            key_path = os.path.join(temp, "client-keys.json")
+            _record, locus_key = ClientAPIKeyStore(key_path).create(
+                "muse", ["freeinference"], ["freeinference"])
+            manager = CredentialManager(store=MemoryCredentialStore())
+            manager.register("freeinference", "freeinference", "managed-test-key")
+            config = _base_config(
+                self.url("production"), **_AUTH,
+                client_key_store_path=key_path,
+                production_environments=("freeinference",),
+                client_permissions={"muse": (
+                    "traffic:use", "provider:freeinference",
+                    "account:freeinference", "model:code-fast")},
+                client_quotas={"muse": {"max_concurrent_requests": 2}},
+            )
+            gateway = self.start_gateway(
+                config,
+                controllers=_controllers_for(
+                    config, {"freeinference": self.url("production")}),
+                manager=manager,
+            )
+
+            status, _headers, _body = gateway.post(
+                "/v1/chat/completions",
+                b'{"model":"code-fast","messages":[]}',
+                headers={"Authorization": "Bearer " + locus_key},
+            )
+
+        self.assertEqual(status, 401)
+        self.assertEqual(self.states["production"].snapshot(), [])
+        self.assertEqual(
+            [row["inflight"] for row in manager.status()["credentials"]], [0])
+
+    def test_rotated_locus_key_uses_managed_upstream_credential_only(self):
+        from gateway.credentials.client_api_keys import ClientAPIKeyStore
+
+        with tempfile.TemporaryDirectory() as temp:
+            key_path = os.path.join(temp, "client-keys.json")
+            key_store = ClientAPIKeyStore(key_path)
+            _record, old_key = key_store.create(
+                "muse", ["freeinference"], ["freeinference"])
+            _rotated_record, new_key = key_store.rotate(
+                "muse", ["freeinference"])
+            manager = CredentialManager(store=MemoryCredentialStore())
+            manager.register(
+                "freeinference", "freeinference", "managed-app-upstream-key")
+            config = _base_config(
+                self.url("production"),
+                client_identity_mode="authenticated", client_credentials=(),
+                client_key_store_path=key_path,
+                production_environments=("freeinference",),
+                client_permissions={"muse": (
+                    "traffic:use", "provider:freeinference",
+                    "account:freeinference", "model:code-fast")},
+                client_quotas={"muse": {"max_concurrent_requests": 2}},
+            )
+            gateway = self.start_gateway(
+                config,
+                controllers=_controllers_for(
+                    config, {"freeinference": self.url("production")}),
+                manager=manager,
+            )
+            body = b'{"model":"code-fast","messages":[]}'
+
+            old_status, _headers, _body = http_request(
+                gateway.url + "/v1/chat/completions", method="POST",
+                body=body, headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer " + old_key,
+                })
+            self.assertEqual(old_status, 401)
+            self.assertEqual(self.states["production"].snapshot(), [])
+            self.assertEqual(
+                [row["inflight"] for row in manager.status()["credentials"]], [0])
+
+            new_status, _headers, _body = http_request(
+                gateway.url + "/v1/chat/completions", method="POST",
+                body=body, headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer " + new_key,
+                })
+
+        self.assertEqual(new_status, 200)
+        hits = self.states["production"].snapshot()
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["headers"].get("authorization"),
+                         "Bearer managed-app-upstream-key")
+        self.assertNotIn("x-locus-gateway-credential", hits[0]["headers"])
+        self.assertNotIn("x-fi-gateway-credential", hits[0]["headers"])
+        self.assertEqual(
+            [row["inflight"] for row in manager.status()["credentials"]], [0])
+
+    def test_locus_application_key_is_never_legacy_upstream_passthrough(self):
+        from gateway.credentials.client_api_keys import ClientAPIKeyStore
+
+        with tempfile.TemporaryDirectory() as temp:
+            key_path = os.path.join(temp, "client-keys.json")
+            _record, locus_key = ClientAPIKeyStore(key_path).create(
+                "muse", ["freeinference"], ["freeinference"])
+            config = _base_config(
+                self.url("production"),
+                client_identity_mode="authenticated", client_credentials=(),
+                client_key_store_path=key_path,
+                production_environments=("freeinference",),
+                client_permissions={"muse": (
+                    "traffic:use", "provider:freeinference",
+                    "account:freeinference", "model:code-fast")},
+                client_quotas={"muse": {"max_concurrent_requests": 2}},
+                allow_legacy_credential_passthrough=True,
+            )
+            with pinned_env({"LOCUS_API_KEY": "", "FI_GW_API_KEY": None}):
+                gateway = self.start_gateway(
+                    config,
+                    controllers=_controllers_for(
+                        config, {"freeinference": self.url("production")}),
+                )
+                status, _headers, _body = http_request(
+                    gateway.url + "/v1/chat/completions", method="POST",
+                    body=b'{"model":"code-fast","messages":[]}',
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer " + locus_key,
+                    })
+
+        self.assertEqual(status, 200)
+        hits = self.states["production"].snapshot()
+        self.assertEqual(len(hits), 1)
+        self.assertNotIn("authorization", hits[0]["headers"])
+        self.assertNotIn(locus_key, json.dumps(hits[0]["headers"]))
+
+    def test_application_key_environment_denial_is_403_before_dispatch(self):
+        from gateway.credentials.client_api_keys import ClientAPIKeyStore
+
+        with tempfile.TemporaryDirectory() as temp:
+            key_path = os.path.join(temp, "client-keys.json")
+            _record, locus_key = ClientAPIKeyStore(key_path).create(
+                "muse", ["freeinference"], ["freeinference"])
+            config = _base_config(
+                self.url("production"), upstreams={"staging": self.url("staging")},
+                client_identity_mode="authenticated", client_credentials=(),
+                client_key_store_path=key_path,
+                production_environments=("freeinference",),
+                environment_providers={
+                    "freeinference": "freeinference", "staging": "freeinference"},
+                client_permissions={"muse": (
+                    "traffic:use", "provider:freeinference",
+                    "account:freeinference", "model:code-fast")},
+                client_quotas={"muse": {"max_concurrent_requests": 2}},
+            )
+            gateway = self.start_gateway(
+                config,
+                controllers=_controllers_for(config, {
+                    "freeinference": self.url("production"),
+                    "staging": self.url("staging"),
+                }),
+            )
+            status, _headers, _body = http_request(
+                gateway.url + "/staging/v1/chat/completions", method="POST",
+                body=b'{"model":"code-fast","messages":[]}',
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer " + locus_key,
+                })
+
+        self.assertEqual(status, 403)
+        self.assertEqual(self.states["production"].snapshot(), [])
+        self.assertEqual(self.states["staging"].snapshot(), [])
+
+    def test_hardened_application_key_with_revoked_scope_is_403_before_dispatch(self):
+        from gateway.credentials.client_api_keys import ClientAPIKeyStore
+
+        with tempfile.TemporaryDirectory() as temp:
+            key_path = os.path.join(temp, "client-keys.json")
+            _record, locus_key = ClientAPIKeyStore(key_path).create(
+                "muse", ["freeinference"], ["freeinference"])
+            config = _base_config(
+                self.url("production"),
+                client_identity_mode="authenticated", client_credentials=(),
+                client_key_store_path=key_path,
+                production_environments=("freeinference",),
+                security_profile="hardened",
+                client_permissions={"muse": ("traffic:use",)},
+                client_quotas={"muse": {"max_concurrent_requests": 2}},
+            )
+            gateway = self.start_gateway(
+                config,
+                controllers=_controllers_for(
+                    config, {"freeinference": self.url("production")}),
+            )
+            status, _headers, _body = http_request(
+                gateway.url + "/v1/chat/completions", method="POST",
+                body=b'{"model":"code-fast","messages":[]}',
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer " + locus_key,
+                })
+
+        self.assertEqual(status, 403)
+        self.assertEqual(self.states["production"].snapshot(), [])
+
+    def test_unavailable_application_key_store_is_503_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            key_path = os.path.join(temp, "client-keys.json")
+            with open(key_path, "w", encoding="utf-8") as handle:
+                handle.write("corrupt verifier store")
+            config = _base_config(
+                self.url("production"),
+                client_identity_mode="authenticated", client_credentials=(),
+                client_key_store_path=key_path,
+                production_environments=("freeinference",),
+            )
+            gateway = self.start_gateway(
+                config,
+                controllers=_controllers_for(
+                    config, {"freeinference": self.url("production")}),
+            )
+            status, _headers, body = http_request(
+                gateway.url + "/v1/chat/completions", method="POST",
+                body=b'{"model":"code-fast","messages":[]}',
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer locus_" + "0" * 32 + "_" + "A" * 43,
+                })
+
+        self.assertEqual(status, 503)
+        self.assertNotIn(b"corrupt verifier store", body)
+        self.assertEqual(self.states["production"].snapshot(), [])
+
+    def test_duplicate_authorization_headers_are_400_before_dispatch(self):
+        import http.client
+
+        config = _base_config(self.url("production"), **_AUTH)
+        gateway = self.start_gateway(
+            config,
+            controllers=_controllers_for(
+                config, {"freeinference": self.url("production")}),
+        )
+        conn = http.client.HTTPConnection("127.0.0.1", gateway.port, timeout=10)
+        try:
+            conn.putrequest("POST", "/v1/chat/completions")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("X-FI-Gateway-Credential", CLIENT_SECRET)
+            conn.putheader("Authorization", "Bearer provider-one")
+            conn.putheader("Authorization", "Bearer provider-two")
+            conn.endheaders(b'{"model":"code-fast","messages":[]}')
+            response = conn.getresponse()
+            body = response.read()
+        finally:
+            conn.close()
+
+        self.assertEqual(response.status, 400)
+        self.assertIn(b"invalid_authentication_headers", body)
+        self.assertEqual(self.states["production"].snapshot(), [])
+
+    def test_conflicting_explicit_gateway_headers_are_401_before_dispatch(self):
+        import http.client
+
+        config = _base_config(self.url("production"), **_AUTH)
+        gateway = self.start_gateway(
+            config,
+            controllers=_controllers_for(
+                config, {"freeinference": self.url("production")}),
+        )
+        conn = http.client.HTTPConnection("127.0.0.1", gateway.port, timeout=10)
+        try:
+            conn.putrequest("POST", "/v1/chat/completions")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("X-FI-Gateway-Credential", CLIENT_SECRET)
+            conn.putheader("X-Locus-Gateway-Credential", "different-locus-secret")
+            conn.endheaders(b'{"model":"code-fast","messages":[]}')
+            response = conn.getresponse()
+            body = response.read()
+        finally:
+            conn.close()
+
+        self.assertEqual(response.status, 401)
+        self.assertIn(b"gateway_authentication_required", body)
+        self.assertEqual(self.states["production"].snapshot(), [])
+
     def test_managed_credential_selected_per_provider_and_account(self):
         manager = CredentialManager(store=MemoryCredentialStore())
         # The gateway selects the EXACT (provider, account) of the resolved

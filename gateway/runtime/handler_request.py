@@ -39,6 +39,18 @@ def _canonical_control_path(path: str) -> str:
     return _LEGACY_GATEWAY_CONTROL_PATHS.get(path, path)
 
 
+def _is_valid_batch_job_id(value: str) -> bool:
+    """A batch job id is a single, bounded, URL-safe token.
+
+    Job ids are gateway-generated (uuid4 hex by default) but the validator
+    stays permissive within a safe alphabet so operator-assigned ids remain
+    possible; a value containing a path separator is always rejected so it
+    cannot smuggle a nested route.
+    """
+    return bool(value) and len(value) <= 128 and "/" not in value \
+        and all(ch.isalnum() or ch in "._-" for ch in value)
+
+
 class GatewayRequestMixin(GatewayEdgeGateMixin):
     def handle_one_request(self):
         """Run one keep-alive request inside a clean request scope."""
@@ -285,6 +297,22 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
             self._handle_readiness()
         elif path == "/__locus_gateway_credentials":
             self._handle_credentials(rotate=False)
+        elif path == "/__locus_gateway_client_keys":
+            self._handle_client_api_keys("list")
+        elif path == "/__locus_gateway_batches":
+            self._handle_batch_control_list()
+        elif path.startswith("/__locus_gateway_batches/"):
+            job_id = path[len("/__locus_gateway_batches/"):]
+            if not _is_valid_batch_job_id(job_id):
+                self.send_error(404, "not found")
+                return
+            self._handle_batch_control_detail(job_id)
+        elif path.startswith("/v1/batches/"):
+            job_id = path[len("/v1/batches/"):]
+            if not _is_valid_batch_job_id(job_id):
+                self.send_error(404, "not found")
+                return
+            self._handle_batch_get(job_id)
         elif path == "/muse-code/models":
             self._handle_muse_catalog()
         elif self._is_proxy_path(path):
@@ -298,7 +326,22 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
             self._send_invalid_target()
             return
         path = _canonical_control_path(self.path.split("?", 1)[0])
-        if path == "/responses":
+        if path == "/v1/batches":
+            self._handle_batch_submit()
+        elif path.startswith("/__locus_gateway_batches/"):
+            job_id = path[len("/__locus_gateway_batches/"): -len("/cancel")] \
+                if path.endswith("/cancel") else path[len("/__locus_gateway_batches/"):]
+            if not path.endswith("/cancel") or not _is_valid_batch_job_id(job_id):
+                self.send_error(404, "not found")
+                return
+            self._handle_batch_control_cancel(job_id)
+        elif path.startswith("/v1/batches/") and path.endswith("/cancel"):
+            job_id = path[len("/v1/batches/"): -len("/cancel")]
+            if not _is_valid_batch_job_id(job_id):
+                self.send_error(404, "not found")
+                return
+            self._handle_batch_cancel(job_id)
+        elif path == "/responses":
             # Muse's endpoint transport uses the origin path for Responses,
             # while this gateway's public OpenAI-compatible surface is /v1.
             # Canonicalize at the edge so every existing auth, model routing,
@@ -314,6 +357,12 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
             self._handle_credentials(rotate=True)
         elif path == "/__locus_gateway_credentials/create":
             self._handle_credentials(create=True)
+        elif path == "/__locus_gateway_client_keys/create":
+            self._handle_client_api_keys("create")
+        elif path == "/__locus_gateway_client_keys/rotate":
+            self._handle_client_api_keys("rotate")
+        elif path == "/__locus_gateway_client_keys/revoke":
+            self._handle_client_api_keys("revoke")
         elif path == "/__locus_gateway_route":
             self._handle_route_policy()
         else:

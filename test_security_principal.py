@@ -502,6 +502,14 @@ class TestSecrets(unittest.TestCase):
 
 
 class TestBuildOutboundHeaders(unittest.TestCase):
+    def test_locus_application_bearer_is_never_forwarded(self) -> None:
+        outbound = build_outbound_headers({
+            "Authorization": "Bearer locus_0123456789abcdef0123456789abcdef_"
+                            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "Content-Type": "application/json",
+        })
+        self.assertNotIn("Authorization", outbound)
+
     def test_gateway_control_headers_never_leak(self) -> None:
         incoming = {
             "X-FI-Gateway-Status-Key": "status-cred",

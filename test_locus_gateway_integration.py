@@ -1067,6 +1067,10 @@ class TestGatewayOperationalBoundaries(unittest.TestCase):
         body = json.loads(handler.wfile.getvalue())
         self.assertEqual(body["client_identity"]["environments"]["production"], {
             "mode": "authenticated", "configured_credential_count": 1,
+            "client_key_store": {
+                "configured": False, "health": "not_configured",
+                "active_key_count": 0,
+            },
             "independently_authenticated": True,
         })
         self.assertIn("healthy", handler.wfile.getvalue().decode())

@@ -97,6 +97,15 @@ FEATURE_REASONING = "reasoning"
 FEATURE_USAGE_IN_STREAM = "usage_in_stream"
 
 
+#: A provider that exposes a NATIVE asynchronous batch API the gateway can
+#: delegate whole jobs to (a documented ``/v1/batches``-style endpoint that
+#: accepts a job, tracks its lifecycle upstream, and reports per-request
+#: results). Optional and opt-in: a provider that does not declare it MUST
+#: use the gateway-managed batch strategy, never native delegation. See
+#: ``gateway.providers.capabilities.native_batch_mode``.
+FEATURE_NATIVE_BATCH = "native_batch"
+
+
 @dataclass(frozen=True)
 class ProviderError(Exception):
     """A normalized upstream failure. Everything non-2xx funnels here."""

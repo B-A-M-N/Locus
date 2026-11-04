@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import hmac
 from collections.abc import Mapping
+from dataclasses import dataclass
+from email.message import Message
 from typing import Optional
 
 from gateway.config import (
@@ -37,7 +39,9 @@ from gateway.security.authorization import (
 )
 from gateway.security.auth import (
     AuthenticationFailed,
+    ClientKeyStoreUnavailable,
     AuthorizationDenied,
+    MalformedAuthenticationHeaders,
     Principal,
     RouteProviderUnconfigured,
 )
@@ -50,6 +54,83 @@ from gateway.security.client_labels import (
 from gateway.security.secrets import credential_fingerprint
 
 __all__ = ["RequestIdentity"]
+
+
+@dataclass(frozen=True)
+class ParsedClientCredentialChannels:
+    explicit_credential: str = ""
+    locus_bearer_key: str = ""
+    conflict: bool = False
+
+
+def parse_client_credential_channels(headers) -> ParsedClientCredentialChannels:
+    """Parse Locus auth channels without consuming upstream Bearer tokens.
+
+    Repeated auth headers are ambiguous at the HTTP boundary and fail with a
+    typed 400. A single ordinary Bearer token belongs to upstream auth and is
+    not compared with either explicit Locus credential header.
+    """
+    def values_for(name):
+        get_all = getattr(type(headers), "get_all", None)
+        if isinstance(headers, Message) and callable(get_all):
+            get_all = headers.get_all
+            values = get_all(name, []) or []
+        else:
+            values = [value for key, value in getattr(headers, "items", lambda: ())()
+                      if str(key).lower() == name.lower()]
+        if len(values) > 1:
+            raise MalformedAuthenticationHeaders(
+                "repeated authentication headers are not allowed")
+        if not values:
+            return "", False
+        value = values[0]
+        if not isinstance(value, str) or any(ord(ch) < 32 and ch != "\t"
+                                             for ch in value):
+            raise MalformedAuthenticationHeaders(
+                "authentication header is malformed")
+        return value.strip(), True
+
+    explicit = []
+    for header_name in (GATEWAY_CREDENTIAL_HEADER,
+                        LEGACY_GATEWAY_CREDENTIAL_HEADER):
+        value, present = values_for(header_name)
+        if present:
+            if not value:
+                raise MalformedAuthenticationHeaders(
+                    "gateway credential header is empty")
+            explicit.append(value)
+
+    authorization, authorization_present = values_for("Authorization")
+    locus_bearer = ""
+    if authorization_present:
+        if not authorization:
+            raise MalformedAuthenticationHeaders(
+                "authorization header is empty")
+        if (authorization[:6].lower() == "bearer"
+                and (len(authorization) == 6
+                     or authorization[6] != " ")):
+            raise MalformedAuthenticationHeaders(
+                "bearer authorization header is malformed")
+        scheme, separator, remainder = authorization.partition(" ")
+        if scheme.lower() == "bearer":
+            if not separator or not remainder.strip():
+                raise MalformedAuthenticationHeaders(
+                    "bearer authorization header is malformed")
+            token = remainder.strip()
+            if token.startswith("locus_"):
+                locus_bearer = token
+
+    explicit_value = explicit[0] if explicit else ""
+    conflict = any(not hmac.compare_digest(explicit_value, item)
+                   for item in explicit[1:])
+    if explicit_value and locus_bearer and not hmac.compare_digest(
+            explicit_value, locus_bearer):
+        conflict = True
+    return ParsedClientCredentialChannels(
+        explicit_credential=explicit_value,
+        locus_bearer_key=locus_bearer,
+        conflict=conflict,
+    )
 
 
 def client_identity_snapshot(config, controllers=None):
@@ -65,6 +146,10 @@ def client_identity_snapshot(config, controllers=None):
             return {
                 "mode": "unknown",
                 "configured_credential_count": None,
+                "client_key_store": {
+                    "configured": False, "health": "not_configured",
+                    "active_key_count": 0,
+                },
                 "independently_authenticated": False,
             }
         mode = str(getattr(source, "client_identity_mode", "unknown")
@@ -74,11 +159,37 @@ def client_identity_snapshot(config, controllers=None):
             count = len(credentials) if credentials is not None else None
         except (TypeError, ValueError):
             count = None
+        raw_key_store_path = getattr(source, "client_key_store_path", "")
+        key_store_path = (raw_key_store_path
+                          if isinstance(raw_key_store_path, str) else "")
+        key_store = {
+            "configured": bool(key_store_path),
+            "health": "not_configured" if not key_store_path else "unavailable",
+            "active_key_count": 0 if not key_store_path else None,
+        }
+        active_keys = 0
+        if key_store_path:
+            try:
+                from gateway.credentials.client_api_keys import client_api_key_store
+                key_store_obj = client_api_key_store(key_store_path)
+                active_keys = sum(key.revoked_at is None
+                                  for key in key_store_obj.list_keys())
+                key_store.update(health="healthy", active_key_count=active_keys)
+            except Exception:
+                # Status must distinguish a configured but unusable verifier
+                # store from a healthy store with no active keys. No exception
+                # text or filesystem path crosses the control boundary.
+                key_store.update(health="unavailable", active_key_count=None)
         return {
             "mode": mode,
+            # This count is the static configured credential list only. App
+            # keys are reported separately by store health and active count.
             "configured_credential_count": count,
+            "client_key_store": key_store,
             "independently_authenticated": (
-                mode == "authenticated" and count is not None and count > 0
+                mode == "authenticated" and (
+                    (count is not None and count > 0)
+                    or (key_store["health"] == "healthy" and active_keys > 0))
             ),
         }
 
@@ -108,7 +219,7 @@ class RequestIdentity:
     ``principal_resolver`` and ``_ctl()``.
     """
 
-    def _resolve_authenticated_credential(self) -> Optional[ClientCredential]:
+    def _resolve_authenticated_credential(self, config) -> Optional[ClientCredential]:
         """Return the configured credential matching the presented secret.
 
         Returns None when the credential header is absent or does not match
@@ -117,13 +228,31 @@ class RequestIdentity:
         can derive a non-reversible credential id without re-reading the
         header.
         """
-        presented = (self.headers.get(GATEWAY_CREDENTIAL_HEADER, "")
-                     or self.headers.get(LEGACY_GATEWAY_CREDENTIAL_HEADER, ""))
+        channels = parse_client_credential_channels(self.headers)
+        if channels.conflict:
+            return None
+        presented = channels.explicit_credential or channels.locus_bearer_key
         if not presented:
             return None
-        for credential in self.config.client_credentials:
+        for credential in config.client_credentials:
             if hmac.compare_digest(presented, credential.secret):
                 return credential
+        self._resolved_client_key = None
+        if presented.startswith("locus_"):
+            try:
+                from gateway.credentials.client_api_keys import (
+                    ClientAPIKeyStoreUnavailable, client_api_key_store,
+                )
+                store = client_api_key_store(
+                    config.client_key_store_path)
+                key = store.verify(presented) if store is not None else None
+            except ClientAPIKeyStoreUnavailable:
+                raise ClientKeyStoreUnavailable() from None
+            except Exception:
+                raise ClientKeyStoreUnavailable() from None
+            if key is not None:
+                self._resolved_client_key = key
+                return ClientCredential(name=key.name, secret=presented)
         return None
 
 
@@ -148,7 +277,8 @@ class RequestIdentity:
             throttle_key = "auth-env:" + str(
                 getattr(getattr(self, "route", None), "environment", ""))
             self.principal_resolver.check_auth_throttle(throttle_key)
-            credential = self._resolve_authenticated_credential()
+            self._resolved_client_key = None
+            credential = self._resolve_authenticated_credential(effective)
             if credential is None:
                 # Never fall back to cooperative mode: that would let a caller
                 # opt out of authentication simply by omitting the credential.
@@ -161,10 +291,31 @@ class RequestIdentity:
             # The credential id is the truncated SHA-256 fingerprint, so
             # rotating the secret changes the id (a credential-version audit
             # trail) and the secret itself is never recorded.
+            client_key = getattr(self, "_resolved_client_key", None)
             self.principal_resolver.reset_auth_failures(throttle_key)
-            return self.principal_resolver.resolve_authenticated(
+            if client_key is not None:
+                active_production = getattr(
+                    effective, "production_environments", ())
+                if not isinstance(active_production, (tuple, list, set, frozenset)):
+                    active_production = ()
+                if (self.route.environment not in client_key.environments
+                        or self.route.environment not in active_production
+                        or self.route.environment.lower() == "staging"):
+                    raise AuthorizationDenied(
+                        "this application key is not authorized for the requested environment")
+            principal = self.principal_resolver.resolve_authenticated(
                 credential.name, credential_fingerprint(credential.secret)
             )
+            if client_key is not None:
+                from gateway.security.client_key_policy import (
+                    application_key_grant_error,
+                )
+                grant_error = application_key_grant_error(
+                    effective, credential.name, client_key.environments)
+                if grant_error:
+                    raise AuthorizationDenied(
+                        "application key no longer has its required client grants")
+            return principal
         explicit = (self.headers.get("X-Locus-Local-Client", "")
                     or self.headers.get("X-FI-Local-Client", "")).strip()
         if not explicit:

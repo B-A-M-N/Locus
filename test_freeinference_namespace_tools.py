@@ -218,7 +218,8 @@ class NamespaceFlattenUnitTests(unittest.TestCase):
         self.assertNotIn("type", out[0])
 
     def test_chat_completion_and_responses_endpoints_translate(self):
-        adapter = FreeInferenceAdapter()
+        from gateway.providers.freeinference import FIConfig
+        adapter = FreeInferenceAdapter(FIConfig(translate_tool_names=True))
         for endpoint, path in (
             ("chat", "/v1/chat/completions"),
             ("completion", "/v1/chat/completions"),
@@ -231,7 +232,7 @@ class NamespaceFlattenUnitTests(unittest.TestCase):
             tools = json.loads(req.body)["tools"]
             self.assertEqual(
                 [t["name"] for t in tools],
-                ["muse.write_file", "muse.read_file"],
+                ["muse_write_file", "muse_read_file"],
             )
             self.assertTrue(
                 all(t["type"] == "function" for t in tools)
@@ -271,7 +272,10 @@ class NamespaceFlattenUnitTests(unittest.TestCase):
 
 CLIENT_SECRET = "ci-secret-namespace-integration"
 
-RESPONSE_BODY = json.dumps({
+# The mock upstream receives the aliased name (muse_write_file) and echoes
+# it back. The test verifies the client receives the canonical name
+# (muse.write_file) after reverse translation.
+UPSTREAM_RESPONSE_BODY = json.dumps({
     "id": "resp_ns_1",
     "object": "response",
     "status": "completed",
@@ -280,7 +284,24 @@ RESPONSE_BODY = json.dumps({
         {
             "type": "function_call",
             "call_id": "call_1",
-            "name": "muse.write_file",
+            "name": "muse_write_file",  # Aliased name from upstream
+            "arguments": '{"path": "notes.txt"}',
+        }
+    ],
+    "usage": {"input_tokens": 12, "output_tokens": 7},
+}).encode()
+
+# The client should receive the canonical name
+CLIENT_EXPECTED_BODY = json.dumps({
+    "id": "resp_ns_1",
+    "object": "response",
+    "status": "completed",
+    "model": "test-model",
+    "output": [
+        {
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "muse.write_file",  # Canonical name restored
             "arguments": '{"path": "notes.txt"}',
         }
     ],
@@ -350,9 +371,9 @@ def _origin_handler(state):
             })
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(RESPONSE_BODY)))
+            self.send_header("Content-Length", str(len(UPSTREAM_RESPONSE_BODY)))
             self.end_headers()
-            self.wfile.write(RESPONSE_BODY)
+            self.wfile.write(UPSTREAM_RESPONSE_BODY)
 
         do_GET = _respond
         do_POST = _respond
@@ -390,6 +411,7 @@ class GatewayNamespaceTests(unittest.TestCase):
         from gateway.admission import AdmissionController
         from gateway.config import ClientCredential, GatewayConfig, RouteContext
         from gateway.credentials import route_state
+        from gateway.providers.freeinference import FIConfig
         from gateway.security import PrincipalResolver
         from gateway_test_support import (
             bind_gateway_handler,
@@ -429,7 +451,8 @@ class GatewayNamespaceTests(unittest.TestCase):
             config=self.config,
             controllers={"freeinference": self.controller},
             log_file=self.log_file,
-            adapter=FreeInferenceAdapter(),
+            adapter=FreeInferenceAdapter(FIConfig(
+                translate_tool_names=True)),
         )
         self.handler.principal_resolver = PrincipalResolver(
             permissions_by_client=self.config.client_permissions,
@@ -480,16 +503,16 @@ class GatewayNamespaceTests(unittest.TestCase):
     def test_namespaced_tools_arrive_flat_and_response_returns_unchanged(self):
         status, _headers, body = self.post("/v1/responses", NAMESPACE_BODY)
         self.assertEqual(status, 200)
-        # The client receives the upstream response back unchanged,
-        # including the dotted function_call name.
-        self.assertEqual(body, RESPONSE_BODY)
+        # The client receives the canonical dotted name after reverse translation
+        self.assertEqual(json.loads(body), json.loads(CLIENT_EXPECTED_BODY))
         hits = self.state.snapshot()
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0]["path"], "/v1/responses")
         upstream_tools = json.loads(hits[0]["body"])["tools"]
+        # The upstream received provider-legal aliases (no dots)
         self.assertEqual(
             [t["name"] for t in upstream_tools],
-            ["muse.write_file", "muse.read_file"],
+            ["muse_write_file", "muse_read_file"],
         )
         self.assertTrue(
             all(t.get("type") == "function" for t in upstream_tools)
@@ -514,10 +537,16 @@ class GatewayNamespaceTests(unittest.TestCase):
         payload = {"model": "test-model", "input": "hi", "tools": tools}
         status, _headers, body = self.post("/v1/responses", payload)
         self.assertEqual(status, 200)
-        self.assertEqual(body, RESPONSE_BODY)
+        # The client receives the canonical name (the upstream echoes alias)
+        self.assertEqual(json.loads(body), json.loads(CLIENT_EXPECTED_BODY))
         hits = self.state.snapshot()
         self.assertEqual(len(hits), 1)
-        self.assertEqual(json.loads(hits[0]["body"])["tools"], tools)
+        # The upstream received aliases (muse.write_file -> muse_write_file)
+        upstream_tools = json.loads(hits[0]["body"])["tools"]
+        self.assertEqual(
+            [t["name"] for t in upstream_tools],
+            ["muse_write_file", "other"],
+        )
 
     def test_duplicate_name_is_refused_without_upstream_dispatch(self):
         payload = {

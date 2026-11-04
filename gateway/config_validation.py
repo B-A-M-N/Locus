@@ -5,6 +5,7 @@ import ipaddress
 import math
 import os
 import re
+from pathlib import Path
 from dataclasses import fields, replace
 from collections.abc import Mapping
 from typing import Any, Dict, List
@@ -37,10 +38,49 @@ def validate_gateway_config(config: GatewayConfig) -> str:
     if config.security_profile not in {"compatibility", "hardened"}:
         raise ValueError(
             "LOCUS_SECURITY_PROFILE must be 'compatibility' or 'hardened'")
-    if config.client_identity_mode == "authenticated" and not config.client_credentials:
+    if config.client_identity_mode == "authenticated" \
+            and not config.client_credentials and not config.client_key_store_path:
         raise ValueError(
-            "authenticated identity mode requires LOCUS_CLIENT_CREDENTIALS"
+            "authenticated identity mode requires LOCUS_CLIENT_CREDENTIALS "
+            "or LOCUS_CLIENT_KEY_STORE"
         )
+    if config.client_key_store_path:
+        from gateway.config_routes import (
+            environment_overrides, resolve_environments,
+        )
+        if not isinstance(config.client_key_store_path, str):
+            raise ValueError("LOCUS_CLIENT_KEY_STORE must be a filesystem path")
+        if not config.production_environments:
+            raise ValueError(
+                "LOCUS_PRODUCTION_ENVIRONMENTS is required when "
+                "LOCUS_CLIENT_KEY_STORE is configured")
+        if not isinstance(config.production_environments, (tuple, list)) \
+                or any(not isinstance(name, str) or not name
+                       for name in config.production_environments):
+            raise ValueError(
+                "LOCUS_PRODUCTION_ENVIRONMENTS must be a list of route names")
+        if not Path(config.client_key_store_path).expanduser().is_absolute():
+            raise ValueError("LOCUS_CLIENT_KEY_STORE must be an absolute path")
+        if len(set(config.production_environments)) != len(config.production_environments):
+            raise ValueError("LOCUS_PRODUCTION_ENVIRONMENTS contains duplicates")
+        unknown_production = sorted(
+            set(config.production_environments) - set(resolve_environments(config)))
+        if unknown_production:
+            raise ValueError(
+                "LOCUS_PRODUCTION_ENVIRONMENTS contains unknown routes: "
+                + ", ".join(unknown_production))
+        if any(name.lower() == "staging"
+               for name in config.production_environments):
+            raise ValueError(
+                "staging cannot be included in LOCUS_PRODUCTION_ENVIRONMENTS")
+        unauthenticated = sorted(
+            name for name in resolve_environments(config)
+            if getattr(replace(config, **environment_overrides(name, config)),
+                       "client_identity_mode", "cooperative") != "authenticated")
+        if unauthenticated:
+            raise ValueError(
+                "LOCUS_CLIENT_KEY_STORE requires authenticated client identity "
+                "on every route (" + ", ".join(unauthenticated) + ")")
     if config.security_profile == "hardened":
         from gateway.config_routes import (
             environment_overrides, resolve_environments,
@@ -50,9 +90,10 @@ def validate_gateway_config(config: GatewayConfig) -> str:
             raise ValueError(
                 "hardened security profile requires "
                 "LOCUS_CLIENT_IDENTITY_MODE=authenticated")
-        if not config.client_credentials:
+        if not config.client_credentials and not config.client_key_store_path:
             raise ValueError(
-                "hardened security profile requires configured client credentials")
+                "hardened security profile requires configured client credentials "
+                "or LOCUS_CLIENT_KEY_STORE")
         unauthenticated = sorted(
             name for name in resolve_environments(config)
             if getattr(replace(config, **environment_overrides(name, config)),
@@ -163,6 +204,39 @@ def validate_gateway_config(config: GatewayConfig) -> str:
                 and config.client_identity_mode != "authenticated"):
             raise ValueError(
                 "max_input_tokens_per_request requires authenticated client identity")
+    if config.batch_enabled:
+        if config.batch_execution_mode not in {
+                "provider_default", "native", "gateway_managed"}:
+            raise ValueError(
+                "LOCUS_BATCH_EXECUTION_MODE must be 'provider_default', "
+                "'native', or 'gateway_managed'")
+        if isinstance(config.batch_max_job_size, bool) \
+                or not isinstance(config.batch_max_job_size, int) \
+                or config.batch_max_job_size < 1:
+            raise ValueError(
+                "LOCUS_BATCH_MAX_JOB_SIZE must be a positive integer")
+        if isinstance(config.batch_max_active_jobs, bool) \
+                or not isinstance(config.batch_max_active_jobs, int) \
+                or config.batch_max_active_jobs < 0:
+            raise ValueError(
+                "LOCUS_BATCH_MAX_ACTIVE_JOBS must be a non-negative integer")
+        if isinstance(config.batch_scheduling_priority, bool) \
+                or not isinstance(config.batch_scheduling_priority, int) \
+                or not 0 <= config.batch_scheduling_priority <= 3:
+            raise ValueError(
+                "LOCUS_BATCH_SCHEDULING_PRIORITY must be an integer from 0 to 3")
+        if not math.isfinite(float(config.batch_budget_usd)) \
+                or config.batch_budget_usd < 0:
+            raise ValueError("LOCUS_BATCH_BUDGET_USD must be non-negative")
+        if not math.isfinite(float(config.batch_retention_seconds)) \
+                or config.batch_retention_seconds < 0:
+            raise ValueError(
+                "LOCUS_BATCH_RETENTION_SECONDS must be non-negative")
+        for _key, _flag in (dict(config.batch_client_permissions).items()
+                            | dict(config.batch_provider_permissions).items()):
+            if _flag not in ("allow", "deny"):
+                raise ValueError(
+                    f"batch permission flag for {_key!r} must be 'allow' or 'deny'")
     if config.client_quotas or config.client_permissions:
         # Per-client grants are enforced only for authenticated principals:
         # cooperative labels always receive the default grants, so a grant
@@ -183,12 +257,12 @@ def validate_gateway_config(config: GatewayConfig) -> str:
                 "only the default grants (" + ", ".join(insecure) + ")")
     if config.client_identity_mode == "authenticated":
         for grant_name in config.client_permissions:
-            if grant_name not in credential_names:
+            if grant_name not in credential_names and not config.client_key_store_path:
                 raise ValueError(
                     f"LOCUS_CLIENT_PERMISSIONS names unknown client {grant_name!r}"
                 )
         for quota_name in config.client_quotas:
-            if quota_name not in credential_names:
+            if quota_name not in credential_names and not config.client_key_store_path:
                 raise ValueError(
                     f"LOCUS_CLIENT_QUOTAS names unknown client {quota_name!r}"
                 )

@@ -108,6 +108,12 @@ def deliver_attempt_response(context: AttemptDeliverySession, *, attempt_id: str
             views.record_stream_closed, state["stream_view_id"])
         state["stream_view_id"] = ""
     tail = redactor.flush()
+    # Flush the tool-name translator if present
+    stream_translator = state.get("_tool_name_stream_translator")
+    if stream_translator is not None:
+        tool_tail = stream_translator.flush()
+        if tool_tail:
+            tail = (tail or b"") + tool_tail
     if tail and state["headers_sent"]:
         context.wire_writer.write_stream_bytes(tail)
     # Any bytes left here never formed a complete SSE event (including

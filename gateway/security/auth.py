@@ -84,6 +84,19 @@ class AuthenticationFailed(PrincipalError):
     code = "gateway_authentication_required"
 
 
+class MalformedAuthenticationHeaders(PrincipalError):
+    status = 400
+    code = "invalid_authentication_headers"
+
+
+class ClientKeyStoreUnavailable(PrincipalError):
+    status = 503
+    code = "client_api_key_store_unavailable"
+
+    def __init__(self) -> None:
+        super().__init__("Locus application key verification is unavailable")
+
+
 class AuthenticationThrottled(AuthenticationFailed):
     """Too many failed authentications from one identity in a short window.
 

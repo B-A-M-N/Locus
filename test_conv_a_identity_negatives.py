@@ -119,6 +119,39 @@ class IdentitySnapshotTests(unittest.TestCase):
         self.assertTrue(
             snapshot["base_config"]["independently_authenticated"])
 
+    def test_client_key_store_health_and_active_count_are_separate(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from gateway.credentials.client_api_keys import ClientAPIKeyStore
+
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "keys.json"
+            config = GatewayConfig(
+                client_identity_mode="authenticated",
+                client_key_store_path=str(path),
+            )
+            empty = client_identity_snapshot(config)["base_config"]
+            self.assertEqual(empty["client_key_store"], {
+                "configured": True, "health": "healthy",
+                "active_key_count": 0,
+            })
+            self.assertFalse(empty["independently_authenticated"])
+
+            ClientAPIKeyStore(path).create("muse", ["production"],
+                                           ["production"])
+            active = client_identity_snapshot(config)["base_config"]
+            self.assertEqual(active["configured_credential_count"], 0)
+            self.assertEqual(active["client_key_store"]["active_key_count"], 1)
+            self.assertTrue(active["independently_authenticated"])
+
+            path.write_text("corrupt", encoding="utf-8")
+            unavailable = client_identity_snapshot(config)["base_config"]
+            self.assertEqual(unavailable["client_key_store"], {
+                "configured": True, "health": "unavailable",
+                "active_key_count": None,
+            })
+            self.assertFalse(unavailable["independently_authenticated"])
+
     def test_client_identity_snapshot_honors_per_route_override(self):
         base = GatewayConfig(client_identity_mode="cooperative")
         strict = replace(
@@ -199,7 +232,8 @@ class RejectionMessageTests(unittest.TestCase):
 
         host = Host.__new__(Host)
         host.config = config
-        host.headers = {"X-FI-Gateway-Credential": presented}
+        host.headers = ({"X-FI-Gateway-Credential": presented}
+                        if presented else {})
         host.principal_resolver = PrincipalResolver()
         host.route = type("_Route", (), {"environment": "production"})()
         host._ctl = lambda: type(

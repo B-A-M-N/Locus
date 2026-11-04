@@ -371,6 +371,22 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
         _send_downstream_headers(state["headers_status"])
     try:
         out = redactor.feed(chunk)
+        # Apply tool-name translation after secret redaction
+        if out:
+            adapter = getattr(H, "_route_adapter", lambda: None)()
+            if adapter is not None:
+                get_translator = getattr(
+                    adapter, "current_tool_name_translator", None)
+                translator = (get_translator()
+                              if callable(get_translator) else None)
+                if translator is not None:
+                    # Lazy-create the streaming tool-name translator
+                    stream_translator = state.get("_tool_name_stream_translator")
+                    if stream_translator is None:
+                        from gateway.providers.tool_name_streaming import StreamingToolNameTranslator
+                        stream_translator = StreamingToolNameTranslator(translator)
+                        state["_tool_name_stream_translator"] = stream_translator
+                    out = stream_translator.feed(out)
         if out and not context.wire_writer.write_stream_bytes(out):
             return False
     except (BrokenPipeError, ConnectionResetError,

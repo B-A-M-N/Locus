@@ -612,10 +612,15 @@ class AuthThrottleWiringTests(unittest.TestCase):
         from gateway.config import GATEWAY_CREDENTIAL_HEADER
         from gateway.security.identity import RequestIdentity
         host = mock.Mock()
-        host.headers = {GATEWAY_CREDENTIAL_HEADER: secret}
+        host.headers = ({GATEWAY_CREDENTIAL_HEADER: secret} if secret else {})
         host.route = mock.Mock(environment=env)
-        host.config = mock.Mock(client_credentials=())
-        ctl_config = mock.Mock(client_identity_mode="authenticated")
+        host.config = mock.Mock(
+            client_credentials=(), client_key_store_path="",
+            production_environments=(), client_permissions={},
+            client_quotas={}, security_profile="compatibility",
+            provider_id=env, environment_providers={}, upstreams={})
+        ctl_config = host.config
+        ctl_config.client_identity_mode = "authenticated"
         host._ctl.return_value.config = ctl_config
         host.principal_resolver = PrincipalResolver()
         host._resolve_authenticated_credential = (
@@ -646,6 +651,8 @@ class AuthThrottleWiringTests(unittest.TestCase):
         from gateway.config import ClientCredential
         host.config = unittest.mock.Mock(client_credentials=(
             ClientCredential("alice", "valid-secret-12345"),))
+        host._ctl.return_value.config = host.config
+        host._ctl.return_value.config.client_identity_mode = "authenticated"
         principal = host._identify_client()
         self.assertEqual(principal.identity, "alice")
 
@@ -668,6 +675,143 @@ class AuthThrottleWiringTests(unittest.TestCase):
             first._identify_client()
         with self.assertRaises(AuthenticationFailed):
             second._identify_client()
+
+    def test_locus_bearer_key_resolves_as_existing_authenticated_principal(self):
+        from types import SimpleNamespace
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from gateway.credentials.client_api_keys import ClientAPIKeyStore
+
+        with TemporaryDirectory() as temp:
+            _record, token = ClientAPIKeyStore(Path(temp) / "keys.json").create(
+                "muse", ["production"], ["production"])
+            host = self._host(env="production")
+            host.headers = {"Authorization": f"Bearer {token}"}
+            grants = (
+                "traffic:use", "provider:freeinference",
+                "account:production", "model:code-fast")
+            host._ctl.return_value.config = SimpleNamespace(
+                client_identity_mode="authenticated", client_credentials=(),
+                client_key_store_path=str(Path(temp) / "keys.json"),
+                production_environments=("production",),
+                client_permissions={"muse": grants},
+                client_quotas={"muse": {"max_concurrent_requests": 4}},
+                security_profile="compatibility", provider_id="freeinference",
+                upstream="https://freeinference.example",
+                environment_providers={"production": "freeinference"},
+                upstreams={"production": "https://freeinference.example"})
+
+            principal = host._identify_client()
+
+            self.assertEqual(principal.identity, "muse")
+            self.assertTrue(principal.authenticated)
+            self.assertEqual(principal.identity_mode, "authenticated")
+
+    def test_locus_bearer_key_denies_unlisted_environment(self):
+        from types import SimpleNamespace
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from gateway.credentials.client_api_keys import ClientAPIKeyStore
+        from gateway.security.auth import AuthorizationDenied
+
+        with TemporaryDirectory() as temp:
+            _record, token = ClientAPIKeyStore(Path(temp) / "keys.json").create(
+                "muse", ["production"], ["production"])
+            host = self._host(env="staging")
+            host.headers = {"Authorization": f"Bearer {token}"}
+            host._ctl.return_value.config = SimpleNamespace(
+                client_identity_mode="authenticated", client_credentials=(),
+                client_key_store_path=str(Path(temp) / "keys.json"),
+                production_environments=("production",),
+                client_permissions={}, client_quotas={},
+                security_profile="compatibility", provider_id="freeinference",
+                environment_providers={}, upstreams={})
+
+            with self.assertRaises(AuthorizationDenied):
+                host._identify_client()
+
+    def test_explicit_gateway_and_upstream_bearer_credentials_are_separate(self):
+        from unittest import mock
+        from gateway.config import ClientCredential
+        host = self._host(secret="static-secret")
+        host.headers["Authorization"] = "Bearer different-secret"
+        host.config = mock.Mock(client_credentials=(
+            ClientCredential("muse", "static-secret"),))
+        host._ctl.return_value.config = host.config
+        host._ctl.return_value.config.client_identity_mode = "authenticated"
+
+        principal = host._identify_client()
+        self.assertEqual(principal.identity, "muse")
+
+    def test_locus_bearer_and_different_explicit_credential_conflict(self):
+        from types import SimpleNamespace
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from gateway.config import ClientCredential, GATEWAY_CREDENTIAL_HEADER
+        from gateway.credentials.client_api_keys import ClientAPIKeyStore
+
+        with TemporaryDirectory() as temp:
+            _record, token = ClientAPIKeyStore(Path(temp) / "keys.json").create(
+                "other", ["production"], ["production"])
+            host = self._host(secret="static-secret", env="production")
+            host.headers = {GATEWAY_CREDENTIAL_HEADER: "static-secret",
+                            "Authorization": f"Bearer {token}"}
+            host._ctl.return_value.config = SimpleNamespace(
+                client_identity_mode="authenticated",
+                client_credentials=(ClientCredential("muse", "static-secret"),),
+                client_key_store_path=str(Path(temp) / "keys.json"),
+                production_environments=("production",),
+                client_permissions={}, client_quotas={})
+            with self.assertRaises(AuthenticationFailed):
+                host._identify_client()
+
+    def test_conflicting_explicit_locus_credentials_fail_401(self):
+        from gateway.config import GATEWAY_CREDENTIAL_HEADER, LEGACY_GATEWAY_CREDENTIAL_HEADER
+        host = self._host(secret="first-secret")
+        host.headers[LEGACY_GATEWAY_CREDENTIAL_HEADER] = "second-secret"
+        with self.assertRaises(AuthenticationFailed):
+            host._identify_client()
+
+    def test_repeated_authorization_headers_fail_400(self):
+        from email.message import Message
+        from gateway.security.auth import MalformedAuthenticationHeaders
+        host = self._host(secret="static-secret")
+        headers = Message()
+        headers.add_header("X-Locus-Gateway-Credential", "static-secret")
+        headers.add_header("Authorization", "Bearer provider-one")
+        headers.add_header("Authorization", "Bearer provider-two")
+        host.headers = headers
+        with self.assertRaises(MalformedAuthenticationHeaders):
+            host._identify_client()
+
+    def test_malformed_bearer_separator_fails_400(self):
+        from gateway.security.auth import MalformedAuthenticationHeaders
+        host = self._host(secret="static-secret")
+        host.headers["Authorization"] = "Bearer\tprovider-token"
+        with self.assertRaises(MalformedAuthenticationHeaders):
+            host._identify_client()
+
+    def test_corrupt_key_store_is_reported_as_503_not_invalid_key(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from gateway.security.auth import ClientKeyStoreUnavailable
+
+        with TemporaryDirectory() as temp:
+            store_path = Path(temp) / "keys.json"
+            store_path.write_text("corrupt", encoding="utf-8")
+            host = self._host(env="production")
+            host.headers = {
+                "Authorization": "Bearer locus_" + "0" * 32 + "_" + "A" * 43}
+            host._ctl.return_value.config = SimpleNamespace(
+                client_identity_mode="authenticated", client_credentials=(),
+                client_key_store_path=str(store_path),
+                production_environments=("production",),
+                client_permissions={}, client_quotas={})
+            with self.assertRaises(ClientKeyStoreUnavailable) as caught:
+                host._identify_client()
+            self.assertEqual(caught.exception.status, 503)
+            self.assertNotIn(temp, str(caught.exception))
 
     def test_concurrent_bad_credentials_are_counted(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -711,6 +855,8 @@ class AuthThrottleWiringTests(unittest.TestCase):
         host.headers = {GATEWAY_CREDENTIAL_HEADER: "valid-secret-12345"}
         host.config = unittest.mock.Mock(client_credentials=(
             ClientCredential("alice", "valid-secret-12345"),))
+        host._ctl.return_value.config = host.config
+        host._ctl.return_value.config.client_identity_mode = "authenticated"
         self.assertEqual(host._identify_client().identity, "alice")
         host.headers = {GATEWAY_CREDENTIAL_HEADER: "wrong-again"}
         with self.assertRaises(AuthenticationFailed):
@@ -735,6 +881,10 @@ class AuthThrottleWiringTests(unittest.TestCase):
         effective = mock.Mock(
             client_identity_mode="authenticated",
             priority_clients=("muse",),
+            client_credentials=host.config.client_credentials,
+            client_key_store_path="", production_environments=(),
+            client_permissions={}, client_quotas={},
+            security_profile="compatibility",
         )
         host._ctl.return_value.config = effective
         host.path = "/v1/chat/completions"

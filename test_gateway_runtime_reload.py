@@ -80,7 +80,8 @@ class RestartRequiredTests(unittest.TestCase):
         config = _base_config()
         self.assertEqual(restart_required_changes(config, config), [])
         for field in ("bind", "port", "max_inbound_connections",
-                      "request_header_timeout", "log_file"):
+                      "request_header_timeout", "log_file",
+                      "client_key_store_path", "production_environments"):
             self.assertIn(field, RESTART_REQUIRED_FIELDS)
 
     def test_socket_and_topology_fields_require_restart(self):

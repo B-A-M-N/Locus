@@ -1187,8 +1187,32 @@ class DashboardData:
             model_limits = model_limits if isinstance(model_limits, dict) else {}
             model_capacity = controller.get("model_capacity") if controller else None
             model_capacity = model_capacity if isinstance(model_capacity, dict) else {}
-            model_state = model_capacity.get(str(data.get("model") or ""), {})
+            model_name = str(data.get("model") or "")
+            model_observed = model_name in model_capacity
+            model_state = model_capacity.get(model_name, {})
             model_state = model_state if isinstance(model_state, dict) else {}
+            queued_by_model = controller.get("queued_by_model") if controller else None
+            queued_by_model = (queued_by_model
+                               if isinstance(queued_by_model, dict) else {})
+            data["model_admission"] = {
+                "observed": model_observed,
+                "active": _int(model_state.get("active")) if model_observed else None,
+                "concurrency_limit": _int(model_state.get("concurrency_limit"))
+                    if model_observed else None,
+                "ceiling": _int(model_state.get("ceiling"))
+                    if model_observed else None,
+                "queued": _int(queued_by_model.get(model_name), 0),
+                "paused": bool(model_state.get("paused")) if model_observed else None,
+                "paused_remaining_seconds": _num(
+                    model_state.get("paused_remaining_seconds"))
+                    if model_observed else None,
+                "pause_reason": _summary_text(
+                    model_state.get("pause_reason"), 64) if model_observed else "",
+                "latency_basis": _summary_text(
+                    model_state.get("latency_basis"), 64) if model_observed else "",
+                "latency_contractions": _int(
+                    model_state.get("latency_contractions")) if model_observed else None,
+            }
             policy = route_policies.get(environment)
             policy = policy if isinstance(policy, dict) else {}
             runtime_disabled = bool(policy.get("runtime_disabled")) or environment in disabled_routes

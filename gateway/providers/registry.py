@@ -26,6 +26,7 @@ from gateway.providers.base import (
     UnknownProviderError,
 )
 from gateway.providers.freeinference import (
+    FIConfig,
     FreeInferenceAdapter,
     FreeInferenceStagingAdapter,
 )
@@ -69,10 +70,24 @@ def _create_openrouter_jev() -> OpenRouterJevAdapter:
         title=_stripped_env("LOCUS_OPENROUTER_TITLE"),
     ))
 
+
+def _create_freeinference() -> FreeInferenceAdapter:
+    enabled = _stripped_env("FREEINFERENCE_TOOL_NAME_TRANSLATION").lower()
+    return FreeInferenceAdapter(FIConfig(
+        translate_tool_names=enabled in {"1", "true", "yes", "on"},
+    ))
+
+
+def _create_freeinference_staging() -> FreeInferenceStagingAdapter:
+    enabled = _stripped_env("FREEINFERENCE_TOOL_NAME_TRANSLATION").lower()
+    return FreeInferenceStagingAdapter(FIConfig(
+        translate_tool_names=enabled in {"1", "true", "yes", "on"},
+    ))
+
 #: Factory signatures so registry-built adapters take no constructor state.
 _ADAPTER_FACTORIES: Dict[str, Callable[[], ProviderAdapter]] = {
-    "freeinference": FreeInferenceAdapter,
-    "freeinference_staging": FreeInferenceStagingAdapter,
+    "freeinference": _create_freeinference,
+    "freeinference_staging": _create_freeinference_staging,
     "openai": OpenAIAdapter,
     "openai_compatible": OpenAICompatibleAdapter,
     "anthropic": AnthropicAdapter,

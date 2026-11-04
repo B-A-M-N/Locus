@@ -107,6 +107,7 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_TRUSTED_PROXY_CIDRS` | (empty) | Optional comma-separated trusted ingress networks for X-Forwarded-For attribution; empty means forwarding headers are ignored. Does not change the local-only bind default. |
 | `LOCUS_UPSTREAM` | https://freeinference.org | FreeInference base URL |
 | `LOCUS_PROVIDER_ID` | freeinference | Non-secret provider identity |
+| `LOCUS_FREEINFERENCE_TOOL_NAME_TRANSLATION` | 0 | Opt in to translating invalid dotted FreeInference function names to deterministic provider-safe aliases and mapping responses back to the caller's names. Valid names remain unchanged. |
 | `LOCUS_API_KEY` | (unset) | Primary upstream API key; when set, replaces client auth on forwarded requests |
 | `LOCUS_STAGING_API_KEY` | (unset) | Staging upstream API key; when set, replaces client auth on `/staging/...` requests |
 | `LOCUS_CREDENTIAL_MANAGER` | 0 | Enable durable provider/account credential selection and the local SeqPass recipient |
@@ -135,7 +136,9 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_CLIENT_IDENTITY_MODE` | cooperative | `cooperative` (self-declared local labels) or `authenticated` (gateway credential required) |
 | `LOCUS_SECURITY_PROFILE` | `compatibility` | `compatibility` preserves existing policy; `hardened` requires authenticated identity on every route and explicit traffic/provider/account/model grants per client |
 | `LOCUS_ALLOW_UNVERIFIED_CREDENTIAL_ROTATION` | 0 | In `hardened` mode, explicitly allow promoting a managed replacement when its provider has no validation API; otherwise rotation is denied |
-| `LOCUS_CLIENT_CREDENTIALS` | (unset) | Comma-separated `name:secret` pairs; REQUIRED when identity mode is `authenticated` |
+| `LOCUS_CLIENT_CREDENTIALS` | (unset) | Comma-separated `name:secret` pairs; required for `authenticated` mode unless `LOCUS_CLIENT_KEY_STORE` is configured |
+| `LOCUS_CLIENT_KEY_STORE` | (unset) | Absolute path to a 0600 verifier-only store for dashboard-issued `locus_*` application keys; requires authenticated mode and an explicit production environment inventory |
+| `LOCUS_PRODUCTION_ENVIRONMENTS` | (unset) | Comma-separated exact route names eligible for dashboard-issued application keys; required with `LOCUS_CLIENT_KEY_STORE`; `staging` is always excluded |
 | `LOCUS_CLIENT_PERMISSIONS` | (empty) | Per-client permission grants, format `name:perm,perm;other:perm` |
 | `LOCUS_CLIENT_QUOTAS` | (empty) | Per-client quotas, format `name:key=value;other:key=value`; `max_input_tokens_per_request` overrides the selected model and global hard limit |
 | `LOCUS_PRIORITY_CLIENTS` | (empty) | Authenticated client names allowed to assert request priority |
@@ -202,6 +205,16 @@ resolver. Every default below is the value the code actually applies.
 | `LOCUS_COOLDOWN_MAX_SECONDS` | 120 | Explicit cooldown ceiling in seconds; when unset it inherits `LOCUS_COOLDOWN_MAX` (default 120), so it is not independent of that setting unless you set it explicitly |
 | `LOCUS_COOLDOWN_MULT` | 2 | Cooldown backoff multiplier |
 | `LOCUS_DASHBOARD_INDEX_PATH` | (empty) | Explicit telemetry index path for the local dashboard; empty uses the default state location |
+| `LOCUS_BATCH_JOB_STORE_PATH` | (empty) | Explicit SQLite path for durable batch job records; empty uses the default `~/.local/state/locus/batch-jobs.sqlite3` state location |
+| `LOCUS_BATCH_ENABLED` | 0 | Master switch for batch inference; disabled by default and never enabled implicitly. When 0, `/v1/batches` submissions are rejected with a typed `batch_disabled` error |
+| `LOCUS_BATCH_EXECUTION_MODE` | provider_default | Default batch execution mode when a submission does not declare one: `provider_default` (resolve from the provider's declared capability), `native` (require a native batch API), or `gateway_managed` (local executor under admission control) |
+| `LOCUS_BATCH_MAX_JOB_SIZE` | 1000 | Hard ceiling on the number of requests one batch job may carry |
+| `LOCUS_BATCH_MAX_ACTIVE_JOBS` | 4 | Ceiling on simultaneous active (pending/queued/running/uncertain) jobs; 0 is unlimited |
+| `LOCUS_BATCH_SCHEDULING_PRIORITY` | 2 | Admission priority the gateway-managed executor uses per request (0=primary .. 2=background, 3=lowest) so batch work yields to interactive traffic |
+| `LOCUS_BATCH_BUDGET_USD` | 0 | Optional spend ceiling in USD; 0 is unbounded. Enforced locally against a real price; billed cost is only ever booked against KNOWN pricing |
+| `LOCUS_BATCH_RETENTION_SECONDS` | 0 | Retention window for terminal (completed/cancelled/failed) jobs before a list/read prunes them; 0 keeps them indefinitely |
+| `LOCUS_BATCH_CLIENT_PERMISSIONS` | (empty) | Per-client batch allow/deny grants as `name:allow,name:deny`; `deny` rejects a client's submissions even when batch is enabled |
+| `LOCUS_BATCH_PROVIDER_PERMISSIONS` | (empty) | Per-provider batch allow/deny grants as `name:allow,name:deny`; `deny` rejects submissions against that provider |
 | `LOCUS_DEFAULT_MAX_OUTPUT_TOKENS` | 0 | Default output-token reservation when the request declares none; 0 leaves it unset |
 | `LOCUS_DEGRADED_MAX` | 2 | Concurrent requests permitted while a route is degraded |
 | `LOCUS_DEGRADE_MIN_MODELS` | 2 | Minimum eligible models required before a route is treated as degraded |
@@ -371,6 +384,38 @@ runtime write failures emit one warning and set
   credential is rejected with 401 **before the request body is read**, so an
   unauthenticated caller cannot make the gateway buffer a large body.
   There is no fallback to cooperative mode.
+  When `LOCUS_CLIENT_KEY_STORE` is enabled, a Locus-issued
+  `Authorization: Bearer locus_<key-id>_<secret>` is also accepted. The bearer secret is
+  returned only when created or rotated; only a salted verifier is persisted.
+  Its exact allowed environment set is checked before request-body processing,
+  and the key is always stripped before upstream forwarding. Dashboard issuance
+  requires `LOCUS_PRODUCTION_ENVIRONMENTS`, an explicit inventory of configured
+  production routes; the environment named `staging` is never eligible.
+
+Application keys authenticate an existing configured client identity; they do
+not create grants or quotas. To use one shared access key, issue a key for one
+client name and distribute it to the tools that should share that identity and
+its policy. To isolate applications, configure a separate client name with its
+own explicit permissions and quotas, then issue a key for each name. The store
+allows one active key per name, so rotation replaces that name's key and
+revocation disables it. Application keys authorize inference only; dashboard
+administration uses the separate operator session and gateway status key.
+
+For two Hermes fleets in the default cooperative mode, give each profile a
+different stable UUID in `X-FI-Local-Client`. Keep both profiles pointed at the
+same Locus endpoint and provider route. Those values create separate fairness,
+queue, and client-accounting buckets. They are caller supplied and do not
+authenticate the fleet. If authenticated identity is enabled, configure a
+distinct `LOCUS_CLIENT_CREDENTIALS` entry for each fleet and send its secret in
+`X-Locus-Gateway-Credential`; Locus uses the configured credential names for
+the separate buckets.
+
+Locus binds to loopback and refuses direct non-loopback listeners. For clients
+on other machines, keep Locus loopback-only and put a TLS reverse proxy or VPN
+in front of it. Use authenticated identity across that boundary; UUID labels
+are not credentials. Give each machine/profile its own credential when you
+need independent attribution, quota, or revocation, and configure the proxy to
+preserve `X-Locus-Gateway-Credential`.
 
 #### Permissions
 

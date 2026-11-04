@@ -71,6 +71,10 @@ OPTIONAL_SKIP_REQUIREMENTS = {
     "test_gateway_credentials_recipient.py::test_actual_seqpass_go_adapter_round_trips_through_gateway_recipient":
         ("seqpass_repo", "seqpass integration"),
 }
+ENDURANCE_PENDING_GATE = (
+    "five-minute admission/transport/streaming endurance soak has not run; "
+    "required before production deployment"
+)
 
 
 def _classify_skips(skipped_test_ids: list[str], reasons: dict) -> dict:
@@ -1211,8 +1215,13 @@ def _promote_latest_pair(report_dir: pathlib.Path, candidate_path: pathlib.Path,
         raise ValueError("qualification pair dependency provenance mismatch")
     if candidate.get("failed") or endurance.get("failed"):
         raise ValueError("qualification pair contains failed gates")
-    if candidate.get("missing_or_unqualified_gates") or endurance.get(
-            "missing_or_unqualified_gates"):
+    candidate_missing = candidate.get("missing_or_unqualified_gates") or []
+    pending_endurance_only = (
+        candidate_missing == [ENDURANCE_PENDING_GATE]
+        and candidate.get("endurance_required_before_deployment") is True
+    )
+    if ((candidate_missing and not pending_endurance_only)
+            or endurance.get("missing_or_unqualified_gates")):
         raise ValueError("qualification pair has missing or unqualified gates")
     if candidate.get("required_skipped_test_ids") or endurance.get(
             "required_skipped_test_ids"):
@@ -1250,17 +1259,39 @@ def _promote_latest_pair(report_dir: pathlib.Path, candidate_path: pathlib.Path,
     report_dir = pathlib.Path(report_dir).resolve()
     if candidate_path.parent != report_dir or endurance_path.parent != report_dir:
         raise ValueError("qualification reports must share the promotion directory")
+    candidate_run_reference = reference(candidate_path, candidate)
+    endurance_reference = reference(endurance_path, endurance)
+    qualified_candidate = dict(candidate)
+    if pending_endurance_only:
+        qualified_candidate["missing_or_unqualified_gates"] = []
+        qualified_candidate["qualification_level"] = (
+            "locally release-qualified-with-skips"
+            if candidate.get("skipped_tests") else "locally release-qualified"
+        )
+        qualified_candidate["paired_endurance"] = {
+            "source_identity": endurance["source_identity"],
+            "report": endurance_reference,
+        }
+        qualified_candidate["candidate_run"] = candidate_run_reference
+    qualified_candidate_path = report_dir / (
+        candidate["source_identity"][:16] + "-candidate-qualified.json")
+    qualified_candidate_encoded = json.dumps(
+        qualified_candidate, sort_keys=True, indent=2) + "\n"
+    _atomic_write_text(qualified_candidate_path, qualified_candidate_encoded)
+    qualified_candidate_reference = reference(
+        qualified_candidate_path, qualified_candidate)
     with _qualification_promotion_lock(report_dir):
         pointer = {
             "schema_version": 1,
             "source_identity": candidate["source_identity"],
             "base_commit": candidate_artifacts["base_commit"],
-            "candidate": reference(candidate_path, candidate),
-            "endurance": reference(endurance_path, endurance),
+            "candidate": qualified_candidate_reference,
+            "candidate_run": candidate_run_reference,
+            "endurance": endurance_reference,
         }
         encoded = json.dumps(pointer, sort_keys=True, indent=2) + "\n"
         _atomic_write_text(report_dir / "latest-candidate.json",
-                           json.dumps(candidate, sort_keys=True, indent=2) + "\n")
+                           qualified_candidate_encoded)
         _atomic_write_text(report_dir / "latest-endurance.json",
                            json.dumps(endurance, sort_keys=True, indent=2) + "\n")
         _atomic_write_text(report_dir / "latest-qualification.json", encoded)
@@ -1573,9 +1604,7 @@ def main(argv=None) -> int:
 
     missing_gates = []
     if args.profile == "candidate" and endurance_required:
-        missing_gates.append(
-            "five-minute admission/transport/streaming endurance soak has not run; "
-            "required before production deployment")
+        missing_gates.append(ENDURANCE_PENDING_GATE)
     if args.profile == "candidate" and any(g.get("status") == "NOT RUN" for g in reporter.gates):
         missing_gates.extend(g["name"] + ": " + g.get("reason", "not run")
                              for g in reporter.gates if g.get("status") == "NOT RUN")
