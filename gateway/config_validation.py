@@ -228,6 +228,13 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         if not math.isfinite(float(config.batch_budget_usd)) \
                 or config.batch_budget_usd < 0:
             raise ValueError("LOCUS_BATCH_BUDGET_USD must be non-negative")
+        if config.batch_budget_usd > 0:
+            # Batch cost is never presented as billed and there is no wired
+            # price/budget enforcement. A positive value must not be
+            # accepted as if it were enforced.
+            raise ValueError(
+                "LOCUS_BATCH_BUDGET_USD must be 0: batch budget enforcement "
+                "is not implemented")
         if not math.isfinite(float(config.batch_retention_seconds)) \
                 or config.batch_retention_seconds < 0:
             raise ValueError(

@@ -265,6 +265,11 @@ class GatewayBatchMixin:
 
     # -- control endpoints (status credential) ------------------------------
 
+    def _prune_batch_terminal(self, service: Any, policy: Dict[str, Any]) -> None:
+        retention = policy.get("retention_seconds", 0.0)
+        if retention > 0:
+            service.store.prune_terminal(time.time() - retention)
+
     def _handle_batch_control_list(self) -> None:
         if not self._authorize_control_endpoint():
             self._send_batch_error(
@@ -274,9 +279,7 @@ class GatewayBatchMixin:
         service = self._get_batch_service()
         config = self._active_config()
         policy = self._batch_policy(config)
-        retention = policy["retention_seconds"]
-        if retention > 0:
-            service.store.prune_terminal(time.time() - retention)
+        self._prune_batch_terminal(service, policy)
         try:
             limit, before = self._batch_list_params()
         except ValueError as exc:
@@ -305,6 +308,7 @@ class GatewayBatchMixin:
                 "A valid status credential is required.")
             return
         service = self._get_batch_service()
+        self._prune_batch_terminal(service, self._batch_policy(self._active_config()))
         record = service.store.get_job(job_id)
         if record is None:
             self._send_batch_error(404, _NOT_FOUND_CODE,
@@ -357,6 +361,12 @@ class GatewayBatchMixin:
                 403, "batch_disabled",
                 "Batch inference is disabled on this gateway. An operator "
                 "must set LOCUS_BATCH_ENABLED=1 to enable it.")
+            return
+        if policy.get("budget_usd", 0.0) > 0:
+            self._send_batch_error(
+                501, "batch_budget_unsupported",
+                "Batch budget enforcement is not implemented; a positive "
+                "budget must not be treated as enforced.")
             return
         try:
             body = self._read_batch_body(required=True)
@@ -466,7 +476,9 @@ class GatewayBatchMixin:
         if created and record.mode == BatchExecutionMode.GATEWAY_MANAGED:
             self._dispatch_batch_job(
                 record.job_id, list(submission.requests),
-                principal=principal, environment=environment)
+                principal=principal, environment=environment,
+                selected_provider=submission.provider,
+                selected_account=submission.account)
 
     # -- client-facing endpoints (client identity) --------------------------
 
@@ -483,6 +495,12 @@ class GatewayBatchMixin:
                 403, "batch_disabled",
                 "Batch inference is disabled on this gateway. An operator "
                 "must set LOCUS_BATCH_ENABLED=1 to enable it.")
+            return
+        if policy.get("budget_usd", 0.0) > 0:
+            self._send_batch_error(
+                501, "batch_budget_unsupported",
+                "Batch budget enforcement is not implemented; a positive "
+                "budget must not be treated as enforced.")
             return
         if policy["client_permissions"].get(principal.name) == "deny":
             self._send_batch_error(
@@ -602,7 +620,9 @@ class GatewayBatchMixin:
         if created and record.mode == BatchExecutionMode.GATEWAY_MANAGED:
             self._dispatch_batch_job(
                 record.job_id, list(submission.requests),
-                principal=principal, environment=environment)
+                principal=principal, environment=environment,
+                selected_provider=submission.provider,
+                selected_account=submission.account)
 
     # -- execution dispatch -------------------------------------------------
 
@@ -612,7 +632,9 @@ class GatewayBatchMixin:
     _batch_execution_resolver: Any = None
 
     def _dispatch_batch_job(self, job_id: str, requests: Any,
-                            *, principal: Any, environment: str) -> None:
+                            *, principal: Any, environment: str,
+                            selected_provider: str = "",
+                            selected_account: str = "") -> None:
         """Start gateway-managed execution for a just-created job.
 
         Payloads live only in this transient dispatch frame (never in the
@@ -633,20 +655,26 @@ class GatewayBatchMixin:
         admission_controller = getattr(self, "admission_controller", None)
         resolver_override = getattr(self, "_batch_execution_resolver", None)
         permissions = getattr(principal, "permissions", None)
+        policy = self._batch_policy(getattr(self, "config", None))
+        priority = int(policy.get("scheduling_priority", 2))
+        client = str(getattr(principal, "name", "") or "")
 
         def _resolve(index: int, item: Mapping[str, Any]):
             if resolver_override is not None:
                 return resolver_override(index, item)
             return self._resolve_execution_context(
                 item, principal=principal, environment=environment,
-                generation=generation, permissions=permissions)
+                generation=generation, permissions=permissions,
+                selected_provider=selected_provider,
+                selected_account=selected_account)
 
         def _run() -> None:
             try:
                 service.run_gateway_managed(
                     job_id, requests=requests,
                     execution_resolver=_resolve,
-                    admission_controller=admission_controller)
+                    admission_controller=admission_controller,
+                    priority=priority, client=client)
             except Exception:
                 # run_gateway_managed already durably marked the job FAILED;
                 # never let the dispatch thread die silently without that
@@ -670,7 +698,9 @@ class GatewayBatchMixin:
 
     def _resolve_execution_context(self, item: Mapping[str, Any], *, principal: Any,
                                    environment: str, generation: Any,
-                                   permissions: Any):
+                                   permissions: Any,
+                                   selected_provider: str = "",
+                                   selected_account: str = ""):
         """Resolve (adapter, target, credential) for one batch request.
 
         Reuses the existing owners: model routing
@@ -679,6 +709,11 @@ class GatewayBatchMixin:
         (``resolve_credential_binding`` over the credential manager or the
         environment key). Fail-closed: any resolution failure raises and
         the executor records the request as failed without dispatch.
+
+        Strict binding: when the submission selected a provider/account,
+        the resolved target must match it exactly. A router decision that
+        would execute against a different provider/account fails closed
+        here rather than silently billing the wrong route.
         """
         from gateway.providers.types import ProviderCredential, ProviderTarget
         from gateway.router.execution import resolve_executable_target
@@ -691,16 +726,36 @@ class GatewayBatchMixin:
                 permissions=permissions, inbound_environment=environment)
             target = decision.target
         if target is None:
-            # No router bound (legacy/test generation): bind the route's
-            # own provider/account with the submitted model.
-            provider = str(getattr(self, "provider_id", "") or environment)
+            # No router bound (legacy/test generation): bind the submitted
+            # provider/account with the submitted model.
+            provider = str(selected_provider or getattr(self, "provider_id", "") or environment)
             upstream = ""
             environments = getattr(self, "environments", {}) or {}
             upstream = environments.get(environment, "") or getattr(
                 getattr(self, "config", None), "upstream", "")
             target = ProviderTarget(
                 base_url=upstream, provider=provider,
-                account=str(getattr(principal, "name", "") or ""))
+                account=str(selected_account or getattr(principal, "name", "") or ""))
+        if selected_provider and str(getattr(target, "provider", "") or "") != selected_provider:
+            raise ValueError(
+                f"batch execution binding mismatch: resolved provider "
+                f"{getattr(target, 'provider', '')!r} differs from submitted "
+                f"provider {selected_provider!r}")
+        if selected_account:
+            target_account = str(getattr(target, "account", "") or "")
+            if target_account and target_account != selected_account:
+                raise ValueError(
+                    f"batch execution binding mismatch: resolved account "
+                    f"{target_account!r} differs from submitted account "
+                    f"{selected_account!r}")
+            if not target_account:
+                # Fill the submitted account so credential binding and
+                # accounting name the selected account exactly.
+                target = ProviderTarget(
+                    base_url=getattr(target, "base_url", ""),
+                    extra_headers=getattr(target, "extra_headers", {}),
+                    provider=getattr(target, "provider", ""),
+                    account=selected_account)
         provider_adapters = getattr(generation, "provider_adapters", None) or {}
         environment_adapters = getattr(generation, "environment_adapters", None) or {}
         adapter = None
@@ -729,6 +784,7 @@ class GatewayBatchMixin:
         if plan is None:
             return
         service = self._get_batch_service()
+        self._prune_batch_terminal(service, self._batch_policy())
         record = service.store.get_job(job_id)
         # Fail closed: another client's job is indistinguishable from a
         # missing job -- never confirm existence.

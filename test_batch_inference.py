@@ -525,5 +525,89 @@ def test_gateway_managed_requires_authorization(store, upstream):
     assert store.count_jobs() == 0
 
 
+class _RecordingAdmissionController:
+    """Fake admission controller capturing request_admission identities."""
+
+    def __init__(self):
+        import threading as _threading
+        self.calls = []
+        self._event = _threading.Event()
+        self._event.set()
+        self.released = []
+
+    def request_admission(self, client, **kwargs):
+        self.calls.append((client, kwargs))
+        return self._event
+
+    def wait_for_admission(self, entry, timeout=0.0):
+        return True
+
+    def release(self, client, priority, model, ticket=None):
+        self.released.append((client, priority, model))
+
+
+def test_gateway_managed_admission_uses_client_provider_account_priority(store):
+    """Admission/quota accounting names the real client and selected route.
+
+    P0 regression: batch admission was keyed by job id at hard-coded
+    background priority with no provider/account, so route-specific budgets
+    and per-client quotas never saw the true caller.
+    """
+    controller = _RecordingAdmissionController()
+    service = BatchSubmissionService(store, admission_controller=controller)
+    submission = _submission(job_id="job-admission-id", count=1,
+                             provider="openrouter", account="prod")
+    service.submit_job(submission=submission, principal=_principal())
+    target = ProviderTarget(base_url="https://example.invalid/v1",
+                            provider="openrouter", account="prod")
+    adapter = FreeInferenceAdapter()
+
+    def _runner(*, adapter, target, request, credential):
+        from gateway.providers.attempt_result import AttemptResult
+        from gateway.providers.types import ProviderRequest
+        return AttemptResult(
+            adapter_name=adapter.name, target=target,
+            request=ProviderRequest("POST", target.base_url, {}, b""),
+            status=200, headers={}, body=b"{}", error=None,
+            terminal_incomplete=False)
+
+    service.run_gateway_managed(
+        submission.job_id, requests=submission.requests,
+        adapter=adapter, target=target,
+        credential=ProviderCredential(secret="s"),
+        admission_controller=controller, runner=_runner,
+        priority=1, client="client-a")
+    assert controller.calls
+    client, kwargs = controller.calls[0]
+    assert client == "client-a"
+    assert kwargs["priority"] == 1
+    assert kwargs["provider"] == "openrouter"
+    assert kwargs["account"] == "prod"
+    assert kwargs["model"] == "m"
+    assert controller.released[0] == ("client-a", 1, "m")
+
+
+def test_cross_provider_submission_is_authorization_denied(store):
+    """A principal scoped to one provider cannot submit for another."""
+    service = BatchSubmissionService(store)
+    scoped = _principal(permissions=(
+        "traffic:use", "provider:freeinference", "account:prod"))
+    submission = _submission(job_id="job-cross", provider="openrouter",
+                             account="prod")
+    with pytest.raises(AuthorizationDenied):
+        service.submit_job(submission=submission, principal=scoped)
+    assert store.count_jobs() == 0
+
+
+def test_positive_batch_budget_is_rejected_by_config_validation():
+    """A positive batch budget must not be accepted as enforced (P0)."""
+    from gateway.config import GatewayConfig
+    from gateway.config_validation import validate_gateway_config
+    config = GatewayConfig(upstream="http://127.0.0.1:1",
+                           batch_enabled=True, batch_budget_usd=12.5)
+    with pytest.raises(ValueError, match="budget enforcement is not implemented"):
+        validate_gateway_config(config)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

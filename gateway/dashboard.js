@@ -2291,7 +2291,7 @@
     ["batch_max_job_size", "number", "Max requests per job", "Ceiling on the number of requests a single batch job may carry."],
     ["batch_max_active_jobs", "number", "Max active jobs", "Ceiling on pending/queued/running/uncertain jobs; 0 is unlimited."],
     ["batch_scheduling_priority", "number", "Scheduling priority", "Admission priority used by the gateway-managed executor (0..3; 2 = background)."],
-    ["batch_budget_usd", "number", "Budget (USD)", "Optional spend ceiling in USD; 0 is unbounded. Enforced locally against a real price."],
+    ["batch_budget_usd", "number", "Budget (USD)", "Not enforced. Positive values are rejected at reload because batch has no budget enforcement path; 0 is the only accepted value."],
     ["batch_retention_seconds", "number", "Retention (seconds)", "Seconds to keep a terminal job before pruning; 0 keeps it indefinitely."],
     ["batch_client_permissions", "text", "Client permissions", "Comma-separated name:allow or name:deny entries."],
     ["batch_provider_permissions", "text", "Provider permissions", "Comma-separated provider:allow or provider:deny entries."],

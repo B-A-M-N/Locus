@@ -239,21 +239,27 @@ class BatchSubmissionService:
         admission_controller: Any = None,
         queue_wait: float = DEFAULT_QUEUE_WAIT_SECONDS,
         model_for_admission: Optional[str] = None,
+        priority: int = BATCH_ADMISSION_PRIORITY,
+        client: Optional[str] = None,
     ) -> BatchJobRecord:
         """Execute a gateway-managed job through the existing inference leaf.
 
-        Each request acquires ONE bounded admission reservation at background
-        priority, runs ``execute_attempt`` through the provided adapter
-        (``runner`` defaults to it), releases the reservation exactly once,
-        and persists a per-request result. Because admission is shared with
-        interactive traffic and batch requests carry lower priority, batch
-        work cannot starve interactive streams.
+        Each request acquires ONE bounded admission reservation at the
+        caller's ``priority`` (default background), runs ``execute_attempt``
+        through the provided adapter (``runner`` defaults to it), releases
+        the reservation exactly once, and persists a per-request result.
+        Admission is recorded under the real client identity (``client`` or
+        the job's owning client) and the resolved provider/account/model so
+        route-specific budgets and quota accounting see the true caller.
 
         ``admission_controller`` overrides the service-wide one when given.
         If no admission controller is configured, admission is skipped (an
         insecure test-only path; production callers always supply one).
         """
         queue_wait = max(0.0, float(queue_wait))
+        priority = int(priority)
+        if not 0 <= priority <= 3:
+            raise ValueError("batch admission priority must be 0-3")
         controller = admission_controller or self.admission_controller
         if controller is None:
             # Explicitly opt-in test hook: exercising the inference leaf
@@ -272,6 +278,7 @@ class BatchSubmissionService:
         if current.state in _TERMINAL_JOB_STATES:
             raise BatchJobAlreadyTerminal(current.state)
 
+        effective_client = client or (current.client if current is not None else "")
         builder = request_builder or self._default_request_builder
         execute = runner or self._default_runner
 
@@ -300,7 +307,9 @@ class BatchSubmissionService:
                     req_adapter, req_target, req_credential = adapter, target, credential
                 result = self._run_one(
                     controller, job_id, index, item, builder, execute,
-                    req_adapter, req_target, req_credential, queue_wait, model_for_admission)
+                    req_adapter, req_target, req_credential, queue_wait,
+                    model_for_admission, priority=priority,
+                    client=effective_client)
                 results.append(result)
                 self.store.record_result(job_id, result)
             usage = self._aggregate_usage(results)
@@ -317,7 +326,9 @@ class BatchSubmissionService:
     def _run_one(self, controller: Any, job_id: str, index: int,
                  item: Mapping[str, Any], builder: Callable,
                  execute: Callable, adapter: Any, target: Any, credential: Any,
-                 queue_wait: float, model_for_admission: Optional[str]) -> BatchRequestResult:
+                 queue_wait: float, model_for_admission: Optional[str],
+                 priority: int = BATCH_ADMISSION_PRIORITY,
+                 client: str = "") -> BatchRequestResult:
         request = builder(index, item)
         model = str(getattr(request, "model", "") or "") or (model_for_admission or "")
         evidence = ""
@@ -334,8 +345,11 @@ class BatchSubmissionService:
         try:
             if controller is not None:
                 admission_entry = controller.request_admission(
-                    job_id, priority=BATCH_ADMISSION_PRIORITY, model=model,
-                    timeout=queue_wait)
+                    client or job_id, priority=priority, model=model,
+                    timeout=queue_wait,
+                    provider=str(getattr(target, "provider", "") or ""),
+                    account=str(getattr(target, "account", "") or ""),
+                    credential=str(getattr(target, "provider", "") or ""))
                 if admission_entry is not None:
                     admitted = controller.wait_for_admission(
                         admission_entry, timeout=queue_wait)
@@ -385,7 +399,7 @@ class BatchSubmissionService:
         finally:
             if admission_entry is not None and controller is not None:
                 try:
-                    controller.release(job_id, BATCH_ADMISSION_PRIORITY, model,
+                    controller.release(client or job_id, priority, model,
                                        ticket=admission_entry)
                 except Exception:
                     # A failed release must not mask the request outcome, but
