@@ -322,7 +322,14 @@ refreshes its detailed data every five seconds, while charts and request
 history refresh every 30 seconds. The Overview keeps current gateway capacity
 separate from settled request, token, retry, cache, and cost history. Reported
 and estimated usage remain distinct, and estimated cost is never labeled as
-billed cost. Final request outcomes are grouped by attribution
+billed cost. Settled telemetry is reported as current only when the
+incremental index has actually caught up to the request log: the live
+snapshot drains a bounded number of ingest batches per snapshot, completeness
+compares each tracked source's indexed offset against the file's current
+size, and an explicit stat/inode verification must pass. An explicit gateway
+log-source mismatch blocks current; a gateway disconnect or an older gateway
+that does not report its log source (unknown source) does not by itself make
+readable local telemetry unavailable. Final request outcomes are grouped by attribution
 into verified success, upstream failure, client
 disconnect, uncertain execution, precommit failure, delivery failure,
 admission denial, and other or unknown outcomes. Selecting a category opens
@@ -1593,6 +1600,13 @@ degraded enter that window, so the baseline stays a healthy reference. A
 sustained degradation therefore keeps the model's limit contracted instead of
 raising the baseline until the degradation becomes invisible to itself. The
 limit grows again only once the provider genuinely returns to a healthy rate.
+
+A latency contraction is counted only when it actually reduces the limit. A
+degraded signal evaluated while the limit is already at the floor of 1 is a
+no-op: it is recorded separately as `latency_contraction_noops`, does not
+refresh the contraction hold-down, and does not overwrite the last real
+contraction's metadata. Gateway status and the dashboard expose the real
+contraction count and the no-op count separately.
 
 ## Limitations
 

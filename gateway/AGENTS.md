@@ -108,7 +108,13 @@ provider inference or invent a substitute model.
   the fallback. Current admission/capacity values come from gateway status;
   settled usage and outcomes come from the incremental telemetry index. Keep
   reported, estimated, and unavailable usage/cost distinct, and never count
-  settled history as active gateway work.
+  settled history as active gateway work. `telemetry_current` requires the
+  index to be available, caught up (no live backlog or lost rotated
+  sources), and explicitly verified against its tracked sources, and is
+  blocked by an explicit gateway log-source mismatch. An unknown gateway
+  log source (older gateway, or a disconnected gateway) does not by itself
+  make readable local telemetry unavailable; gateway connectivity and
+  telemetry freshness remain separate signals.
 - In the hardened security profile, managed credential rotation requires a
   provider validation result unless `LOCUS_ALLOW_UNVERIFIED_CREDENTIAL_ROTATION=1`
   is explicitly configured. Compatibility mode retains the honest unverified

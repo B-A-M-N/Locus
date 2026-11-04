@@ -152,3 +152,43 @@ Added/updated this pass: `gateway/config.py`, `gateway/config_env.py`, `gateway/
 1. Deploy the committed dashboard to the single authoritative dashboard process/port, then verify its process identity, login, live stream, telemetry freshness, and NIM row. Do not start a second dashboard instance. No dashboard deployment or restart was performed in this pass.
 2. Configure the intended NVIDIA NIM model and any required managed provider credential. Verify the route's model capacity and health status; only then run a bounded authorized NIM inference check.
 3. Keep live provider latency and inference behavior **UNQUALIFIED** until exercised. The browser smoke and impact tests use synthetic/local fixtures only.
+
+## Release qualification pass (2026-11-04, pre-commit)
+
+- Admission: a latency contraction is counted only when it actually reduces
+  the model limit. Degraded evaluations at the floor of 1 are recorded as
+  `latency_contraction_noops`, do not refresh the hold-down, and do not
+  overwrite the last real contraction metadata. Status exposes both counts;
+  the dashboard provider projection carries the no-op count. Regressions in
+  `test_adaptive_governor_recovery.py` cover floor no-ops, nonzero-hold
+  recovery, and LRU eviction of the no-op state.
+- Dashboard telemetry: `SQLiteTelemetryIndex.completeness()` now compares
+  each tracked source's indexed offset against the file's current size
+  (live backlog, `bytes_behind`, `live_sources`, basename-only source
+  identity) and reports explicit `verification_state` /
+  `verification_failures` from stat/inode checks. `DashboardData.live_snapshot()`
+  drains up to 10 ingest batches per snapshot and reports
+  `telemetry_current` only when the index is available, caught up, has no
+  lost rotated sources, is verified, and is not reading an explicitly
+  mismatched gateway log. An unknown gateway log source (older gateway, or
+  a disconnected gateway) does not by itself make readable local telemetry
+  unavailable; gateway connectivity and telemetry freshness stay separate.
+  This corrects an attributable failure found by the dashboard browser
+  smoke: the initial rule required `gateway_source_match is True`, so a
+  gateway disconnect (which reports unknown) flipped telemetry to
+  unavailable and failed `ops/smoke_dashboard_browser.py`.
+- Verification (dirty tree): focused `test_adaptive_governor_recovery.py` +
+  `test_dashboard_telemetry.py` 60 passed; `admission` impact group 73
+  passed; `dashboard_telemetry` impact group 252 passed, 38 subtests passed,
+  including compileall, `node --check gateway/dashboard.js`, Chrome browser
+  smoke, and `git diff --check`. Full suite under the default group-writable
+  scratch `TMPDIR`: 2766 passed, 16 failed, 1 skipped — all 16 failures are
+  in `test_gateway_credentials_recipient.py` socket-parent trust checks and
+  are an environment artifact, not a product defect: the same file passes
+  25 passed, 1 skipped with a private 0700 `TMPDIR`, and `ops/qualify.py`
+  uses a trusted temp root by construction.
+- Documentation reconciled: README adaptive-capacity and operations-dashboard
+  sections, and the `gateway/AGENTS.md` dashboard contract, now state the
+  contraction no-op and `telemetry_current` rules above. Live-provider
+  behavior remains UNQUALIFIED; no provider traffic was sent and no service
+  was restarted or reconfigured in this pass.
