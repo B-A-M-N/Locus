@@ -1554,29 +1554,45 @@
     } catch (error) { $("policy-message").textContent = error.message; }
   }
   async function loadCredentials() {
+    const status = $("credentials-status");
+    const body = $("credential-rows");
+    let result;
     try {
-      const result = await api("/api/credentials");
-      const status = $("credentials-status");
-      if (result.available) {
-        status.textContent = "Managed credential store is available.";
-        status.className = "";
-      } else {
-        // An unavailable store is not an empty store. Say which capability
-        // is missing and what enables it, so the operator is not left
-        // staring at a blank table with no explanation.
-        status.textContent = result.remediation
-          ? `Managed credential storage is not configured. ${result.remediation}`
-          : (result.message || "Managed credential storage is not configured.");
-        status.className = "footnote";
+      // The credential store reports "unavailable" with a 503 and a body
+      // that says which setting enables it. The generic api() helper
+      // turns any non-2xx into a thrown error, which would discard that
+      // explanation, so read the raw response here.
+      const response = await fetch("/api/credentials", { cache: "no-store" });
+      result = await response.json();
+      if (!response.ok && !(result && result.available === false)) {
+        const error = result && result.error;
+        throw new Error(typeof error === "object" ? text(error.message, `Request failed (${response.status})`) : text(error, `Request failed (${response.status})`));
       }
-      const body = $("credential-rows"); body.replaceChildren();
-      (result.credentials || []).forEach((credential) => {
-        const row = document.createElement("tr");
-        [credential.provider, credential.account, credential.version, credential.status, credential.fingerprint, credential.inflight].forEach((value) => cell(row, value)); body.append(row);
-      });
-      if (!body.children.length) emptyRow(body, 6, result.available ? "No managed provider keys." : "Managed credential storage is unavailable, so no keys can be listed.");
-      populateCredentialHints(result.credentials || []);
-    } catch (error) { $("credentials-status").textContent = error.message; emptyRow($("credential-rows"), 6, "Credential status unavailable."); }
+      // The api() helper rejects an unversioned payload, and this endpoint
+      // is not a control response, so keep that check on the success path.
+      if (response.ok && (!result || result.schema_version !== 1)) {
+        throw new Error("Unsupported telemetry response schema.");
+      }
+    } catch (error) { status.textContent = error.message; emptyRow(body, 6, "Credential status unavailable."); return; }
+    if (result.available) {
+      status.textContent = "Managed credential store is available.";
+      status.className = "";
+    } else {
+      // An unavailable store is not an empty store. Say which capability
+      // is missing and what enables it, so the operator is not left
+      // staring at a blank table with no explanation.
+      status.textContent = result.remediation
+        ? `Managed credential storage is not configured. ${result.remediation}`
+        : (result.message || "Managed credential storage is not configured.");
+      status.className = "footnote";
+    }
+    body.replaceChildren();
+    (result.credentials || []).forEach((credential) => {
+      const row = document.createElement("tr");
+      [credential.provider, credential.account, credential.version, credential.status, credential.fingerprint, credential.inflight].forEach((value) => cell(row, value)); body.append(row);
+    });
+    if (!body.children.length) emptyRow(body, 6, result.available ? "No managed provider keys." : "Managed credential storage is unavailable, so no keys can be listed.");
+    populateCredentialHints(result.credentials || []);
   }
   function populateCredentialHints(credentials) {
     const providers = new Set(); const accounts = new Set();
@@ -1598,14 +1614,20 @@
   async function submitCredentialCreation(event) {
     event.preventDefault();
     const form = $("credential-create-form"); const data = Object.fromEntries(new FormData(form).entries());
-    if (!window.confirm(`Register a new managed key for ${data.provider} / ${data.account}? The key is stored by the gateway and is never shown again.`)) return;
+    if (!window.confirm(`Register a NEW managed key for ${data.provider} / ${data.account}? This adds a key; it does not replace an existing one. The key is stored by the gateway and is never shown again.`)) return;
     const message = $("credential-create-message");
     message.className = "form-message"; message.textContent = "Registering key…";
     try {
       const result = await api("/api/credentials/create", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
       form.elements.namedItem("secret").value = "";
       const credential = result.credential || {};
-      message.textContent = `Registered ${credential.provider} / ${credential.account} (fingerprint ${credential.fingerprint}).`;
+      // A second key for an identity that already has one is permitted as
+      // redundancy, not a replacement. Say which it is, so the operator
+      // does not read a successful add as an update.
+      const duplicate = Number(result.existing_for_identity) > 0;
+      message.textContent = duplicate
+        ? `Registered an additional key for ${credential.provider} / ${credential.account} (fingerprint ${credential.fingerprint}). This identity already had ${result.existing_for_identity} other key(s); the existing key(s) are unchanged.`
+        : `Registered ${credential.provider} / ${credential.account} (fingerprint ${credential.fingerprint}).`;
       await loadCredentials();
     } catch (error) { form.elements.namedItem("secret").value = ""; message.className = "form-message error"; message.textContent = error.message; }
   }

@@ -764,6 +764,7 @@ class DashboardCredentialControlTests(unittest.TestCase):
     class Harness:
         from gateway.runtime.handler_control import GatewayControlMixin
         _handle_credentials = GatewayControlMixin._handle_credentials
+        _create_managed_credential = GatewayControlMixin._create_managed_credential
         _authorize_control_endpoint = lambda self: True
 
         def _active_config(self):
@@ -802,6 +803,131 @@ class DashboardCredentialControlTests(unittest.TestCase):
         self.assertNotIn("test-new-secret-456", serialized)
         self.assertNotIn("test-old-secret-123", serialized)
         self.assertNotIn("secret_ref", serialized)
+
+    def test_credential_creation_registers_a_key_without_returning_the_secret(self):
+        # Regression: the creation branch must not be swallowed by the
+        # inventory branch. Creating a credential and listing credentials
+        # are different actions, and a create request that answered with
+        # the inventory would silently register nothing.
+        manager = CredentialManager(MemoryCredentialStore())
+        harness = self.Harness()
+        harness.credential_manager = manager
+        from types import SimpleNamespace
+        harness.active_config = SimpleNamespace(
+            security_profile="compatibility",
+            allow_unverified_credential_rotation=False,
+        )
+        body = json.dumps({"provider": "test-provider",
+                           "account": "test-account",
+                           "secret": "test-new-secret-456"}).encode()
+        harness.headers = {"Content-Length": str(len(body))}
+        harness.rfile = io.BytesIO(body)
+        harness._handle_credentials(create=True)
+        status, outcome = harness.result
+        self.assertEqual(status, 200)
+        self.assertTrue(outcome.get("success"))
+        credential = outcome.get("credential") or {}
+        self.assertEqual(credential.get("provider"), "test-provider")
+        self.assertEqual(credential.get("account"), "test-account")
+        self.assertTrue(credential.get("fingerprint"))
+        serialized = json.dumps(outcome)
+        self.assertNotIn("test-new-secret-456", serialized)
+        self.assertNotIn("secret_ref", serialized)
+        # The credential is actually registered, so the inventory shows it.
+        harness._handle_credentials()
+        status, inventory = harness.result
+        self.assertEqual(status, 200)
+        self.assertEqual(len(inventory.get("credentials") or []), 1)
+        self.assertEqual(
+            (inventory.get("credentials") or [])[0].get("provider"),
+            "test-provider")
+
+    def test_credential_creation_rejects_an_incomplete_request(self):
+        manager = CredentialManager(MemoryCredentialStore())
+        harness = self.Harness()
+        harness.credential_manager = manager
+        from types import SimpleNamespace
+        harness.active_config = SimpleNamespace(
+            security_profile="compatibility",
+            allow_unverified_credential_rotation=False,
+        )
+        body = json.dumps({"provider": "test-provider"}).encode()
+        harness.headers = {"Content-Length": str(len(body))}
+        harness.rfile = io.BytesIO(body)
+        harness._handle_credentials(create=True)
+        status, outcome = harness.result
+        self.assertEqual(status, 400)
+        self.assertEqual(outcome.get("code"), "invalid_credential_creation")
+
+    def test_credential_creation_counts_existing_keys_per_identity(self):
+        # The creation response tells the operator whether this identity
+        # already had a key, so a spare key reads as an addition rather
+        # than an update.
+        manager = CredentialManager(MemoryCredentialStore())
+        harness = self.Harness()
+        harness.credential_manager = manager
+        from types import SimpleNamespace
+        harness.active_config = SimpleNamespace(
+            security_profile="compatibility",
+            allow_unverified_credential_rotation=False,
+        )
+
+        def create(provider, account, secret):
+            body = json.dumps({"provider": provider, "account": account,
+                               "secret": secret}).encode()
+            harness.headers = {"Content-Length": str(len(body))}
+            harness.rfile = io.BytesIO(body)
+            harness._handle_credentials(create=True)
+            status, outcome = harness.result
+            self.assertEqual(status, 200)
+            return outcome
+
+        # A first key for an identity leaves no other key behind.
+        first = create("test-provider", "test-account", "test-secret-one")
+        self.assertEqual(first.get("existing_for_identity"), 0)
+
+        # A second key for the SAME identity is permitted, and the response
+        # says one key already existed.
+        second = create("test-provider", "test-account", "test-secret-two")
+        self.assertEqual(second.get("existing_for_identity"), 1)
+
+        # A key for a DIFFERENT identity is not counted against this one.
+        other = create("other-provider", "other-account", "test-secret-three")
+        self.assertEqual(other.get("existing_for_identity"), 0)
+
+    def test_credential_creation_counts_existing_keys_once_per_key(self):
+        # The count is of existing KEYS for the identity. A rotated key
+        # occupies two inventory rows (the retired version and the active
+        # one) but is still one key, so it must not inflate the count.
+        manager = CredentialManager(MemoryCredentialStore())
+        harness = self.Harness()
+        harness.credential_manager = manager
+        from types import SimpleNamespace
+        harness.active_config = SimpleNamespace(
+            security_profile="compatibility",
+            allow_unverified_credential_rotation=False,
+        )
+
+        def create(provider, account, secret):
+            body = json.dumps({"provider": provider, "account": account,
+                               "secret": secret}).encode()
+            harness.headers = {"Content-Length": str(len(body))}
+            harness.rfile = io.BytesIO(body)
+            harness._handle_credentials(create=True)
+            status, outcome = harness.result
+            self.assertEqual(status, 200)
+            return outcome
+
+        create("test-provider", "test-account", "test-secret-one")
+        # Rotating the key leaves two versions of ONE logical key.
+        manager.rotate("test-provider", "test-account", "test-secret-rotated",
+                       actor="test")
+        rows = manager.status().get("credentials") or []
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len({row.get("credential_id") for row in rows}), 1)
+
+        outcome = create("test-provider", "test-account", "test-secret-two")
+        self.assertEqual(outcome.get("existing_for_identity"), 1)
 
     def test_hardened_rotation_requires_validation_by_default(self):
         manager = CredentialManager(MemoryCredentialStore())

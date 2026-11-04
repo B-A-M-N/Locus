@@ -569,7 +569,7 @@ class GatewayControlMixin:
                     "environment and restart the gateway to enable managed "
                     "provider credential storage.")})
             return
-        if not rotate:
+        if not rotate and not create:
             raw = manager.status()
             credentials = []
             for row in raw.get("credentials", ()):
@@ -684,11 +684,30 @@ class GatewayControlMixin:
                                     "Credential creation was rejected.")
             return
         data = record.as_dict()
+        # Multiple managed keys for one provider/account are permitted by the
+        # credential manager, so registering a second key for an identity
+        # that already has one is not an error. Say so, otherwise the
+        # operator cannot tell a deliberate addition of a spare identity
+        # from an accidental duplicate registration.
+        #
+        # Count DISTINCT credential ids, not inventory rows. The inventory
+        # carries one row per key VERSION, so a rotated credential (retired
+        # version plus active version) contributes two rows while remaining
+        # ONE logical key for the identity. Counting rows would report more
+        # existing keys than the identity actually has.
+        existing = len({
+            row.get("credential_id")
+            for row in (manager.status().get("credentials") or ())
+            if row.get("provider") == payload["provider"]
+            and row.get("account") == payload["account"]
+            and row.get("credential_id") != record.credential_id
+        })
         self._send_control_json(200, {
             "success": True,
             "credential": {key: data.get(key) for key in (
                 "credential_id", "provider", "account", "version", "status",
                 "fingerprint", "expires_at")},
+            "existing_for_identity": existing,
         })
 
     def _handle_route_policy(self):
