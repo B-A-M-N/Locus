@@ -409,6 +409,33 @@ active key per name, so rotation replaces that name's key and revocation
 disables it. Application keys authorize inference only; dashboard
 administration uses the separate operator session and gateway status key.
 
+A key can also be issued as a SHARED credential that fronts several
+applications. It owns its own identity and serves every listed application
+from ONE secret, resolving to ONE shared principal and ONE shared quota
+bucket, so the served applications share that identity's rate and spend
+budget rather than getting one each. The shared identity must differ from the
+applications it serves, so the shared credential and an application credential
+can never claim the same principal. A shared credential is managed
+independently: revoking or rotating it does not touch the application
+credentials it fronts, and revoking an application credential does not affect
+the others sharing the secret. Shared issuance fails closed. The shared
+identity must hold its own explicit grants and quota, and every served
+application must be a configured client with its own explicit grants and
+quota, so sharing a secret can never widen an application's access. Those
+grants are revalidated on every request, so an application that loses its
+grants stops the shared credential immediately.
+
+    LOCUS_CLIENT_PERMISSIONS="muse-fleet:traffic:use,provider:freeinference,account:freeinference,model:code-fast;muse:traffic:use,provider:freeinference,account:freeinference,model:code-fast"
+    LOCUS_CLIENT_QUOTAS="muse-fleet:max_concurrent_requests=4;muse:max_concurrent_requests=4"
+
+    curl -sS -X POST http://127.0.0.1:18769/__locus_gateway_client_keys/create \
+      -H "X-Locus-Gateway-Status-Key: $LOCUS_STATUS_KEY" \
+      -H 'Content-Type: application/json' \
+      -d '{"name":"muse-fleet","applications":["muse"]}'
+
+The response carries the secret once. It is never persisted and never listed
+again.
+
 For two Hermes fleets in the default cooperative mode, give each profile a
 different stable UUID in `X-FI-Local-Client`. Keep both profiles pointed at the
 same Locus endpoint and provider route. Those values create separate fairness,
