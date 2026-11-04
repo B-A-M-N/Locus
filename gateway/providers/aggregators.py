@@ -69,9 +69,14 @@ class AggregatorAdapter(OpenAICompatibleAdapter):
     @staticmethod
     def _normalized_base(base_url: str) -> str:
         base = (base_url or "").rstrip("/")
-        if not base.endswith(VERSION_SEGMENT):
-            base += VERSION_SEGMENT
-        return base
+        # Google's OpenAI-compatible surface and Bedrock's OpenAI-compatible
+        # surface both end in ``/openai`` rather than ``/v1``; Z.ai ends in
+        # ``/v4``; GitHub Models ends in ``/inference``. Keep those suffixes
+        # so the version segment is not duplicated.
+        if (base.endswith(VERSION_SEGMENT) or base.endswith("/openai")
+                or base.endswith("/v4") or base.endswith("/inference")):
+            return base
+        return base + VERSION_SEGMENT
 
     def _effective_base(self, target: ProviderTarget) -> str:
         return self._normalized_base(
@@ -172,3 +177,140 @@ class ClineAdapter(AggregatorAdapter):
         )
         headers.setdefault("X-Response-Format", "openai")
         return headers
+
+
+class GeminiAdapter(AggregatorAdapter):
+    """Google Gemini via the OpenAI-compatible endpoint.
+
+    Google serves Gemini through
+    ``https://generativelanguage.googleapis.com/v1beta/openai/`` with a
+    Bearer API key; the chat and models paths hang off that base.
+    """
+
+    name = "gemini"
+    default_base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+
+
+class BedrockAdapter(AggregatorAdapter):
+    """Amazon Bedrock via the OpenAI-compatible Chat Completions endpoint.
+
+    Bedrock exposes ``POST .../openai/v1/chat/completions`` on the
+    ``bedrock-runtime`` endpoint for an operator-chosen region, authenticated
+    with a Bedrock API key (Bearer) or SigV4 credentials. The default base
+    uses ``us-east-1``; the region must be set on the target for other
+    regions. ``bedrock-runtime`` does not implement ``GET /models``, so
+    model listing against this adapter is expected to fail upstream.
+    """
+
+    name = "bedrock"
+    default_base_url = "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"
+
+
+class GroqAdapter(AggregatorAdapter):
+    """Groq OpenAI-compatible inference."""
+
+    name = "groq"
+    default_base_url = "https://api.groq.com/openai/v1"
+
+
+class CerebrasAdapter(AggregatorAdapter):
+    """Cerebras OpenAI-compatible inference."""
+
+    name = "cerebras"
+    default_base_url = "https://api.cerebras.ai/v1"
+
+
+class TogetherAdapter(AggregatorAdapter):
+    """Together AI OpenAI-compatible inference."""
+
+    name = "together"
+    default_base_url = "https://api.together.ai/v1"
+
+
+class FireworksAdapter(AggregatorAdapter):
+    """Fireworks AI OpenAI-compatible inference."""
+
+    name = "fireworks"
+    default_base_url = "https://api.fireworks.ai/inference/v1"
+
+
+class DeepInfraAdapter(AggregatorAdapter):
+    """DeepInfra OpenAI-compatible inference."""
+
+    name = "deepinfra"
+    default_base_url = "https://api.deepinfra.com/v1/openai"
+
+
+class MistralAdapter(AggregatorAdapter):
+    """Mistral AI OpenAI-compatible inference."""
+
+    name = "mistral"
+    default_base_url = "https://api.mistral.ai/v1"
+
+
+class XaiAdapter(AggregatorAdapter):
+    """xAI OpenAI-compatible inference."""
+
+    name = "xai"
+    default_base_url = "https://api.x.ai/v1"
+
+
+class HuggingFaceAdapter(AggregatorAdapter):
+    """Hugging Face Inference Providers router (OpenAI-compatible)."""
+
+    name = "huggingface"
+    default_base_url = "https://router.huggingface.co/v1"
+
+
+class SambaNovaAdapter(AggregatorAdapter):
+    """SambaNova Cloud OpenAI-compatible inference."""
+
+    name = "sambanova"
+    default_base_url = "https://api.sambanova.ai/v1"
+
+
+class CloudflareAdapter(AggregatorAdapter):
+    """Cloudflare Workers AI OpenAI-compatible inference.
+
+    The hosted endpoint embeds the account id in the path
+    (``.../accounts/{account_id}/ai/v1``), so the target ``base_url`` must
+    carry the real account id; the default keeps the placeholder.
+    """
+
+    name = "cloudflare"
+    default_base_url = "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"
+
+
+class GitHubModelsAdapter(AggregatorAdapter):
+    """GitHub Models OpenAI-compatible inference."""
+
+    name = "github_models"
+    default_base_url = "https://models.github.ai/inference"
+
+
+class DeepSeekAdapter(AggregatorAdapter):
+    """DeepSeek OpenAI-compatible inference."""
+
+    name = "deepseek"
+    default_base_url = "https://api.deepseek.com/v1"
+
+
+class ZaiAdapter(AggregatorAdapter):
+    """Z.ai (GLM) OpenAI-compatible inference."""
+
+    name = "zai"
+    default_base_url = "https://api.z.ai/api/paas/v4"
+
+
+class MoonshotAdapter(AggregatorAdapter):
+    """Moonshot AI (Kimi) OpenAI-compatible inference."""
+
+    name = "moonshot"
+    default_base_url = "https://api.moonshot.ai/v1"
+
+
+class AlibabaAdapter(AggregatorAdapter):
+    """Alibaba Cloud DashScope OpenAI-compatible inference."""
+
+    name = "alibaba"
+    default_base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"

@@ -12,17 +12,34 @@ import unittest
 
 from gateway.providers import (
     AdapterCapabilitiesError,
+    AlibabaAdapter,
     AuthScheme,
+    BedrockAdapter,
     CanonicalRequest,
+    CerebrasAdapter,
     ClineAdapter,
+    CloudflareAdapter,
+    DeepInfraAdapter,
+    DeepSeekAdapter,
+    FireworksAdapter,
+    GeminiAdapter,
+    GitHubModelsAdapter,
+    GroqAdapter,
+    HuggingFaceAdapter,
     KiloCodeAdapter,
+    MistralAdapter,
+    MoonshotAdapter,
     OpenCodeGoAdapter,
     OpenCodeZenAdapter,
     ProviderCredential,
     ProviderErrorKind,
     ProviderResponse,
     ProviderTarget,
+    SambaNovaAdapter,
+    TogetherAdapter,
     UnknownProviderError,
+    XaiAdapter,
+    ZaiAdapter,
     create,
     get,
     provider_names,
@@ -58,6 +75,19 @@ class TestRegistry(unittest.TestCase):
         self.assertIsInstance(create("opencode_go"), OpenCodeGoAdapter)
         self.assertIsInstance(create("kilo"), KiloCodeAdapter)
         self.assertIsInstance(create("cline"), ClineAdapter)
+        for name, cls in [
+            ("gemini", GeminiAdapter), ("bedrock", BedrockAdapter),
+            ("groq", GroqAdapter), ("cerebras", CerebrasAdapter),
+            ("together", TogetherAdapter), ("fireworks", FireworksAdapter),
+            ("deepinfra", DeepInfraAdapter), ("mistral", MistralAdapter),
+            ("xai", XaiAdapter), ("huggingface", HuggingFaceAdapter),
+            ("sambanova", SambaNovaAdapter), ("cloudflare", CloudflareAdapter),
+            ("github_models", GitHubModelsAdapter), ("deepseek", DeepSeekAdapter),
+            ("zai", ZaiAdapter), ("moonshot", MoonshotAdapter),
+            ("alibaba", AlibabaAdapter),
+        ]:
+            with self.subTest(name=name):
+                self.assertIsInstance(create(name), cls)
 
     def test_aliases_resolve(self):
         for alias, cls in [
@@ -66,12 +96,29 @@ class TestRegistry(unittest.TestCase):
             ("opencode-go", OpenCodeGoAdapter),
             ("kilocode", KiloCodeAdapter),
             ("kilo_code", KiloCodeAdapter),
+            ("google", GeminiAdapter),
+            ("aws_bedrock", BedrockAdapter),
+            ("together_ai", TogetherAdapter),
+            ("fireworks_ai", FireworksAdapter),
+            ("mistral_ai", MistralAdapter),
+            ("grok", XaiAdapter),
+            ("hf", HuggingFaceAdapter),
+            ("workers_ai", CloudflareAdapter),
+            ("github", GitHubModelsAdapter),
+            ("glm", ZaiAdapter),
+            ("kimi", MoonshotAdapter),
+            ("dashscope", AlibabaAdapter),
+            ("qwen", AlibabaAdapter),
         ]:
             self.assertIsInstance(get(alias), cls, alias)
 
     def test_provider_names_contains_all(self):
         names = provider_names()
-        for name in ("opencode_zen", "opencode_go", "kilo", "cline"):
+        for name in ("opencode_zen", "opencode_go", "kilo", "cline", "gemini",
+                     "bedrock", "groq", "cerebras", "together", "fireworks",
+                     "deepinfra", "mistral", "xai", "huggingface", "sambanova",
+                     "cloudflare", "github_models", "deepseek", "zai",
+                     "moonshot", "alibaba"):
             self.assertIn(name, names)
 
     def test_unknown_name_raises(self):
@@ -85,6 +132,23 @@ class TestUrls(unittest.TestCase):
         (OpenCodeGoAdapter, "opencode_go", "https://opencode.ai/zen/go/v1"),
         (KiloCodeAdapter, "kilo", "https://ai-gateway.kilo.ai/api/v1"),
         (ClineAdapter, "cline", "https://api.cline.bot/api/v1"),
+        (GeminiAdapter, "gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
+        (BedrockAdapter, "bedrock", "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"),
+        (GroqAdapter, "groq", "https://api.groq.com/openai/v1"),
+        (CerebrasAdapter, "cerebras", "https://api.cerebras.ai/v1"),
+        (TogetherAdapter, "together", "https://api.together.ai/v1"),
+        (FireworksAdapter, "fireworks", "https://api.fireworks.ai/inference/v1"),
+        (DeepInfraAdapter, "deepinfra", "https://api.deepinfra.com/v1/openai"),
+        (MistralAdapter, "mistral", "https://api.mistral.ai/v1"),
+        (XaiAdapter, "xai", "https://api.x.ai/v1"),
+        (HuggingFaceAdapter, "huggingface", "https://router.huggingface.co/v1"),
+        (SambaNovaAdapter, "sambanova", "https://api.sambanova.ai/v1"),
+        (CloudflareAdapter, "cloudflare", "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1"),
+        (GitHubModelsAdapter, "github_models", "https://models.github.ai/inference"),
+        (DeepSeekAdapter, "deepseek", "https://api.deepseek.com/v1"),
+        (ZaiAdapter, "zai", "https://api.z.ai/api/paas/v4"),
+        (MoonshotAdapter, "moonshot", "https://api.moonshot.ai/v1"),
+        (AlibabaAdapter, "alibaba", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
     ]
 
     def test_default_base_urls(self):
@@ -250,12 +314,7 @@ class TestUsageProvenance(unittest.TestCase):
 
 class TestCapabilities(unittest.TestCase):
     def test_capabilities(self):
-        for cls, name in [
-            (OpenCodeZenAdapter, "opencode_zen"),
-            (OpenCodeGoAdapter, "opencode_go"),
-            (KiloCodeAdapter, "kilo"),
-            (ClineAdapter, "cline"),
-        ]:
+        for cls, name, _base in TestUrls.CASES:
             with self.subTest(name=name):
                 caps = cls().capabilities()
                 self.assertEqual(caps.provider, name)

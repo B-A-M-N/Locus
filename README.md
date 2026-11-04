@@ -1080,6 +1080,39 @@ Two additional OpenAI-compatible adapters ship in `gateway/providers/`:
   surface (base `https://integrate.api.nvidia.com/v1`, bearer auth via
   `LOCUS_NIM_API_KEY` for an environment named `nim`).
 
+Hosted aggregator gateways ship in **`aggregators.py`** (thin
+`OpenAICompatibleAdapter` subclasses with owned `/v1` URL composition and
+Bearer auth; all usage/stream/error parsing is inherited):
+
+- `opencode_zen` (`https://opencode.ai/zen/v1`), `opencode_go`
+  (`https://opencode.ai/zen/go/v1`), `kilo`
+  (`https://ai-gateway.kilo.ai/api/v1`), `cline`
+  (`https://api.cline.bot/api/v1`, sends `X-Response-Format: openai`),
+  `gemini` (`https://generativelanguage.googleapis.com/v1beta/openai`),
+  `bedrock` (`https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1`;
+  region comes from the target base, `GET /models` is not implemented
+  upstream), `groq` (`https://api.groq.com/openai/v1`), `cerebras`
+  (`https://api.cerebras.ai/v1`), `together`
+  (`https://api.together.ai/v1`), `fireworks`
+  (`https://api.fireworks.ai/inference/v1`), `deepinfra`
+  (`https://api.deepinfra.com/v1/openai`), `mistral`
+  (`https://api.mistral.ai/v1`), `xai` (`https://api.x.ai/v1`),
+  `huggingface` (`https://router.huggingface.co/v1`), `sambanova`
+  (`https://api.sambanova.ai/v1`), `cloudflare`
+  (`https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1`;
+  the account id comes from the target base), `github_models`
+  (`https://models.github.ai/inference`), `deepseek`
+  (`https://api.deepseek.com/v1`), `zai` (`https://api.z.ai/api/paas/v4`),
+  `moonshot` (`https://api.moonshot.ai/v1`), `alibaba`
+  (`https://dashscope.aliyuncs.com/compatible-mode/v1`).
+
+Each registers in `gateway/providers/registry.py` under its canonical name
+with aliases (for example `zen`, `opencode`, `google`, `hf`, `grok`,
+`workers_ai`, `dashscope`). To route an environment to one of them, bind it
+with `LOCUS_ENVIRONMENT_PROVIDERS` and `LOCUS_UPSTREAMS` as below; the
+target `base_url` always wins over the adapter default, so a non-default
+region/account/endpoint needs no code change.
+
 Both adapters register in `gateway/providers/registry.py` (names
 `openrouter` and `nvidia_nim`, with aliases `open_router`, `nim`,
 `nvidia-nim`, `nvidia`). To route an environment to one of them, bind it
