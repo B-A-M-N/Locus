@@ -500,6 +500,69 @@ class TestNvidiaNimErrorClassification(unittest.TestCase):
         self.assertEqual(error.kind, ProviderErrorKind.PROTOCOL_VIOLATION)
 
 
+class TestNvidiaNimStream(unittest.TestCase):
+    """NIM chat-completions SSE parsing (inherited OpenAI-compatible surface)."""
+
+    def test_nim_stream_text_reasoning_tool_usage_and_done(self):
+        adapter = NvidiaNimAdapter()
+
+        def chunk(payload):
+            return (f"data: {json.dumps(payload)}\n\n").encode("utf-8")
+
+        chunks = [
+            chunk({"id": "chatcmpl-x", "object": "chat.completion.chunk",
+                   "model": "meta/llama-3.3-70b-instruct",
+                   "choices": [{"index": 0, "delta": {"role": "assistant", "content": "", "reasoning_content": None},
+                                "finish_reason": None}]}),
+            chunk({"choices": [{"index": 0, "delta": {"reasoning_content": "thinking"}, "finish_reason": None}]}),
+            chunk({"choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": None}]}),
+            chunk({"choices": [{"index": 0, "delta": {"tool_calls": [{"function": {"name": "get_weather", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}]}),
+            chunk({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 7, "total_tokens": 16}}),
+            b"data: [DONE]\n\n",
+        ]
+        events = events_of(adapter, chunks)
+        self.assertTrue(any(e.kind == "reasoning_delta" and e.text == "thinking" for e in events))
+        self.assertTrue(any(e.kind == "text_delta" and e.text == "hello" for e in events))
+        self.assertTrue(any(e.kind == "tool_call_delta" and e.tool_name == "get_weather" for e in events))
+        usage_events = [e for e in events if e.kind == "usage"]
+        self.assertEqual(len(usage_events), 1)
+        usage = usage_events[0].usage
+        self.assertIsNotNone(usage)
+        assert usage is not None
+        self.assertIsNotNone(usage.input_tokens)
+        self.assertIsNotNone(usage.output_tokens)
+        assert usage.input_tokens is not None and usage.output_tokens is not None
+        self.assertEqual(usage.input_tokens.value, 9)
+        self.assertEqual(usage.output_tokens.value, 7)
+        terminals = [e for e in events if e.kind == "terminal"]
+        self.assertEqual(len(terminals), 1)
+        self.assertFalse(terminals[0].incomplete)
+        self.assertEqual(terminals[0].finish_reason, "tool_calls")
+
+    def test_nim_stream_error_is_not_completion(self):
+        adapter = NvidiaNimAdapter()
+        frame = (f"data: {json.dumps({'error': {'message': 'boom'}})}\n\n").encode("utf-8")
+        events = events_of(adapter, [frame])
+        self.assertTrue(any(e.kind == "error" for e in events))
+        self.assertEqual([e for e in events if e.kind == "terminal" and not e.incomplete], [])
+
+    def test_nim_reported_usage(self):
+        adapter = NvidiaNimAdapter()
+        response = json_response(200, {
+            "id": "chatcmpl-x", "object": "chat.completion",
+            "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 7, "total_tokens": 16},
+        })
+        usage = adapter.parse_usage(response, request_body=b"hello")
+        self.assertIsNotNone(usage.input_tokens)
+        self.assertIsNotNone(usage.output_tokens)
+        assert usage.input_tokens is not None and usage.output_tokens is not None
+        self.assertEqual(usage.input_tokens.value, 9)
+        self.assertEqual(usage.input_tokens.provenance.value, "reported")
+        self.assertEqual(usage.output_tokens.value, 7)
+        self.assertEqual(usage.output_tokens.provenance.value, "reported")
+
+
 # ---------------------------------------------------------------------------
 # Stream interpretation
 # ---------------------------------------------------------------------------

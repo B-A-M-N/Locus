@@ -26,6 +26,13 @@ package is self-contained and its behaviour is unit-tested in
 """
 from __future__ import annotations
 
+from gateway.providers.aggregators import (
+    AggregatorAdapter,
+    ClineAdapter,
+    KiloCodeAdapter,
+    OpenCodeGoAdapter,
+    OpenCodeZenAdapter,
+)
 from gateway.providers.anthropic import AnthropicAdapter
 from gateway.providers.base import (
     FEATURE_MULTIMODAL,
@@ -121,6 +128,11 @@ __all__ = [
     "OpenRouterAdapter",
     "TypeSafeAdapter",
     "TypeSafeConfig",
+    "AggregatorAdapter",
+    "OpenCodeZenAdapter",
+    "OpenCodeGoAdapter",
+    "KiloCodeAdapter",
+    "ClineAdapter",
     "NvidiaNimAdapter",
     "MetaAdapter",
     "MetaModelApiAdapter",

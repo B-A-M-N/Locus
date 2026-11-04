@@ -15,6 +15,12 @@ from __future__ import annotations
 from typing import Callable, Dict, List, Mapping, Optional
 from gateway.environment import gateway_env
 
+from gateway.providers.aggregators import (
+    ClineAdapter,
+    KiloCodeAdapter,
+    OpenCodeGoAdapter,
+    OpenCodeZenAdapter,
+)
 from gateway.providers.anthropic import AnthropicAdapter
 from gateway.providers.base import (
     AdapterCapabilitiesError,
@@ -95,6 +101,10 @@ _ADAPTER_FACTORIES: Dict[str, Callable[[], ProviderAdapter]] = {
     "llama_cpp": LlamaCppAdapter,
     "openrouter": _create_openrouter,
     "openrouter_jev": _create_openrouter_jev,
+    "opencode_zen": OpenCodeZenAdapter,
+    "opencode_go": OpenCodeGoAdapter,
+    "kilo": KiloCodeAdapter,
+    "cline": ClineAdapter,
     "typesafe": TypeSafeAdapter,
     "nvidia_nim": NvidiaNimAdapter,
     "meta": MetaAdapter,
@@ -116,6 +126,16 @@ _ALIASES: Mapping[str, str] = {
     "llama-cpp": "llama_cpp",
     "openrouter": "openrouter",
     "openrouter_jev": "openrouter_jev",
+    "opencode_zen": "opencode_zen",
+    "opencode": "opencode_zen",
+    "zen": "opencode_zen",
+    "opencode_go": "opencode_go",
+    "opencode-go": "opencode_go",
+    "go": "opencode_go",
+    "kilo": "kilo",
+    "kilocode": "kilo",
+    "kilo_code": "kilo",
+    "cline": "cline",
     "typesafe": "typesafe",
     "open_router": "openrouter",
     "nvidia_nim": "nvidia_nim",
