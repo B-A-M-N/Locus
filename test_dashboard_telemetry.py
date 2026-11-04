@@ -567,6 +567,51 @@ class DashboardTelemetryIndexTests(unittest.TestCase):
         self.assertFalse(completeness["recent_ingestion_issues"][0]["time_range_known"])
         self.assertEqual(self.index.count_rows(), 1)
 
+    def test_stale_index_reads_not_current_until_caught_up(self):
+        # A log that grew after the last ingest batch must read as backlog
+        # with explicit source identity and bytes-behind, and the live
+        # snapshot must not report telemetry_current until it drains.
+        self.append(record("first", time.time() - 5))
+        self.index.ingest_once()
+        self.assertFalse(self.index.completeness()["backlog"])
+        # Log grows after the batch was ingested.
+        self.append(record("second", time.time() - 4))
+        stale = self.index.completeness()
+        self.assertTrue(stale["backlog"])
+        self.assertGreater(stale["bytes_behind"], 0)
+        self.assertEqual(stale["source_identity"], "requests.jsonl")
+        self.assertTrue(stale["live_sources"])
+        self.assertGreater(stale["live_sources"][0]["bytes_behind"], 0)
+        # Telemetry is current only when the settled index has caught
+        # up and is verified, and is not reading an explicitly
+        # mismatched gateway log. select_telemetry_source()
+        # (dashboard.py) owns that verification and sets
+        # index.gateway_source_match; DashboardData must not
+        # reimplement it. Production shape is request_log_source
+        # = {"configured": True, "path": <abs path>}.
+        gateway_status = {"request_log_source": {
+            "configured": True, "path": str(self.log)}}
+        # Unknown (None) verification does not block current: it is
+        # reported for older gateways and for a disconnected gateway, and
+        # a gateway disconnect must keep readable local telemetry
+        # separate from gateway connectivity. Only an explicit
+        # mismatch (False) blocks current.
+        self.index.gateway_source_match = None
+        snap = DashboardData(self.index).live_snapshot(
+            gateway_status=gateway_status, status_connected=False)
+        self.assertTrue(snap["telemetry_current"], snap["telemetry"])
+        self.assertFalse(self.index.completeness()["backlog"])
+        # Explicit mismatch (False) is never current.
+        self.index.gateway_source_match = False
+        snap = DashboardData(self.index).live_snapshot(
+            gateway_status=gateway_status, status_connected=True)
+        self.assertFalse(snap["telemetry_current"], snap["telemetry"])
+        # Verified (True) plus caught-up backlog is current.
+        self.index.gateway_source_match = True
+        snap = DashboardData(self.index).live_snapshot(
+            gateway_status=gateway_status, status_connected=True)
+        self.assertTrue(snap["telemetry_current"], snap["telemetry"])
+
     def test_ingestion_integrity_classifies_schema_and_oversized_records(self):
         self.index.max_line_bytes = 128
         bad_schema = {"timestamp_completed": time.time(), "final_gateway_outcome": "success"}
@@ -876,6 +921,7 @@ class DashboardTelemetryIndexTests(unittest.TestCase):
             "paused_remaining_seconds": 4.5, "pause_reason": "429",
             "latency_basis": "seconds_per_output_token",
             "latency_contractions": 5,
+            "latency_contraction_noops": None,
         })
 
     def test_provider_latency_percentiles_and_completed_rate(self):

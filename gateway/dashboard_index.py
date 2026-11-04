@@ -1187,9 +1187,66 @@ class SQLiteTelemetryIndex:
                 "SUM(CASE WHEN missing=0 AND offset<last_size THEN 1 ELSE 0 END) AS backlog, "
                 "MAX(last_ingested) AS last_ingested FROM source_files"
             ).fetchone()
+            try:
+                source_rows = conn.execute(
+                    "SELECT device,inode,path,offset,last_size,last_ingested,missing FROM source_files ORDER BY last_seen DESC"
+                ).fetchall()
+            except Exception:
+                source_rows = []
         finally:
             conn.close()
+        # Live backlog: compare each tracked source's indexed offset against
+        # the file's CURRENT size. The stored last_size is from the last
+        # ingest batch, so a log that grew after that batch (or an indexer
+        # that has not run for a while) would otherwise read as caught up.
         last_poll = dict(self._last_poll)
+        live_backlog = bool(source["backlog"] or last_poll.get("backlog"))
+        bytes_behind = 0
+        live_sources: List[Dict[str, Any]] = []
+        # Explicit verification: a stat/inode failure must read as
+        # unverified, never as caught-up. Only basename identities leave
+        # this boundary (no sensitive filesystem paths).
+        verification_failures: List[Dict[str, Any]] = []
+        verified_sources = 0
+        for row in source_rows:
+            identity = os.path.basename(str(row["path"]))
+            if row["missing"]:
+                verification_failures.append({
+                    "source_identity": identity, "reason": "source_missing"})
+                continue
+            path = row["path"]
+            try:
+                info = os.stat(path)
+            except (OSError, TypeError, ValueError):
+                verification_failures.append({
+                    "source_identity": identity, "reason": "stat_failed"})
+                continue
+            if (int(row["device"]) != int(info.st_dev)
+                    or int(row["inode"]) != int(info.st_ino)):
+                # Replaced by a different file (rotation); offset no
+                # longer applies. Leave the historical record alone.
+                verification_failures.append({
+                    "source_identity": identity,
+                    "reason": "identity_changed"})
+                continue
+            verified_sources += 1
+            try:
+                behind = max(0, int(info.st_size) - int(row["offset"]))
+            except (TypeError, ValueError):
+                verification_failures.append({
+                    "source_identity": identity,
+                    "reason": "offset_unreadable"})
+                continue
+            if behind:
+                live_backlog = True
+                bytes_behind += behind
+            live_sources.append({
+                "source_identity": identity,
+                "offset": int(row["offset"]),
+                "current_size": int(info.st_size),
+                "bytes_behind": behind,
+                "last_ingested_at": row["last_ingested"],
+            })
         issue_count_values = {
             "invalid_json": int(source["invalid_json"] or 0),
             "invalid_schema": int(source["invalid_schema"] or 0),
@@ -1206,7 +1263,7 @@ class SQLiteTelemetryIndex:
         dropped = int(source["dropped"] or 0)
         classified_issue_count = sum(issue_count_values.values())
         lost = int(source["lost"] or 0)
-        backlog = bool(source["backlog"] or last_poll.get("backlog"))
+        backlog = live_backlog
         compressed = bool(last_poll.get("compressed_rotation_present"))
         partial_line = bool(last_poll.get("partial_line"))
         partial = (not configured or not exists or malformed > 0 or dropped > 0 or
@@ -1234,8 +1291,17 @@ class SQLiteTelemetryIndex:
             "indexed_from": stats["first_ts"],
             "last_ingested_at": last_ingested,
             "last_checked_at": last_poll.get("checked_at"),
-            "age_seconds": max(0, now - last_ingested) if last_ingested else None,
-            "lag_seconds": max(0, now - last_ingested) if backlog and last_ingested else (0 if not backlog else None),
+            "age_seconds": max(0.0, now - last_ingested) if last_ingested else None,
+            "lag_seconds": max(0.0, now - last_ingested) if backlog and last_ingested else (0.0 if not backlog else None),
+            "source_identity": os.path.basename(self.log_path),
+            "live_sources": live_sources,
+            "bytes_behind": bytes_behind,
+            # Caught-up (backlog/partial above) is distinct from verified:
+            # every tracked non-missing source must have passed stat+inode.
+            "verification_state": ("verified" if verified_sources > 0
+                                   and not verification_failures else "unverified"),
+            "verification_failures": verification_failures,
+            "verified_sources": verified_sources,
             "partial": partial,
             "partial_line": partial_line,
             "backlog": backlog,

@@ -245,7 +245,15 @@ class DashboardData:
         # Unlike the historical endpoints, this snapshot does not pass through
         # _range(); advance the incremental index before reading its 60-second
         # history so SSE and polling reflect newly settled records.
-        self.index.ingest_once()
+        # One ingest_once() batch (256 records) per 2s snapshot cannot drain
+        # a large backlog (e.g. after dashboard start), so the index falls
+        # arbitrarily behind while still reporting "current". Drain a bounded
+        # number of batches per snapshot until caught up; the bound keeps the
+        # live snapshot from blocking indefinitely on a huge log.
+        for _ in range(10):
+            result = self.index.ingest_once()
+            if not result.get("backlog"):
+                break
         now = time.time()
         overview = self.overview(
             window="15m", gateway_status=gateway_status,
@@ -329,12 +337,28 @@ class DashboardData:
             "cache_evidence_coverage": kpis.get("cache_evidence_coverage"),
             "cache_window_seconds": 900,
         }
+        completeness = overview.get("completeness") or {}
         return {
             "schema_version": 1,
             "generated_at": now,
             "dashboard_connected": True,
             "gateway_connected": bool(status_connected),
-            "telemetry_current": bool((overview.get("completeness") or {}).get("available")),
+            # Telemetry is "current" only when the settled index has actually
+            # caught up to the request log. "available" (the file exists) is
+            # true for a stale orphaned index and previously let a 30+ minute
+            # lag read as current. Freshness is the backlog/partial state.
+            # An explicit gateway-source mismatch (False) blocks current:
+            # the index is reading the wrong log. Unknown (None) does not:
+            # select_telemetry_source() reports None for older gateways and
+            # for a disconnected gateway, and a gateway disconnect must not
+            # flip readable local telemetry to "unavailable" (the dashboard
+            # keeps gateway connectivity and telemetry freshness separate).
+            "telemetry_current": bool(
+                completeness.get("available")
+                and not completeness.get("backlog")
+                and not completeness.get("lost_rotated_sources")
+                and completeness.get("verification_state") == "verified"
+                and completeness.get("gateway_source_match") is not False),
             "gateway": overview.get("gateway") or {},
             "runtime": overview.get("runtime") or {},
             "live_capacity": {
@@ -1338,6 +1362,8 @@ class DashboardData:
                     model_state.get("latency_basis"), 64) if model_observed else "",
                 "latency_contractions": _int(
                     model_state.get("latency_contractions")) if model_observed else None,
+                "latency_contraction_noops": _int(
+                    model_state.get("latency_contraction_noops")) if model_observed else None,
             }
             policy = route_policies.get(environment)
             policy = policy if isinstance(policy, dict) else {}
