@@ -72,14 +72,14 @@ def _create_openrouter_jev() -> OpenRouterJevAdapter:
 
 
 def _create_freeinference() -> FreeInferenceAdapter:
-    enabled = _stripped_env("FREEINFERENCE_TOOL_NAME_TRANSLATION").lower()
+    enabled = _stripped_env("LOCUS_FREEINFERENCE_TOOL_NAME_TRANSLATION").lower()
     return FreeInferenceAdapter(FIConfig(
         translate_tool_names=enabled in {"1", "true", "yes", "on"},
     ))
 
 
 def _create_freeinference_staging() -> FreeInferenceStagingAdapter:
-    enabled = _stripped_env("FREEINFERENCE_TOOL_NAME_TRANSLATION").lower()
+    enabled = _stripped_env("LOCUS_FREEINFERENCE_TOOL_NAME_TRANSLATION").lower()
     return FreeInferenceStagingAdapter(FIConfig(
         translate_tool_names=enabled in {"1", "true", "yes", "on"},
     ))
