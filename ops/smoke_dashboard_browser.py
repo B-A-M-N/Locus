@@ -927,12 +927,31 @@ def main():
                         unsaved_policy["pending"] != unsaved_policy["afterPoll"] or
                         unsaved_policy["generation"] != unsaved_policy["afterGeneration"]):
                     raise RuntimeError(f"policy polling overwrote unsaved edits: {unsaved_policy!r}")
+                policy_rows = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=policies]').click(); const start = Date.now(); const poll = () => { const field = document.querySelector('#policy-fields input:not([type=checkbox])'); if (!field) { if (Date.now() - start > 5000) resolve(null); else setTimeout(poll, 50); return; } const host = document.querySelector('[data-policy-rows]'); const before = host.querySelectorAll('.policy-row').length; document.getElementById('policy-reload').click(); setTimeout(() => { const afterReload = host.querySelectorAll('.policy-row').length; document.querySelector('[data-policy-add]').click(); const added = host.querySelectorAll('.policy-row').length; const newRow = host.querySelector('.policy-row:last-child'); newRow.querySelector('[data-policy-key]').value = 'smoke-added-row'; setTimeout(() => { const afterPollAdd = host.querySelectorAll('.policy-row').length; const preservedAdd = [...host.querySelectorAll('.policy-row')].some((row) => row.querySelector('[data-policy-key]')?.value === 'smoke-added-row'); const removeButton = newRow.querySelectorAll('button'); removeButton[removeButton.length - 1].click(); const afterRemove = host.querySelectorAll('.policy-row').length; setTimeout(() => { const afterPollRemove = host.querySelectorAll('.policy-row').length; resolve({before, afterReload, added, afterPollAdd, preservedAdd, afterRemove, afterPollRemove}); }, 5600); }, 5600); }, 800); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 9)["result"].get("value")
+                if (not policy_rows or not policy_rows.get("preservedAdd") or
+                        policy_rows.get("added") != (policy_rows.get("afterReload") or 0) + 1 or
+                        policy_rows.get("afterPollAdd") != policy_rows.get("added") or
+                        policy_rows.get("afterRemove") != (policy_rows.get("added") or 0) - 1 or
+                        policy_rows.get("afterPollRemove") != policy_rows.get("afterRemove")):
+                    raise RuntimeError(f"policy Add/Remove polling preservation failed: {policy_rows!r}")
                 unsaved_credentials = _cdp(ws, "Runtime.evaluate", {
                     "expression": "new Promise(resolve => { document.querySelector('[data-view=credentials]').click(); const start = Date.now(); const poll = () => { const checkbox = document.querySelector('#client-key-environments input[name=environments]'); if (checkbox) { checkbox.checked = false; checkbox.dispatchEvent(new Event('change', {bubbles:true})); setTimeout(() => resolve({checked: checkbox.checked}), 5600); } else if (Date.now() - start > 5000) resolve(null); else setTimeout(poll, 50); }; poll(); })",
                     "awaitPromise": True, "returnByValue": True,
                 }, 9)["result"].get("value")
                 if not unsaved_credentials or unsaved_credentials["checked"]:
                     raise RuntimeError(f"credential polling overwrote an unsaved environment selection: {unsaved_credentials!r}")
+                stalled_state = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const initialFeed = document.getElementById('live-feed-label')?.textContent; window.__smokeEventSource?.close(); const start = Date.now(); const poll = () => { const feed = document.getElementById('live-feed-label')?.textContent; const telemetry = document.getElementById('telemetry-freshness-label')?.textContent; if (feed !== 'Live stream connected' && telemetry.startsWith('Telemetry current')) resolve({initialFeed, feed, telemetry}); else if (Date.now() - start > 16000) resolve({initialFeed, feed, telemetry}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 10)["result"].get("value")
+                if (not stalled_state or
+                        stalled_state.get("initialFeed") != "Live stream connected" or
+                        stalled_state.get("feed") == "Live stream connected" or
+                        not stalled_state.get("telemetry", "").startswith("Telemetry current")):
+                    raise RuntimeError(f"stalled SSE was reported as connected via fallback polling: {stalled_state!r}")
                 upstream.shutdown()
                 upstream.server_close()
                 disconnect_state = _cdp(ws, "Runtime.evaluate", {
@@ -967,6 +986,8 @@ def main():
                                   "stale_age_state": stale_age_state,
                                   "stale_state": stale_state,
                                   "unsaved_policy": unsaved_policy,
+                                  "policy_rows": policy_rows,
+                                  "stalled_state": stalled_state,
                                   "unsaved_credentials": unsaved_credentials,
                                   "completed_once": completed_once,
                                   "mobile_navigation": navigation,

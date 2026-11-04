@@ -16,7 +16,7 @@
     authenticated: false, policyGeneration: null, policyDirty: false,
     clientKeyEnvDirty: false,
     liveSource: null, liveSnapshot: null, liveLastReceived: 0,
-    liveFeedConnected: false,
+    liveEventLastReceived: 0, liveFeedConnected: false,
     batchCursor: null, batchMore: false, batchPolicyGeneration: null,
   };
   const settingFields = [
@@ -206,6 +206,11 @@
   }
   function updateLiveConnectionLabels() {
     const age = state.liveLastReceived ? Date.now() - state.liveLastReceived : Infinity;
+    // SSE event freshness is tracked separately from HTTP fallback
+    // snapshot freshness (liveLastReceived). A successful poll must
+    // never make a stalled stream look connected.
+    const feedAge = state.liveEventLastReceived
+      ? Date.now() - state.liveEventLastReceived : Infinity;
     const gatewaySignal = $("gateway-connection-signal");
     const gatewayLabel = $("gateway-connection-label");
     if (state.liveSnapshot?.gateway_connected === true) {
@@ -220,10 +225,10 @@
     }
     const feedSignal = $("live-feed-signal");
     const feedLabel = $("live-feed-label");
-    if (state.liveFeedConnected && age <= 10000) {
+    if (state.liveFeedConnected && feedAge <= 10000) {
       feedSignal.className = "signal good";
       feedLabel.textContent = "Live stream connected";
-    } else if (age > 10000) {
+    } else if (feedAge > 10000) {
       feedSignal.className = "signal bad";
       feedLabel.textContent = "Live stream stale";
     } else {
@@ -247,10 +252,14 @@
         ? "Telemetry current · history gaps recorded" : "Telemetry current";
     } else { telemetrySignal.className = "signal unknown"; telemetryLabel.textContent = "Telemetry freshness unknown"; }
   }
-  function renderLiveSnapshot(snapshot) {
+  function renderLiveSnapshot(snapshot, viaEvent = false) {
     if (!snapshot || typeof snapshot !== "object") return;
     state.liveSnapshot = snapshot;
     state.liveLastReceived = Date.now();
+    // Only actual SSE snapshot events advance event freshness; HTTP
+    // fallback snapshots advance liveLastReceived above (telemetry
+    // freshness) but must not make the stream look connected.
+    if (viaEvent) state.liveEventLastReceived = state.liveLastReceived;
     document.documentElement.dataset.liveSequence = String(snapshot.sequence ?? "");
     document.documentElement.dataset.liveIndexedRequests = String(snapshot.telemetry?.indexed_requests ?? "");
     document.documentElement.dataset.liveCompletedRequests = String(snapshot.settled_history?.completed_requests ?? "");
@@ -299,7 +308,7 @@
       updateLiveConnectionLabels();
     };
     source.addEventListener("snapshot", (event) => {
-      try { renderLiveSnapshot(JSON.parse(event.data)); }
+      try { renderLiveSnapshot(JSON.parse(event.data), true); }
       catch (_) { state.liveFeedConnected = false; }
     });
     source.onerror = () => {
@@ -308,8 +317,12 @@
     };
   }
   async function pollLiveFallback() {
+    // Poll when SSE events are stale, not when fallback snapshots are
+    // fresh: a stalled stream must keep receiving fallback snapshots
+    // instead of being masked by its own last poll.
     if (!state.authenticated || (state.liveFeedConnected &&
-        Date.now() - state.liveLastReceived < 10000)) return;
+        state.liveEventLastReceived &&
+        Date.now() - state.liveEventLastReceived < 10000)) return;
     try {
       const response = await fetch("/api/live", { cache: "no-store" });
       const snapshot = await response.json();
@@ -1586,7 +1599,13 @@
       const rows = document.createElement("div"); rows.className = "policy-rows"; rows.dataset.policyRows = name;
       const add = document.createElement("button"); add.type = "button"; add.className = "button secondary";
       add.dataset.policyAdd = name; add.textContent = "Add entry";
-      add.addEventListener("click", () => addPolicyRow(rows, type, "", ""));
+      // User-initiated Add marks the form dirty so polling preserves
+      // the new row. Server-driven rendering (renderPolicyFields)
+      // calls addPolicyRow directly and must not mark dirty.
+      add.addEventListener("click", () => {
+        state.policyDirty = true;
+        addPolicyRow(rows, type, "", "");
+      });
       section.append(heading, note, rows, add);
       host.append(section);
     });
@@ -1654,7 +1673,11 @@
     }
     const remove = document.createElement("button");
     remove.type = "button"; remove.className = "button secondary"; remove.textContent = "Remove";
-    remove.addEventListener("click", () => { row.remove(); refreshPolicyCounts(); });
+    remove.addEventListener("click", () => {
+      // User-initiated Remove marks dirty; rendering never clicks.
+      state.policyDirty = true;
+      row.remove(); refreshPolicyCounts();
+    });
     row.append(remove);
     rows.append(row);
     refreshPolicyCounts();
@@ -2222,6 +2245,7 @@
   async function logout() {
     if (state.liveSource) { state.liveSource.close(); state.liveSource = null; }
     state.liveFeedConnected = false;
+    state.liveEventLastReceived = 0;
     clearIssuedClientKey();
     try { await fetch("/api/logout", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch (_) {}
     state.authenticated = false; $("login-gate").hidden = false; $("login-password").focus();
