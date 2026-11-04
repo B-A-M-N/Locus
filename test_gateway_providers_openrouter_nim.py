@@ -506,6 +506,107 @@ class TestNvidiaNimErrorClassification(unittest.TestCase):
 
 
 class TestOpenRouterStream(unittest.TestCase):
+    def responses_request(self, **overrides):
+        payload = overrides.pop("payload", {
+            "model": "stealth/crouton-alpha",
+            "input": "ping",
+        })
+        defaults = dict(endpoint="responses", model="stealth/crouton-alpha", payload=payload)
+        defaults.update(overrides)
+        return CanonicalRequest(**defaults)
+
+    def test_responses_native_passthrough_genuine_origin(self):
+        adapter = OpenRouterAdapter()
+        req = adapter.build_request(
+            self.responses_request(stream=True),
+            ProviderTarget(base_url="https://openrouter.ai/api/v1"),
+            CREDENTIAL,
+        )
+        self.assertEqual(req.method, "POST")
+        self.assertEqual(req.url, "https://openrouter.ai/api/v1/responses")
+        body = json.loads(req.body)
+        self.assertEqual(body["model"], "stealth/crouton-alpha")
+        self.assertEqual(body["input"], "ping")
+        self.assertTrue(body["stream"])
+
+    def test_responses_native_passthrough_compat_base(self):
+        adapter = OpenRouterAdapter()
+        req = adapter.build_request(
+            self.responses_request(),
+            ProviderTarget(base_url="https://openrouter.example"),
+            CREDENTIAL,
+        )
+        self.assertEqual(req.url, "https://openrouter.example/v1/responses")
+
+    def test_responses_free_only_refuses_unlisted_model(self):
+        adapter = OpenRouterAdapter(OpenRouterConfig(
+            free_only=True,
+            allowed_free_models=("stealth/crouton-alpha",),
+        ))
+        with self.assertRaises(AdapterCapabilitiesError):
+            adapter.build_request(
+                self.responses_request(payload={"model": "paid/model", "input": "x"}),
+                ProviderTarget(base_url="https://openrouter.ai/api/v1"),
+                CREDENTIAL,
+            )
+        ok = adapter.build_request(
+            self.responses_request(),
+            ProviderTarget(base_url="https://openrouter.ai/api/v1"),
+            CREDENTIAL,
+        )
+        self.assertEqual(ok.url, "https://openrouter.ai/api/v1/responses")
+
+    def test_responses_stream_text_tool_and_terminal(self):
+        adapter = OpenRouterAdapter()
+        def frame(event_type, payload):
+            return (
+                f"event: {event_type}\n"
+                f"data: {json.dumps(payload)}\n\n"
+            ).encode("utf-8")
+        chunks = [
+            frame("response.created", {"type": "response.created", "response": {"id": "r", "status": "in_progress"}}),
+            frame("response.output_text.delta", {"type": "response.output_text.delta", "delta": "OK"}),
+            frame("response.output_item.added", {"type": "response.output_item.added", "item": {"type": "function_call", "name": "write_file", "arguments": ""}}),
+            frame("response.completed", {"type": "response.completed", "response": {"id": "r", "status": "completed", "output": [], "usage": {"input_tokens": 5, "output_tokens": 3}}}),
+        ]
+        events = events_of(adapter, chunks)
+        self.assertTrue(any(e.kind == "text_delta" and e.text == "OK" for e in events))
+        self.assertTrue(any(e.kind == "tool_call_delta" and e.tool_name == "write_file" for e in events))
+        terminal = [e for e in events if e.kind == "terminal"]
+        self.assertEqual(len(terminal), 1)
+        self.assertFalse(terminal[0].incomplete)
+        self.assertEqual(terminal[0].terminal_kind, "response.completed")
+
+    def test_responses_stream_error_is_error_not_completion(self):
+        adapter = OpenRouterAdapter()
+        frame = (
+            "event: error\n"
+            f"data: {json.dumps({'type': 'error', 'error': {'message': 'boom'}})}\n\n"
+        ).encode("utf-8")
+        events = events_of(adapter, [frame])
+        self.assertTrue(any(e.kind == "error" for e in events))
+        self.assertEqual([e for e in events if e.kind == "terminal" and not e.incomplete], [])
+
+    def test_responses_usage_reported(self):
+        adapter = OpenRouterAdapter()
+        response = json_response(200, {
+            "id": "resp_1", "object": "response", "output": [],
+            "usage": {"input_tokens": 9, "output_tokens": 4},
+        })
+        usage = adapter.parse_usage(response, request_body=b"hello")
+        self.assertEqual(usage.input_tokens.value, 9)
+        self.assertEqual(usage.output_tokens.value, 4)
+
+    def test_chat_stream_still_terminates_on_done(self):
+        adapter = OpenRouterAdapter()
+        frame = json.dumps({
+            "choices": [{"delta": {"content": "hi"}, "finish_reason": None}],
+        })
+        events = events_of(adapter, sse(frame, "[DONE]"))
+        terminal = [e for e in events if e.kind == "terminal"]
+        self.assertEqual(len(terminal), 1)
+        self.assertFalse(terminal[0].incomplete)
+
     def test_mid_stream_error_frame_is_error_not_completion(self):
         adapter = OpenRouterAdapter()
         frame = json.dumps({

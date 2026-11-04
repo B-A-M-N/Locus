@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
-from typing import Dict, Mapping, Optional, Tuple
+from typing import Dict, Iterator, Mapping, Optional, Tuple
 
 from urllib.parse import urlsplit as _urlsplit
 
@@ -53,11 +53,16 @@ from gateway.providers.base import (
     ProviderResponse,
     ProviderTarget,
     ProviderUsage,
+    StreamEvent,
+    StreamEventKind,
+    TokenCount,
+    UsageProvenance,
     check_feature_request,
     decode_json_body,
     extract_retry_after,
     join_upstream_url,
     serialize_json,
+    usage_block_from,
 )
 from gateway.providers.openai_compatible import (
     OpenAICompatibleAdapter,
@@ -72,10 +77,23 @@ from gateway.security.headers import provider_extra_headers_allowed
 FREE_MODEL_ID_SUFFIX = ":free"
 
 CHAT_COMPLETIONS_PATH = "/chat/completions"
+RESPONSES_PATH = "/responses"
 MODELS_PATH = "/models"
 API_VERSION_SEGMENT = "/api/v1"
 DECISIONS_PATH = "/api/alpha/decisions"
 JEV_MODELS = frozenset({"typesafe/jev-1.14", "typesafe/jev-latest"})
+
+#: Responses-family terminal events (OpenAI Responses SSE vocabulary).
+#: OpenRouter serves native Responses at POST /api/v1/responses; the chat
+#: surface terminates on the shared ``data: [DONE]`` sentinel instead. Both
+#: vocabularies are declared together (dual family, as the FreeInference
+#: adapter does) so chat and responses streams each terminate on their own
+#: marker without either waiting for the other's.
+RESPONSES_TERMINAL_EVENTS = (
+    "response.completed",
+    "response.incomplete",
+    "response.failed",
+)
 
 
 def _normalize_jev_questions(raw):
@@ -203,18 +221,18 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
             return self._normalized_base(raw)
         return (raw or "").rstrip("/")
 
-    def _endpoint_paths(self, target: ProviderTarget) -> Tuple[str, str]:
-        """Return (chat_path, models_path) for the target's origin.
+    def _endpoint_paths(self, target: ProviderTarget) -> Tuple[str, str, str]:
+        """Return (chat_path, models_path, responses_path) for the target.
 
-        Genuine OpenRouter origins use ``/chat/completions`` + ``/models``
-        against the normalized ``.../api/v1`` base. Compatibility bases use
-        the parent OpenAI-compatible ``/v1/...`` paths against the base
-        verbatim.
+        Genuine OpenRouter origins use ``/chat/completions`` + ``/models`` +
+        ``/responses`` against the normalized ``.../api/v1`` base.
+        Compatibility bases use the parent OpenAI-compatible ``/v1/...``
+        paths against the base verbatim.
         """
         raw = target.base_url if target.base_url else self.config.base_url
         if self._is_openrouter_origin(raw):
-            return (CHAT_COMPLETIONS_PATH, MODELS_PATH)
-        return ("/v1/chat/completions", "/v1/models")
+            return (CHAT_COMPLETIONS_PATH, MODELS_PATH, RESPONSES_PATH)
+        return ("/v1/chat/completions", "/v1/models", "/v1/responses")
 
     # -- capabilities ----------------------------------------------------------
 
@@ -222,13 +240,22 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
         caps = super().capabilities()
         # dataclasses.replace produces the same record with this adapter's
         # endpoint path and context window (None: OpenRouter's window varies
-        # per model, so no provider-level window is advertised).
+        # per model, so no provider-level window is advertised). Terminal
+        # kinds are dual-family: chat ends on [DONE], responses ends on its
+        # typed terminal events; each stream terminates on its own marker.
         return dataclasses.replace(
             caps,
             provider=self.name,
             context_window=self.config.context_window,
-            extras={"endpoint_path": CHAT_COMPLETIONS_PATH},
+            stream_terminal_kinds=("data: [DONE]", *RESPONSES_TERMINAL_EVENTS),
+            extras={
+                "endpoint_path": CHAT_COMPLETIONS_PATH,
+                "responses_path": RESPONSES_PATH,
+            },
         )
+
+    def stream_terminal_kinds(self) -> Tuple[str, ...]:
+        return ("data: [DONE]", *RESPONSES_TERMINAL_EVENTS)
 
     # -- attribution -------------------------------------------------------------
 
@@ -311,7 +338,7 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
         check_feature_request(self.capabilities(), request)
         payload = dict(request.payload)
         base = self._effective_base(target)
-        chat_path, models_path = self._endpoint_paths(target)
+        chat_path, models_path, responses_path = self._endpoint_paths(target)
         if request.endpoint == "models":
             url = join_upstream_url(base, models_path)
             headers = self._headers(
@@ -357,6 +384,37 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
                 "POST", join_upstream_url(decisions_base, DECISIONS_PATH),
                 headers, body,
             )
+        if request.endpoint == "responses":
+            # Native Responses passthrough: OpenRouter serves
+            # POST /api/v1/responses with the OpenAI Responses payload
+            # verbatim. No chat translation is performed; the caller's
+            # input/tools/stream fields ride through unchanged.
+            if not payload:
+                raise AdapterCapabilitiesError(
+                    f"{self.name}: responses request carries no serializable payload"
+                )
+            self.check_free_only_policy(
+                str(payload.get("model", "") or request.model or "")
+            )
+            if request.model and "model" not in payload:
+                payload["model"] = request.model
+            if request.stream:
+                payload["stream"] = True
+            if request.tools and not self.config.supports_tools:
+                raise AdapterCapabilitiesError(
+                    f"{self.name}: cannot preserve tool calling", feature="tools"
+                )
+            if request.response_format and "text" not in payload:
+                # Responses shape: text.format replaces chat response_format.
+                payload["text"] = {"format": dict(request.response_format)}
+            body = serialize_json(payload)
+            headers = self._headers(
+                target, credential, body=body,
+                client_headers=request.client_headers,
+            )
+            return ProviderRequest(
+                "POST", join_upstream_url(base, responses_path), headers, body
+            )
         if request.endpoint not in {"chat", "completion"}:
             raise AdapterCapabilitiesError(
                 f"{self.name}: unsupported endpoint intent {request.endpoint!r}"
@@ -388,6 +446,147 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
             client_headers=request.client_headers,
         )
         return ProviderRequest("POST", url, headers, body)
+
+    # -- streaming -----------------------------------------------------------
+
+    def _interpret_frame(
+        self, decoded: Dict, state: Dict
+    ) -> Iterator[StreamEvent]:
+        """Dual-family frame interpretation.
+
+        Responses frames (typed ``response.*`` events) are interpreted with
+        the Responses vocabulary; everything else delegates to the parent
+        chat-completions parser. Raw bytes are relayed by the gateway
+        regardless — this only drives terminal/usage/tool evidence.
+        """
+        payload = decoded.get("json", decoded)
+        event_type = ""
+        if isinstance(payload, dict):
+            event_type = str(payload.get("type") or decoded.get("event") or "")
+        is_responses = (
+            event_type.startswith("response.")
+            or bool(decoded.get("event"))
+            and str(decoded.get("event") or "").startswith("response.")
+        )
+        if not is_responses:
+            yield from super()._interpret_frame(decoded, state)
+            return
+        if event_type in RESPONSES_TERMINAL_EVENTS:
+            response = payload.get("response") if isinstance(payload, dict) else None
+            usage = None
+            finish = ""
+            incomplete_reason = ""
+            if isinstance(response, dict):
+                usage_node = response.get("usage")
+                if isinstance(usage_node, dict):
+                    usage = self._responses_usage(usage_node)
+                status = str(response.get("status") or "")
+                finish = "incomplete" if event_type == "response.incomplete" else status
+                if event_type == "response.incomplete":
+                    details = response.get("incomplete_details")
+                    reason = details.get("reason") if isinstance(details, dict) else ""
+                    incomplete_reason = (
+                        str(reason)
+                        if reason in {"max_output_tokens", "content_filter"}
+                        else "unknown"
+                    )
+            if usage is not None:
+                yield StreamEvent(kind=StreamEventKind.USAGE, usage=usage)
+            yield StreamEvent(
+                kind=StreamEventKind.TERMINAL,
+                terminal_kind=event_type,
+                finish_reason=finish,
+                incomplete=(event_type in {"response.failed", "response.incomplete"}),
+                detail=incomplete_reason,
+            )
+            return
+        if event_type == "response.output_text.delta":
+            delta = payload.get("delta")
+            if isinstance(delta, str) and delta:
+                yield StreamEvent(kind=StreamEventKind.TEXT_DELTA, text=delta)
+            return
+        if event_type == "response.reasoning_summary_text.delta":
+            delta = payload.get("delta")
+            if isinstance(delta, str) and delta:
+                yield StreamEvent(kind=StreamEventKind.REASONING_DELTA, text=delta)
+            return
+        if event_type == "response.output_item.added":
+            item = payload.get("item")
+            if isinstance(item, dict) and item.get("type") in {
+                "function_call", "custom_tool_call"
+            }:
+                yield StreamEvent(
+                    kind=StreamEventKind.TOOL_CALL_DELTA,
+                    tool_name=str(item.get("name") or ""),
+                    tool_arguments=str(item.get("arguments") or ""),
+                )
+            return
+        if event_type == "error" or (isinstance(payload, dict) and payload.get("error") is not None):
+            error = payload.get("error")
+            message = str(error.get("message") or "") if isinstance(error, dict) else event_type
+            yield StreamEvent(
+                kind=StreamEventKind.ERROR,
+                error=ProviderError(
+                    kind=ProviderErrorKind.PROTOCOL_VIOLATION,
+                    message=message or "in-stream error event",
+                ),
+            )
+
+    @staticmethod
+    def _responses_usage(node: Dict) -> Optional[ProviderUsage]:
+        input_value = node.get("input_tokens", node.get("prompt_tokens"))
+        output_value = node.get("output_tokens", node.get("completion_tokens"))
+        if not isinstance(input_value, int) and not isinstance(output_value, int):
+            return None
+        from gateway.usage import normalize_cache_telemetry
+
+        cache = normalize_cache_telemetry(node, provider="openrouter")
+        cached = cache.read_tokens
+        return ProviderUsage(
+            input_tokens=(
+                TokenCount(int(input_value), UsageProvenance.REPORTED)
+                if isinstance(input_value, int) and not isinstance(input_value, bool)
+                else None
+            ),
+            output_tokens=(
+                TokenCount(int(output_value), UsageProvenance.REPORTED)
+                if isinstance(output_value, int) and not isinstance(output_value, bool)
+                else None
+            ),
+            cached_input_tokens=(
+                TokenCount(cached, UsageProvenance.REPORTED) if cached is not None else None
+            ),
+            cache_read_tokens=(
+                TokenCount(cached, UsageProvenance.REPORTED) if cached is not None else None
+            ),
+            cache_write_tokens=(
+                TokenCount(cache.write_tokens, UsageProvenance.REPORTED)
+                if cache.write_tokens is not None else None
+            ),
+            cache_telemetry=cache,
+            raw=dict(node),
+        )
+
+    def parse_usage(
+        self,
+        response: ProviderResponse,
+        *,
+        request: Optional[CanonicalRequest] = None,
+        request_body: bytes = b"",
+    ) -> ProviderUsage:
+        # Responses usage uses input/output_tokens; chat uses
+        # prompt/completion_tokens. Parent handles chat; Responses-shaped
+        # usage is reported natively here instead of estimated.
+        usage = usage_block_from(response)
+        if isinstance(usage, dict) and (
+            "input_tokens" in usage or "output_tokens" in usage
+        ):
+            parsed = self._responses_usage(usage)
+            if parsed is not None:
+                return parsed
+        return super().parse_usage(
+            response, request=request, request_body=request_body
+        )
 
     # -- errors -----------------------------------------------------------------------
 
