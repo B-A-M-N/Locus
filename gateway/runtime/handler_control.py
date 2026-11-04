@@ -795,7 +795,7 @@ class GatewayControlMixin:
             if not isinstance(payload, dict):
                 raise ValueError("request body must be an object")
             if action == "create":
-                if set(payload) - {"name", "environments"} \
+                if set(payload) - {"name", "environments", "applications"} \
                         or not isinstance(payload.get("name"), str):
                     raise ValueError("name and optional environments are required")
                 environments = payload.get(
@@ -803,16 +803,27 @@ class GatewayControlMixin:
                 if not isinstance(environments, list) or any(
                         not isinstance(item, str) for item in environments):
                     raise ValueError("environments must be a list of route names")
+                applications = payload.get("applications")
+                if applications is not None:
+                    if (not isinstance(applications, list)
+                            or not applications
+                            or any(not isinstance(item, str)
+                                   for item in applications)):
+                        raise ValueError(
+                            "applications must be a list of client names")
+                    if len(set(applications)) != len(applications):
+                        raise ValueError("duplicate application name")
                 name = payload["name"]
                 from gateway.security.client_key_policy import (
                     application_key_grant_error,
                 )
                 grant_error = application_key_grant_error(
-                    config, name, environments)
+                    config, name, environments, applications or ())
                 if grant_error:
                     raise ValueError(grant_error)
                 key, secret = store.create(
-                    name, environments, config.production_environments)
+                    name, environments, config.production_environments,
+                    applications)
             elif action == "rotate":
                 if set(payload) != {"name"} or not isinstance(payload.get("name"), str):
                     raise ValueError("name is required")
@@ -825,7 +836,8 @@ class GatewayControlMixin:
                     application_key_grant_error,
                 )
                 grant_error = application_key_grant_error(
-                    config, payload["name"], active_key.environments)
+                    config, payload["name"], active_key.environments,
+                    active_key.applications)
                 if grant_error:
                     raise ValueError(grant_error)
                 key, secret = store.rotate(

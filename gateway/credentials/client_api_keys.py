@@ -48,12 +48,32 @@ class ClientAPIKey:
     revoked_at: Optional[float] = None
     created_by: str = "dashboard"
     revoked_by: Optional[str] = None
+    # The applications this credential serves. An APPLICATION credential
+    # serves exactly one: ``applications == (name,)``, and its principal and
+    # quota bucket are its own. A SHARED credential serves several
+    # applications from ONE secret, so it resolves to ONE shared principal and
+    # ONE shared quota bucket keyed by ``name`` -- the shared identity -- and
+    # is managed independently of the application credentials it fronts.
+    applications: Tuple[str, ...] = ()
+
+    @property
+    def shared(self) -> bool:
+        """Whether this credential is shared across several applications.
+
+        An APPLICATION credential serves exactly the client named ``name``,
+        so its application set is ``(name,)``. A SHARED credential owns its
+        own identity and fronts other applications, so its identity is not
+        among them.
+        """
+        return tuple(self.applications) != (self.name,)
 
     def public_dict(self) -> dict:
         return {
             "key_id": self.key_id,
             "name": self.name,
             "environments": list(self.environments),
+            "applications": list(self.applications),
+            "shared": self.shared,
             "created_at": self.created_at,
             "revoked": self.revoked_at is not None,
             "revoked_at": self.revoked_at,
@@ -153,10 +173,16 @@ class ClientAPIKeyStore:
                     created_by=str(raw.get("created_by", "dashboard")),
                     revoked_by=(str(raw["revoked_by"])
                                 if raw.get("revoked_by") is not None else None),
+                    applications=tuple(str(v) for v in raw.get(
+                        "applications", (raw["name"],))),
                 )
                 if not re.fullmatch(r"[0-9a-f]{32}", key.key_id) \
                         or not _valid_client_name(key.name) \
                         or len(key.verifier) != 128 or not key.environments:
+                    raise ValueError
+                if not key.applications or any(
+                        not _valid_client_name(application)
+                        for application in key.applications):
                     raise ValueError
                 if key.key_id in records:
                     raise ValueError
@@ -242,10 +268,25 @@ class ClientAPIKeyStore:
             return self._cache_records
 
     def create(self, name: str, environments: Iterable[str],
-               production_environments: Iterable[str]) -> tuple[ClientAPIKey, str]:
+               production_environments: Iterable[str],
+               applications: Optional[Iterable[str]] = None
+               ) -> tuple[ClientAPIKey, str]:
+        """Issue a credential for one application, or for several.
+
+        With no ``applications`` this is an APPLICATION credential: it serves
+        exactly the client named ``name``, with its own principal, quota
+        bucket, audit identity, revocation and rotation.
+
+        With several ``applications`` this is a SHARED credential: ONE secret
+        is accepted for all of them and resolves to ONE shared principal and
+        ONE shared quota bucket keyed by ``name``. The shared credential is
+        managed independently of the application credentials it fronts, so
+        revoking or rotating it never touches those application credentials.
+        """
         if not isinstance(name, str) or not _valid_client_name(name):
             raise ClientAPIKeyError("invalid client name")
         scope = self._scope(environments, production_environments)
+        served = self._applications(name, applications)
         with self._thread_lock:
             fd = self._lock()
             try:
@@ -254,10 +295,44 @@ class ClientAPIKeyStore:
                        for k in records.values()):
                     raise ClientAPIKeyError(
                         "an active key already exists for this client; rotate it")
-                return self._insert(records, name, scope)
+                return self._insert(records, name, scope, served)
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
+
+    @staticmethod
+    def _applications(name: str,
+                      applications: Optional[Iterable[str]]) -> Tuple[str, ...]:
+        """Validate the applications a credential serves.
+
+        An APPLICATION credential serves exactly the client named ``name``.
+        A SHARED credential names the applications it fronts, and its OWN
+        name is the shared identity that owns the one shared principal and
+        the one shared quota bucket. The shared identity must therefore
+        differ from every application it serves: otherwise the shared
+        credential and that application's own credential would claim the same
+        principal, and revoking one would silently revoke the other.
+        """
+        if applications is None:
+            return (name,)
+        if isinstance(applications, (str, bytes)):
+            raise ClientAPIKeyError(
+                "applications must be a list of client names")
+        served = [value for value in applications if isinstance(value, str)]
+        if len(served) != len(list(applications)):
+            raise ClientAPIKeyError("applications must contain client names")
+        if not served:
+            raise ClientAPIKeyError(
+                "a shared credential must serve at least one application")
+        if any(not _valid_client_name(application) for application in served):
+            raise ClientAPIKeyError("invalid application name")
+        if len(set(served)) != len(served):
+            raise ClientAPIKeyError("duplicate application name")
+        if name in served:
+            raise ClientAPIKeyError(
+                "a shared credential identity must differ from the "
+                "applications it serves")
+        return tuple(sorted(served))
 
     def rotate(self, name: str, production_environments: Iterable[str]
                ) -> tuple[ClientAPIKey, str]:
@@ -274,7 +349,7 @@ class ClientAPIKeyStore:
                 records[active[0].key_id] = ClientAPIKey(
                     **{**asdict(active[0]), "revoked_at": revoked_at,
                        "revoked_by": "dashboard"})
-                return self._insert(records, name, scope)
+                return self._insert(records, name, scope, active[0].applications)
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 os.close(fd)
@@ -299,14 +374,16 @@ class ClientAPIKeyStore:
                 os.close(fd)
 
     def _insert(self, records: Dict[str, ClientAPIKey], name: str,
-                scope: Tuple[str, ...]) -> tuple[ClientAPIKey, str]:
+                scope: Tuple[str, ...],
+                applications: Tuple[str, ...] = ()) -> tuple[ClientAPIKey, str]:
         if len(records) >= _MAX_KEY_RECORDS:
             raise ClientAPIKeyError("client API key store has reached its record limit")
         key_id = uuid.uuid4().hex
         secret = _new_secret(key_id)
         key = ClientAPIKey(key_id, name,
                            _verifier(secret, secrets.token_bytes(32)),
-                           scope, time.time())
+                           scope, time.time(),
+                           applications=applications or (name,))
         records[key_id] = key
         self._write(records)
         return key, secret

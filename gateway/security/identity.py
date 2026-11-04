@@ -311,7 +311,8 @@ class RequestIdentity:
                     application_key_grant_error,
                 )
                 grant_error = application_key_grant_error(
-                    effective, credential.name, client_key.environments)
+                    effective, credential.name, client_key.environments,
+                    client_key.applications)
                 if grant_error:
                     raise AuthorizationDenied(
                         "application key no longer has its required client grants")
