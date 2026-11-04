@@ -95,6 +95,29 @@ class PrecommitController(PrecommitClassificationMixin):
                 except Exception:
                     pass
             raise
+        # Tool-name translation runs on the bytes that are about to be
+        # written, not only on post-release tail chunks. The gate commonly
+        # releases ON tool-call evidence, and the frame carrying that
+        # evidence sits inside this held window: skipping translation here
+        # would deliver the alias to the client for exactly the frames the
+        # feature exists to fix. The translator is request-scoped and owns
+        # the SSE carry buffer, so the live relay resumes from the same
+        # position and no byte is translated twice.
+        if out:
+            try:
+                from gateway.providers.tool_name_streaming import (
+                    streaming_translator_for,
+                )
+                adapter = getattr(
+                    self.context.handler, "_route_adapter", lambda: None)()
+                stream_translator = streaming_translator_for(adapter, state)
+                if stream_translator is not None:
+                    out = stream_translator.feed(out)
+            except Exception as exc:
+                state["precommit_error"] = (
+                    "tool_name_translation: %s: %s"
+                    % (type(exc).__name__, exc))
+                raise
         return out or b""
 
     def write_precommit_redacted(self, out: bytes) -> None:

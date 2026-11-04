@@ -108,12 +108,14 @@ def deliver_attempt_response(context: AttemptDeliverySession, *, attempt_id: str
             views.record_stream_closed, state["stream_view_id"])
         state["stream_view_id"] = ""
     tail = redactor.flush()
-    # Flush the tool-name translator if present
+    # Flush the tool-name translator if present. The redactor's retained tail
+    # is LATER in the stream than any frame the tool-name translator is still
+    # holding, so it must be fed through that translator first; flushing the
+    # carry before it would reorder bytes on the wire.
     stream_translator = state.get("_tool_name_stream_translator")
     if stream_translator is not None:
-        tool_tail = stream_translator.flush()
-        if tool_tail:
-            tail = (tail or b"") + tool_tail
+        lead = stream_translator.feed(tail) if tail else b""
+        tail = (lead or b"") + stream_translator.flush()
     if tail and state["headers_sent"]:
         context.wire_writer.write_stream_bytes(tail)
     # Any bytes left here never formed a complete SSE event (including

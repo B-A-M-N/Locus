@@ -444,33 +444,77 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
     def _apply_tool_name_translation(
         self, payload: Dict[str, Any]
     ) -> Tuple[Dict[str, Any], Optional[Any]]:
-        """Apply provider-safe aliases at the FI request boundary."""
+        """Apply provider-safe aliases at the FI request boundary.
+
+        A tool definition's function name lives in one of two places: the flat
+        shape (Responses-style, ``tools[].name``) or the chat.completions
+        nested shape (``tools[].function.name``). Both are registered and
+        aliased.
+
+        A flattened namespace entry that carries NO ``type`` field is still a
+        function definition whose name must be legalized: flattening
+        deliberately preserves the absence of ``type``, so requiring
+        ``type == "function"`` would forward the dotted name to a strict
+        upstream and get a guaranteed HTTP 400 with no error surfaced.
+        Entries that are already provider-legal and declare no type keep their
+        exact spelling on the wire.
+        """
         from gateway.providers.tool_names import ToolNameTranslator
 
         translator = ToolNameTranslator()
+
+        def definition_name_slots(tool: Any):
+            """Return (container, name) pairs for a tool definition's names.
+
+            Returns an empty tuple for non-function tool containers (built-in
+            tools such as web_search or file_search carry no function name).
+            """
+            if not isinstance(tool, dict):
+                return ()
+            kind = tool.get("type")
+            if kind not in (None, "function"):
+                return ()
+            slots = []
+            func = tool.get("function")
+            if isinstance(func, dict) and isinstance(func.get("name"), str):
+                slots.append(("function", func["name"]))
+            if isinstance(tool.get("name"), str):
+                slots.append(("name", tool["name"]))
+            return tuple(slots)
+
         tools = payload.get("tools")
         if isinstance(tools, list):
             for tool in tools:
-                if isinstance(tool, dict) and tool.get("type") == "function":
-                    name = tool.get("name")
-                    if isinstance(name, str) and name:
-                        translator.add_canonical(name)
+                for _container, name in definition_name_slots(tool):
+                    if not name:
+                        continue
+                    # Register every function name, including an
+                    # already-legal typeless one: the identity mapping emits
+                    # the same bytes but keeps collision detection honest
+                    # when another tool aliases onto that spelling.
+                    translator.add_canonical(name)
         if not translator.has_translations():
             return payload, None
 
         def alias(name):
             return translator.get_alias(name) if isinstance(name, str) else name
 
+        def translate_definition(tool: Any) -> Any:
+            if not isinstance(tool, dict):
+                return tool
+            if tool.get("type") not in (None, "function"):
+                return tool
+            updated = dict(tool)
+            func = tool.get("function")
+            if isinstance(func, dict) and isinstance(func.get("name"), str):
+                updated["function"] = {**func, "name": alias(func["name"])}
+            if isinstance(tool.get("name"), str):
+                updated["name"] = alias(tool["name"])
+            return updated
+
         result = dict(payload)
         if isinstance(tools, list):
-            result["tools"] = [
-                ({**tool, "name": alias(tool.get("name"))}
-                 if isinstance(tool, dict)
-                 and tool.get("type") == "function"
-                 and isinstance(tool.get("name"), str)
-                 else tool)
-                for tool in tools
-            ]
+            result["tools"] = [translate_definition(tool) for tool in tools]
 
         tool_choice = payload.get("tool_choice")
         if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
@@ -491,7 +535,13 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
             for msg in messages:
                 if isinstance(msg, dict):
                     mapped = dict(msg)
-                    if isinstance(msg.get("name"), str):
+                    # A chat message's "name" is a participant/display name
+                    # for every role except "tool"/"function", where it
+                    # denotes the tool function the message answers. Only
+                    # the latter may be aliased: a user display name that
+                    # happens to equal an alias is not a tool name.
+                    if (isinstance(msg.get("name"), str)
+                            and msg.get("role") in ("tool", "function")):
                         mapped["name"] = alias(msg["name"])
                     tool_calls = msg.get("tool_calls")
                     if isinstance(tool_calls, list):
@@ -514,7 +564,7 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
             result["input"] = [
                 ({**item, "name": alias(item.get("name"))}
                  if isinstance(item, dict)
-                 and item.get("type") == "function_call"
+                 and item.get("type") in ("function_call", "custom_tool_call")
                  and isinstance(item.get("name"), str)
                  else item)
                 for item in input_items

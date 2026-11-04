@@ -70,6 +70,10 @@ def report_attempt_headers(context: HeaderPhaseContext, status: int,
     state["precommit_scanned_frames"] = None
     state["precommit_scan_terminal"] = None
     state["precommit_scan_progress"] = False
+    # The streaming tool-name translator owns a per-stream carry buffer: a
+    # retry must never reuse a prior attempt's translator (its buffer holds
+    # bytes from a stream that never reached this client).
+    state["_tool_name_stream_translator"] = None
     # A stale watchdog from a prior attempt must never touch this
     # one's fresh window: the generation token invalidates it.
     # Cancel the old timer; a fire already past the check carries
