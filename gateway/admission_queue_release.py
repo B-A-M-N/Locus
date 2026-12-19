@@ -22,6 +22,11 @@ class AdmissionQueueReleaseMixin:
         """
         released_shared_budget = None
         with self._condition:
+            if ticket is not None:
+                client = client or getattr(ticket, "_client", "")
+                model = model or getattr(ticket, "_model", "")
+                if hasattr(ticket, "_priority"):
+                    priority = getattr(ticket, "_priority")
             recovery_probe_route = None
             recovery_probe_before = None
             recovery_probe_reason_before = ""
@@ -31,7 +36,17 @@ class AdmissionQueueReleaseMixin:
                     self._accounting_anomalies += 1
                     return
                 if getattr(ticket, "_recovery_probe", False):
-                    recovery_probe_route = self._route(model)
+                    target_k = getattr(ticket, "_budget_target_key", None)
+                    target_ep = getattr(ticket, "_budget_endpoint", None)
+                    target_prov = getattr(ticket, "_budget_provider", None)
+                    target_acc = getattr(ticket, "_budget_account", None)
+                    recovery_probe_route = self._route(
+                        model,
+                        target_key=target_k,
+                        endpoint=target_ep,
+                        provider=target_prov,
+                        account=target_acc,
+                    )
                     recovery_probe_before = (
                         recovery_probe_route.half_open_probes)
                     recovery_probe_reason_before = (
@@ -144,21 +159,8 @@ class AdmissionQueueReleaseMixin:
                 released_shared_budget._record_wakeup_failure()
 
     def _record_client_total(self, client: str) -> None:
-        """Record one historical request for a client, keeping the dict bounded.
-
-        Historical totals are statistics rather than admission state, so they may
-        be evicted once the dictionary reaches ``max_client_history``; evicted
-        identities are folded into an aggregate bucket so the recorded totals
-        still reconcile. Global request totals (``_total_requests``) stay exact.
-        """
-        history = self._client_total
-        if client not in history and len(history) >= self.config.max_client_history:
-            victim = next((key for key in history if key != self.OTHER_CLIENT), None)
-            if victim is not None:
-                history[self.OTHER_CLIENT] = (
-                    history.get(self.OTHER_CLIENT, 0) + history.pop(victim)
-                )
-        history[client] = history.get(client, 0) + 1
+        """Compatibility callback for the bounded historical-totals owner."""
+        self._client_totals.record(client)
 
     def _try_admit_next(self):
         """Try to admit the next queued request."""
@@ -168,6 +170,13 @@ class AdmissionQueueReleaseMixin:
         # slot for a request that has not reached the provider yet.
         if self._shutdown or self._draining or is_gateway_draining():
             return
+        planner = getattr(self, "_capacity_planner", None)
+        if planner is not None:
+            # Existing queued demand is a natural bounded reconciliation point:
+            # an expired, unqualified experiment must not leave this queue
+            # stranded at its candidate limit. The planner remains the sole
+            # learned-target mutation owner.
+            planner.expire_due_experiments(self, lock_held=True)
         if not self._queue:
             return
 
@@ -179,35 +188,40 @@ class AdmissionQueueReleaseMixin:
 
         # Find the highest-priority eligible class, then rotate clients within
         # that class so one busy terminal cannot monopolize the model queue.
-        eligible = [
-            (i, item) for i, item in enumerate(self._queue)
-            if self._can_admit(item[1], item[2], item[3], item[0])
-        ]
-        if not eligible:
-            return
         now = self._clock()
-        effective_priority = lambda item: max(
-            0,
-            int(item[2]) - int(max(
-                0.0, now - float(getattr(item[0], "_queued_monotonic", now))
-            ) / PRIORITY_AGING_SECONDS),
-        )
-        best_priority = min(effective_priority(item[1]) for item in eligible)
-        candidates = [
-            (i, item) for i, item in eligible
-            if effective_priority(item) == best_priority
-        ]
+        best_priority = None
         clients = []
-        for _, item in candidates:
-            if item[1] not in clients:
-                clients.append(item[1])
+        client_positions = {}
+        first_index_by_client = {}
+        for index, item in enumerate(self._queue):
+            entry, client, priority, model = item
+            if not self._can_admit(client, priority, model, entry):
+                continue
+            effective = max(
+                0,
+                int(priority) - int(max(
+                    0.0, now - float(getattr(
+                        entry, "_queued_monotonic", now
+                    ))
+                ) / PRIORITY_AGING_SECONDS),
+            )
+            if best_priority is None or effective < best_priority:
+                best_priority = effective
+                clients.clear()
+                client_positions.clear()
+                first_index_by_client.clear()
+            if (effective == best_priority
+                    and client not in client_positions):
+                client_positions[client] = len(clients)
+                clients.append(client)
+                first_index_by_client[client] = index
+        if best_priority is None:
+            return
         cursor = self._fair_cursor.get(best_priority, "")
-        if cursor in clients:
-            start = (clients.index(cursor) + 1) % len(clients)
-            clients = clients[start:] + clients[:start]
-        selected_client = clients[0]
-        best_idx, _ = next((i, item) for i, item in candidates
-                           if item[1] == selected_client)
+        start = ((client_positions[cursor] + 1) % len(clients)
+                 if cursor in client_positions else 0)
+        selected_client = clients[start]
+        best_idx = first_index_by_client[selected_client]
         self._fair_cursor[best_priority] = selected_client
 
         if best_idx < 0:

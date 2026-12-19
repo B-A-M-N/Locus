@@ -4,6 +4,11 @@ from __future__ import annotations
 import os
 from typing import Any, Optional
 
+from gateway.admission_adaptive_profiles import AdaptiveTargetProfile
+from gateway.context.preservation import (
+    CachePreservationController,
+    CachePreservationPolicy,
+)
 from gateway.environment import gateway_env
 from gateway.runtime.context import (
     RuntimeGeneration, discard_candidate_handles,
@@ -70,6 +75,20 @@ def build_generation(
     config = freeze_config(config)
     environments = dict(resolve_environments(config))
     controllers = build_controllers_for_config(config)
+    # Native batch executor authority: installed ONLY when the operator
+    # allowlists native providers (LOCUS_BATCH_NATIVE_PROVIDERS). Empty
+    # allowlist (default) -> no authority -> native dispatch stays off
+    # and handler executor construction fails closed. Carried on the
+    # dedicated RuntimeGeneration field (never in controllers, which
+    # must stay AdmissionController-only).
+    _batch_executor_authority = None
+    _native_providers = tuple(
+        getattr(config, "batch_native_providers", ()) or ())
+    if _native_providers:
+        from gateway.batch.store import BatchExecutorAuthority
+        _batch_executor_authority = BatchExecutorAuthority(
+            executor_id="native-batch-executor",
+            generation=int(generation_number))
 
     principal_resolver = _build_principal_resolver(config)
     # C2-01: non-replay of uncertain execution (UNCERTAIN-instead-of-replay)
@@ -164,11 +183,16 @@ def build_generation(
     uncertain_attempts: Any = ()
     try:
         model_router = _build_model_router(config)
+        if model_router is not None and hasattr(model_router, "_registry"):
+            for controller in controllers.values():
+                if hasattr(controller, "reconcile_scope_targets"):
+                    controller.reconcile_scope_targets(model_router._registry)
         # Declared-catalog references are validated here, not at first use:
         # a dangling provider/account/environment must reject the candidate
         # instead of routing half-configured. Provider adapters install onto
         # the generation fresh every build (never inherited).
-        _validate_declared_spec_references(config, environments)
+        _validate_declared_spec_references(
+            config, environments, credential_manager=credential_manager)
         provider_bindings = _compile_declared_provider_bindings(config)
 
         shared_budget = getattr(previous, "shared_budget", None)
@@ -258,6 +282,49 @@ def build_generation(
         _transport_snapshot, "allow_upstream_connection_reuse", False))
     _reuse_providers = tuple(getattr(
         _transport_snapshot, "upstream_connection_reuse_providers", ()) or ())
+    # The PHYSICAL capacity authority mode is pinned into the
+    # generation at build time.
+    #
+    # The native batch path must be admitted by the SAME authority that
+    # enforces the physical ceilings, so the mode must be a property of
+    # the INSTALLED generation, not of the process's current global
+    # configuration: a reload must never slide the authority under a
+    # generation that is already serving.
+    from gateway.runtime.capacity_authority import (
+        configured_default_mode as _configured_default_mode,
+    )
+    # Candidate config validation owns rejection. Do not swallow an invalid
+    # authority setting and publish a generation with an ambiguous mode.
+    _capacity_mode = _configured_default_mode(config)
+    _transport_backend = str(getattr(config, "transport_backend", "python") or "python").strip().lower()
+    if _transport_backend not in {"python", "vector", "shadow"}:
+        raise ValueError(f"unsupported transport_backend {_transport_backend!r}")
+    _vector_socket = str(getattr(config, "vector_transport_socket", "") or "")
+    _vector_uid = getattr(config, "vector_transport_expected_uid", None)
+    _cache_opt_mode = str(getattr(config, "cache_optimization_mode", "observe") or "observe").strip().lower()
+    if _cache_opt_mode not in {"disabled", "observe", "advisory", "active"}:
+        raise ValueError(f"unsupported cache_optimization_mode {_cache_opt_mode!r}")
+    _cache_opt_obj = str(getattr(config, "cache_optimization_objective", "balanced") or "balanced").strip().lower()
+    if _cache_opt_obj not in {"throughput", "latency", "economy", "balanced"}:
+        raise ValueError(f"unsupported cache_optimization_objective {_cache_opt_obj!r}")
+    _cache_pres_enabled = bool(getattr(config, "cache_preservation_enabled", False))
+    # LOC-R32-006: Construct bounded CachePreservationController as generation owner
+    # (disabled by default until explicitly enabled and qualified).
+    _preservation_controller = CachePreservationController(
+        policy=CachePreservationPolicy(enabled=_cache_pres_enabled),
+    )
+    # LOC-R32-013 / R32-021: Validate configured adaptive_target_profiles fail-closed.
+    _raw_profiles = getattr(config, "adaptive_target_profiles", None) or {}
+    if _raw_profiles:
+        if not isinstance(_raw_profiles, dict):
+            raise ValueError("adaptive_target_profiles must be a mapping")
+        for _pk, _pv in _raw_profiles.items():
+            if isinstance(_pv, AdaptiveTargetProfile):
+                continue
+            if isinstance(_pv, dict):
+                AdaptiveTargetProfile(**_pv)
+            else:
+                raise ValueError(f"invalid adaptive_target_profile for {_pk!r}")
     return RuntimeGeneration(
         generation=generation_number,
         config=config,
@@ -280,7 +347,16 @@ def build_generation(
         transport_allow_insecure_auth=_allow_insecure,
         transport_allow_connection_reuse=_allow_reuse,
         transport_connection_reuse_providers=_reuse_providers,
+        transport_backend=_transport_backend,
+        vector_transport_socket=_vector_socket,
+        vector_transport_expected_uid=_vector_uid,
+        cache_optimization_mode=_cache_opt_mode,
+        cache_optimization_objective=_cache_opt_obj,
+        cache_preservation_enabled=_cache_pres_enabled,
+        preservation_controller=_preservation_controller,
         coordinator_execute=coordinator_execute,
+        batch_executor_authority=_batch_executor_authority,
         source=source,
         base_generation=base_generation,
+        capacity_mode=_capacity_mode,
     )

@@ -127,11 +127,19 @@ def streaming_translator_for(
             translator = candidate
     if translator is None or not translator.has_translations():
         return None
-    existing = state.get("_tool_name_stream_translator")
+    get_owned = getattr(state, "tool_name_stream_translator", None)
+    if callable(get_owned):
+        existing = get_owned()
+    else:
+        existing = state.get("_tool_name_stream_translator")
     if existing is not None:
         return existing
     stream_translator = StreamingToolNameTranslator(translator)
-    state["_tool_name_stream_translator"] = stream_translator
+    set_owned = getattr(state, "set_tool_name_stream_translator", None)
+    if callable(set_owned):
+        set_owned(stream_translator)
+    else:
+        state["_tool_name_stream_translator"] = stream_translator
     return stream_translator
 
 

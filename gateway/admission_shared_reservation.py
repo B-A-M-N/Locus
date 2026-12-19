@@ -18,6 +18,7 @@ class AdmissionReservationKeys:
     account: str
     model: str
     credential: str
+    is_background: bool = False
 
 
 def acquire_hierarchy(
@@ -36,6 +37,9 @@ def acquire_hierarchy(
     taken = set()
     budget._gateway_active += 1
     taken.add("gateway")
+    if keys.is_background:
+        budget._background_active = getattr(budget, "_background_active", 0) + 1
+        taken.add("background")
     try:
         budget._active_by_provider[keys.provider] = (
             budget._active_by_provider.get(keys.provider, 0) + 1)
@@ -110,6 +114,8 @@ def acquire_hierarchy(
                 budget._active_by_provider, keys.provider)
         if "gateway" in taken:
             budget._gateway_active = max(0, budget._gateway_active - 1)
+        if "background" in taken:
+            budget._background_active = max(0, getattr(budget, "_background_active", 0) - 1)
         if "logical_active" in taken:
             budget._logical_active = max(0, budget._logical_active - 1)
         if "logical_total" in taken:

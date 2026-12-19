@@ -133,18 +133,85 @@ class AggregatorAdapter(OpenAICompatibleAdapter):
         return ProviderRequest("POST", url, headers, body)
 
 
-class OpenCodeZenAdapter(AggregatorAdapter):
-    """OpenCode Zen hosted models (OpenAI-compatible chat surface)."""
+class _OpenCodeAdapterMixin:
+    def capabilities(self):
+        caps = super().capabilities()
+        return dataclasses.replace(
+            caps,
+            protocol_family="opencode-console",
+            extras={
+                **dict(caps.extras),
+                "protocols": (
+                    "chat_completions", "responses", "anthropic_messages",
+                    "gemini_generate_content", "openai_embeddings",
+                    "system_one", "openai_decisions", "model_catalog",
+                ),
+                "session_header": "x-opencode-session",
+                "session_header_required": self.name == "opencode_go",
+                "session_header_optional_protocols": (
+                    "openai_embeddings", "system_one", "openai_decisions",
+                ),
+                "profile": "console",
+            },
+        )
+
+    def capabilities_for_target(self, target: ProviderTarget):
+        """Return profile-aware protocol capabilities for a bound route."""
+        caps = self.capabilities()
+        base = self._effective_base(target)
+        legacy_profile = base in {
+            "https://opencode.ai/zen/v1",
+            "https://opencode.ai/zen/go/v1",
+        }
+        if not legacy_profile:
+            return caps
+        extras = dict(caps.extras)
+        extras["profile"] = "legacy"
+        extras["protocols"] = tuple(
+            protocol for protocol in extras["protocols"]
+            if protocol not in {
+                "gemini_generate_content", "openai_embeddings",
+                "system_one", "openai_decisions",
+            })
+        return dataclasses.replace(caps, extras=extras)
+
+    def _effective_base(self, target: ProviderTarget) -> str:
+        return (target.base_url or self.config.base_url).rstrip("/")
+
+    def build_request(self, request, target, credential):
+        from gateway.providers.opencode import build_opencode_request
+        return build_opencode_request(self, request, target, credential)
+
+    def classify_error(self, response):
+        from gateway.providers.opencode import classify_opencode_response
+        return classify_opencode_response(self, response)
+
+    def parse_usage(self, response, *, request=None, request_body=b""):
+        from gateway.providers.opencode import parse_opencode_usage
+        return parse_opencode_usage(
+            response, request=request, request_body=request_body)
+
+    def interpret_stream(self, chunks):
+        from gateway.providers.opencode import interpret_opencode_stream
+        return interpret_opencode_stream(chunks)
+
+    def stream_terminal_kinds(self):
+        from gateway.providers.opencode import OPENCODE_TERMINAL_KINDS
+        return OPENCODE_TERMINAL_KINDS
+
+
+class OpenCodeZenAdapter(_OpenCodeAdapterMixin, AggregatorAdapter):
+    """OpenCode Zen hosted models across Console's supported text APIs."""
 
     name = "opencode_zen"
-    default_base_url = "https://opencode.ai/zen/v1"
+    default_base_url = "https://opencode.ai/inference"
 
 
-class OpenCodeGoAdapter(AggregatorAdapter):
-    """OpenCode Go subscription models (OpenAI-compatible chat surface)."""
+class OpenCodeGoAdapter(_OpenCodeAdapterMixin, AggregatorAdapter):
+    """OpenCode Go subscription models across Console's supported APIs."""
 
     name = "opencode_go"
-    default_base_url = "https://opencode.ai/zen/go/v1"
+    default_base_url = "https://opencode.ai/inference/go"
 
 
 class KiloCodeAdapter(AggregatorAdapter):

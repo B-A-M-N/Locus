@@ -25,12 +25,23 @@ class AdmissionPolicySnapshot:
     credential_limit: int
     has_credential: bool
     skip_rpm_count: bool = False
+    background_active: int = 0
+    background_limit: int = 0
+    foreground_reserve: int = 0
+    is_background: bool = False
 
 
 def evaluate_admission_policy(snapshot: AdmissionPolicySnapshot) -> str:
     """Return the first failed hierarchical limit in established order."""
     if snapshot.gateway_active >= snapshot.gateway_limit:
         return "gateway_capacity"
+    if snapshot.is_background:
+        if (snapshot.background_limit > 0
+                and snapshot.background_active >= snapshot.background_limit):
+            return "background_capacity"
+        if (snapshot.foreground_reserve > 0
+                and (snapshot.gateway_limit - snapshot.gateway_active) <= snapshot.foreground_reserve):
+            return "gateway_capacity"
     if (snapshot.provider_limit > 0
             and snapshot.provider_active >= snapshot.provider_limit):
         return "provider_capacity"

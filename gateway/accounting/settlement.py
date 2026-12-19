@@ -4,7 +4,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any, Mapping, Optional
 
-from gateway.accounting.pricing import observation_cost
+from gateway.accounting.pricing import observation_cost, observation_cost_and_reason
 from gateway.accounting.usage import UsageObservation
 
 
@@ -217,6 +217,18 @@ class AccountingSettlementMixin:
         every contributing field on the observation is REPORTED.
         """
         return observation_cost(observation, self._prices)
+
+    def estimate_with_reason(
+        self,
+        observation: UsageObservation,
+    ) -> tuple[Optional[Decimal], Optional[str]]:
+        """Price an observation and diagnose why if unpriced.
+
+        Returns (cost, None) when priceable.
+        Returns (None, reason) when unpriced, where reason is one of
+        'unpriced_model', 'unbounded_output', 'invalid_usage_estimate'.
+        """
+        return observation_cost_and_reason(observation, self._prices)
 
     @staticmethod
     def estimate_provenance(observation: UsageObservation) -> Mapping[str, str]:

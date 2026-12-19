@@ -19,6 +19,7 @@ class BudgetScope(str, Enum):
     PROVIDER = "provider"
     ACCOUNT = "account"
     GLOBAL = "global"
+    BATCH = "batch"
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class BudgetDecision:
     client_identity: Optional[str] = None
     provider: Optional[str] = None
     reason: str = ""
+    diagnostic_reason: str = ""
 
     def __post_init__(self) -> None:
         if self.allowed and not self.reason:
@@ -45,6 +47,8 @@ class BudgetDecision:
                 f"{self.scope.value} {self.period.value} limit "
                 f"{self.limit} exceeded (spend {self.spend_so_far})",
             )
+        if not self.allowed and not self.diagnostic_reason:
+            object.__setattr__(self, "diagnostic_reason", "spend_limit_exceeded")
 
 
 class BudgetExceededError(Exception):
@@ -58,6 +62,7 @@ class BudgetExceededError(Exception):
     def __init__(self, decision: BudgetDecision) -> None:
         super().__init__(f"budget exceeded: {decision.reason}")
         self.decision = decision
+        self.diagnostic_reason = getattr(decision, "diagnostic_reason", "") or "spend_limit_exceeded"
 
 
 class AccountingDegradedError(BudgetExceededError):
@@ -92,6 +97,7 @@ class BudgetHold:
     provider: Optional[str] = None
     account: Optional[str] = None
     at: Optional[datetime] = None
+    is_batch: bool = False
     _guard: Optional["BudgetGuard"] = field(
         default=None, compare=False, repr=False
     )
@@ -168,6 +174,7 @@ class _Limit:
     client_identity: Optional[str] = None
     provider: Optional[str] = None
     account: Optional[str] = None
+    is_batch: bool = False
 
 
 @dataclass(frozen=True)
@@ -189,5 +196,6 @@ class UncertainLiability:
     amount: Decimal = Decimal("0")
     at: Optional[datetime] = None
     note: str = ""
+    is_batch: bool = False
 
 

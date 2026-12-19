@@ -36,6 +36,7 @@ def prepare_next_attempt(
     cancel_check: Any,
     retry_deadline_s: Any,
     log_entry: Any,
+    health_gate: Any = None,
 ) -> AttemptPreparation:
     """Apply cancellation/deadline checks and authorize the next attempt.
 
@@ -98,6 +99,60 @@ def prepare_next_attempt(
             pass
         state.terminal_disposition = "failed"
         return AttemptPreparation()
+
+    # D-1: Go-mode provider-health recheck at the final send boundary.
+    # The sidecar owns capacity; provider policy (circuits, cooldowns,
+    # pauses) is re-verified here so a route that degraded after
+    # admission never dispatches. Python mode passes no gate (its
+    # legacy controller path is untouched). A refusal is NOT_SENT —
+    # never a replay trigger.
+    if health_gate is not None:
+        try:
+            _health_reason = str(health_gate() or "")
+        except Exception:
+            _health_reason = "provider_health_unavailable"
+        if _health_reason:
+            from gateway.providers.base import (
+                ProviderError, ProviderErrorKind)
+            from gateway.providers.execution import AttemptResult
+            _kind_by_reason = {
+                "provider_circuit_open":
+                    ProviderErrorKind.UPSTREAM_OUTAGE,
+                "rate_limit_backoff": ProviderErrorKind.RATE_LIMITED,
+                "model_paused": ProviderErrorKind.UPSTREAM_OUTAGE,
+                "target_identity_mismatch":
+                    ProviderErrorKind.INVALID_REQUEST,
+            }
+            _kind = _kind_by_reason.get(
+                _health_reason, ProviderErrorKind.UNKNOWN)
+            message = ("refused before dispatch: provider health gate "
+                       "%s" % (_health_reason,))
+            refusal = AttemptResult(
+                adapter_name=adapter_name,
+                target=target,
+                request=request,
+                error=ProviderError(kind=_kind, message=message),
+                evidence=ExecutionOutcome.NOT_SENT,
+            )
+            state.latest_result = refusal
+            state.terminal_reason = (
+                "provider health gate before dispatch: " + message)
+            if log_entry is not None:
+                try:
+                    log_entry.gateway_error_code = (
+                        "PROVIDER_" + _health_reason.upper())
+                    log_entry.retry_decision = (
+                        "no_retry_provider_health_" + _health_reason)
+                except Exception:
+                    pass
+            try:
+                logical.transition(
+                    RequestState.FAILED,
+                    "provider health gate before dispatch; no replay")
+            except Exception:
+                pass
+            state.terminal_disposition = "failed"
+            return AttemptPreparation()
 
     attempt_timeout = options.timeout
     if retry_deadline_s is not None:

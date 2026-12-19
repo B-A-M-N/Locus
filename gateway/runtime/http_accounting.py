@@ -12,6 +12,7 @@ class UsageRecordContext:
     environment: str
     log_entry: Any
     views: Any
+    controller: Any = None
 
 
 def usage_provenance_fields(result: Any) -> Dict[str, Any]:
@@ -62,6 +63,20 @@ def usage_provenance_fields(result: Any) -> Dict[str, Any]:
         fields["cache_eligible_input_tokens"] = cache.eligible_input_tokens
     if cache.anomaly:
         fields["cache_usage_anomaly"] = cache.anomaly
+    for source_name, field_name in (
+        ("opencode_cost_usd", "opencode_cost_usd"),
+        ("opencode_list_cost_usd", "opencode_list_cost_usd"),
+        ("opencode_allowance_usd", "opencode_allowance_usd"),
+    ):
+        value = getattr(usage, source_name, None)
+        if value is not None:
+            fields[field_name] = str(value)
+    billing_source = str(getattr(usage, "opencode_billing_source", "") or "")
+    if billing_source:
+        fields["opencode_billing_source"] = billing_source
+    estimated = getattr(usage, "opencode_cost_estimated", None)
+    if isinstance(estimated, bool):
+        fields["opencode_cost_estimated"] = estimated
     return fields
 
 
@@ -112,6 +127,17 @@ def apply_usage_to_log_entry(log_entry: Any, result: Any) -> None:
     log_entry.cached_input_tokens = log_entry.cache_read_tokens
     log_entry.raw_cached_input_tokens = log_entry.raw_cache_read_tokens
     log_entry.cache_usage_anomaly = cache.anomaly or ""
+    for name in (
+        "opencode_cost_usd", "opencode_list_cost_usd",
+        "opencode_allowance_usd",
+    ):
+        value = getattr(usage, name, None)
+        setattr(log_entry, name, str(value) if value is not None else "")
+    log_entry.opencode_billing_source = str(
+        getattr(usage, "opencode_billing_source", "") or "")
+    estimated = getattr(usage, "opencode_cost_estimated", None)
+    log_entry.opencode_cost_estimated = (
+        estimated if isinstance(estimated, bool) else None)
     eligible, read = cache.eligible_input_tokens, cache.read_tokens
     if (cache.observation_state in {"HIT", "MISS"}
             and cache.eligible_input_provenance == "reported"
@@ -192,7 +218,9 @@ def record_request_views(context: UsageRecordContext) -> None:
     except Exception:
         pass
     try:
-        status_snapshot = H._ctl().get_status()
+        controller = (context.controller if context.controller is not None
+                      else H._ctl())
+        status_snapshot = controller.get_status()
         views.set_route_capacity(
             env,
             int(status_snapshot.get("active_upstream", 0)),

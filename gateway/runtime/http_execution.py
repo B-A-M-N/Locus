@@ -33,6 +33,7 @@ def execute_http_lifecycle(
     state: dict,
     idempotent: bool,
     downstream_may_emit_status: Callable[[dict], bool],
+    max_body_bytes: Any = None,
     retry_wait_observed: Callable[..., Any] = None,
 ) -> Any:
     """Run coordinator retries under one pinned transport policy.
@@ -48,6 +49,12 @@ def execute_http_lifecycle(
     # Pin the generation-owned transport policy for the entire physical
     # attempt sequence. An in-flight request must not observe an unrelated
     # environment change between retries.
+    request_generation = getattr(plan, "generation", None)
+    if request_generation is None:
+        request_generation = generation
+    generation_config = getattr(request_generation, "config", None)
+    if generation_config is None:
+        generation_config = getattr(handler, "config", None)
     transport_pin_token = None
     try:
         from gateway.providers.base import (
@@ -87,7 +94,7 @@ def execute_http_lifecycle(
             target=ProviderTarget(
                 base_url=base_url,
                 provider=target_provider,
-                account=getattr(target, "account", "") or "",
+                account=(getattr(target, "account", "") or getattr(credential, "account", "") or ""),
             ),
             reservation=reservation,
             budget_ownership=budget_ownership,
@@ -97,6 +104,7 @@ def execute_http_lifecycle(
             credential_version=credential_version,
             max_attempts=max_attempts,
             timeout=timeout,
+            max_body_bytes=max_body_bytes,
             cancel_check=cancel_check,
             policy="default",
             idempotent=bool(idempotent),
@@ -114,16 +122,19 @@ def execute_http_lifecycle(
             output_committed=lambda: downstream_output_committed(state),
             admission=admission,
             retry_total_seconds=float(
-                getattr(handler.config, "retry_total_seconds", 0) or 0),
+                getattr(generation_config, "retry_total_seconds", 0) or 0),
             log_entry=log_entry,
-            adapter_terminal_detection=bool(
-                getattr(handler, "adapter_terminal_detection", False)),
-            lifecycle_v2=bool(getattr(handler, "lifecycle_v2", True)),
+            adapter_terminal_detection=bool(getattr(
+                generation, "adapter_terminal_detection",
+                getattr(handler, "adapter_terminal_detection", False))),
+            lifecycle_v2=bool(getattr(
+                generation, "lifecycle_v2",
+                getattr(handler, "lifecycle_v2", True))),
             guard_fuse_enabled=bool(
-                getattr(handler.config, "fuse_enabled", True)),
+                getattr(generation_config, "fuse_enabled", True)),
             stub_retry_budget=max(
                 0, int(getattr(
-                    handler.config, "stub_retry_budget", 2) or 0)),
+                    generation_config, "stub_retry_budget", 2) or 0)),
         )
     except Exception:
         try:

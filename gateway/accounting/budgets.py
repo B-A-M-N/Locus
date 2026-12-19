@@ -4,7 +4,7 @@ from __future__ import annotations
 import threading
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from gateway.accounting.ledger import SpendLedger
 from gateway.accounting.budget_types import (
@@ -47,6 +47,7 @@ class BudgetGuard(
         self._lock = threading.RLock()
         self._holds: List[BudgetHold] = []
         self._liabilities: List[UncertainLiability] = []
+        self._degraded: List[Dict[str, Any]] = []
         # Fail-closed recovery posture: when True, any applicable
         # retained liability with NO valid estimated amount denies new
         # reservations on that scope until an operator reconciles it.
@@ -68,6 +69,7 @@ class BudgetGuard(
         new._lock = self._lock
         new._holds = self._holds
         new._liabilities = self._liabilities
+        new._degraded = self._degraded
         return new
 
     def with_policy(
@@ -101,6 +103,7 @@ class BudgetGuard(
         new._lock = self._lock
         new._holds = self._holds
         new._liabilities = self._liabilities
+        new._degraded = self._degraded
         return new
 
     def transfer_reservations_to(self, new: "BudgetGuard") -> None:
@@ -123,9 +126,27 @@ class BudgetGuard(
                 object.__setattr__(hold, "_guard", new)
             new._holds.extend(live)
             new._liabilities.extend(self._liabilities)
+            new._degraded.extend(self._degraded)
             del self._holds[:]
             del self._liabilities[:]
+            del self._degraded[:]
             new._lock = self._lock
+
+    @property
+    def degraded(self) -> bool:
+        """Whether accounting correctness is currently unconfirmed."""
+        with self._lock:
+            return bool(self._degraded)
+
+    def mark_degraded(self, info: Dict[str, Any]) -> None:
+        """Mark budget guard degraded due to settlement persistence failure."""
+        with self._lock:
+            self._degraded.append(dict(info))
+
+    def clear_degraded(self) -> None:
+        """Clear degraded status."""
+        with self._lock:
+            del self._degraded[:]
 
     def retain_liability(
         self,
@@ -136,6 +157,7 @@ class BudgetGuard(
         provider: Optional[str],
         account: Optional[str],
         amount: Decimal,
+        is_batch: Optional[bool] = None,
         note: str = "",
         at: Optional[datetime] = None,
     ) -> UncertainLiability:
@@ -152,12 +174,15 @@ class BudgetGuard(
             raise ValueError(
                 "liability amount must be finite and non-negative, "
                 "got %r" % (amount,))
+        if is_batch is None:
+            is_batch = bool(attempt_id and attempt_id.startswith("batch-"))
         liability = UncertainLiability(
             reservation_id=reservation_id,
             attempt_id=attempt_id,
             client_identity=client_identity,
             provider=provider,
             account=account,
+            is_batch=is_batch,
             amount=amount,
             at=_as_utc(at) if at is not None else _as_utc(self._now()),
             note=note,
@@ -169,6 +194,32 @@ class BudgetGuard(
                     return existing
             self._liabilities.append(liability)
         return liability
+
+    def outstanding_liabilities(self, *, limit: int = 64) -> List[Dict[str, Any]]:
+        """The retained uncertain liabilities, bounded and content-free.
+
+        Each item carries the reservation and attempt ids, the scope
+        identities, the retained amount and when it was retained. This is
+        the guard's own read-only projection of its own state, so the
+        operator surfaces report what the enforcement owner holds -- they
+        do not re-derive it from a private list.
+        """
+        with self._lock:
+            items = list(self._liabilities)
+        out: List[Dict[str, Any]] = []
+        for item in items[:max(0, int(limit))]:
+            out.append({
+                "reservation_id": item.reservation_id,
+                "attempt_id": item.attempt_id,
+                "client_identity": item.client_identity,
+                "provider": item.provider,
+                "account": item.account,
+                "is_batch": bool(item.is_batch),
+                "amount": str(item.amount),
+                "at": item.at.isoformat() if item.at is not None else "",
+                "note": str(item.note or "")[:120],
+            })
+        return out
 
     def resolve_liability(self, attempt_id: str) -> int:
         """Drop retained liabilities for an attempt (operator reconcile).

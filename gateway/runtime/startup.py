@@ -10,7 +10,10 @@ from gateway.guard import (
     GUARD_ENABLED, GuardUnavailableError, ensure_guard_available,
 )
 from gateway.config import validate_gateway_config
-from gateway.admission import set_gateway_draining
+from gateway.admission import (
+    DRAIN_ORIGIN_STARTUP, DRAIN_REASON_START_PAUSED, annotate_gateway_drain,
+    set_gateway_draining,
+)
 from gateway.environment import gateway_env
 from gateway.providers import UnknownProviderError
 from gateway.runtime.deployment_identity import (
@@ -27,12 +30,14 @@ def configure_startup_admission() -> bool:
     """Seed the existing process-wide admission authority before serving."""
     requested = gateway_env("LOCUS_START_PAUSED", "0").strip() == "1"
     if requested:
-        set_gateway_draining(True)
+        set_gateway_draining(
+            True, origin=DRAIN_ORIGIN_STARTUP,
+            reason_code=DRAIN_REASON_START_PAUSED)
     return requested
 
 
-def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
-    """Validate and install startup bindings, then emit the receipt record."""
+def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> Any:
+    """Validate and install startup bindings, then return the runtime owner."""
     try:
         endpoint_id = validate_gateway_config(config)
     except ValueError as exc:
@@ -68,6 +73,13 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
         parser.error(str(exc))
     publish_runtime_to_handler(runtime, handler)
 
+    if getattr(config, "batch_enabled", False):
+        from gateway.runtime.batch_lifecycle import initialize_batch_runtime
+        try:
+            initialize_batch_runtime(runtime=runtime, handler=handler)
+        except Exception as exc:
+            parser.error(f"failed to initialize batch runtime: {exc}")
+
     build_commit, code_identity = startup_build_identity()
     handler.build_commit = build_commit
     handler.code_identity = code_identity
@@ -93,6 +105,23 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
         guard_source=str(guard_record.get("source") or ""),
         guard_digest=guard_record.get("digest"),
     )
+    # The receipt names the deployed-artifact identity when the running
+    # release can prove its own contents. A release that cannot is
+    # WITHHELD a name: the receipt reports the state and the reasons
+    # instead of asserting an identity the release does not have.
+    from gateway.runtime.deployment_identity import (
+        deployed_release_root, verified_release_artifacts)
+    root = deployed_release_root()
+    if root:
+        artifacts = verified_release_artifacts(root)
+    else:
+        artifacts = {"state": "unavailable", "verified": False,
+                     "artifact_identity": "", "problems": []}
+    receipt["artifact_identity"] = str(artifacts.get("artifact_identity") or "")
+    receipt["artifact_state"] = str(artifacts.get("state") or "unavailable")
+    if artifacts.get("state") in ("failed", "unverified"):
+        receipt["release_id"] = "unknown"
+        receipt["artifact_problems"] = list(artifacts.get("problems") or [])[:8]
     receipt["credential_provenance"] = credential_provenance
     receipt["client_identity"] = client_identity
     from gateway.runtime.deployment_identity import operational_views_capability
@@ -115,6 +144,12 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
             getattr(config, "allow_legacy_credential_passthrough", False)),
         managed_only_environments=tuple(MANAGED_ONLY_ENVIRONMENTS),
     )
+    if start_paused:
+        # Attribute the protected start to this deployment: the drain
+        # provenance names the release whose startup requested it, so a
+        # later paused state is attributable (no second drain owner).
+        annotate_gateway_drain(
+            deployment_release_id=str(receipt.get("release_id") or ""))
     handler.deployment_receipt = dict(receipt)
     startup_record = {
         "operational_views": receipt["operational_views"],
@@ -141,3 +176,4 @@ def initialize_gateway_runtime(config: Any, handler: Any, parser: Any) -> None:
         "start_paused": start_paused,
     }
     print(json.dumps(startup_record, sort_keys=True), file=sys.stderr)
+    return runtime

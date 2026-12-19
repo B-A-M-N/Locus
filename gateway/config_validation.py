@@ -17,6 +17,16 @@ from gateway.config_clients import (
     ClientCredential, INTEGER_QUOTA_KEYS, KNOWN_QUOTA_KEYS, _is_known_permission,
     _permission_token_error, _valid_client_name,
 )
+from gateway.config_routes import (
+    environment_overrides,
+    resolve_environments,
+    validate_environment_namespaces,
+)
+from gateway.credentials.rotation_policy import RotationPolicy
+from gateway.credentials.providers import build_provider_credential_registry
+from gateway.security.secrets import validate_credential_secret
+from gateway.security.source_attribution import parse_trusted_proxy_cidrs
+from gateway.deployment.service_profile import validate_service_profile
 
 
 def validate_gateway_config(config: GatewayConfig) -> str:
@@ -29,12 +39,19 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         raise ValueError("gateway port must be between 1 and 65535")
     if config.bind not in {"127.0.0.1", "::1", "localhost"}:
         raise ValueError("non-loopback gateway binding requires an explicitly authenticated deployment")
+    if config.deployment_profile not in {"local", "service"}:
+        raise ValueError("LOCUS_DEPLOYMENT_PROFILE must be 'local' or 'service'")
     if not config.provider_id.strip():
         raise ValueError("LOCUS_PROVIDER_ID must be nonempty")
     if config.client_identity_mode not in {"cooperative", "authenticated"}:
         raise ValueError(
             "LOCUS_CLIENT_IDENTITY_MODE must be 'cooperative' or 'authenticated'"
         )
+    if config.client_key_mode not in {
+            "unified", "provider_isolated", "hybrid"}:
+        raise ValueError(
+            "LOCUS_CLIENT_KEY_MODE must be 'unified', "
+            "'provider_isolated', or 'hybrid'")
     if config.security_profile not in {"compatibility", "hardened"}:
         raise ValueError(
             "LOCUS_SECURITY_PROFILE must be 'compatibility' or 'hardened'")
@@ -45,9 +62,6 @@ def validate_gateway_config(config: GatewayConfig) -> str:
             "or LOCUS_CLIENT_KEY_STORE"
         )
     if config.client_key_store_path:
-        from gateway.config_routes import (
-            environment_overrides, resolve_environments,
-        )
         if not isinstance(config.client_key_store_path, str):
             raise ValueError("LOCUS_CLIENT_KEY_STORE must be a filesystem path")
         if not config.production_environments:
@@ -82,10 +96,6 @@ def validate_gateway_config(config: GatewayConfig) -> str:
                 "LOCUS_CLIENT_KEY_STORE requires authenticated client identity "
                 "on every route (" + ", ".join(unauthenticated) + ")")
     if config.security_profile == "hardened":
-        from gateway.config_routes import (
-            environment_overrides, resolve_environments,
-        )
-
         if config.client_identity_mode != "authenticated":
             raise ValueError(
                 "hardened security profile requires "
@@ -146,8 +156,6 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         # they fail closed here. Short values explicitly marked as
         # test/placeholder (a TEST_CREDENTIAL_SECRET_PREFIXES prefix) pass
         # for offline tests and local bring-up.
-        from gateway.security.secrets import validate_credential_secret
-
         try:
             validate_credential_secret(
                 credential.secret, field=f"client {credential.name!r}"
@@ -204,6 +212,28 @@ def validate_gateway_config(config: GatewayConfig) -> str:
                 and config.client_identity_mode != "authenticated"):
             raise ValueError(
                 "max_input_tokens_per_request requires authenticated client identity")
+    capacity_scopes = set()
+    for record in getattr(config, "account_capacity_limits", ()) or ():
+        if (not isinstance(record, Mapping)
+                or set(record) != {
+                    "provider", "account", "max_concurrent_requests"}):
+            raise ValueError(
+                "account capacity limits need provider, account, and "
+                "max_concurrent_requests")
+        provider = record.get("provider")
+        account = record.get("account")
+        limit = record.get("max_concurrent_requests")
+        if (not isinstance(provider, str) or not provider.strip()
+                or not isinstance(account, str) or not account.strip()
+                or isinstance(limit, bool) or not isinstance(limit, int)
+                or limit <= 0):
+            raise ValueError(
+                "account capacity limits require nonempty provider/account "
+                "and a positive integer concurrency limit")
+        identity = (provider, account)
+        if identity in capacity_scopes:
+            raise ValueError("duplicate provider/account capacity limit")
+        capacity_scopes.add(identity)
     if config.batch_enabled:
         if config.batch_execution_mode not in {
                 "provider_default", "native", "gateway_managed"}:
@@ -229,12 +259,37 @@ def validate_gateway_config(config: GatewayConfig) -> str:
                 or config.batch_budget_usd < 0:
             raise ValueError("LOCUS_BATCH_BUDGET_USD must be non-negative")
         if config.batch_budget_usd > 0:
-            # Batch cost is never presented as billed and there is no wired
-            # price/budget enforcement. A positive value must not be
-            # accepted as if it were enforced.
-            raise ValueError(
-                "LOCUS_BATCH_BUDGET_USD must be 0: batch budget enforcement "
-                "is not implemented")
+            budget_mode = (gateway_env("LOCUS_BUDGET_MODE", "observe") or "").strip().lower()
+            if budget_mode != "enforce":
+                raise ValueError(
+                    "LOCUS_BATCH_BUDGET_USD requires LOCUS_BUDGET_MODE=enforce: "
+                    "batch budget enforcement is not implemented in observe mode")
+            acct_mode = (gateway_env("LOCUS_ACCOUNTING_MODE", "memory") or "").strip().lower()
+            if acct_mode not in ("durable", "sqlite"):
+                raise ValueError(
+                    "LOCUS_BATCH_BUDGET_USD requires durable accounting storage: "
+                    "set LOCUS_ACCOUNTING_MODE=durable (or sqlite) with LOCUS_LEDGER_PATH")
+            ledger_path = (gateway_env("LOCUS_LEDGER_PATH", "") or "").strip()
+            if not ledger_path:
+                raise ValueError(
+                    "LOCUS_BATCH_BUDGET_USD requires LOCUS_LEDGER_PATH for durable accounting storage")
+            prices_path = (gateway_env("LOCUS_PRICES_PATH", "") or "").strip()
+            if not prices_path:
+                raise ValueError(
+                    "LOCUS_BATCH_BUDGET_USD requires LOCUS_PRICES_PATH: "
+                    "enforced spending needs a validated price file")
+            if not os.path.isfile(prices_path):
+                raise ValueError(
+                    f"LOCUS_BATCH_BUDGET_USD requires a valid price file, but {prices_path!r} does not exist")
+            raw_proc = (gateway_env("LOCUS_PROCESS_COUNT", "1") or "").strip()
+            try:
+                proc_count = int(raw_proc) if raw_proc else 1
+            except (ValueError, TypeError):
+                proc_count = 1
+            if proc_count > 1:
+                raise ValueError(
+                    f"LOCUS_BATCH_BUDGET_USD with LOCUS_PROCESS_COUNT={proc_count}: "
+                    "enforced budgets cannot share an accounting domain across processes")
         if not math.isfinite(float(config.batch_retention_seconds)) \
                 or config.batch_retention_seconds < 0:
             raise ValueError(
@@ -244,15 +299,76 @@ def validate_gateway_config(config: GatewayConfig) -> str:
             if _flag not in ("allow", "deny"):
                 raise ValueError(
                     f"batch permission flag for {_key!r} must be 'allow' or 'deny'")
+        _native = getattr(config, "batch_native_providers", ()) or ()
+        if not isinstance(_native, (tuple, list, frozenset, set)):
+            raise ValueError("LOCUS_BATCH_NATIVE_PROVIDERS must be a list of provider names")
+        _seen = set()
+        for _name in _native:
+            if not isinstance(_name, str) or not _name.strip() or len(_name) > 96:
+                raise ValueError("each LOCUS_BATCH_NATIVE_PROVIDERS entry must be a provider name <= 96 chars")
+            _norm = _name.strip().lower()
+            if _norm in _seen:
+                raise ValueError(f"duplicate LOCUS_BATCH_NATIVE_PROVIDERS entry {_name!r}")
+            _seen.add(_norm)
+        _hr = getattr(config, "batch_foreground_headroom_reserve", 1)
+        if isinstance(_hr, bool) or not isinstance(_hr, int) or _hr < 1:
+            raise ValueError(
+                "LOCUS_BATCH_FOREGROUND_HEADROOM_RESERVE must be a positive integer")
+        _cap = getattr(config, "batch_max_total_payload_bytes", 16 * 1024 * 1024)
+        if isinstance(_cap, bool) or not isinstance(_cap, int) or _cap < 1:
+            raise ValueError("LOCUS_BATCH_MAX_TOTAL_PAYLOAD_BYTES must be a positive integer")
+        _ttl = getattr(config, "batch_staging_retention_seconds", 86400.0)
+        if isinstance(_ttl, bool) or not math.isfinite(float(_ttl)) or float(_ttl) <= 0:
+            raise ValueError("LOCUS_BATCH_STAGING_RETENTION_SECONDS must be positive")
+        _profiles = getattr(config, "batch_provider_profiles", {}) or {}
+        if not isinstance(_profiles, dict):
+            raise ValueError("LOCUS_BATCH_PROVIDER_PROFILES must be a dictionary")
+        for _pname, _prof in _profiles.items():
+            if not isinstance(_pname, str) or not _pname.strip():
+                raise ValueError("batch provider profile name must be a non-empty string")
+            if getattr(_prof, "max_active_jobs", None) is not None and (
+                    isinstance(_prof.max_active_jobs, bool)
+                    or not isinstance(_prof.max_active_jobs, int)
+                    or _prof.max_active_jobs < 0):
+                raise ValueError(f"max_active_jobs for {_pname!r} must be non-negative integer")
+            if getattr(_prof, "max_background_inflight", None) is not None and (
+                    isinstance(_prof.max_background_inflight, bool)
+                    or not isinstance(_prof.max_background_inflight, int)
+                    or _prof.max_background_inflight < 1):
+                raise ValueError(f"max_background_inflight for {_pname!r} must be positive integer")
+            if getattr(_prof, "foreground_reserve", None) is not None and (
+                    isinstance(_prof.foreground_reserve, bool)
+                    or not isinstance(_prof.foreground_reserve, int)
+                    or _prof.foreground_reserve < 0):
+                raise ValueError(f"foreground_reserve for {_pname!r} must be non-negative integer")
+            if getattr(_prof, "max_requests_per_batch", None) is not None and (
+                    isinstance(_prof.max_requests_per_batch, bool)
+                    or not isinstance(_prof.max_requests_per_batch, int)
+                    or _prof.max_requests_per_batch < 1):
+                raise ValueError(f"max_requests_per_batch for {_pname!r} must be positive integer")
+            if getattr(_prof, "max_payload_bytes", None) is not None and (
+                    isinstance(_prof.max_payload_bytes, bool)
+                    or not isinstance(_prof.max_payload_bytes, int)
+                    or _prof.max_payload_bytes < 1):
+                raise ValueError(f"max_payload_bytes for {_pname!r} must be positive integer")
+        _sup_polls = getattr(config, "batch_supervisor_max_concurrent_polls", 10)
+        if isinstance(_sup_polls, bool) or not isinstance(_sup_polls, int) or _sup_polls < 1:
+            raise ValueError("LOCUS_BATCH_SUPERVISOR_MAX_CONCURRENT_POLLS must be a positive integer")
+        _sup_base = getattr(config, "batch_supervisor_base_backoff_seconds", 1.0)
+        if isinstance(_sup_base, bool) or not math.isfinite(float(_sup_base)) or float(_sup_base) <= 0:
+            raise ValueError("LOCUS_BATCH_SUPERVISOR_BASE_BACKOFF_SECONDS must be positive")
+        _sup_max = getattr(config, "batch_supervisor_max_backoff_seconds", 60.0)
+        if isinstance(_sup_max, bool) or not math.isfinite(float(_sup_max)) or float(_sup_max) < float(_sup_base):
+            raise ValueError("LOCUS_BATCH_SUPERVISOR_MAX_BACKOFF_SECONDS must be >= base backoff")
+        _sup_scan = getattr(config, "batch_supervisor_scan_interval_seconds", 5.0)
+        if isinstance(_sup_scan, bool) or not math.isfinite(float(_sup_scan)) or float(_sup_scan) <= 0:
+            raise ValueError("LOCUS_BATCH_SUPERVISOR_SCAN_INTERVAL_SECONDS must be positive")
     if config.client_quotas or config.client_permissions:
         # Per-client grants are enforced only for authenticated principals:
         # cooperative labels always receive the default grants, so a grant
         # under cooperative identity claims a limit that label rotation
         # evades. Mirror the max_input_tokens_per_day rule: every
         # effective route must select authenticated identity.
-        from gateway.config_routes import (
-            environment_overrides, resolve_environments,
-        )
         insecure = sorted(
             name for name in resolve_environments(config)
             if getattr(replace(config, **environment_overrides(name, config)),
@@ -297,6 +413,51 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         raise ValueError("maximum request body size must be positive")
     if config.input_guard_mode not in {"observe", "enforce"}:
         raise ValueError("LOCUS_INPUT_GUARD_MODE must be 'observe' or 'enforce'")
+    if getattr(config, "direct_model_mode", "strict") not in {
+            "strict", "provider_passthrough"}:
+        raise ValueError(
+            "LOCUS_DIRECT_MODEL_MODE must be 'strict' or "
+            "'provider_passthrough'")
+    if getattr(config, "routing_mode", "provider_routes") not in {
+            "provider_routes", "unified"}:
+        raise ValueError(
+            "LOCUS_ROUTING_MODE must be 'provider_routes' or 'unified'")
+    key_max_age = getattr(config, "client_key_max_age_seconds", None)
+    key_renew_before = getattr(config, "client_key_renew_before_seconds", 0)
+    if key_max_age is not None and (
+            isinstance(key_max_age, bool) or not isinstance(key_max_age, int)
+            or key_max_age <= 0):
+        raise ValueError("LOCUS_CLIENT_KEY_MAX_AGE_SECONDS must be positive")
+    if (isinstance(key_renew_before, bool)
+            or not isinstance(key_renew_before, int) or key_renew_before < 0):
+        raise ValueError(
+            "LOCUS_CLIENT_KEY_RENEW_BEFORE_SECONDS must be non-negative")
+    if key_max_age is None and key_renew_before:
+        raise ValueError(
+            "client key renew-before requires a maximum key age")
+    if key_max_age is not None and key_renew_before >= key_max_age:
+        raise ValueError(
+            "client key renew-before must be less than maximum key age")
+    rotation_policies = getattr(config, "credential_rotation_policies", {}) or {}
+    if not isinstance(rotation_policies, Mapping):
+        raise ValueError("credential_rotation_policies must be a mapping")
+    credential_adapters = build_provider_credential_registry()
+    for target, raw_policy in rotation_policies.items():
+        if not isinstance(target, str) or not target:
+            raise ValueError("credential rotation policy key must be non-empty")
+        if target != "default" and "/" not in target:
+            raise ValueError(
+                "credential rotation policy key must be default, provider/*, or provider/account")
+        policy = RotationPolicy.from_mapping(raw_policy)
+        provider = target.split("/", 1)[0] if target != "default" else ""
+        if policy.auto_create and (
+                not provider or not credential_adapters.adapter_for(provider).supports_create()):
+            raise ValueError(
+                f"credential rotation auto_create is unsupported for {provider or 'default'}")
+        if policy.require_provider_revocation and (
+                not provider or not credential_adapters.adapter_for(provider).supports_revoke()):
+            raise ValueError(
+                f"required provider revocation is unsupported for {provider or 'default'}")
     for field_name in ("input_warn_tokens", "input_hard_limit_tokens"):
         value = getattr(config, field_name)
         if isinstance(value, bool) or value < 0:
@@ -330,6 +491,28 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         raise ValueError("circuit breaker max open cycles must be positive")
     if config.circuit_breaker_probe_max <= 0:
         raise ValueError("circuit breaker probe limit must be positive")
+    if getattr(config, "adaptive_capacity_mode", "shadow") not in {"shadow", "enforce", "disabled"}:
+        raise ValueError("adaptive capacity mode must be 'shadow', 'enforce', or 'disabled'")
+    _capacity_authority_mode = getattr(
+        config, "capacity_authority_mode", None)
+    if (_capacity_authority_mode is not None
+            and _capacity_authority_mode not in {"python", "shadow", "go"}):
+        raise ValueError(
+            "LOCUS_CAPACITY_MODE must be 'python', 'shadow', or 'go'")
+    if getattr(config, "max_concurrent_background", None) is not None and config.max_concurrent_background <= 0:
+        raise ValueError("max background concurrency must be positive")
+    if getattr(config, "foreground_reserve", None) is not None:
+        if (
+            isinstance(config.foreground_reserve, bool)
+            or not isinstance(config.foreground_reserve, int)
+            or config.foreground_reserve < 0
+        ):
+            raise ValueError("foreground_reserve must be a non-negative integer")
+        if config.foreground_reserve >= config.max_concurrent_global:
+            raise ValueError(
+                f"foreground_reserve ({config.foreground_reserve}) cannot equal or exceed "
+                f"max_concurrent_global ({config.max_concurrent_global})"
+            )
     if config.max_concurrent_per_model < 0:
         raise ValueError("per-model concurrency must not be negative")
     if config.model_max_concurrent < 0:
@@ -362,6 +545,28 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         raise ValueError("latency baseline window must be positive")
     if not 1 <= config.latency_baseline_min_samples <= config.latency_baseline_window:
         raise ValueError("latency baseline minimum samples must fit within its window")
+    per_model_ratios = getattr(
+        config, "latency_contraction_ratio_by_model", {}) or {}
+    if not isinstance(per_model_ratios, Mapping):
+        raise ValueError(
+            "latency_contraction_ratio_by_model must be a model->ratio map")
+    for model_name, ratio in per_model_ratios.items():
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise ValueError(
+                "latency_contraction_ratio_by_model model names "
+                "must be nonempty strings")
+        # Declared type is Dict[str, float]: programmatic bool/str/None are
+        # rejected here for consistency with TOML coercion (config_file.py)
+        # and the env parser (config_clients.py), which already produce
+        # real floats. bool is an int subclass, so reject it explicitly.
+        if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+            raise ValueError(
+                f"latency ratio for {model_name!r} is not a number")
+        value = float(ratio)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(
+                f"latency ratio for {model_name!r} must be positive "
+                "and finite")
     for name in (
         "retry_base_seconds", "retry_max_seconds", "retry_jitter",
         "retry_total_seconds", "latency_contraction_ratio",
@@ -387,7 +592,6 @@ def validate_gateway_config(config: GatewayConfig) -> str:
     if config.request_header_timeout <= 0:
         raise ValueError("request header timeout must be positive")
     try:
-        from gateway.security.source_attribution import parse_trusted_proxy_cidrs
         canonical_proxies = parse_trusted_proxy_cidrs(
             ",".join(config.trusted_proxy_cidrs))
     except (TypeError, ValueError) as exc:
@@ -399,8 +603,12 @@ def validate_gateway_config(config: GatewayConfig) -> str:
     endpoint = endpoint_id_from_url(config.upstream)
     # Every configured environment must be a distinct credential-free identity,
     # so two environments can never share circuit state.
-    from gateway.config_routes import resolve_environments
     envs = resolve_environments(config)
+    # Distinct names must not collapse onto one environment-variable
+    # credential/control namespace (checked before any credential resolution).
+    validate_environment_namespaces(
+        [*envs, *(config.environment_providers or {}),
+         *(config.production_environments or ())])
     # A non-empty environment->provider binding must be COMPLETE: a half-mapped
     # deployment would silently send an unmapped environment's requests with
     # the primary provider identity and credential (e.g. an OpenRouter
@@ -449,6 +657,7 @@ def validate_gateway_config(config: GatewayConfig) -> str:
         {"model": "__catalog__", "provider": name, "endpoint": endpoint_id_from_url(url)}
         for name, url in envs.items()
     ])
+    validate_service_profile(config)
     return endpoint
 
 

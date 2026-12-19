@@ -24,7 +24,15 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Dict, Mapping, Optional, Tuple
 
-__all__ = ["PriceVersion", "ModelPrice", "PriceTable", "NoPrice"]
+__all__ = [
+    "PriceVersion",
+    "ModelPrice",
+    "PriceTable",
+    "NoPrice",
+    "observation_cost",
+    "unpriceable_reason",
+    "observation_cost_and_reason",
+]
 
 
 @dataclass(frozen=True)
@@ -213,6 +221,58 @@ def _valid_count(tc) -> Optional[int]:
     return value
 
 
+def unpriceable_reason(
+    observation,  # gateway.accounting.usage.UsageObservation
+    table: PriceTable,
+) -> Optional[str]:
+    """Diagnose why an observation cannot be priced, or None if priceable.
+
+    Returns:
+      - 'unpriced_model': no exact price for provider/model in the table
+      - 'invalid_usage_estimate': input tokens absent or corrupt
+      - 'unbounded_output': output tokens absent or corrupt (no output cap)
+    """
+    result = lookup_result(table, observation)
+    if not getattr(result, "priced", False):
+        return "unpriced_model"
+    input_tokens = _valid_count(getattr(observation, "input_tokens", None))
+    if input_tokens is None:
+        return "invalid_usage_estimate"
+    output_tokens = _valid_count(getattr(observation, "output_tokens", None))
+    if output_tokens is None:
+        return "unbounded_output"
+
+    def _cache(tc) -> Optional[int]:
+        if tc is None:
+            return 0
+        return _valid_count(tc)
+
+    cache_read = _cache(getattr(observation, "cache_read_tokens", None))
+    if cache_read == 0:
+        cache_read = _cache(getattr(observation, "cached_input_tokens", None))
+    cache_write = _cache(getattr(observation, "cache_write_tokens", None))
+    if cache_read is None or cache_write is None:
+        return "invalid_usage_estimate"
+    return None
+
+
+def observation_cost_and_reason(
+    observation,  # gateway.accounting.usage.UsageObservation
+    table: PriceTable,
+) -> Tuple[Optional[Decimal], Optional[str]]:
+    """Compute (cost, reason) for an observation.
+
+    When priceable, returns (cost, None).
+    When unpriceable, returns (None, reason) where reason is one of
+    'unpriced_model', 'unbounded_output', 'invalid_usage_estimate'.
+    """
+    reason = unpriceable_reason(observation, table)
+    if reason is not None:
+        return None, reason
+    cost = observation_cost(observation, table)
+    return cost, None
+
+
 def observation_cost(
     observation,  # gateway.accounting.usage.UsageObservation
     table: PriceTable,
@@ -326,6 +386,30 @@ class CompositePriceTable:
                            reason="provider %r has no price table"
                            % (provider,))
         return table.lookup(model)  # type: ignore[arg-type]
+
+
+def lookup_exact(table: object, provider: object, model: object) -> object:
+    """Canonical exact ``(provider, model)`` price lookup for any table shape.
+
+    Never loses the provider dimension (LOC-R35-009): a composite catalog
+    resolves through ``lookup_for_provider``; a single :class:`PriceTable`
+    must name the same provider, otherwise the model is unpriced for that
+    target. There is no cross-provider fallback and no TypeError-driven
+    dispatch. Returns a priced result or a :class:`NoPrice`.
+    """
+    provider_lookup = getattr(table, "lookup_for_provider", None)
+    if callable(provider_lookup):
+        return provider_lookup(provider, model)
+    if isinstance(table, PriceTable):
+        if table.provider != str(provider or ""):
+            return NoPrice(provider=str(provider or ""),
+                           model=str(model),
+                           reason="model %r is not priced for provider %r"
+                           % (model, provider))
+        return table.lookup(model)  # type: ignore[arg-type]
+    return NoPrice(provider=str(provider or ""),
+                   model=str(model),
+                   reason="unrecognized price table")
 
 
 

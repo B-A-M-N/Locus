@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, FrozenSet, Optional, Sequence
 
 from gateway.router.rejections import (
     REJECT_BUDGET,
@@ -24,6 +24,7 @@ def evaluate_candidate(
     required_features: Sequence[str],
     context_tokens: Optional[int],
     max_cost: Optional[float],
+    adapter_features_for: Callable[[str, str], FrozenSet[str]] | None = None,
 ) -> Optional[Rejection]:
     """Return the first failed eligibility stage, preserving router order."""
     if not permissions_allow(permissions, spec):
@@ -38,16 +39,46 @@ def evaluate_candidate(
             ),
         )
 
-    missing = [
-        feature
-        for feature in policy.required_features
-        if not spec.capabilities.has_feature(feature)
-    ]
-    missing += [
-        feature
-        for feature in required_features
-        if not spec.capabilities.has_feature(feature) and feature not in missing
-    ]
+    if adapter_features_for is None:
+        missing = [
+            feature
+            for feature in policy.required_features
+            if not spec.capabilities.has_feature(feature)
+        ]
+        missing += [
+            feature
+            for feature in required_features
+            if not spec.capabilities.has_feature(feature) and feature not in missing
+        ]
+    else:
+        def _satisfied(feature: str) -> bool:
+            status = spec.capabilities.support_status(feature)
+            if status == "supported":
+                return True
+            if status == "unsupported":
+                return False
+            try:
+                provided = adapter_features_for(
+                    spec.provider,
+                    getattr(target, "environment", "") or "",
+                )
+            except Exception:
+                return False
+            try:
+                return feature in provided
+            except TypeError:
+                return False
+
+        missing = [
+            feature
+            for feature in policy.required_features
+            if not _satisfied(feature)
+        ]
+        missing += [
+            feature
+            for feature in required_features
+            if not _satisfied(feature) and feature not in missing
+        ]
     if missing:
         return Rejection(
             model_id=spec.model_id,
@@ -91,6 +122,30 @@ def evaluate_candidate(
     effective_budget = spec.capabilities.metadata.get(
         "max_cost_budget", policy.max_cost_budget
     )
+    target_cost = spec.capabilities.metadata.get("cost")
+    if target_cost is not None:
+        try:
+            target_cost = float(target_cost)
+        except (ValueError, TypeError):
+            target_cost = None
+    if target_cost is not None:
+        if effective_budget is not None and target_cost > effective_budget:
+            return Rejection(
+                model_id=spec.model_id,
+                provider=spec.provider,
+                account=spec.account,
+                reason=REJECT_BUDGET,
+                detail=f"target cost {target_cost} exceeds budget {effective_budget}",
+            )
+        if max_cost is not None and target_cost > max_cost:
+            return Rejection(
+                model_id=spec.model_id,
+                provider=spec.provider,
+                account=spec.account,
+                reason=REJECT_BUDGET,
+                detail=f"target cost {target_cost} exceeds request limit {max_cost}",
+            )
+
     if (
         max_cost is not None
         and effective_budget is not None

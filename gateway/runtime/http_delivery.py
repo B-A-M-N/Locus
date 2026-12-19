@@ -88,7 +88,11 @@ def deliver_attempt_response(context: AttemptDeliverySession, *, attempt_id: str
                 getattr(log_entry, "resolved_model", "") or ""
             ).strip()
             if _actual > 0 and _raw > 0 and _model:
-                H._ctl().record_token_usage(_model, int(_raw), int(_actual))
+                controller = (
+                    context.usage.controller
+                    if context.usage.controller is not None else H._ctl())
+                controller.record_token_usage(
+                    _model, int(_raw), int(_actual))
     except Exception:
         pass
     # Relay only terminal-certain 2xx bodies here: the coordinator
@@ -112,7 +116,11 @@ def deliver_attempt_response(context: AttemptDeliverySession, *, attempt_id: str
     # is LATER in the stream than any frame the tool-name translator is still
     # holding, so it must be fed through that translator first; flushing the
     # carry before it would reorder bytes on the wire.
-    stream_translator = state.get("_tool_name_stream_translator")
+    get_translator = getattr(state, "tool_name_stream_translator", None)
+    if callable(get_translator):
+        stream_translator = get_translator()
+    else:
+        stream_translator = state.get("_tool_name_stream_translator")
     if stream_translator is not None:
         lead = stream_translator.feed(tail) if tail else b""
         tail = (lead or b"") + stream_translator.flush()

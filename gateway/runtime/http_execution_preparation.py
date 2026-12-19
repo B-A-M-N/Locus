@@ -42,25 +42,31 @@ def prepare_http_execution(
     from gateway.runtime.http_request_setup import build_http_request_shape
 
     generation = plan.generation
+    config = getattr(generation, "config", None)
+    if config is None:
+        config = handler.config
     route = getattr(plan, "route", None)
     environment = getattr(route, "environment", "") or ""
     target = getattr(plan, "target", None)
+    from gateway.credentials import route_account_identity
+
     shape = build_http_request_shape(
         handler=handler, generation=generation, route=route, target=target,
         method=method, body=body, route_model=route_model,
         route_model_resolved=route_model_resolved,
+        principal_name=client,
+        client_session_id=getattr(plan, "session_id", "") or "",
+        plan=plan,
     )
 
-    profile = getattr(
-        handler.config, "stream_response_profile", "long_running")
+    profile = getattr(config, "stream_response_profile", "long_running")
     configured_output_default = (
-        getattr(handler.config, "default_max_output_tokens", 0) or None)
+        getattr(config, "default_max_output_tokens", 0) or None)
     prefer_default_cap = profile == "interactive"
     if prefer_default_cap:
         configured_output_default = (
             configured_output_default
-            or getattr(handler.config,
-                       "interactive_default_max_output_tokens", 1024))
+            or getattr(config, "interactive_default_max_output_tokens", 1024))
     # Provider/model limits and operator defaults become part of the actual
     # canonical request before budget-service availability is considered.
     # Interactive mode prefers its modest configured default, bounded further
@@ -74,11 +80,25 @@ def prepare_http_execution(
 
     # Bind the exact executable provider/account identity. Managed-only
     # routes never fall back to forwarding the caller's gateway credential.
+    target_account = (
+        getattr(target, "account", "")
+        or route_account_identity(environment)
+    )
+    # Endpoint policy from the immutable request plan (set in _proxy)
+    endpoint_policy = getattr(shape, "endpoint_policy", None)
+    managed_route = environment in MANAGED_ONLY_ENVIRONMENTS
+    if endpoint_policy is not None:
+        from gateway.security.endpoint_policy import CredentialPolicy as _EndpointCredentialPolicy
+        if endpoint_policy.credential == _EndpointCredentialPolicy.NONE:
+            managed_route = True  # strips client credentials, no injection
+
     credential = ProviderCredential(
         secret=binding.secret,
         provider=shape.target_provider,
-        account=getattr(target, "account", "") or "",
-        managed_route=environment in MANAGED_ONLY_ENVIRONMENTS,
+        account=target_account,
+        managed_route=managed_route,
+        endpoint_credential_policy=(endpoint_policy.credential
+                                    if endpoint_policy else None),
     )
     identity = str(getattr(binding, "credential_health_identity", "") or "")
     lease = getattr(binding, "lease", None)
@@ -95,12 +115,12 @@ def prepare_http_execution(
         getattr(plan, "principal", None), "credential_id", "")
 
     timeout = min(
-        handler.config.connect_timeout,
-        handler.config.response_header_timeout,
-        handler.config.upstream_timeout,
+        config.connect_timeout,
+        config.response_header_timeout,
+        config.upstream_timeout,
     )
     max_attempts = max(
-        1, max_retries_for_size(size_bucket, handler.config) + 1)
+        1, max_retries_for_size(size_bucket, config) + 1)
     budget = prepare_http_budget(
         generation=generation,
         adapter=shape.adapter,
@@ -122,6 +142,7 @@ def prepare_http_execution(
         resources=resources,
         default_max_output_tokens=(
             configured_output_default),
+        is_metadata=shape.is_metadata,
     )
     estimated_cost = getattr(budget, "estimated_cost", None)
     if log_entry is not None and estimated_cost is not None:
@@ -133,7 +154,7 @@ def prepare_http_execution(
             log_entry.estimated_request_cost_usd = numeric_cost
             log_entry.request_cost_provenance = "estimated"
             threshold = float(getattr(
-                handler.config, "request_cost_warn_usd", 0) or 0)
+                config, "request_cost_warn_usd", 0) or 0)
             log_entry.request_cost_warning = bool(
                 threshold > 0 and numeric_cost >= threshold)
     return HTTPExecutionPreparation(

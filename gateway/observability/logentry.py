@@ -171,6 +171,9 @@ class RequestLogEntry:
     #: client used authenticated identity mode. This is not the upstream
     #: provider credential selected by routing.
     credential_id: str = ""
+    #: Public opaque key-version identifier for verifier-backed application
+    #: keys. Empty for ordinary credentials; never contains key material.
+    client_key_id: str = ""
     #: Outbound provider credential identity is recorded separately from the
     #: inbound caller identity. References are hashes of routing identity and
     #: version; the key fingerprint hashes the selected secret without storing
@@ -190,6 +193,10 @@ class RequestLogEntry:
     muse_turn_id: str = ""
     muse_request_kind: str = ""
     session_id: str = ""
+    # Cache-affinity outcome for this logical request (observability only).
+    # "applied" / "not_applied" / "" plus the bounded detail reason.
+    affinity_action: str = ""
+    affinity_detail: str = ""
     runtime_generation: int = 0
     # Effective unknown-execution replay policy pinned to this request's
     # runtime generation. Optional to preserve the distinction between
@@ -257,6 +264,10 @@ class RequestLogEntry:
     request_priority: int = 1
     request_size_bucket: str = ""
     active_upstream_count: int = 0
+    admission_concurrency: Optional[int] = None
+    dispatch_concurrency: Optional[int] = None
+    dispatch_start_monotonic: Optional[float] = None
+    dispatch_end_monotonic: Optional[float] = None
     queue_depth: int = 0
     rate_limit_headers: Dict[str, str] = field(default_factory=dict)
     retry_after: str = ""
@@ -314,8 +325,16 @@ class RequestLogEntry:
     output_tokens: int = -1
     cache_ratio: float = -1.0
     cache_usage_anomaly: str = ""
+    opencode_cost_usd: str = ""
+    opencode_list_cost_usd: str = ""
+    opencode_billing_source: str = ""
+    opencode_cost_estimated: Optional[bool] = None
+    opencode_allowance_usd: str = ""
     fuse_wasted_tokens: int = 0
     fuse_tripped: bool = False
+    account: str = ""
+    environment: str = ""
+    dispatch_target_key: str = ""
 
 
 

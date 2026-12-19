@@ -11,7 +11,7 @@ from gateway.observability.probes import (
 
 
 def serve_gateway(
-    config, handler, parser, *, credential_receiver, stop_receipt,
+    config, handler, parser, *, runtime, credential_receiver, stop_receipt,
     server_factory, log_file_factory,
 ):
     """Create the listener, serve requests, and close runtime resources."""
@@ -19,7 +19,6 @@ def serve_gateway(
         probe_interval = configured_probe_interval()
     except ValueError as exc:
         parser.error(str(exc))
-    runtime = getattr(handler, "runtime", None)
     generation = getattr(runtime, "generation", None)
     health_service = getattr(generation, "health_service", None)
     if probe_interval and health_service is None:
@@ -31,7 +30,18 @@ def serve_gateway(
     # wasted-work fuse. Bridges are created per logical request in _proxy().
     if config.log_enabled and config.log_file:
         try:
-            handler.log_file_handle = log_file_factory(config.log_file)
+            try:
+                log_sink = log_file_factory(
+                    config.log_file,
+                    max_bytes=int(getattr(config, "log_max_bytes", 0) or 0),
+                    retention_days=int(getattr(config, "log_retention_days", 14) or 0),
+                )
+            except TypeError:
+                log_sink = log_file_factory(config.log_file)
+            if runtime is not None:
+                runtime.request_log_sink = log_sink
+            else:
+                handler.log_file_handle = log_sink
         except OSError as exc:
             parser.error(f"unable to initialize required gateway telemetry log ({type(exc).__name__})")
     server = server_factory(
@@ -39,8 +49,7 @@ def serve_gateway(
         max_workers=config.max_inbound_connections,
         header_timeout=config.request_header_timeout,
     )
-    server.application = GatewayApplication(
-        runtime=getattr(handler, "runtime", None))
+    server.application = GatewayApplication(runtime=runtime)
     print(f"Locus listening on {config.bind}:{config.port}")
     print(f"Upstream: {config.upstream}")
     print(f"Log: {config.log_file}")
@@ -71,7 +80,15 @@ def serve_gateway(
                 pass
         if credential_receiver is not None:
             credential_receiver.close()
-        credential_manager = getattr(handler, "credential_manager", None)
+        # The active generation owns the credential manager. The handler
+        # field remains a compatibility fallback for legacy fixtures, but
+        # shutdown closes the service published by the runtime that actually
+        # served requests.
+        active_generation = getattr(runtime, "generation", None)
+        credential_manager = getattr(
+            active_generation, "credential_manager", None)
+        if runtime is None:
+            credential_manager = getattr(handler, "credential_manager", None)
         if credential_manager is not None:
             try:
                 credential_manager.close()
@@ -80,9 +97,16 @@ def serve_gateway(
                     f"[locus] credential store close failed ({type(exc).__name__})",
                     file=sys.stderr,
                 )
-        for controller in (
-                getattr(handler, "admission_controllers", None)
-                or {}).values():
+        if active_generation is not None:
+            controllers = dict(
+                getattr(active_generation, "controllers", None) or {})
+        else:
+            controllers = dict(
+                getattr(handler, "admission_controllers", None) or {})
+        for controller in controllers.values():
             controller.close()
-        if handler.log_file_handle:
-            handler.log_file_handle.close()
+        log_sink = (getattr(runtime, "request_log_sink", None)
+                    if runtime is not None else
+                    getattr(handler, "log_file_handle", None))
+        if log_sink:
+            log_sink.close()

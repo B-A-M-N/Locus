@@ -10,15 +10,42 @@ if TYPE_CHECKING:
 
 
 def publish_runtime_to_handler(runtime: Runtime, handler: Any) -> Any:
-    """Mirror the active generation onto a serving handler class.
+    lock = getattr(handler, "_runtime_publication_lock", None)
+    if lock is None:
+        import threading
+        lock = threading.RLock()
+        handler._runtime_publication_lock = lock
+    # Mirror the operator publication lock onto the runtime: the
+    # generation publication coordinator's Go-policy effect and the
+    # operator override lifecycle (set/clear/reconcile) both
+    # read-merge-publish the SAME override record. They must serialize
+    # on one lock or an install can publish a policy built from a
+    # snapshot taken before an operator merge, silently dropping the
+    # override. Called under this very lock at startup and after every
+    # install, so the mirror is in place before any install effect.
+    try:
+        runtime._publication_lock = lock
+    except Exception:
+        pass
+    with lock:
+        return _publish_runtime_to_handler_locked(runtime, handler)
 
-    The single dependency boundary between the composition root and the
-    serving layer: every handler attribute the request path reads comes
-    from ``runtime.generation`` (plus the manager/audit handles owned by
-    the runtime itself). Startup and both reload paths call this after
-    construction/installation, so no path can publish a mix of two
-    generations. In-flight requests are unaffected: they pinned their
-    own references per request before any swap.
+
+def _publish_runtime_to_handler_locked(runtime: Runtime, handler: Any) -> Any:
+    """Project compatibility references onto a legacy handler class.
+
+    The compatibility boundary between the composition root and legacy
+    handler consumers. Production request coordination receives the
+    ``GatewayApplication`` and reads its pinned ``runtime.generation``;
+    only remaining compatibility consumers receive mirrors here. Generation
+    health and operational-view services are resolved through the application
+    by request/control readers and are never mirrored onto the handler class.
+    Startup and reload call this after installation, so the application cannot
+    publish a mix of generations. In-flight requests keep their pinned
+    references across a swap.
+
+    All authority effects are completed by Runtime publication before this
+    compatibility projection runs.
     """
     generation = runtime.generation
     config = generation.config
@@ -28,26 +55,13 @@ def publish_runtime_to_handler(runtime: Runtime, handler: Any) -> Any:
     handler.operational_audit_log = runtime.audit_log
     handler.environments = generation.environments
     handler.admission_controllers = generation.controllers
-    handler.admission_controller = generation.controllers.get(
-        getattr(config, "provider_id", None))
-    handler.principal_resolver = generation.principal_resolver
-    handler.credential_manager = generation.credential_manager
-    handler.model_router = generation.model_router
-    handler.provider_adapter = generation.provider_adapter
-    handler.environment_adapters = generation.environment_adapters
-    handler.adapter_terminal_detection = bool(
-        generation.adapter_terminal_detection)
-    handler.operational_views = generation.operational_views
-    handler.health_service = generation.health_service
-    handler.lifecycle_v2 = bool(generation.lifecycle_v2)
+    # The serving generation's controller map is authoritative. Do not write
+    # the redundant primary-controller service locator onto the handler; the
+    # direct legacy fixture fallback remains available when explicitly set.
+    # Serving request and stream paths likewise read adapter services from the
+    # pinned RuntimeGeneration rather than mutable handler mirrors.
     handler.coordinator_execute = bool(
         getattr(generation, "coordinator_execute", False))
-    handler.accounting_service = generation.accounting_service
-    handler.uncertain_attempts = generation.uncertain_attempts
-    handler.transport_allow_loopback_plaintext = bool(
-        getattr(generation, "transport_allow_loopback_plaintext", False))
-    handler.transport_allow_insecure_auth = bool(
-        getattr(generation, "transport_allow_insecure_auth", False))
     return handler
 
 

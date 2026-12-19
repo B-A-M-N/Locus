@@ -22,12 +22,19 @@ anything else is left alone and startup fails loudly.
 Commands (handlers are injected by the embedding runtime -- this
 module owns transport and auth only):
 
-- ``status``: build receipt + route/admission snapshot.
+- ``status``: build receipt + route/admission snapshot. An optional
+  ``shadow_qualification_baseline`` argument computes a bounded comparison
+  window from a prior authenticated status snapshot; it mutates nothing.
 - ``drain``: reject new admissions (``gateway_draining``), report
   in-flight counts per controller.
 - ``undrain``: accept admissions again.
 - ``disable_route`` / ``enable_route``: immediate fail-closed route
   control, effective before the next resolution (no restart).
+- ``capacity_freeze`` / ``capacity_override`` / ``capacity_override_clear``:
+  authenticated adaptive-capacity freeze and bounded expiring target policy.
+- ``capacity_inspect``: the read-only per-provider-target capacity report
+  (configured, qualified, learned and effective limits, the adjustment
+  reason, the recovery state). It mutates nothing.
 - ``stop``: graceful stop -- drain, wait boundedly for in-flight to
   settle, then shut the listener down. The reply carries the true
   outcome AFTER the bounded transaction (``shutdown_complete`` is
@@ -44,6 +51,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import socket
 import stat
@@ -58,6 +66,7 @@ _MAX_WORKERS = 4
 # enough for any legitimate client mistake, small enough that a
 # streaming attacker cannot hold a worker indefinitely.
 DISCARD_CAP_BYTES = 1 << 20
+MAX_STOP_GRACE_SECONDS = 3600.0
 
 
 class ControlError(Exception):
@@ -99,12 +108,14 @@ class ControlServer:
         socket_path: str,
         token: str,
         handlers: Any,
+        process_identity_fn: Optional[Callable[[], Dict[str, Any]]] = None,
     ) -> None:
         if not socket_path:
             raise ControlError("bad_socket_path", "control socket path is required")
         self.socket_path = socket_path
         self._token = token or ""
         self._handlers = handlers
+        self._process_identity_fn = process_identity_fn
         self._sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -120,6 +131,12 @@ class ControlServer:
         # instance created the path: shutdown unlinks only its own.
         self._bound_identity: Optional[tuple] = None
         self._owns_path = False
+        self._companions: list[Any] = []
+
+    def attach_companion(self, companion: Any) -> None:
+        """Register a companion control listener to stop alongside this server."""
+        with self._lock:
+            self._companions.append(companion)
 
     # -- lifecycle ----------------------------------------------------
 
@@ -208,6 +225,13 @@ class ControlServer:
             sock, self._sock = self._sock, None
             identity, owns = self._bound_identity, self._owns_path
             self._bound_identity, self._owns_path = None, False
+            companions = list(self._companions)
+            self._companions.clear()
+        for companion in companions:
+            try:
+                companion.stop()
+            except Exception:
+                pass
         if sock is not None:
             try:
                 try:
@@ -388,6 +412,17 @@ class ControlServer:
                 self._reply(conn, _error("bad_request", "not a JSON object"))
                 return
             response = self._dispatch(request)
+            if response.get("ok") is True:
+                response.setdefault("control_peer_pid", os.getpid())
+                identity = None
+                if self._process_identity_fn is not None:
+                    try:
+                        identity = self._process_identity_fn()
+                        if not isinstance(identity, dict):
+                            identity = None
+                    except Exception:
+                        identity = None
+                response.setdefault("deployment_identity", identity)
         except Exception:
             # Never leak exception text to the client: stable code.
             response = _error("internal", "control failed")
@@ -416,14 +451,38 @@ class ControlServer:
         arguments = request.get("arguments", {})
         if not isinstance(arguments, dict):
             return _error("bad_request", "arguments must be an object")
+        return self.dispatch_authorized(command, arguments)
+
+    def dispatch_authorized(
+        self, command: Any, arguments: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Dispatch an already-authenticated control command through handlers."""
+        if not isinstance(arguments, dict):
+            return _error("bad_request", "arguments must be an object")
         handlers = self._handlers
         try:
             if command == "status":
-                return self._ok(handlers.status())
+                baseline = arguments.get("shadow_qualification_baseline")
+                if ("shadow_qualification_baseline" in arguments
+                        and not isinstance(baseline, dict)):
+                    return _error(
+                        "bad_request",
+                        "shadow_qualification_baseline must be an object")
+                if baseline is None:
+                    return self._ok(handlers.status())
+                return self._ok(handlers.status(
+                    qualification_baseline=baseline))
+            if command == "credentials":
+                return self._ok(handlers.credential_list())
             if command == "drain":
-                return self._ok(handlers.drain())
+                return self._ok(handlers.drain(
+                    reason_code=str(arguments.get("reason_code", "") or "")[:128],
+                    operator_action_id=str(
+                        arguments.get("operator_action_id", "") or "")[:128]))
             if command == "undrain":
-                return self._ok(handlers.undrain())
+                return self._ok(handlers.undrain(
+                    operator_action_id=str(
+                        arguments.get("operator_action_id", "") or "")[:128]))
             if command == "disable_route":
                 env = str(arguments.get("environment", "") or "")
                 reason = str(arguments.get("reason", "") or "")
@@ -435,12 +494,61 @@ class ControlServer:
                 if not env:
                     return _error("bad_request", "environment is required")
                 return self._ok(handlers.enable_route(env))
+            if command == "capacity_freeze":
+                frozen = arguments.get("frozen")
+                if not isinstance(frozen, bool):
+                    return _error("bad_request", "frozen must be a boolean")
+                expected_generation = arguments.get("expected_generation")
+                if type(expected_generation) is not int:
+                    return _error("bad_request", "expected_generation is required")
+                reason = str(arguments.get("reason", "") or "")
+                return self._ok(handlers.capacity_freeze(
+                    frozen, reason, expected_generation))
+            if command == "capacity_override":
+                target_key = str(arguments.get("target_key", "") or "")
+                model = str(arguments.get("model", "") or "")
+                reason = str(arguments.get("reason", "") or "")
+                try:
+                    limit = int(arguments.get("limit"))
+                    ttl_seconds = float(arguments.get("ttl_seconds"))
+                except (TypeError, ValueError):
+                    return _error("bad_request", "limit and ttl_seconds must be numeric")
+                if not target_key or not model or not reason:
+                    return _error("bad_request", "target_key, model, and reason are required")
+                expected_generation = arguments.get("expected_generation")
+                if type(expected_generation) is not int:
+                    return _error("bad_request", "expected_generation is required")
+                return self._ok(handlers.capacity_override(
+                    target_key, model, limit, ttl_seconds, reason,
+                    expected_generation))
+            if command == "capacity_reconcile":
+                expected_generation = arguments.get("expected_generation")
+                if type(expected_generation) is not int:
+                    return _error("bad_request", "expected_generation is required")
+                return self._ok(handlers.capacity_reconcile(expected_generation))
+            if command == "capacity_inspect":
+                # READ-ONLY: the capacity report mutates nothing, so it
+                # needs no generation pin.
+                return self._ok(handlers.capacity_inspect())
+            if command == "capacity_override_clear":
+                target_key = str(arguments.get("target_key", "") or "")
+                if not target_key:
+                    return _error("bad_request", "target_key is required")
+                expected_generation = arguments.get("expected_generation")
+                if type(expected_generation) is not int:
+                    return _error("bad_request", "expected_generation is required")
+                reason = str(arguments.get("reason", "") or "")
+                return self._ok(handlers.capacity_override_clear(
+                    target_key, reason, expected_generation))
             if command == "stop":
                 grace = arguments.get("grace_seconds", 30)
                 try:
-                    grace_s = max(0.0, float(grace))
+                    grace_s = float(grace)
                 except (TypeError, ValueError):
                     return _error("bad_request", "grace_seconds must be a number")
+                if (not math.isfinite(grace_s) or grace_s < 0
+                        or grace_s > MAX_STOP_GRACE_SECONDS):
+                    return _error("bad_request", "grace_seconds exceeds the bounded shutdown limit")
                 with self._workers_lock:
                     self._stop_command_seen = True
                 return self._ok(handlers.stop(grace_s))

@@ -45,7 +45,6 @@ from gateway.credentials.store import (
     new_secret_ref,
     _require_identifier,
 )
-from gateway.security.principal import Principal
 
 #: Statuses that still mark a live credential LINEAGE: rotating such a
 #: lineage reuses its id so the new generation replaces it. Revoked
