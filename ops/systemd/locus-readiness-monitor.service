@@ -1,0 +1,35 @@
+[Unit]
+Description=Observe INSTALLED Locus readiness against the active release manifest (strict)
+After=network-online.target
+
+# Versioned installed monitor. Unlike locus-readiness-probe.service (which
+# runs the probe from the mutable development checkout and is kept only
+# for compatibility), this unit runs the probe INSTALLED with the active
+# release, via ops/systemd/locus-readiness-monitor. The wrapper resolves the
+# active release from /usr/local/share/locus/active-release.json, execs that
+# release's own probe with --strict --expected-manifest pointing at that
+# release's release_manifest.json, and fails closed with exit 3
+# ("monitor-no-release") when no safe active release can be resolved.
+#
+# Provider-readiness boundary: strict readiness requires configured provider
+# views. Until providers are configured and qualified the monitor will report
+# DEGRADED_READINESS (exit 1); that is the intended fail-closed behavior, not
+# a bug. Strict mode is not relaxed to accommodate unconfigured providers.
+#
+# Drift note: in strict mode the approved-manifest comparison is the
+# authority; checkout drift is reported informationally and is NOT a verdict
+# input. Do not point this unit at the mutable development checkout.
+
+[Service]
+Type=oneshot
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/local/bin/locus-readiness-monitor
+TimeoutStartSec=150
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+# Durable activation alerts are appended next to the deployment
+# transaction; the sandbox otherwise leaves the home directory read-only.
+ReadWritePaths=/home/bamn/.local/state/locus
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

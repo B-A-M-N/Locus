@@ -1,5 +1,9 @@
 [Unit]
 Description=Observe Locus readiness and release identity
+# COMPATIBILITY: this unit runs the probe from the mutable development
+# checkout. Prefer the versioned installed monitor:
+#   ops/systemd/locus-readiness-monitor.service (+ ops/systemd/locus-readiness-monitor)
+# which runs the installed probe for the active release in strict mode.
 After=network-online.target
 
 [Service]

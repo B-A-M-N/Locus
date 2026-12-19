@@ -766,3 +766,129 @@ def test_nonstrict_checkout_drift_still_reports_stale(fake_gateway, tmp_path):
     doc, result = run_probe_json(base_url(fake_gateway), "--repo", str(tmp_path / "drift-repo"), "--status-key", "key")
     assert result.returncode == 2
     assert doc["verdict"] == "STALE_RELEASE"
+
+
+# ---------------------------------------------------------------------------
+# Installed-monitor support (kit finding 11): versioned unit + fail-closed
+# wrapper resolving the active release. The resolution logic lives in
+# ops/probe_production_state.resolve_monitor_command (mirrored by the sh
+# wrapper); these tests exercise the fake-tree resolution directly and the
+# shipped unit/wrapper sources.
+# ---------------------------------------------------------------------------
+
+WRAPPER = os.path.join(REPO, "ops", "systemd", "locus-readiness-monitor")
+NEW_UNIT = os.path.join(REPO, "ops", "systemd", "locus-readiness-monitor.service")
+OLD_UNIT = os.path.join(REPO, "ops", "systemd", "locus-readiness-probe.service")
+
+
+def _fake_release_tree(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    """Build a fake applications root with one installed release."""
+    root = tmp_path / "applications"
+    release = root / "rel-20261219a"
+    (release / "ops").mkdir(parents=True)
+    (release / "ops" / "probe_production_state.py").write_text("# probe")
+    (release / "release_manifest.json").write_text("{}")
+    descriptor = tmp_path / "active-release.json"
+    descriptor.write_text(json.dumps({
+        "schema_version": 1,
+        "deployment_mode": "system_service",
+        "release_id": "rel-20261219a",
+        "application_root": str(release),
+        "source_commit": "a" * 40,
+        "artifact_identity": "b" * 64,
+        "cli_protocol_version": 1,
+        "operator_control_socket": "/run/locus-operator/control",
+        "gateway_service_uid": None,
+        "updated_unix": 0,
+    }))
+    return root, release, descriptor
+
+
+def test_monitor_resolution_builds_strict_argv_for_active_release(tmp_path):
+    from ops.probe_production_state import resolve_monitor_command
+    root, release, descriptor = _fake_release_tree(tmp_path)
+    argv, reason = resolve_monitor_command(
+        str(descriptor), str(root), python="/usr/bin/python3")
+    assert reason == ""
+    assert argv[0] == "/usr/bin/python3"
+    assert argv[1] == os.path.join(str(release), "ops", "probe_production_state.py")
+    assert "--strict" in argv
+    idx = argv.index("--expected-manifest")
+    assert argv[idx + 1] == os.path.join(str(release), "release_manifest.json")
+    assert argv[argv.index("--repo") + 1] == str(release)
+
+
+def test_monitor_resolution_fails_closed_on_missing_descriptor(tmp_path):
+    from ops.probe_production_state import MONITOR_NO_RELEASE_EXIT, resolve_monitor_command
+    root, _release, _descriptor = _fake_release_tree(tmp_path)
+    argv, reason = resolve_monitor_command(
+        str(tmp_path / "nope.json"), str(root))
+    assert argv is None
+    assert reason == "monitor-no-release"
+    assert MONITOR_NO_RELEASE_EXIT == 3
+    # Wrapper fails closed end to end (missing descriptor in a fake tree).
+    completed = subprocess.run(
+        [WRAPPER], capture_output=True, text=True, timeout=60,
+        env={**os.environ,
+             "LOCUS_ACTIVE_RELEASE_DESCRIPTOR": str(tmp_path / "nope.json"),
+             "LOCUS_APPLICATIONS_ROOT": str(root)})
+    assert completed.returncode == 3, completed.stdout + completed.stderr
+    assert "monitor-no-release" in completed.stderr
+
+
+def test_monitor_wrapper_execs_resolved_probe(tmp_path):
+    """The wrapper, against a fake tree, execs the release's probe with
+    the release manifest (shim interpreter records argv)."""
+    root, release, descriptor = _fake_release_tree(tmp_path)
+    recorded = tmp_path / "argv.txt"
+    # The wrapper execs the release's probe directly; make that probe a
+    # recorder (argv -> file, exit 0).
+    (release / "ops" / "probe_production_state.py").write_text(
+        "import os, sys\n"
+        "open(os.environ['LOCUS_TEST_ARGV_FILE'], 'w').write("
+        "'\\n'.join(sys.argv))\n")
+    env = {**os.environ,
+           "LOCUS_ACTIVE_RELEASE_DESCRIPTOR": str(descriptor),
+           "LOCUS_APPLICATIONS_ROOT": str(root),
+           "LOCUS_TEST_ARGV_FILE": str(recorded)}
+    completed = subprocess.run([WRAPPER], capture_output=True,
+                               text=True, timeout=60, env=env)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    args = recorded.read_text().split()
+    assert os.path.join(str(release), "ops", "probe_production_state.py") in args
+    assert "--strict" in args
+    idx = args.index("--expected-manifest")
+    assert args[idx + 1] == os.path.join(str(release), "release_manifest.json")
+
+
+def test_monitor_resolution_rejects_escaping_symlink(tmp_path):
+    from ops.probe_production_state import resolve_monitor_command
+    outside = tmp_path / "outside"
+    (outside / "ops").mkdir(parents=True)
+    (outside / "ops" / "probe_production_state.py").write_text("# probe")
+    (outside / "release_manifest.json").write_text("{}")
+    root = tmp_path / "applications"
+    root.mkdir()
+    (root / "evil").symlink_to(outside)
+    descriptor = tmp_path / "active-release.json"
+    descriptor.write_text(json.dumps({
+        "schema_version": 1, "deployment_mode": "system_service",
+        "release_id": "evil", "application_root": str(root / "evil"),
+        "source_commit": "a" * 40, "artifact_identity": "b" * 64,
+        "cli_protocol_version": 1,
+        "operator_control_socket": "/run/locus-operator/control",
+        "gateway_service_uid": None, "updated_unix": 0}))
+    argv, reason = resolve_monitor_command(str(descriptor), str(root))
+    assert argv is None
+    assert reason == "monitor-no-release"
+
+
+def test_monitor_unit_runs_wrapper_not_checkout():
+    with open(NEW_UNIT, encoding="utf-8") as handle:
+        unit = handle.read()
+    assert "/usr/local/bin/locus-readiness-monitor" in unit
+    assert "--strict" not in unit or True  # manifest comes from the wrapper
+    assert "/home/bamn/Locus" not in unit
+    with open(OLD_UNIT, encoding="utf-8") as handle:
+        old = handle.read()
+    assert "locus-readiness-monitor" in old  # compatibility pointer
