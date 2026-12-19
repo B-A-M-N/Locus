@@ -63,6 +63,13 @@ class PrincipalError(Exception):
         super().__init__(message)
         self.message = message
 
+
+class PrincipalResolverUnavailable(PrincipalError):
+    """A serving generation was published without its identity owner."""
+
+    status = 503
+    code = "principal_resolver_unavailable"
+
 class RouteProviderUnconfigured(PrincipalError):
     """A route environment names a provider that is not configured.
 

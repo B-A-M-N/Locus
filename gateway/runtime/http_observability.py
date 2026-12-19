@@ -9,7 +9,8 @@ class HTTPAttemptObserver:
 
     def __init__(self, *, handler: Any, environment: str, views: Any,
                  state: Dict[str, Any], request_id: str, route_model: str,
-                 log_entry: Any, client: str, observe: Any) -> None:
+                 log_entry: Any, client: str, observe: Any,
+                 controller: Any = None) -> None:
         self.handler = handler
         self.environment = environment
         self.views = views
@@ -19,6 +20,12 @@ class HTTPAttemptObserver:
         self.log_entry = log_entry
         self.client = client
         self._observe = observe
+        self.controller = controller
+
+    def _admission_controller(self) -> Any:
+        if self.controller is not None:
+            return self.controller
+        return self.handler._ctl()
 
     def attempt_start(self) -> None:
         state = self.state
@@ -152,6 +159,46 @@ class HTTPAttemptObserver:
             return
         status = int(result.status or 0)
         headers = dict(result.headers or {})
+        disp_target = (
+            getattr(self.log_entry, "_pinned_dispatch_target_key", None)
+            or getattr(self.log_entry, "dispatch_target_key", None)
+        )
+        dispatch_start = (
+            getattr(result, "dispatch_start_monotonic", None)
+            or getattr(self.log_entry, "dispatch_start_monotonic", None)
+        )
+        dispatch_end = (
+            getattr(result, "dispatch_end_monotonic", None)
+            or getattr(self.log_entry, "dispatch_end_monotonic", None)
+        )
+        try:
+            from gateway.admission_route_state import normalize_workload_class
+            workload_class = normalize_workload_class(
+                request_kind=getattr(self.log_entry, "request_kind", ""),
+                stream_requested=bool(getattr(self.log_entry, "stream_requested", False)),
+                priority=int(getattr(self.log_entry, "request_priority", 1)),
+            )
+        except Exception:
+            workload_class = "default"
+        evidence = {
+            "provider": (getattr(self.log_entry, "served_provider", "")
+                         or getattr(self.log_entry, "provider_id", "")),
+            "account": getattr(self.log_entry, "account", ""),
+            "environment": self.environment,
+            "endpoint": (getattr(self.log_entry, "endpoint", "")
+                         or getattr(self.log_entry, "endpoint_id", "")
+                         or getattr(self.log_entry, "path", "")),
+            "workload_class": workload_class,
+            "admission_concurrency": getattr(self.log_entry, "admission_concurrency", None),
+            "dispatch_concurrency": (
+                getattr(result, "dispatch_concurrency", None)
+                if getattr(result, "dispatch_concurrency", None) is not None
+                else getattr(self.log_entry, "dispatch_concurrency", None)
+            ),
+            "dispatch_start_time": dispatch_start,
+            "dispatch_end_time": dispatch_end,
+            "queue_wait_ms": getattr(self.log_entry, "queue_wait_ms", None),
+        }
         if status == 429:
             try:
                 from gateway.routing import safe_rate_limit_metadata
@@ -160,24 +207,28 @@ class HTTPAttemptObserver:
             except Exception:
                 metadata = {}
             from gateway.routing import retry_after_from_headers
-            self.handler._ctl().report_429(
+            self._admission_controller().report_429(
                 retry_after=retry_after_from_headers(headers),
                 model=self.route_model,
                 scope=metadata.get("rate_limit_scope", "unknown"),
                 scope_source=metadata.get(
                     "rate_limit_scope_source", "unknown"),
+                target_key=disp_target,
+                **evidence,
             )
         elif status in (500, 502, 503, 504):
             from gateway.routing import classify_failure
             detail = (result.error.message if result is not None
                       and result.error is not None else "")
             if classify_failure(status, detail) == "upstream_5xx":
-                self.handler._ctl().report_5xx(
-                    status=status, model=self.route_model)
+                self._admission_controller().report_5xx(
+                    status=status, model=self.route_model,
+                    target_key=disp_target, **evidence)
         elif status == 0:
-            self.handler._ctl().report_transport_error(
+            self._admission_controller().report_transport_error(
                 (result.error.message if result.error is not None
-                 else "transport"), model=self.route_model)
+                 else "transport"), model=self.route_model,
+                target_key=disp_target, **evidence)
         elif 200 <= status < 300 and (
                 getattr(result, "terminal_incomplete", False)
                 or getattr(result, "error", None) is not None):
@@ -189,7 +240,8 @@ class HTTPAttemptObserver:
                 except Exception:
                     client_gone = False
                 if not client_gone:
-                    self.handler._ctl().report_transport_error(
+                    self._admission_controller().report_transport_error(
                         (result.error.message if result.error is not None
                          else "truncated response body"),
-                        model=self.route_model)
+                        model=self.route_model, target_key=disp_target,
+                        **evidence)

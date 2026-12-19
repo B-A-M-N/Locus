@@ -14,6 +14,7 @@ from gateway.observability.audit import (
     CATEGORY_CREDENTIAL_ROTATION,
     CATEGORY_GENERIC,
     DEFAULT_AUDIT_PATH,
+    default_audit_path,
     OperationalAuditLog,
     OperationalAuditRecord,
 )
@@ -55,6 +56,7 @@ __all__ = [
     "CATEGORY_ACCESS_POLICY",
     "CATEGORY_GENERIC",
     "DEFAULT_AUDIT_PATH",
+    "default_audit_path",
     "OperationalAuditLog",
     "OperationalAuditRecord",
     # redaction

@@ -6,10 +6,13 @@ After=network-online.target
 Type=oneshot
 WorkingDirectory=/home/bamn/Locus
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/usr/bin/python3 -B /home/bamn/Locus/ops/probe_production_state.py --status-key-file /home/bamn/.fi-gateway/status_secret --json
+ExecStart=/usr/bin/python3 -B /home/bamn/Locus/ops/probe_production_state.py --status-key-file /home/bamn/.local/state/locus/status_secret --json
 TimeoutStartSec=150
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
+# Durable activation alerts are appended next to the deployment
+# transaction; the sandbox otherwise leaves the home directory read-only.
+ReadWritePaths=/home/bamn/.local/state/locus
 PrivateTmp=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

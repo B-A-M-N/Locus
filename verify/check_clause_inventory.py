@@ -43,7 +43,7 @@ import sys
 
 DEFAULT_GOAL = "goal_mvr92qb0_1_px1zlnym"
 DEFAULT_DB = "/home/bamn/.local/share/opencode-xgoal/goals.db"
-DEFAULT_INDEX = "OBJECTIVE-CLAUSE-INDEX.md"
+DEFAULT_INDEX = "docs/archive/OBJECTIVE-CLAUSE-INDEX.md"
 MARKER = "Objective clause inventory for goal"
 PREFIX = "the requirement is achieved: "
 SPLIT = re.compile(r"[.!?;\n]+|,\s*|\b(?:and|then|also)\b", re.IGNORECASE)

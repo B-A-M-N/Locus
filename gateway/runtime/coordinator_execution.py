@@ -217,6 +217,8 @@ class CoordinatorExecutionMixin:
                     cancel_check=cancel_check,
                     retry_deadline_s=retry_deadline_s,
                     log_entry=log_entry,
+                    health_gate=getattr(
+                        reservation, "go_dispatch_health_reason", None),
                 )
                 if not preparation.should_dispatch:
                     break

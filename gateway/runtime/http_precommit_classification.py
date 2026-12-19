@@ -49,7 +49,9 @@ class PrecommitClassificationMixin:
             return classify_terminal_guard(
                 event,
                 endpoint=(intent or ""),
-                config=getattr(H, "config", None),
+                config=(self.context.config
+                        if self.context.config is not None
+                        else getattr(H, "config", None)),
                 input_tokens=input_tokens,
                 bridge=getattr(H, "guard_bridge", None),
                 context_text=context,

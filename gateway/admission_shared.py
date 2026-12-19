@@ -1,6 +1,7 @@
 """Gateway-wide hierarchical admission reservations and accounting."""
 from __future__ import annotations
 
+import math
 import threading
 import time
 import weakref
@@ -46,6 +47,20 @@ from gateway.admission_route_state import (
     MAX_TRACKED_CLIENTS, _bounded_model_state_key, RouteCircuit, RateLimitState,
 )
 
+
+
+#: Envoy-parity retry-budget defaults (see ``SharedAdmissionBudget``
+#: retry-budget section): concurrent retries are capped at this
+#: percentage of active requests per scope, never below the minimum
+#: concurrency floor. Documented contract, independently implemented;
+#: no Envoy code is vendored here.
+RETRY_BUDGET_PERCENT_DEFAULT = 20.0
+RETRY_BUDGET_MIN_CONCURRENCY_DEFAULT = 3
+
+#: Rejection reason recorded when the retry budget refuses a retry.
+#: Distinct from capacity reasons so operators can tell "no room for
+#: another retry" apart from "no room for another request".
+RETRY_BUDGET_REJECTION_REASON = "retry_budget_exhausted"
 
 
 class _SharedReservationDenied(Exception):
@@ -127,6 +142,7 @@ class SharedAdmissionBudget(
     _logical_requests_total = _shared_scalar("logical_requests_total")
     _logical_active = _shared_scalar("logical_active")
     _physical_attempts_total = _shared_scalar("physical_attempts_total")
+    _active_retries = _shared_scalar("active_retries")
     _estimated_input_tokens_total = _shared_scalar(
         "estimated_input_tokens_total")
     _output_token_reservations_total = _shared_scalar(
@@ -138,6 +154,7 @@ class SharedAdmissionBudget(
     #: Mapping attributes shared by reference across policy views.
     _SHARED_MAPPINGS = (
         "_active_by_provider",
+        "_active_retries_by_provider",
         "_credential_lru",
         "_active_by_credential",
         "_account_lru",
@@ -160,6 +177,7 @@ class SharedAdmissionBudget(
             "logical_requests_total": 0,
             "logical_active": 0,
             "physical_attempts_total": 0,
+            "active_retries": 0,
             "estimated_input_tokens_total": 0,
             "output_token_reservations_total": 0,
             "estimated_spend_usd_total": 0.0,
@@ -174,6 +192,12 @@ class SharedAdmissionBudget(
         self._gateway_active = 0
         # --- Per-dimension tracked state (bounded, LRU-evicted) ---------
         self._active_by_provider: "OrderedDict[str, int]" = OrderedDict()
+        #: Live retry-budget slots per provider scope. A retry attempt
+        #: holds one slot from re-admission until its ticket settles;
+        #: original (first) attempts never hold one. Bounded like the
+        #: sibling per-provider maps: zero counts are popped on
+        #: release, so only live retries occupy entries.
+        self._active_retries_by_provider: "OrderedDict[str, int]" = OrderedDict()
         self._credential_lru: "OrderedDict[str, None]" = OrderedDict()
         self._active_by_credential: Dict[str, int] = {}
         #: Per-account active reservations. Same LRU-over-idle discipline as
@@ -261,7 +285,14 @@ class SharedAdmissionBudget(
         populated queue from winning every shared-capacity release.
         """
         with self._lock:
-            registered = tuple(self._controllers)
+            # WeakSet iteration order is NOT stable between calls: it can
+            # silently reorder after gc touches its internals, which lets
+            # the wake cursor re-pin one peer and let that peer win every
+            # race for a freed shared slot. Sort by identity so the order
+            # is deterministic for a given registry membership and the
+            # cursor genuinely rotates.
+            registered = tuple(sorted(
+                self._controllers, key=lambda controller: id(controller)))
             cursor_ref = self._shared_counters.get("wake_cursor_ref")
             cursor = cursor_ref() if cursor_ref is not None else None
             if cursor in registered:
@@ -310,6 +341,174 @@ class SharedAdmissionBudget(
 
 
 
+    # ---- retry budget (bounded concurrent retries) -------------------------
+
+    def retry_budget_limits(self) -> "tuple[float, int]":
+        """Configured retry-budget bounds as ``(percent, min_concurrency)``.
+
+        Reads optional ``retry_budget_percent`` /
+        ``retry_budget_min_concurrency`` config attributes so a future
+        ``LOCUS_*`` knob is honoured without a code change; falls back
+        to the Envoy-parity defaults otherwise. Never raises.
+        """
+        try:
+            percent = float(getattr(
+                self.config, "retry_budget_percent",
+                RETRY_BUDGET_PERCENT_DEFAULT))
+        except (TypeError, ValueError):
+            percent = float(RETRY_BUDGET_PERCENT_DEFAULT)
+        try:
+            minimum = int(getattr(
+                self.config, "retry_budget_min_concurrency",
+                RETRY_BUDGET_MIN_CONCURRENCY_DEFAULT))
+        except (TypeError, ValueError):
+            minimum = RETRY_BUDGET_MIN_CONCURRENCY_DEFAULT
+        if percent < 0.0:
+            percent = 0.0
+        if minimum < 0:
+            minimum = 0
+        return (percent, minimum)
+
+    @staticmethod
+    def _retry_allowance(active: int, percent: float,
+                         minimum: int) -> int:
+        """Max concurrent retries for ``active`` live requests.
+
+        Envoy-parity truncation: the scaled budget drops fractions
+        (``int()``), never rounds them up. This matches the Go
+        authority's formula exactly (GO-DISC-01): one retry-capacity
+        formula on both sides of the shadow boundary.
+        """
+        if active < 0:
+            active = 0
+        scaled = int(active * percent / 100.0) if percent > 0 else 0
+        return scaled if scaled >= minimum else minimum
+
+    def _retry_scope_allowance_locked(self, active: int,
+                                      retries: int) -> "tuple[bool, int]":
+        """Whether one more retry fits beside ``active`` live requests."""
+        percent, minimum = self.retry_budget_limits()
+        allowance = self._retry_allowance(active, percent, minimum)
+        return (retries < allowance, allowance)
+
+    def acquire_retry_slot(self, provider: str = "") -> bool:
+        """Take one concurrent-retry slot for ``provider`` when the budget allows.
+
+        Envoy retry-budget pattern (documented contract, independently
+        implemented): a scope admits concurrent retries up to
+        ``max(min_concurrency, percent of active requests)``. The
+        scope is the provider -- the same granularity as Envoy's
+        per-cluster budget -- so one target's retry storm can neither
+        consume that provider's execution share nor starve unrelated
+        providers, each of which keeps its own independent allowance.
+        Aggregate execution capacity stays owned by the physical
+        admission hierarchy (gateway-wide concurrency, queueing, and
+        cooldowns); this budget only bounds the retry fraction within
+        each provider scope. Original (first) attempts never call
+        this; only retries hold slots. Atomic check-and-increment
+        under the budget lock. Fail-closed: an internal error denies
+        rather than over-admits.
+        """
+        try:
+            provider_key = self._provider_key(provider or "")
+            with self._lock:
+                provider_ok, _ = self._retry_scope_allowance_locked(
+                    int(self._active_by_provider.get(provider_key, 0)),
+                    int(self._active_retries_by_provider.get(
+                        provider_key, 0)))
+                if not provider_ok:
+                    self._last_rejection_reason = (
+                        RETRY_BUDGET_REJECTION_REASON)
+                    return False
+                self._active_retries = int(self._active_retries) + 1
+                self._active_retries_by_provider[provider_key] = (
+                    int(self._active_retries_by_provider.get(
+                        provider_key, 0)) + 1)
+                self._touch_retries_by_provider_locked(provider_key)
+                self._last_rejection_reason = ""
+                return True
+        except Exception:
+            return False
+
+    def release_retry_slot(self, provider: str = "") -> None:
+        """Return one concurrent-retry slot. Never raises.
+
+        Exactly-once accounting is owned by the caller (one slot per
+        retry attempt, released when its ticket settles); a release
+        with no matching slot is counted in
+        :attr:`accounting_anomalies` rather than clamped away.
+        """
+        try:
+            provider_key = self._provider_key(provider or "")
+        except Exception:
+            return
+        try:
+            with self._lock:
+                count = int(self._active_retries_by_provider.get(
+                    provider_key, 0))
+                if count > 1:
+                    self._active_retries_by_provider[provider_key] = count - 1
+                elif count == 1:
+                    self._active_retries_by_provider.pop(provider_key, None)
+                else:
+                    self.accounting_anomalies += 1
+                    return
+                self._active_retries = max(
+                    0, int(self._active_retries) - 1)
+        except Exception:
+            pass
+
+    def retry_budget_status(self, provider: str = "") -> Dict[str, Any]:
+        """Retry-budget snapshot for one scope. Never raises."""
+        try:
+            provider_key = self._provider_key(provider or "")
+            percent, minimum = self.retry_budget_limits()
+            with self._lock:
+                gateway_active = int(self._gateway_active)
+                gateway_retries = int(self._active_retries)
+                provider_active = int(self._active_by_provider.get(
+                    provider_key, 0))
+                provider_retries = int(
+                    self._active_retries_by_provider.get(provider_key, 0))
+            gateway_ok = gateway_retries < self._retry_allowance(
+                gateway_active, percent, minimum)
+            gateway_allowance = self._retry_allowance(
+                gateway_active, percent, minimum)
+            provider_ok = provider_retries < self._retry_allowance(
+                provider_active, percent, minimum)
+            provider_allowance = self._retry_allowance(
+                provider_active, percent, minimum)
+            return {
+                "percent": percent,
+                "min_concurrency": minimum,
+                "gateway_active": gateway_active,
+                "gateway_retries": gateway_retries,
+                "gateway_allowance": gateway_allowance,
+                "gateway_ok": gateway_ok,
+                "provider_active": provider_active,
+                "provider_retries": provider_retries,
+                "provider_allowance": provider_allowance,
+                "provider_ok": provider_ok,
+            }
+        except Exception:
+            return {}
+
+    def _touch_retries_by_provider_locked(self, key: str) -> None:
+        """Bound the retry-scope map over idle identities. Lock held."""
+        count = int(self._active_retries_by_provider.pop(key, 0))
+        self._active_retries_by_provider[key] = count
+        # The refreshed entry holds a live slot (count >= 1 on the
+        # acquire path), so evicting only idle scopes never drops it.
+        while len(self._active_retries_by_provider) > MAX_BUDGET_TRACKED_PROVIDERS:
+            victim = next(
+                (k for k, v in self._active_retries_by_provider.items()
+                 if not v),
+                None,
+            )
+            if victim is None:
+                break
+            self._active_retries_by_provider.pop(victim, None)
+
     # ---- status ------------------------------------------------------------
 
 
@@ -329,14 +528,122 @@ class SharedAdmissionBudget(
 _GATEWAY_DRAIN_LOCK = threading.Lock()
 _GATEWAY_DRAIN_ACTIVE = False
 
+#: Canonical drain origins and reason codes. The switch remains the ONE
+#: pause authority; these describe WHY it is set so a paused deployment can
+#: be attributed later (startup protected start, operator action, deployment
+#: recovery rollback protection, or a control/authority failure).
+DRAIN_ORIGIN_STARTUP = "startup"
+DRAIN_ORIGIN_OPERATOR = "operator"
+DRAIN_ORIGIN_ROLLBACK_PROTECTION = "rollback_protection"
+DRAIN_ORIGIN_AUTHORITY_FAILURE = "authority_failure"
+DRAIN_REASON_START_PAUSED = "start_paused"
+DRAIN_REASON_OPERATOR_PAUSE = "operator_pause"
+DRAIN_REASON_ROLLBACK_PROTECTION = "rollback_protection"
+DRAIN_REASON_AUTHORITY_FAILURE = "authority_failure"
 
-def set_gateway_draining(draining: bool = True) -> bool:
-    """Set the process-wide drain switch. Returns the previous value."""
-    global _GATEWAY_DRAIN_ACTIVE
+#: Provenance field bounds: content-free metadata only, never request or
+#: credential content.
+_MAX_DRAIN_FIELD_CHARS = 128
+_GATEWAY_DRAIN_META: Optional[Dict[str, Any]] = None
+
+
+def _bounded_drain_field(value: Any) -> str:
+    text = str(value or "")
+    if len(text) > _MAX_DRAIN_FIELD_CHARS:
+        text = text[:_MAX_DRAIN_FIELD_CHARS]
+    return "".join(ch if ord(ch) >= 32 else "" for ch in text)
+
+
+def set_gateway_draining(
+        draining: bool = True, *, origin: str = "", reason_code: str = "",
+        operator_action_id: str = "",
+        deployment_release_id: str = "") -> bool:
+    """Set the process-wide drain switch. Returns the previous value.
+
+    While draining, the bounded, content-free provenance record is kept so
+    authenticated status can attribute a pause later: ``origin`` (startup,
+    operator, rollback_protection, authority_failure), ``reason_code``,
+    ``since`` (when the current uninterrupted pause began),
+    ``operator_action_id``, and ``deployment_release_id``. Explicitly
+    provided fields update the record; omitted fields preserve what an
+    earlier pause recorded. Clearing the switch clears the provenance.
+    """
+    global _GATEWAY_DRAIN_ACTIVE, _GATEWAY_DRAIN_META
     with _GATEWAY_DRAIN_LOCK:
         previous = _GATEWAY_DRAIN_ACTIVE
         _GATEWAY_DRAIN_ACTIVE = bool(draining)
+        if _GATEWAY_DRAIN_ACTIVE:
+            meta = dict(_GATEWAY_DRAIN_META or {})
+            # ``since`` anchors the current uninterrupted pause: a metadata
+            # refresh never resets it while the switch stays set.
+            meta.setdefault("since", time.time())
+            for key, value in (
+                    ("origin", origin),
+                    ("reason_code", reason_code),
+                    ("operator_action_id", operator_action_id),
+                    ("deployment_release_id", deployment_release_id)):
+                bounded = _bounded_drain_field(value)
+                if bounded:
+                    meta[key] = bounded
+            _GATEWAY_DRAIN_META = meta
+        else:
+            _GATEWAY_DRAIN_META = None
         return previous
+
+
+def annotate_gateway_drain(
+        *, origin: str = "", reason_code: str = "",
+        operator_action_id: str = "",
+        deployment_release_id: str = "") -> bool:
+    """Attach provenance to an ACTIVE process-wide drain.
+
+    Never sets the switch: annotation without an active drain is a no-op.
+    Never raises; a metadata failure must not touch admission protection.
+    Returns True when a live drain record was updated.
+    """
+    global _GATEWAY_DRAIN_META
+    try:
+        with _GATEWAY_DRAIN_LOCK:
+            if not _GATEWAY_DRAIN_ACTIVE:
+                return False
+            meta = dict(_GATEWAY_DRAIN_META or {})
+            meta.setdefault("since", time.time())
+            for key, value in (
+                    ("origin", origin),
+                    ("reason_code", reason_code),
+                    ("operator_action_id", operator_action_id),
+                    ("deployment_release_id", deployment_release_id)):
+                bounded = _bounded_drain_field(value)
+                if bounded:
+                    meta[key] = bounded
+            _GATEWAY_DRAIN_META = meta
+            return True
+    except Exception:
+        return False
+
+
+def gateway_drain_provenance() -> Optional[Dict[str, Any]]:
+    """Bounded, content-free provenance for the active drain, or None.
+
+    Missing fields are reported as unknown rather than invented. Never
+    raises; a projection failure must not disable admission protection.
+    """
+    try:
+        with _GATEWAY_DRAIN_LOCK:
+            if not _GATEWAY_DRAIN_ACTIVE:
+                return None
+            meta = dict(_GATEWAY_DRAIN_META or {})
+    except Exception:
+        return {"origin": "unknown", "reason_code": "unknown",
+                "since": None, "operator_action_id": "",
+                "deployment_release_id": ""}
+    return {
+        "origin": meta.get("origin") or "unknown",
+        "reason_code": meta.get("reason_code") or "unknown",
+        "since": meta.get("since"),
+        "operator_action_id": str(meta.get("operator_action_id") or ""),
+        "deployment_release_id": str(meta.get("deployment_release_id") or ""),
+    }
 
 
 def is_gateway_draining() -> bool:

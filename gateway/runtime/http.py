@@ -10,6 +10,11 @@ import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 
+from gateway.security.secrets import (
+    StreamingRedactor,
+    credential_fingerprint,
+    redact_header_values,
+)
 from gateway.runtime.http_delivery import (
     AttemptDeliverySession, deliver_attempt_response,
 )
@@ -20,7 +25,6 @@ from gateway.runtime.http_observability import HTTPAttemptObserver
 from gateway.runtime.http_wire_delivery import (
     HTTPWireContext, HTTPWireWriter, UPSTREAM_STREAM_INTERRUPTED_EVENT,
 )
-from gateway.runtime.http_response import _ERROR_BODY_RELAY_CAP
 from gateway.runtime.http_accounting import (
     UsageRecordContext, record_request_views,
 )
@@ -61,16 +65,7 @@ def execute_coordinator_request(
     resources: Any,
     binding: Any,
     *,
-    method: str,
-    body: bytes,
-    route_model: str,
-    route_model_resolved: str,
-    downstream_secrets: Any,
-    log_entry: Any,
-    request_id: str,
-    client: str,
-    est_tokens: int,
-    size_bucket: str,
+    scope: "RequestScope",
     admission_holder: Any = None,
     idempotent: bool = False,
 ) -> Any:
@@ -127,25 +122,50 @@ def execute_coordinator_request(
     legacy opener did).
     """
     from gateway.providers.execution import response_is_sse
-    from gateway.security.secrets import (
-        StreamingRedactor,
-        redact_header_values,
-    )
+    # F07: the per-request identity travels as ONE immutable
+    # RequestScope; unpack to the same local names so the attempt
+    # bodies are unchanged.
+    method = scope.method
+    body = scope.body
+    route_model = scope.route_model
+    route_model_resolved = scope.route_model_resolved
+    downstream_secrets = scope.downstream_secrets
+    log_entry = scope.log_entry
+    request_id = scope.request_id
+    client = scope.client
+    est_tokens = scope.est_tokens
+    size_bucket = scope.size_bucket
 
     H = handler
+    from gateway.runtime.request_scope import RequestScope
     from gateway.runtime.http_execution_preparation import (
         prepare_http_execution,
     )
-    prepared = prepare_http_execution(
-        handler=H, coordinator=coordinator, plan=plan, binding=binding,
-        method=method, body=body, route_model=route_model,
-        route_model_resolved=route_model_resolved, client=client,
-        est_tokens=est_tokens, request_id=request_id, resources=resources,
-        predicted_input_tokens=(
-            getattr(log_entry, "estimated_actual_input_tokens", None)),
-        size_bucket=size_bucket,
-        log_entry=log_entry,
-    )
+    from gateway.runtime.http_request_setup import SessionIsolationError
+    try:
+        prepared = prepare_http_execution(
+            handler=H, coordinator=coordinator, plan=plan, binding=binding,
+            method=method, body=body, route_model=route_model,
+            route_model_resolved=route_model_resolved, client=client,
+            est_tokens=est_tokens, request_id=request_id, resources=resources,
+            predicted_input_tokens=(
+                getattr(log_entry, "estimated_actual_input_tokens", None)),
+            size_bucket=size_bucket,
+            log_entry=log_entry,
+        )
+    except SessionIsolationError:
+        # Typed pre-dispatch failure: nothing was sent upstream.
+        message = "session isolation could not be established"
+        log_entry.http_status = 500
+        log_entry.downstream_status = 500
+        log_entry.logical_status = 500
+        log_entry.gateway_error_code = "SESSION_ISOLATION_UNAVAILABLE"
+        log_entry.error = message
+        log_entry.failure_category = "gateway_internal"
+        log_entry.final_gateway_outcome = "session_isolation_unavailable"
+        H._send_client_error(
+            500, "SESSION_ISOLATION_UNAVAILABLE", message)
+        return True
     generation = plan.generation
     target = getattr(plan, "target", None)
     env = prepared.environment
@@ -167,17 +187,49 @@ def execute_coordinator_request(
     if budget.denial is not None:
         exc = budget.denial
         message = str(exc) or "budget exceeded"
-        log_entry.http_status = 429
-        log_entry.downstream_status = 429
-        log_entry.logical_status = 429
-        log_entry.gateway_error_code = "GATEWAY_BUDGET_EXCEEDED"
+        from gateway.accounting.budgets import AccountingDegradedError
+        from gateway.accounting.service import (
+            UnboundedOutputDenied,
+            UnpricedEstimateDenied,
+        )
+
+        diag = getattr(exc, "diagnostic_reason", "")
+        if isinstance(exc, AccountingDegradedError) or diag == "accounting_degraded":
+            status = 503
+            code = "ACCOUNTING_DEGRADED"
+            category = "gateway_capacity"
+            outcome = "accounting_degraded"
+        elif diag == "metadata_classification_mismatch":
+            status = 422
+            code = "METADATA_CLASSIFICATION_MISMATCH"
+            category = "invalid_request"
+            outcome = "metadata_classification_mismatch"
+        elif isinstance(exc, UnboundedOutputDenied) or diag == "unbounded_output":
+            status = 422
+            code = "UNBOUNDED_OUTPUT_DENIED"
+            category = "invalid_request"
+            outcome = "unbounded_output_denied"
+        elif isinstance(exc, UnpricedEstimateDenied) or diag in ("unpriced_model", "invalid_usage_estimate"):
+            status = 422
+            code = (diag.upper() + "_DENIED") if diag else "UNPRICED_MODEL_DENIED"
+            category = "invalid_request"
+            outcome = "unpriced_model_denied"
+        else:
+            status = 429
+            code = "GATEWAY_BUDGET_EXCEEDED"
+            category = "gateway_capacity"
+            outcome = "budget_exceeded"
+
+        log_entry.http_status = status
+        log_entry.downstream_status = status
+        log_entry.logical_status = status
+        log_entry.gateway_error_code = code
         log_entry.error = message
-        log_entry.failure_category = "gateway_capacity"
-        log_entry.final_gateway_outcome = "budget_exceeded"
-        H._send_client_error(429, "GATEWAY_BUDGET_EXCEEDED", message)
+        log_entry.failure_category = category
+        log_entry.final_gateway_outcome = outcome
+        H._send_client_error(status, code, message)
         return True
     from gateway.observability.logentry import opaque_credential_reference
-    from gateway.security.secrets import credential_fingerprint
     log_entry.upstream_credential_mode = prepared.credential_mode
     log_entry.upstream_credential_reference = opaque_credential_reference(
         credential_id)
@@ -192,6 +244,36 @@ def execute_coordinator_request(
 
     from gateway.runtime.http_attempt_session import HTTPAttemptSession
 
+    generation_config = getattr(generation, "config", None)
+    if generation_config is None:
+        generation_config = handler.config
+    generation_controller = None
+    if getattr(coordinator, "application", None) is not None:
+        generation_controller = (
+            coordinator.admission_controller_for_plan(plan))
+    else:
+        # Standalone execution fixtures may pair a coordinator with a
+        # separate handler object. Preserve their handler-local response
+        # projection without asking the coordinator's legacy fixture shell.
+        legacy_controller = getattr(handler, "_ctl", None)
+        if callable(legacy_controller):
+            generation_controller = legacy_controller()
+    pinned_view_options = {}
+    if getattr(coordinator, "application", None) is not None:
+        pinned_view_options["operational_views"] = getattr(
+            generation, "operational_views", None)
+        route_adapter = generation.route_adapter(env)
+        terminal_policy = (
+            bool(getattr(generation, "adapter_terminal_detection", False)),
+            route_adapter,
+        )
+        route_adapter_pinned = True
+    else:
+        # Direct execution fixtures retain the handler-based streaming
+        # classifier until their bindings move to an application.
+        terminal_policy = None
+        route_adapter = None
+        route_adapter_pinned = False
     session = HTTPAttemptSession(
         H,
         body=body,
@@ -206,9 +288,15 @@ def execute_coordinator_request(
         hold_grace_seconds=PRECOMMIT_HOLD_GRACE_S,
         window_bytes=PRECOMMIT_WINDOW_BYTES,
         max_uncommitted_seconds=(
-            handler.config.interactive_max_uncommitted_seconds
-            if getattr(handler.config, "stream_response_profile", "long_running")
+            generation_config.interactive_max_uncommitted_seconds
+            if getattr(generation_config, "stream_response_profile", "long_running")
             == "interactive" else None),
+        config=generation_config,
+        controller=generation_controller,
+        terminal_policy=terminal_policy,
+        route_adapter=route_adapter,
+        route_adapter_pinned=route_adapter_pinned,
+        **pinned_view_options,
     )
     state = session.state
     _wire_writer = session.wire_writer
@@ -242,6 +330,7 @@ def execute_coordinator_request(
         state=state,
         idempotent=idempotent,
         downstream_may_emit_status=downstream_may_emit_status,
+        max_body_bytes=generation_config.max_body_size,
     )
     from gateway.runtime.http_response import (
         HTTPResponseContext, finalize_coordinator_response,
@@ -258,4 +347,5 @@ def execute_coordinator_request(
         wants_stream=wants_stream,
         response_is_sse=response_is_sse,
         downstream_may_emit_status=downstream_may_emit_status,
+        controller=session.controller,
     ))

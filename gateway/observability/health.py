@@ -30,12 +30,13 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any, Dict, List, Mapping, Optional, TypedDict
+from typing import Any, Callable, Dict, List, Mapping, Optional, TypedDict
 
 __all__ = [
     "HEALTHY",
     "ProviderHealthReporter",
     "credential_health_readiness",
+    "go_authority_readiness",
     "seed_provider_health",
     "UNREADY",
     "DEGRADED",
@@ -213,6 +214,188 @@ def credential_health_readiness() -> Dict[str, Any]:
     }
     blocks = bool(status.get("configured") and status.get("degraded"))
     return {"section": section, "blocks_ready": blocks}
+
+
+def go_authority_readiness(
+    runtime: Any,
+    *,
+    capacity_mode_fn: Optional[Callable[[], str]] = None,
+    authority_snapshot_fn: Optional[Callable[[Any], Dict[str, Any]]] = None,
+    authority_recovery_fn: Optional[
+        Callable[[Any], Optional[Dict[str, Any]]]] = None,
+) -> Dict[str, Any]:
+    """Go-authoritative serving readiness as a readiness input.
+
+    In Go mode the sidecar is the physical admission authority, so
+    serving readiness must verify the SELECTED sidecar: that it is
+    reachable, that its installed policy (revision/fingerprint)
+    corresponds to the active runtime generation's installed receipt,
+    and that it is not draining or holding unreconciled recovery.
+    An unreachable authority blocks with ``go_authority_unavailable``
+    — structurally distinct from a temporarily unhealthy provider, so
+    operators never confuse the two.
+
+    The authority's own state is read through the readers the caller
+    injects. The observability package does not import the runtime: the
+    runtime owns the authority client and passes the readers in, so the
+    dependency points downwards. Without a reader the answer is an
+    unknown, blocking section — fail closed, never assumed.
+
+    Returns a section with ``serving`` (Go required), ``available``,
+    ``blocking`` (readiness must be withdrawn), ``reasons`` (degraded
+    reason codes), and identity/policy/recovery evidence. Never
+    raises: unreadable state degrades to a blocking unknown section in
+    Go mode (fail closed) and a non-serving section otherwise. Live
+    sidecar reads are best-effort and bounded by the client's own
+    timeout; no state is changed.
+    """
+    section: Dict[str, Any] = {
+        "serving": False, "mode": "unknown", "available": False,
+        "blocking": False, "reasons": [], "generation": None,
+        "policy_revision": None, "policy_fingerprint": None,
+        "authority_instance_id": None, "authority_epoch": None,
+        "receipt_epoch": None, "recovery_pending": None,
+        "retained": None, "uncertain": None, "draining": None,
+        "liability_recovery": None,
+    }
+    try:
+        mode = capacity_mode_fn() if capacity_mode_fn is not None else ""
+    except Exception:
+        mode = ""
+    if not mode:
+        section["reasons"] = ["go_authority_mode_unknown"]
+        section["blocking"] = True
+        return section
+    section["mode"] = mode
+    if mode != "go":
+        return section
+    section["serving"] = True
+    try:
+        generation = int(getattr(getattr(runtime, "generation", None),
+                                 "generation", 0) or 0)
+    except (TypeError, ValueError):
+        generation = 0
+    section["generation"] = generation
+    receipt = getattr(runtime, "_go_policy_receipt", None)
+    if not isinstance(receipt, dict):
+        section["reasons"] = ["go_policy_unpublished"]
+        section["blocking"] = True
+        return section
+    try:
+        receipt_revision = int(receipt.get("policy_revision", 0) or 0)
+    except (TypeError, ValueError):
+        receipt_revision = 0
+    receipt_fingerprint = receipt.get("fingerprint", "")
+    receipt_epoch = receipt.get("authority_epoch")
+    section["policy_revision"] = receipt_revision
+    section["policy_fingerprint"] = receipt_fingerprint
+    section["receipt_epoch"] = receipt_epoch
+    if not receipt_revision or not receipt_fingerprint:
+        section["reasons"] = ["go_policy_unpublished"]
+        section["blocking"] = True
+        return section
+    try:
+        detail = dict(
+            (authority_snapshot_fn(runtime)
+             if authority_snapshot_fn is not None
+             else {}) or {})
+    except Exception as exc:
+        section["reasons"] = ["go_authority_unavailable"]
+        section["unavailable_code"] = getattr(exc, "code",
+                                              type(exc).__name__)
+        section["blocking"] = True
+        return section
+    section["available"] = True
+    section["authority_instance_id"] = detail.get("authority_instance_id")
+    section["authority_epoch"] = detail.get("authority_epoch")
+    section["draining"] = detail.get("draining")
+    section["recovery_pending"] = detail.get("recovery_pending")
+    section["retained"] = detail.get("retained")
+    section["uncertain"] = detail.get("uncertain")
+    # The PYTHON liability recovery report from startup. A retained
+    # liability is one the new process could not prove is gone: it is
+    # restored into live ownership, but an operator must be able to see
+    # that the journal still holds unresolved liability.
+    try:
+        _report = (authority_recovery_fn(runtime)
+                   if authority_recovery_fn is not None else None)
+        if isinstance(_report, dict):
+            durable_only = int(_report.get("durable_only", 0) or 0)
+            truncated = int(_report.get("truncated", 0) or 0)
+            errors = int(_report.get("errors", 0) or 0)
+            section["liability_recovery"] = {
+                "read": int(_report.get("read", 0) or 0),
+                "discharged": int(_report.get("discharged", 0) or 0),
+                "retained": int(_report.get("retained", 0) or 0),
+                "skipped": int(_report.get("skipped", 0) or 0),
+                "errors": errors,
+                "durable_only": durable_only,
+                "truncated": truncated,
+            }
+            if durable_only > 0:
+                # A liability that is durable but has NO live recovery
+                # owner is an incomplete recovery: nothing can settle
+                # or reconcile it, so readiness must be withdrawn until
+                # an authorized recovery path accounts for it.
+                section["reasons"].append("liability_recovery_unowned")
+                section["blocking"] = True
+            if truncated > 0:
+                # The recovery pass did NOT examine the whole journal.
+                # Records remain unexamined, so the recovery is
+                # INCOMPLETE: the gateway must not declare its recovery
+                # complete while records remain unexamined. The pass is
+                # resumable from a durable checkpoint, so an operator
+                # can drive it to completion.
+                section["reasons"].append("liability_recovery_truncated")
+                section["blocking"] = True
+            if errors > 0:
+                # A record could not be read or reconciled (a corrupt
+                # record, a failed observation). That liability's
+                # disposition is UNKNOWN, so readiness must be
+                # withdrawn rather than assumed.
+                section["reasons"].append("liability_recovery_errors")
+                section["blocking"] = True
+    except Exception:
+        pass
+    try:
+        live_revision = int(detail.get("policy_revision", -1))
+    except (TypeError, ValueError):
+        live_revision = -1
+    live_fingerprint = detail.get("policy_fingerprint", "")
+    section["live_policy_revision"] = live_revision
+    section["live_policy_fingerprint"] = live_fingerprint
+    if (live_revision != receipt_revision
+            or live_fingerprint != receipt_fingerprint):
+        # The sidecar does not enforce the installed generation's
+        # policy: correspondence is broken; do not serve.
+        section["reasons"].append("go_policy_mismatch")
+        section["blocking"] = True
+        return section
+    if detail.get("authority_epoch") != receipt_epoch:
+        # Same enforced policy, different authority identity (e.g. a
+        # restarted sidecar that replayed the policy): visible and
+        # degraded, but the enforced limits are the installed ones, so
+        # a restart alone is not an outage. A mismatch here still
+        # demands operator attention on the identity change.
+        section["reasons"].append("go_authority_epoch_changed")
+    def _outstanding(value: Any) -> bool:
+        return (isinstance(value, int) and not isinstance(value, bool)
+                and value != 0)
+
+    if detail.get("recovery_pending") is True or _outstanding(
+            detail.get("retained")) or _outstanding(detail.get("uncertain")):
+        # Partial recovery holds capacity the gateway cannot account
+        # for: explicit policy — no serving until reconciled. This is
+        # separate from provider health; the providers may be fine
+        # while the authority itself is not servable.
+        section["reasons"].append("go_authority_recovery_pending")
+        section["blocking"] = True
+        return section
+    if detail.get("draining") is True:
+        section["reasons"].append("go_authority_draining")
+        section["blocking"] = True
+        return section
+    return section
 
 HEALTHY = "healthy"
 UNREADY = "unready"
@@ -437,7 +620,8 @@ class ProviderHealthReporter:
     part that decides which upstream outcomes are a PROVIDER-health signal
     at all, and which provider identity the outcome is attributed to.
 
-    It is a MIXIN: the host supplies ``health_service`` and ``config``.
+    It is a MIXIN: the host supplies a pinned request generation and
+    ``config``; generationless legacy callers may supply ``health_service``.
 
     Behaviour is preserved byte-for-byte from the previous in-handler
     implementation; this is a move, not a rewrite.
@@ -457,7 +641,10 @@ class ProviderHealthReporter:
         failure degrades exactly the route that failed and the health map
         cardinality stays bounded by the environment table.
         """
-        health = getattr(self, "health_service", None)
+        generation = getattr(self, "_request_generation", None)
+        health = (getattr(generation, "health_service", None)
+                  if generation is not None else
+                  getattr(self, "health_service", None))
         if health is None:
             return
         if 200 <= resp_status < 300:

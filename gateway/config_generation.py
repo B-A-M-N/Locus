@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import replace
+from typing import Callable
 
 
 class GenerationConflict(ValueError):
@@ -83,7 +84,8 @@ class ConfigManager:
         return self._snapshot.config
 
     def install(self, candidate: GatewayConfig, source: str = "",
-                expected_generation: int | None = None) -> int:
+                expected_generation: int | None = None,
+                before_publish: Callable[[], None] | None = None) -> int:
         """Validate ``candidate`` completely, then install it atomically.
 
         Returns the new generation. Raises ``ConfigValidationError`` and
@@ -107,16 +109,22 @@ class ConfigManager:
             reasons = _collect_validation_reasons(candidate)
             if reasons:
                 raise ConfigValidationError(reasons)
-            self._next_generation += 1
+            next_generation = self._next_generation + 1
             # The installed object carries the generation it was installed
             # under, but the caller's candidate is never mutated: stamp a
             # sealed frozen copy instead, so a rejected caller's object
             # stays reusable and no alias can rewrite installed policy.
             installed = freeze_config(
-                replace(candidate, generation=self._next_generation))
+                replace(candidate, generation=next_generation))
             new_snapshot = ConfigSnapshot(
-                generation=self._next_generation, config=installed, source=source
+                generation=next_generation, config=installed, source=source
             )
+            # A durable source owner may commit its already validated
+            # document here. Generation CAS and the source write share this
+            # manager lock, so neither can publish against stale state.
+            if before_publish is not None:
+                before_publish()
+            self._next_generation = next_generation
             # Single attribute swap: the only publication point.
             self._snapshot = new_snapshot
             return self._snapshot.generation

@@ -52,6 +52,20 @@ def _is_valid_batch_job_id(value: str) -> bool:
 
 
 class GatewayRequestMixin(GatewayEdgeGateMixin):
+    def _new_request_coordinator(self):
+        """Construct the request service with its serving application bound.
+
+        A directly invoked handler fixture has no server application and
+        keeps the coordinator's legacy binding-adoption behavior.
+        """
+        from gateway.runtime.coordinator import RequestCoordinator
+
+        application = getattr(
+            getattr(self, "server", None), "application", None)
+        if application is None:
+            return RequestCoordinator(self)
+        return RequestCoordinator(self, application=application)
+
     def handle_one_request(self):
         """Run one keep-alive request inside a clean request scope."""
         from gateway.runtime.coordinator import RequestCoordinator
@@ -76,10 +90,9 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
     def _reset_request_local_state(self) -> None:
         """Clear fields written by one request before the next can run."""
         self.active_route = None
+        self._request_generation = None
         self.route_error = None
         self.guard_bridge = None
-        self._executable_target = None
-        self._gateway_request_id = ""
         self._proxy_entry_monotonic = 0.0
         self._proxy_entry_to_admission_ms = None
         self._proxy_admission_return_monotonic = 0.0
@@ -101,7 +114,11 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
             except OSError:
                 pass
 
-        deadline = max(0.1, float(self.config.request_header_timeout))
+        # The HTTP parser runs before the request coordinator pins its plan,
+        # so resolve the active serving generation here instead of trusting
+        # the handler's startup-time config mirror.
+        config = active_generation_config(self)
+        deadline = max(0.1, float(config.request_header_timeout))
         timer = threading.Timer(deadline, interrupt_header_read)
         timer.daemon = True
         timer.start()
@@ -133,6 +150,8 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
             if timed_out.is_set():
                 self.close_connection = True
                 self.send_error(408, "request header deadline exceeded")
+                return
+            if not self._validate_request_envelope():
                 return
             method_name = "do_" + self.command
             if not hasattr(self, method_name):
@@ -188,16 +207,19 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
         )
 
 
-    def _select_route(self) -> Optional[RouteContext]:
+    def _select_route(self, config: Optional[GatewayConfig] = None
+                      ) -> Optional[RouteContext]:
         """Resolve this request's environment, or None when it is unknown.
 
         Selection is by local path prefix only: an explicit environment prefix
         that is not configured returns None so the caller fails locally. No
         request header influences this, so a client cannot relabel a request
-        into another environment.
+        into another environment. Request planning passes its pinned config;
+        the handler mirror remains a compatibility fallback for direct callers.
         """
         try:
-            route = resolve_route(self.path, self.config)
+            route = resolve_route(
+                self.path, config if config is not None else self.config)
         except RouteResolutionError as exc:
             self.route_error = exc
             return None
@@ -241,30 +263,22 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
 
     def _controller_for_route(self, route: RouteContext) -> AdmissionController:
         """Admission controller owning this environment's budget and circuits."""
-        return self.admission_controllers.get(route.environment) or self.controller
+        from gateway.runtime.request_admission_binding import controller_for_route
+
+        return controller_for_route(self, route)
 
 
     def _ctl(self) -> AdmissionController:
-        """Admission controller for the request being served.
+        """Admission controller for the route and generation being served."""
+        from gateway.runtime.request_admission_binding import (
+            active_controller,
+            bound_route_controller,
+        )
 
-        Resolved per request from active_route, which _select_route() sets
-        before any controller access. Falls back to the primary controller so
-        a route-less call path still has a valid, primary-scoped controller
-        rather than None.
-        """
-        route = getattr(self, "active_route", None)
-        if route is not None:
-            controller = self.admission_controllers.get(route.environment)
-            if controller is not None:
-                return controller
-        if len(self.admission_controllers) == 1:
-            return next(iter(self.admission_controllers.values()))
-        primary = self.admission_controllers.get(self.config.provider_id)
-        if primary is not None:
-            return primary
-        if self.admission_controller is not None:
-            return self.admission_controller
-        raise RuntimeError("no admission controller configured")
+        if (getattr(self, "_request_generation", None) is not None
+                and getattr(self, "active_route", None) is not None):
+            return bound_route_controller(self)
+        return active_controller(self)
 
 
     def _active_config(self) -> GatewayConfig:
@@ -289,6 +303,8 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
         path = _canonical_control_path(self.path.split("?", 1)[0])
         if path == "/__locus_gateway_status":
             self._handle_status()
+        elif path == "/__locus_gateway_capacity":
+            self._handle_capacity()
         elif path == "/__locus_gateway_health":
             self._handle_health()
         elif path == "/__locus_gateway_liveness":
@@ -297,6 +313,10 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
             self._handle_readiness()
         elif path == "/__locus_gateway_credentials":
             self._handle_credentials(rotate=False)
+        elif path == "/__locus_gateway_opencode_go_usage":
+            self._handle_opencode_go_usage()
+        elif path == "/__locus_gateway_opencode_catalog":
+            self._handle_opencode_catalog()
         elif path == "/__locus_gateway_client_keys":
             self._handle_client_api_keys("list")
         elif path == "/__locus_gateway_batches":
@@ -315,6 +335,12 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
             self._handle_batch_get(job_id)
         elif path == "/muse-code/models":
             self._handle_muse_catalog()
+        elif (path.endswith("/v1/models")
+              or path.endswith("/anthropic/v1/models")):
+            prepared = self._handle_scoped_provider_model_catalog()
+            if prepared is True:
+                return
+            self._proxy(method="GET", pre_resolved=prepared)
         elif self._is_proxy_path(path):
             self._proxy(method="GET")
         else:
@@ -355,23 +381,34 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
             self._proxy(method="POST")
         elif path == "/__locus_gateway_reload":
             self._handle_reload()
+        elif path == "/__locus_gateway_opencode_catalog/sync":
+            self._handle_opencode_catalog(sync=True)
         elif path == "/__locus_gateway_credentials/rotate":
             self._handle_credentials(rotate=True)
         elif path == "/__locus_gateway_credentials/create":
             self._handle_credentials(create=True)
+        elif path == "/__locus_gateway_credentials/reconcile":
+            self._handle_credentials(reconcile=True)
         elif path == "/__locus_gateway_client_keys/create":
             self._handle_client_api_keys("create")
+        elif path == "/__locus_gateway_client_keys/preview_create":
+            self._handle_client_api_keys("preview_create")
+        elif path == "/__locus_gateway_client_keys/stage_rotate":
+            self._handle_client_api_keys("stage_rotate")
         elif path == "/__locus_gateway_client_keys/rotate":
             self._handle_client_api_keys("rotate")
         elif path == "/__locus_gateway_client_keys/revoke":
             self._handle_client_api_keys("revoke")
+        elif path == "/__locus_gateway_client_keys/retire_rotation":
+            self._handle_client_api_keys("retire_rotation")
         elif path == "/__locus_gateway_route":
             self._handle_route_policy()
         else:
             self.send_error(404, "not found")
 
 
-    def _send_client_error(self, status: int, code: str, message: str) -> None:
+    def _send_client_error(self, status: int, code: str, message: str,
+                           *, extra_headers=None) -> None:
         """Send a JSON error response for a request the gateway itself rejects."""
         body = json.dumps({
             "error": {
@@ -384,6 +421,8 @@ class GatewayRequestMixin(GatewayEdgeGateMixin):
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            for name, value in (extra_headers or {}).items():
+                self.send_header(str(name), str(value))
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)

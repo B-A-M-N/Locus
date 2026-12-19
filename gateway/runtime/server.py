@@ -44,50 +44,98 @@ from __future__ import annotations
 
 import time
 from http.server import ThreadingHTTPServer
+from enum import Enum
 from typing import Any, Iterable, Mapping, Optional
+
+# The shutdown sequence has its own owner: gateway/runtime/
+# lifecycle_shutdown.py. The transport module re-exports it so existing
+# callers keep working; there is still exactly one implementation.
+from gateway.runtime.lifecycle_shutdown import (  # noqa: F401
+    _close_admission_first,
+    _inflight_count,
+    _is_live_exclusive_holder,
+    _iter_controllers,
+    _reconcile_outstanding,
+    _request_cancellation,
+    shutdown_runtime,
+)
+
+
+class ExecutionSlotOutcome(str, Enum):
+    ACQUIRED = "acquired"
+    DEADLINE_EXCEEDED = "execution_deadline_exceeded"
+    CLIENT_DISCONNECTED = "client_disconnected"
+    SERVER_SHUTTING_DOWN = "server_shutting_down"
+
+
+class ExecutionHandoffError(RuntimeError):
+    def __init__(self, outcome: ExecutionSlotOutcome):
+        self.reason = outcome.value
+        super().__init__(self.reason)
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     """Separate bounded ingress from scarce execution workers.
 
     Owner of socket binding and worker topology (restart-required
-    settings).  Ingress threads handle connection acceptance, header
-    parsing, and admission waiting.  Execution workers handle requests
-    that have been admitted and are dispatching to a provider.
+    settings). Ingress slots bound request parsing before a request enters
+    its admission queue. Execution slots bound requests that are admitted
+    and dispatching to a provider. Accepted handler threads have a separate
+    hard ceiling.
 
-    An admission WAIT does not consume an execution worker, so an
-    eligible request on a different provider can proceed while another
-    request waits for capacity on its own provider.  The handler class
-    is wrapped with execution-slot transition hooks: when admission is
-    granted the thread releases its ingress slot and acquires an
-    execution slot; when admission is released for retry the thread
-    releases the execution slot and re-acquires an ingress slot.
+    An admission WAIT does not consume an execution worker or retain an
+    ingress slot. A queued handler parks in its controller's bounded
+    admission queue, leaving ingress available to requests for other
+    providers. The handler class is wrapped with hooks that release
+    ingress on queue entry, acquire execution after admission, and reverse
+    the transition for retry.
 
-    The ingress pool is the same size as the execution pool, so
-    non-admission handlers (control endpoints, health checks) see the
-    same concurrency bound as before.  Admission-using handlers free
-    their ingress slot once admitted, making room for another request
-    to enter and reach admission on a different provider.
+    The ingress pool is the same size as the execution pool. Liveness and
+    status handlers bypass ingress when a bounded handler slot is available;
+    the global handler ceiling still bounds all accepted requests.
     """
 
     daemon_threads = True
+    _FAST_LIVENESS_PATHS = frozenset({
+        "/__locus_gateway_health", "/__locus_gateway_liveness",
+        "/__fi_gateway_health", "/__fi_gateway_liveness",
+    })
 
     def __init__(self, server_address, handler_class, *, max_workers: int,
                  header_timeout: float = 15.0):
         import threading
         # Keep accepted socket backlog bounded but large enough to absorb a
-        # short burst while the ingress pool drains.
+        # short burst while handlers drain.
         worker_limit = max(1, int(max_workers))
-        # Ingress pool matches the execution pool.  Admission-granted
-        # threads release their ingress slot, so the pool is not
-        # monopolised by admission-waiting requests on one provider.
+        # Ingress pool matches the execution pool. Queued admission handlers
+        # release ingress before they park, so one provider's queue cannot
+        # monopolise request parsing capacity.
         ingress_limit = worker_limit
         self._worker_limit = worker_limit
         self._ingress_limit = ingress_limit
+        # Normal request handlers are bounded independently from the single
+        # control-plane handler. A global waiter budget leaves one normal
+        # handler permit available for a provider with immediate capacity;
+        # per-controller limits additionally prevent one route from claiming
+        # that entire budget repeatedly.
+        self._control_handler_limit = 1
+        # One normal handler remains available after every execution slot and
+        # the total admission-waiter budget are occupied.
+        self._normal_handler_limit = ingress_limit + worker_limit + 1
+        self._handler_limit = self._normal_handler_limit + self._control_handler_limit
+        self._handler_slots = threading.BoundedSemaphore(self._normal_handler_limit)
+        self._control_handler_slots = threading.BoundedSemaphore(
+            self._control_handler_limit)
+        self._admission_waiter_limit = max(
+            1, self._normal_handler_limit - worker_limit - 1)
+        self._admission_waiter_limit_global = max(
+            1, self._normal_handler_limit - worker_limit - 1)
+        self._admission_waiters = {}
         self.request_queue_size = max(128, min(2048, ingress_limit * 2))
         self._ingress_slots = threading.BoundedSemaphore(ingress_limit)
         self._execution_slots = threading.BoundedSemaphore(worker_limit)
         self._header_timeout = max(0.1, float(header_timeout))
+        self._control_header_timeout = min(1.0, self._header_timeout)
         self._stopping = threading.Event()
         self._active_lock = threading.Lock()
         # All handler threads holding an ingress slot (admitted or
@@ -104,6 +152,9 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         # that released its ingress slot is still counted.  Shutdown's
         # bounded drain waits on THIS, never on ingress occupancy.
         self._inflight_requests = 0
+        self._handler_count = 0
+        self._control_handler_count = 0
+        self._overload_rejections = 0
         # Retry worker transitions that could not park in the ingress
         # pool because the server was stopping (observable degradation,
         # never a swallowed fault nor a blocked settle).
@@ -124,6 +175,9 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self._waiting_for_worker = 0
         # Threads waiting for an ingress slot.
         self._ingress_waiting = 0
+        # Request-entry delay telemetry:
+        self._last_request_entry_delay_ms = 0.0
+        self._max_request_entry_delay_ms = 0.0
         # Per-thread slot state (threading.local so each handler
         # thread's state is isolated from the serve loop).
         self._slot_state = threading.local()
@@ -136,22 +190,53 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         wrapped = self._wrap_handler_class(handler_class)
         super().__init__(server_address, wrapped)
 
-    def _acquire_execution_bounded(self):
-        """Acquire an execution slot, bounded and shutdown-aware.
+    def _acquire_execution_bounded(self, cancel_check=None, deadline_s=None):
+        """Acquire execution capacity before the end-to-end admission deadline.
 
-        Returns True when acquired.  Loops in short timed slices and
-        yields to ``_stopping`` so a thread parked waiting for an
-        execution worker wakes promptly when the server begins
-        stopping.  ``_waiting_for_worker`` is maintained so the
-        operator snapshot stays truthful.
+        ``deadline_s`` is an absolute ``time.monotonic`` deadline measured
+        from the start of admission, so queueing and this handoff share one
+        request budget. An acquired semaphore is checked again before it is
+        committed to the handler; if cancellation, shutdown, or expiry raced
+        the acquire, the slot is returned immediately.
         """
-        acquired = False
         waiting = False
+
+        def abort_reason():
+            if self._stopping.is_set():
+                return ExecutionSlotOutcome.SERVER_SHUTTING_DOWN
+            if cancel_check is not None:
+                try:
+                    if bool(cancel_check()):
+                        return ExecutionSlotOutcome.CLIENT_DISCONNECTED
+                except Exception:
+                    pass
+            if deadline_s is not None and time.monotonic() >= deadline_s:
+                return ExecutionSlotOutcome.DEADLINE_EXCEEDED
+            return None
+
         try:
-            while not self._stopping.is_set():
-                if self._execution_slots.acquire(timeout=0.1):
-                    acquired = True
-                    break
+            while True:
+                reason = abort_reason()
+                if reason is not None:
+                    return reason
+                if self._execution_slots.acquire(blocking=False):
+                    reason = abort_reason()
+                    if reason is not None:
+                        self._execution_slots.release()
+                        return reason
+                    return ExecutionSlotOutcome.ACQUIRED
+                timeout = 0.1
+                if deadline_s is not None:
+                    remaining = deadline_s - time.monotonic()
+                    if remaining <= 0:
+                        return ExecutionSlotOutcome.DEADLINE_EXCEEDED
+                    timeout = min(timeout, remaining)
+                if self._execution_slots.acquire(timeout=timeout):
+                    reason = abort_reason()
+                    if reason is not None:
+                        self._execution_slots.release()
+                        return reason
+                    return ExecutionSlotOutcome.ACQUIRED
                 if not waiting:
                     with self._active_lock:
                         self._waiting_for_worker += 1
@@ -160,7 +245,6 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             if waiting:
                 with self._active_lock:
                     self._waiting_for_worker -= 1
-        return acquired
 
     def _acquire_ingress_bounded(self, cancel_check=None, deadline_s=None):
         """Acquire an ingress slot, bounded and shutdown-aware.
@@ -197,6 +281,19 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 if deadline_s is not None and time.monotonic() >= deadline_s:
                     break
                 if self._ingress_slots.acquire(timeout=0.1):
+                    cancelled = False
+                    if cancel_check is not None:
+                        try:
+                            cancelled = bool(cancel_check())
+                        except Exception:
+                            cancelled = False
+                    expired = (
+                        deadline_s is not None
+                        and time.monotonic() >= deadline_s
+                    )
+                    if (self._stopping.is_set() or cancelled or expired):
+                        self._ingress_slots.release()
+                        break
                     acquired = True
                     break
                 if not waiting:
@@ -212,15 +309,19 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     def _wrap_handler_class(self, handler_class):
         """Return a subclass with execution-slot transition hooks.
 
-        ``_on_admission_granted`` is called from
-        :meth:`AdmissionCoordinator._admit_request` after admission
-        succeeds; ``_on_admission_released`` is the retry worker
-        transition (called only by the retry path, via
+        ``_on_admission_wait`` is called when a request enters its
+        admission queue (Python tickets via
+        :meth:`AdmissionCoordinator._admit_request`, Go queue entries
+        via the proxy's authority-neutral handoff); ``_on_admission_granted``
+        is the single shared grant handoff for BOTH authorities (called
+        from ``_admit_request`` for Python reservations and from the
+        proxy handoff for Go grants); ``_on_admission_released`` is the
+        retry worker transition (called only by the retry path, via
         :meth:`AdmissionHolder.release` with ``transition=True``).  They
-        manage the execution pool so admission-waiting threads do not
-        consume execution workers.
+        manage the ingress/execution pool transitions so admission-waiting
+        threads do not consume execution workers.
 
-        The two hooks touch ONLY the ingress/execution pool counters --
+        The hooks touch ONLY the ingress/execution pool counters --
         never ``_inflight_requests``, which the terminal cleanup owns so
         that an admitted execution stays counted for the shutdown drain
         until it has terminally settled.
@@ -228,26 +329,115 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         server = self
 
         class _ExecutionTransitionHandler(handler_class):
-            def _on_admission_granted(self):
-                """Release ingress slot and acquire an execution slot.
-
-                Called after admission succeeds.  The thread
-                transitions from the ingress pool (where it waited
-                for admission) to the execution pool (where it will
-                dispatch to a provider).  Releasing the ingress slot
-                makes room for another request to enter and reach
-                admission on a different provider.
-                """
-                if not server._acquire_execution_bounded():
-                    raise RuntimeError(
-                        "server shutting down: no execution slot")
-                # Transition: release ingress, hold execution.
+            def parse_request(self):
+                # If the accept-loop peek ran before the request line arrived,
+                # this bounded handler already has the line but BaseHTTPRequestHandler
+                # would wait for the full headers before dispatching do_GET.
+                # Answer the health path here so the fallback preserves the same
+                # fast behavior without making the accept loop wait longer.
+                path = server._get_path_from_request_line(
+                    getattr(self, "raw_requestline", b""))
+                if path in server._FAST_LIVENESS_PATHS:
+                    self.close_connection = True
+                    server._send_fast_liveness_response(
+                        self.request, path=path, shutdown=False)
+                    return False
+                result = super().parse_request()
                 state = server._slot_state
-                if getattr(state, 'ingress_held', False):
+                timer = getattr(state, "control_header_timer", None)
+                if timer is not None:
+                    timer.cancel()
+                    state.control_header_timer = None
+                    state.control_headers_complete = bool(result)
+                return result
+
+            def _release_ingress_slot(self):
+                state = server._slot_state
+                if getattr(state, "ingress_held", False):
                     server._ingress_slots.release()
                     with server._active_lock:
                         server._active_requests -= 1
                     state.ingress_held = False
+
+            def _on_admission_wait(self, *, controller, ticket):
+                """Reserve bounded per-controller wait capacity, then free ingress.
+
+                Authority-neutral queue entry: Python ``threading.Event``
+                tickets (``is_set`` polled) and Go reservation handles
+                (granted verdict + reservation id) share it.  A ``None``
+                ticket parks unconditionally -- the Go handoff registers
+                the waiter BEFORE the sidecar queue wait, when no ticket
+                exists yet.
+                """
+                state = server._slot_state
+                is_set = getattr(ticket, "is_set", None)
+                if callable(is_set):
+                    try:
+                        granted = bool(is_set())
+                    except Exception:
+                        granted = False
+                    if granted:
+                        self._release_ingress_slot()
+                        return True
+                elif (getattr(ticket, "verdict", "") == "admitted"
+                        and getattr(ticket, "reservation_id", "")):
+                    # An already-granted Go reservation holds no queue
+                    # place: skip the waiter, just free ingress.
+                    self._release_ingress_slot()
+                    return True
+                with server._active_lock:
+                    waiting = server._admission_waiters.get(controller, 0)
+                    total_waiting = sum(server._admission_waiters.values())
+                    if (waiting >= server._admission_waiter_limit
+                            or total_waiting >= server._admission_waiter_limit_global):
+                        return False
+                    server._admission_waiters[controller] = waiting + 1
+                    state.admission_wait_controller = controller
+                self._release_ingress_slot()
+                return True
+
+            def _on_admission_wait_finished(self):
+                """Release one parked-handler permit exactly once."""
+                state = server._slot_state
+                controller = getattr(state, "admission_wait_controller", None)
+                if controller is None:
+                    return
+                with server._active_lock:
+                    waiting = server._admission_waiters.get(controller, 0)
+                    if waiting <= 1:
+                        server._admission_waiters.pop(controller, None)
+                    else:
+                        server._admission_waiters[controller] = waiting - 1
+                    state.admission_wait_controller = None
+
+            def _on_admission_granted(self, cancel_check=None, deadline_s=None):
+                """Release ingress slot and acquire an execution slot.
+
+                The single shared grant handoff for both reservation
+                authorities: the Python admission path calls it from
+                ``_admit_request``; the proxy's Go handoff calls it for
+                sidecar grants with the same cancellation/deadline
+                ownership.  Called after admission succeeds.  The thread
+                transitions from the ingress pool (where it waited
+                for admission) to the execution pool (where it will
+                dispatch to a provider).  Releasing the ingress slot
+                BEFORE waiting for execution makes room for another
+                request to enter and reach admission on a different provider.
+                """
+                state = server._slot_state
+                # Immediate admissions still hold ingress here. Queued
+                # admissions released it when they entered the wait.
+                self._release_ingress_slot()
+
+                if cancel_check is None:
+                    probe = getattr(self, "_client_is_disconnected", None)
+                    if callable(probe):
+                        cancel_check = probe
+
+                outcome = server._acquire_execution_bounded(
+                    cancel_check=cancel_check, deadline_s=deadline_s)
+                if outcome is not ExecutionSlotOutcome.ACQUIRED:
+                    raise ExecutionHandoffError(outcome)
                 with server._active_lock:
                     server._executing_requests += 1
                 state.execution_held = True
@@ -333,9 +523,10 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     @property
     def active_requests(self) -> int:
-        """Requests currently holding an ingress slot (admitted or waiting).
+        """Requests holding an ingress slot during request preparation.
 
-        This is INGRESS capacity telemetry only.  Shutdown's bounded
+        Queued admission waits release ingress. This is ingress capacity
+        telemetry only. Shutdown's bounded
         drain does NOT wait on this (an admitted execution has released
         its ingress slot); it waits on :attr:`inflight_requests`.
         """
@@ -371,77 +562,245 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             active = self._executing_requests
             waiting = self._waiting_for_worker
             inflight = self._inflight_requests
+            handlers = self._handler_count
+            control_handlers = self._control_handler_count
+            waiting_admission_handlers = sum(self._admission_waiters.values())
+            overload_rejections = self._overload_rejections
+            active_ingress = self._active_requests
+            waiting_ingress = self._ingress_waiting
+            last_entry_delay_ms = getattr(self, "_last_request_entry_delay_ms", 0.0)
+            max_entry_delay_ms = getattr(self, "_max_request_entry_delay_ms", 0.0)
         return {
             "available": True,
             "limit": self._worker_limit,
             "active": active,
             "waiting_for_worker": waiting,
+            "execution_wait": waiting,
             "inflight": inflight,
+            "handlers": handlers,
+            "handler_limit": self._handler_limit,
+            "control_handlers": control_handlers,
+            "control_handler_limit": self._control_handler_limit,
+            "waiting_admission_handlers": waiting_admission_handlers,
+            "admission_waiter_limit_per_controller": self._admission_waiter_limit,
+            "admission_waiter_limit_global": self._admission_waiter_limit_global,
+            "normal_handler_headroom": max(
+                0, self._normal_handler_limit - self._worker_limit
+                - sum(self._admission_waiters.values())),
+            "overload_rejections": overload_rejections,
             "saturated": active >= self._worker_limit,
+            "active_ingress": active_ingress,
+            "waiting_ingress": waiting_ingress,
+            "ingress_limit": self._ingress_limit,
+            "ingress_saturated": active_ingress >= self._ingress_limit,
+            # Starts at accept(); kernel listen-backlog time is excluded.
+            "entry_delay_scope": "accept_to_handler_start",
+            "last_accept_to_handler_start_ms": last_entry_delay_ms,
+            "max_accept_to_handler_start_ms": max_entry_delay_ms,
         }
 
-    def process_request(self, request, client_address):
-        # Acquire an ingress slot (bounded, larger than execution).
-        # Admission-waiting requests hold ingress slots, NOT execution
-        # slots, so an eligible request on a different provider can
-        # proceed while another request waits for its own provider's
-        # capacity.  Excess sockets stay in the kernel's bounded listen
-        # backlog until an ingress slot opens.
-        acquired = False
-        waiting = False
+    def _peek_get_path(self, request) -> str:
+        """Return a complete, valid GET request-line path using a bounded peek."""
         try:
-            while not self._stopping.is_set():
-                if self._ingress_slots.acquire(timeout=0.1):
-                    acquired = True
-                    break
-                if not waiting:
-                    with self._active_lock:
-                        self._ingress_waiting += 1
-                    waiting = True
+            import socket
+            import selectors
+            # A newly accepted TCP connection can become readable a moment
+            # after accept(). Give the request line a tiny bounded grace; this
+            # never waits for headers and the socket read itself remains peek-only.
+            # DefaultSelector uses epoll/poll on supported Unix systems and
+            # therefore remains valid when earlier tests or the host process
+            # have open descriptors above select(2)'s FD_SETSIZE.
+            with selectors.DefaultSelector() as selector:
+                selector.register(request, selectors.EVENT_READ)
+                if not selector.select(0.002):
+                    return ""
+            peeked = request.recv(256, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            if not peeked or b"\r\n" not in peeked:
+                return ""
+            return self._get_path_from_request_line(
+                peeked.split(b"\r\n", 1)[0] + b"\r\n")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _get_path_from_request_line(request_line: bytes) -> str:
+        """Parse only a complete, valid GET request line; never read headers."""
+        if not isinstance(request_line, bytes) or not request_line.endswith(b"\r\n"):
+            return ""
+        parts = request_line[:-2].split(b" ")
+        if (len(parts) != 3 or parts[0] != b"GET"
+                or parts[2] not in (b"HTTP/1.0", b"HTTP/1.1")):
+            return ""
+        try:
+            return parts[1].split(b"?", 1)[0].decode("ascii", errors="strict")
+        except UnicodeDecodeError:
+            return ""
+
+    def _is_control_request(self, request) -> bool:
+        """Classify detailed status/readiness requests with a bounded peek."""
+        path = self._peek_get_path(request)
+        return path in {
+                "/__locus_gateway_status", "/__locus_gateway_readiness",
+                "/__fi_gateway_status", "/__fi_gateway_readiness",
+            }
+
+    def _is_fast_liveness_request(self, request) -> bool:
+        return self._peek_get_path(request) in {
+                "/__locus_gateway_health",
+                "/__locus_gateway_liveness", "/__fi_gateway_health",
+                "/__fi_gateway_liveness",
+            }
+
+    def _send_fast_liveness_response(
+            self, request, *, path: Optional[str] = None,
+            shutdown: bool = True) -> None:
+        path = self._peek_get_path(request) if path is None else path
+        is_liveness = "liveness" in path
+        application = getattr(self, "application", None)
+        generation = getattr(application, "generation", None)
+        if generation is not None:
+            health = getattr(generation, "health_service", None)
+        else:
+            health = getattr(self.RequestHandlerClass, "health_service", None)
+        try:
+            state = health.liveness() if health is not None else {
+                "status": "unready" if self._stopping.is_set() else "healthy",
+                "process_alive": not self._stopping.is_set(),
+            }
+            process_alive = bool(state.get("process_alive", False))
+        except Exception:
+            # If the authoritative health snapshot is unavailable, do not
+            # claim process liveness from an independent shadow flag.
+            state = {"status": "unready", "process_alive": False}
+            process_alive = False
+        body = (b"ok" if "health" in path else
+                str(state.get("status", "unready")).encode("ascii", errors="ignore")[:32])
+        status = (b"503 Service Unavailable"
+                  if is_liveness and not process_alive else b"200 OK")
+        payload = (
+            b"HTTP/1.1 " + status + b"\r\n"
+            b"Content-Type: text/plain\r\n"
+            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+            b"Connection: close\r\n\r\n" + body
+        )
+        try:
+            # sendall handles short writes; a small timeout keeps this
+            # accept-loop fast path bounded if the peer stops reading.
+            request.settimeout(0.05)
+            request.sendall(payload)
+        except OSError:
+            pass
         finally:
-            if waiting:
-                with self._active_lock:
-                    self._ingress_waiting -= 1
-        if not acquired:
-            request.close()
+            if shutdown:
+                self.shutdown_request(request)
+
+    def _send_overload_response(self, request) -> None:
+        """Try one nonblocking 503 write; never stall the accept loop."""
+        try:
+            request.setblocking(False)
+            request.send(
+                b"HTTP/1.1 503 Service Unavailable\r\n"
+                b"Connection: close\r\nContent-Length: 0\r\n\r\n"
+            )
+        except OSError:
+            pass
+
+    def process_request(self, request, client_address):
+        """Accept connection and dispatch to worker thread immediately.
+
+        The accept loop must never block on ingress semaphore acquisition,
+        which would prevent new incoming connections (such as health/status
+        checks and independent providers) from being accepted off the kernel
+        TCP listen backlog.
+        """
+        if self._is_fast_liveness_request(request):
+            self._send_fast_liveness_response(request)
             return
+        is_control = self._is_control_request(request)
+        handler_slots = (
+            self._control_handler_slots if is_control else self._handler_slots)
+        if not handler_slots.acquire(blocking=False):
+            # Fail fast when the bounded handler budget is exhausted.  Do not
+            # leave the connection in the listen backlog until client timeout.
+            with self._active_lock:
+                self._overload_rejections += 1
+            self._send_overload_response(request)
+            self.shutdown_request(request)
+            return
+        accept_time = time.monotonic()
         with self._active_lock:
-            self._active_requests += 1
-            # AUTHORITATIVE in-flight count, established at acceptance:
-            # decremented exactly once by terminal cleanup in
-            # ``_process_request_thread``.  This keeps an admitted
-            # execution counted for the shutdown drain even after it
-            # releases its ingress slot.
             self._inflight_requests += 1
+            self._handler_count += 1
+            if is_control:
+                self._control_handler_count += 1
         import threading
         try:
             t = threading.Thread(
                 target=self._process_request_thread,
-                args=(request, client_address),
+                args=(request, client_address, accept_time, is_control),
                 name="admission-worker",
                 daemon=self.daemon_threads)
             t.start()
         except Exception:
-            # Could not start the handler thread: undo the acceptance
-            # accounting and the ingress hold so nothing leaks, then
-            # drop the connection.
             with self._active_lock:
-                self._active_requests -= 1
                 self._inflight_requests -= 1
-            self._ingress_slots.release()
+                self._handler_count -= 1
+                if is_control:
+                    self._control_handler_count -= 1
+            handler_slots.release()
             self.handle_error(request, client_address)
             request.close()
 
-    def _process_request_thread(self, request, client_address):
+    def _process_request_thread(self, request, client_address, accept_time=None,
+                               is_control=False):
         state = self._slot_state
         state.execution_held = False
-        state.ingress_held = True  # acquired in process_request
+        state.ingress_held = False
+        state.control_header_timer = None
+        state.control_headers_complete = False
+
         try:
-            request.settimeout(self._header_timeout)
+            request.settimeout(
+                self._control_header_timeout if is_control else self._header_timeout)
+            if is_control:
+                import threading
+                timer = threading.Timer(
+                    self._control_header_timeout,
+                    self._expire_control_headers,
+                    args=(request, state),
+                )
+                timer.daemon = True
+                state.control_header_timer = timer
+                timer.start()
+
+            # Complete health/status request lines use their own bounded
+            # control slots. All other requests must acquire parsing ingress
+            # immediately; a slow header cannot accumulate handler waiters.
+            if not is_control:
+                if not self._ingress_slots.acquire(blocking=False):
+                    with self._active_lock:
+                        self._overload_rejections += 1
+                    self._send_overload_response(request)
+                    return
+                state.ingress_held = True
+                with self._active_lock:
+                    self._active_requests += 1
+
+            if accept_time is not None:
+                delay_ms = max(0.0, (time.monotonic() - accept_time) * 1000.0)
+                with self._active_lock:
+                    self._last_request_entry_delay_ms = delay_ms
+                    if delay_ms > self._max_request_entry_delay_ms:
+                        self._max_request_entry_delay_ms = delay_ms
+
             self.finish_request(request, client_address)
         except Exception:
             self.handle_error(request, client_address)
         finally:
+            timer = getattr(state, "control_header_timer", None)
+            if timer is not None:
+                timer.cancel()
+                state.control_header_timer = None
             # Release the execution slot if the handler acquired one
             # via _on_admission_granted and did not release it (e.g.
             # the handler finished normally without retrying).
@@ -463,7 +822,24 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             # every accepted handler is decremented exactly once here.
             with self._active_lock:
                 self._inflight_requests -= 1
+                self._handler_count -= 1
+                if is_control:
+                    self._control_handler_count -= 1
+            if is_control:
+                self._control_handler_slots.release()
+            else:
+                self._handler_slots.release()
             self.shutdown_request(request)
+
+    def _expire_control_headers(self, request, state) -> None:
+        """Interrupt a status/readiness handler that has not completed headers."""
+        if getattr(state, "control_headers_complete", False):
+            return
+        try:
+            import socket
+            request.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def shutdown(self):
         # Wake a serve loop waiting for an ingress slot before asking the
@@ -552,17 +928,23 @@ def runtime_capacity_snapshot(server: Any, controllers: Any) -> dict:
             provider = (getattr(controller, "shared_provider_id", "")
                         or getattr(controller, "_provider_id", ""))
             account = getattr(controller, "account", str(name))
-            provider_limit_effective = (
-                budget.effective_provider_limit(provider)
+            provider_capacity = (
+                budget.provider_capacity(provider)
                 if budget is not None else None)
+            provider_limit_effective = (
+                provider_capacity["effective_limit"]
+                if provider_capacity is not None else None)
             configured_provider_limits = {
                 key: value for key, value in
                 (getattr(config, "provider_limits", {}) or {}).items()
                 if key.casefold() in {provider.casefold(), str(name).casefold()}
             }
             account_limit_effective = (
-                budget.effective_account_limit(account)
+                budget.effective_account_limit(account, provider)
                 if budget is not None else None)
+            from gateway.physical_capacity_policy import account_capacity_limit
+            account_limit_configured = account_capacity_limit(
+                config, provider, account)
             limits_by_route[str(name)] = {
                 "provider_identity": provider,
                 "account_identity": account,
@@ -577,11 +959,15 @@ def runtime_capacity_snapshot(server: Any, controllers: Any) -> dict:
                 "configured_provider_limits": configured_provider_limits,
                 "effective_provider_limit": provider_limit_effective,
                 "provider_limit_enforced": bool(
-                    provider_limit_effective is not None
-                    and provider_limit_effective > 0),
-                "configured_account_limit": int(
-                    (getattr(config, "client_quotas", {}) or {})
-                    .get(account, {}).get("max_concurrent_requests", 0) or 0),
+                    provider_capacity is not None
+                    and provider_capacity["configured_limit"] is not None),
+                "provider_active": (
+                    provider_capacity["active"]
+                    if provider_capacity is not None else None),
+                "provider_remaining": (
+                    provider_capacity["remaining"]
+                    if provider_capacity is not None else None),
+                "configured_account_limit": account_limit_configured,
                 "effective_account_limit": account_limit_effective,
                 "client_quotas": dict(
                     getattr(config, "client_quotas", {}) or {}),
@@ -622,227 +1008,3 @@ def runtime_capacity_snapshot(server: Any, controllers: Any) -> dict:
         "shared_admission": shared_admission,
         "admission_limits_by_route": limits_by_route,
     }
-
-
-def _iter_controllers(controllers: Any) -> list:
-    """Normalize the ``controllers`` argument to a list."""
-    if controllers is None:
-        return []
-    if isinstance(controllers, Mapping):
-        return list(controllers.values())
-    if isinstance(controllers, (list, tuple, set, frozenset)):
-        return list(controllers)
-    return [controllers]
-
-
-def _close_admission_first(controllers: Any) -> None:
-    """Stop new admission before the socket stops accepting.
-
-    Each controller's ``close()`` wakes queued waiters with a shutdown
-    rejection (never a fake admission), so work queued behind the
-    drain point fails fast instead of leaking in mid-shutdown. Close
-    errors never mask the shutdown itself: a controller that is
-    already closed (or whose close raises) is skipped.
-    """
-    for controller in _iter_controllers(controllers):
-        close = getattr(controller, "close", None)
-        if not callable(close):
-            continue
-        try:
-            close()
-        except Exception:
-            pass
-
-
-def _request_cancellation(cancel_event: Any) -> None:
-    """Ask remaining work to cancel (retry backoff / cooldown waits).
-
-    The coordinator's retry path polls a cancel flag in slices, so
-    setting the event here lets parked retries abort promptly instead
-    of sleeping out their whole budget. Best-effort: an event without
-    ``set()`` (or one whose set raises) is ignored.
-    """
-    if cancel_event is None:
-        return
-    setter = getattr(cancel_event, "set", None)
-    if not callable(setter):
-        return
-    try:
-        setter()
-    except Exception:
-        pass
-
-
-def _reconcile_outstanding(service: Any, ledger: Any) -> list:
-    """Durably mark outstanding dispatches uncertain; return them.
-
-    Prefers the accounting service (its reconcile delegates to the
-    ledger) and falls back to the raw ledger. Objects without
-    lifecycle tracking contribute nothing. Errors propagate -- a
-    shutdown that cannot persist cleanly must be loud, like a
-    ledger-close failure.
-    """
-    marked: list = []
-    seen: list = []
-    targets = []
-    if service is not None:
-        targets.append(service)
-        underlying = getattr(service, "ledger", None)
-        if underlying is not None:
-            seen.append(underlying)
-    if ledger is not None and not any(ledger is obj for obj in seen):
-        targets.append(ledger)
-    for target in targets:
-        reconcile = getattr(target, "reconcile_unsettled", None)
-        if callable(reconcile):
-            marked.extend(reconcile() or [])
-    return marked
-
-
-def _is_live_exclusive_holder(ledger: Any) -> bool:
-    """True when ``ledger`` holds a live exclusive file claim.
-
-    Such a handle owns single-process enforcement for its database
-    file: closing it deletes the claim row and lets another process
-    take over while this process's workers may still execute.
-    """
-    try:
-        if getattr(ledger, "_closed", True):
-            return False
-        if getattr(ledger, "_conn", None) is None:
-            return False
-        if getattr(ledger, "_exclusive_key", None) is None:
-            return False
-        if getattr(ledger, "_claim_token", None) is None:
-            return False
-    except Exception:
-        return False
-    return True
-
-
-def _inflight_count(server: Any) -> int:
-    """Authoritative count of accepted-but-unsettled handlers.
-
-    Prefers ``inflight_requests`` (the total spanning acceptance through
-    terminal cleanup) so the drain never ignores an admitted execution
-    that has released its ingress slot.  Falls back to ``active_requests``
-    so callers passing a mock/duck-typed server still drain.
-    """
-    inflight = getattr(server, "inflight_requests", None)
-    if inflight is None:
-        inflight = getattr(server, "active_requests", 0) or 0
-    try:
-        return max(0, int(inflight or 0))
-    except Exception:
-        return 0
-
-
-def shutdown_runtime(
-    server: ThreadingHTTPServer,
-    *,
-    timeout: float = 30.0,
-    ledger: Any = None,
-    poll_interval: float = 0.02,
-    controllers: Any = (),
-    cancel_event: Any = None,
-    accounting_service: Any = None,
-    runtime: Any = None,
-    health_service: Any = None,
-) -> bool:
-    """Stop accepting, bounded-drain active requests, settle accounting.
-
-    Must be called from a thread other than the one running
-    ``serve_forever`` (that call blocks until the loop observes the
-    shutdown flag). Steps, in order:
-
-    1. Close ``controllers`` (and, via ``runtime``, the active
-       generation's admission controllers): no new work is admitted.
-    2. Set ``cancel_event`` when given: parked retry backoff and
-       cooldown waits abort promptly.
-    3. ``server.shutdown()`` + ``server_close()``: the socket stops
-       accepting; already-admitted requests keep their worker slots.
-    4. Bounded drain on ``server.active_requests``.
-    5. ``reconcile_unsettled()`` on the accounting service (or the
-       raw ledger): every still-``dispatched`` attempt becomes
-       ``uncertain`` durably -- explicitly flagged for operator
-       review, never silently released as if no spending occurred.
-       A worker that later finishes still settles normally: recording
-       its spend entry resolves ``uncertain`` to ``completed``.
-    6. Close the ledger -- EXCEPT a live exclusive holder when the
-       drain failed (step 4 timed out): the claim is retained so no
-       second process can split enforcement while uncontrolled
-       workers may still execute. The handle stays open; the owning
-       process (whose workers are daemon threads) must exit to fence
-       them, and the next owner takes over the stale claim.
-
-    Returns True when every admitted request finished within
-    ``timeout`` seconds, False on timeout (or when exclusive
-    ownership was retained). Either way the listening socket is
-    closed. Ledger-close and reconcile errors propagate -- a shutdown
-    that cannot persist cleanly must be loud. ``runtime`` (a
-    :class:`gateway.runtime.composition.Runtime`) supplies the
-    generation's controllers and accounting service when the caller
-    does not pass them explicitly; explicit arguments always win.
-    """
-    if runtime is not None:
-        generation = getattr(runtime, "generation", None)
-        if not controllers and generation is not None:
-            derived = getattr(generation, "controllers", None)
-            if derived:
-                controllers = derived
-        if accounting_service is None and generation is not None:
-            accounting_service = getattr(
-                generation, "accounting_service", None)
-        if ledger is None and accounting_service is not None:
-            ledger = getattr(accounting_service, "ledger", None)
-        if health_service is None and generation is not None:
-            health_service = getattr(generation, "health_service", None)
-    # Fail liveness before closing admission so orchestrators stop routing
-    # in while the bounded drain runs. Best-effort: never fail shutdown.
-    try:
-        marker = getattr(health_service, "report_process_stopping", None)
-        if callable(marker):
-            marker()
-    except Exception:
-        pass
-    _close_admission_first(controllers)
-    _request_cancellation(cancel_event)
-    deadline = time.monotonic() + max(0.0, float(timeout))
-    try:
-        server.shutdown()
-    finally:
-        try:
-            server.server_close()
-        except Exception:
-            pass
-    drained = True
-    active = _inflight_count(server)
-    while active > 0:
-        if time.monotonic() >= deadline:
-            drained = False
-            break
-        time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
-        active = _inflight_count(server)
-    marked = _reconcile_outstanding(accounting_service, ledger)
-    _ = marked
-    underlying = None
-    if accounting_service is not None:
-        underlying = getattr(accounting_service, "ledger", None)
-    ledgers: list = []
-    for candidate in (ledger, underlying):
-        if candidate is None:
-            continue
-        if any(candidate is seen for seen in ledgers):
-            continue
-        ledgers.append(candidate)
-    for candidate in ledgers:
-        if not drained and _is_live_exclusive_holder(candidate):
-            # Undrained exclusive owner: retain the claim (see policy
-            # in the module docstring). The marker flip above already
-            # landed durably; closing now would hand a second process
-            # an enforceable claim while our workers still run.
-            continue
-        close = getattr(candidate, "close", None)
-        if callable(close):
-            close()
-    return drained

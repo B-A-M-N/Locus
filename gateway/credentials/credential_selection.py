@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    # The principal type is an annotation, never a runtime dependency:
+    # the credentials package must not import the security package at
+    # run time (the security package verifies credentials).
+    from gateway.security.principal import Principal
+
 from gateway.credentials.manager_support import *
 from gateway.credentials.manager_support import (
     _LINEAGE_LIVE_STATUSES, _require_identifier,
@@ -13,6 +21,7 @@ class CredentialSelectionMixin:
         account: str,
         *,
         now: float | None = None,
+        credential_id: str = "",
     ) -> CredentialRecord | None:
         """Select the newest ACTIVE credential for the EXACT provider and
         account, or None.
@@ -26,28 +35,83 @@ class CredentialSelectionMixin:
           assignments immediately, with no drain delay;
         - never returns a record whose known `expires_at` has passed; the
           first observation of an expired active record marks it expired
-          and audits the transition.
+          and audits the transition;
+        - when ``credential_id`` is declared (an executable binding from a
+          model or route target, not merely diagnostic metadata), only that
+          logical credential is assignable. Selection returns that lineage's
+          newest ACTIVE version or None — it never substitutes a different
+          credential for the same provider/account, and never falls back to
+          an unbound lineage.
         """
         provider = _require_identifier("provider", provider)
         account = _require_identifier("account", account)
         now = self._now() if now is None else now
         with self._lock:
-            return self._select_locked(provider, account, now)
+            return self._select_locked(
+                provider, account, now, credential_id=credential_id)
 
+
+    def credential_eligible(
+        self,
+        provider: str,
+        account: str,
+        *,
+        credential_id: str = "",
+        now: float | None = None,
+    ) -> bool:
+        """Whether a NEW dispatch for this target could select a credential.
+
+        Read-only, nonsecret, and lock-brief: it answers the catalog's
+        eligibility question WITHOUT opening a lease, reading a secret,
+        or recording any audit entry. It applies exactly the selection
+        semantics dispatch will apply — exact provider/account, the
+        declared logical credential when one is bound, the assignable-
+        status filter, and known expiry — so discovery and dispatch
+        agree on whether a credential exists for this target.
+
+        It is a projection, not authorization: the live lease at dispatch
+        remains the authority, and a True result never guarantees that the
+        same version will still be assignable when the request executes.
+
+        A target with NO declared credential reference is eligible when
+        any lineage for the exact provider/account is assignable (the
+        historical unbound resolution). A target WITH a declared
+        reference is eligible only when that lineage is assignable.
+        """
+        provider = _require_identifier("provider", provider)
+        account = _require_identifier("account", account)
+        now = self._now() if now is None else now
+        with self._lock:
+            for by_version in self._records.values():
+                for record in by_version.values():
+                    if record.provider != provider or record.account != account:
+                        continue
+                    if credential_id and record.credential_id != credential_id:
+                        continue
+                    if record.status in ASSIGNABLE_STATUSES and not record.is_expired(now):
+                        return True
+            return False
 
     def _select_locked(
-        self, provider: str, account: str, now: float
+        self, provider: str, account: str, now: float,
+        *, credential_id: str = "",
     ) -> CredentialRecord | None:
         """Newest assignable record for the EXACT identity; lock held.
 
         Shared by :meth:`select` and :meth:`lease_for_target` so both see
         the same selection semantics (exact identity, expiry demotion,
-        assignable-status filter, newest-wins).
+        assignable-status filter, newest-wins). When ``credential_id`` is
+        declared, selection is bound to that logical credential: it names
+        the only assignable lineage, and other lineages for the same
+        provider/account are never substituted.
         """
         candidates: List[CredentialRecord] = []
         for by_version in self._records.values():
             for record in by_version.values():
                 if record.provider == provider and record.account == account:
+                    if credential_id and (
+                            record.credential_id != credential_id):
+                        continue
                     candidates.append(record)
         # Detect known expiration: an active record past its known
         # expires_at is demoted to expired status (once) and audited.
@@ -92,6 +156,7 @@ class CredentialSelectionMixin:
         account: str,
         *,
         now: float | None = None,
+        credential_id: str = "",
     ) -> CredentialLease | None:
         """Atomically select, pin and open a lease for one target identity.
 
@@ -102,6 +167,11 @@ class CredentialSelectionMixin:
         it carries. Returns None when no assignable version exists (the
         caller decides between passthrough and a typed failure).
 
+        When ``credential_id`` is declared, the lease is bound to that
+        exact logical credential: selection considers only that lineage,
+        so a declared reference can never resolve to a different
+        credential for the same provider/account.
+
         A store failure while reading the secret rolls the in-flight
         registration back and re-raises; no lease escapes without its
         secret, and no count leaks without a lease.
@@ -110,7 +180,8 @@ class CredentialSelectionMixin:
         account = _require_identifier("account", account)
         now = self._now() if now is None else now
         with self._lock:
-            record = self._select_locked(provider, account, now)
+            record = self._select_locked(
+                provider, account, now, credential_id=credential_id)
             if record is None:
                 return None
             lease = CredentialLease(self, record)
@@ -126,20 +197,37 @@ class CredentialSelectionMixin:
     def _lease_for_selection(
         self, selected: CredentialRecord, *, now: float | None = None,
     ) -> CredentialLease | None:
-        """Lease exactly the previously selected credential generation.
+        """Lease the selected credential generation, tolerating same-lineage
+        rotation.
 
-        The caller may queue between selection and lease acquisition, so
-        this revalidates that the same logical credential and version are
-        still the current assignable choice. It never silently substitutes a
-        newly rotated key after admission was charged to the old identity.
+        The caller may queue between selection and lease acquisition. When
+        the SAME logical credential has been rotated to a NEWER version in
+        the interim, the queued request leases the current version instead
+        of failing: admission was charged to the logical credential id,
+        which rotation within the lineage does not change, so the
+        accounting scope stays valid and the lease carries the exact
+        version whose secret is sent.
+
+        It NEVER substitutes a DIFFERENT logical credential: a replacement
+        whose lineage (credential_id) differs returns None and the caller
+        fails closed -- admission charged to the old identity is not
+        transferable across lineages, and silently re-keying a transport
+        is exactly the substitution the binding forbids.
         """
         now = self._now() if now is None else now
         with self._lock:
-            current = self._select_locked(selected.provider, selected.account, now)
+            current = self._select_locked(
+                selected.provider, selected.account, now,
+                credential_id=selected.credential_id)
             if current is None or (
                 current.credential_id != selected.credential_id
-                or current.version != selected.version
             ):
+                return None
+            if current.version < selected.version:
+                # The selection is NEWER than the manager's current active
+                # version: the lineage was demoted or the selection came
+                # from a different authority. Re-leasing an older version
+                # would silently regress the key -- refuse.
                 return None
             lease = CredentialLease(self, current)
             try:

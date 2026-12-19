@@ -16,7 +16,11 @@ from gateway.admission_shared import (
     LATENCY_SERIES_VERSION, MIN_TOKENS_FOR_THROUGHPUT_CONTRACTION,
     _bounded_budget_identity_key, SharedAdmissionBudget, AdmissionDecision,
     SharedReservation, LogicalRequestTicket, set_gateway_draining,
-    is_gateway_draining,
+    is_gateway_draining, annotate_gateway_drain, gateway_drain_provenance,
+    DRAIN_ORIGIN_STARTUP, DRAIN_ORIGIN_OPERATOR,
+    DRAIN_ORIGIN_ROLLBACK_PROTECTION, DRAIN_ORIGIN_AUTHORITY_FAILURE,
+    DRAIN_REASON_START_PAUSED, DRAIN_REASON_OPERATOR_PAUSE,
+    DRAIN_REASON_ROLLBACK_PROTECTION, DRAIN_REASON_AUTHORITY_FAILURE,
 )
 from gateway.admission_controller import AdmissionController
 from gateway.admission_coordinator import AdmissionCoordinator

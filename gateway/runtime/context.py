@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Dict, Optional
 
+from gateway.security.endpoint_policy import EndpointPolicy
+
 
 @dataclass(frozen=True)
 class RuntimeGeneration:
@@ -62,13 +64,55 @@ class RuntimeGeneration:
     transport_allow_insecure_auth: bool = False
     transport_allow_connection_reuse: bool = False
     transport_connection_reuse_providers: tuple[str, ...] = ()
+    #: Generation-pinned transport backend ("python" | "vector" | "shadow").
+    #: Frozen at generation build time so in-flight requests never switch
+    #: transport backends across a configuration reload.
+    transport_backend: str = "python"
+    vector_transport_socket: str = ""
+    vector_transport_expected_uid: Optional[int] = None
+    #: Generation-pinned cache optimization mode ("disabled"|"observe"|"advisory"|"active").
+    cache_optimization_mode: str = "observe"
+    cache_optimization_objective: str = "balanced"
+    cache_preservation_enabled: bool = False
+    #: Optional bounded CachePreservationController pinned to this generation (LOC-R32-006).
+    preservation_controller: Any = None
     # OPT-IN coordinator-executed transport (FI_GW_COORDINATOR_EXECUTE):
     # one physical attempt goes through the bound provider adapter
     # (adapter-owned serialization + isolated transport) instead of the
     # legacy bare-urllib construction. Retry loop, relay, and settlement
     # stay legacy until the next slice.
     coordinator_execute: bool = False
+    #: Trusted batch executor authority (BatchExecutorAuthority), installed
+    #: only when native batch providers are operator-allowlisted. None
+    #: (default) means native batch dispatch is off.
+    batch_executor_authority: Any = None
     source: str = ""
+    #: The PHYSICAL capacity authority mode this generation was prepared
+    #: against ("python" | "go" | "shadow").
+    #:
+    #: This is an IMMUTABLE, GENERATION-OWNED binding, frozen at build
+    #: time from the resolved configuration. It is the mode the
+    #: INSTALLED generation serves under.
+    #:
+    #: The native batch path must be admitted by the SAME authority
+    #: that enforces the gateway's physical ceilings. Resolving the mode
+    #: from the process's CURRENT global configuration would let a
+    #: configuration reload change the authority under a generation that
+    #: was already serving -- two schedulers, only one of them
+    #: authoritative. Pinning it to the generation makes the mismatch
+    #: DETECTABLE instead.
+    #:
+    #: Empty means "not pinned": the generation was built without an
+    #: explicit mode, and the mode-owning component must resolve it.
+    capacity_mode: str = ""
+
+    def route_adapter(self, environment: str = "") -> Any:
+        """Return the provider adapter bound to this generation and route."""
+        if environment:
+            adapter = self.environment_adapters.get(environment)
+            if adapter is not None:
+                return adapter
+        return self.provider_adapter
 
     def __post_init__(self) -> None:
         # Frozen dataclass stops field reassignment, not in-place mutation
@@ -113,6 +157,9 @@ class RequestPlan:
     generation: RuntimeGeneration
     route: Any
     principal: Any
+    # Request-pinned authorization intersection for the authenticated
+    # principal and, when present, the verified application-key restrictions.
+    access_policy: Any = None
     route_provider: str = ""
     route_model: str = ""
     target_provider: str = ""
@@ -125,6 +172,27 @@ class RequestPlan:
     target: Any = None
     context_capacity: str = "not_checked"
     context_requirement: Any = None
+    # Client-supplied session identifier (header/body) for cache affinity.
+    # Empty means "no session supplied": routing and provider dispatch
+    # behave as if affinity is off for this request. Never authorization.
+    session_id: str = ""
+    # Cache-affinity outcome from the binding decision (observability only).
+    affinity_action: str = ""
+    affinity_detail: str = ""
+    # Frozen successful-affinity write candidate. Binding prepares this
+    # value, but the store is updated only after validated execution settles.
+    affinity_candidate: Any = None
+    # LOC-R29-A03: immutable request-pinned context characterization and
+    # cache prediction fields. Reloads cannot mutate these mid-request.
+    context_lineage: Any = None
+    prefix_characterization: Any = None
+    cache_prediction: Any = None
+    cache_policy_revision: Optional[int] = None
+    cache_observation_candidate: Any = None
+    is_metadata: bool = False
+    # Endpoint policy resolved after canonical route resolution.
+    # Carries dispatch/credential/accounting policy for provider dispatch.
+    endpoint_policy: Optional[EndpointPolicy] = None
 
 
 @dataclass(frozen=True)
