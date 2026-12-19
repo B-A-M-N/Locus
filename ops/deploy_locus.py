@@ -24,6 +24,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import shutil
 import signal
+import contextlib
 import socket
 import sqlite3
 import stat
@@ -1658,6 +1659,97 @@ def _rehearsal_bounded_output(proc: "subprocess.Popen", limit: int = 2000,
     return buffered[-limit:]
 
 
+_SETTLE_READER_REQUIRED_COLUMNS = (
+    "logical_id", "attempt_id", "provider", "account", "model",
+    "price_version", "priced", "wasted", "cost", "usage_detail",
+)
+
+# Embedded read-only settlement reader (LOC-R35-02 finding 02). Executed by
+# release venv Pythons via ``python -c`` against the preserved ledger. It must
+# never initialize or migrate the database: the file is opened in SQLite
+# read-only mode and the documented ``spend_entries`` schema is selected
+# explicitly (no sqlite_master table scanning, so an ``attempt_lifecycle``
+# decoy with a matching logical_id can never be misread as the ledger).
+SETTLE_READER_CODE = (
+    "import json, sqlite3, sys\n"
+    "path = sys.argv[1]\n"
+    "REQUIRED = ('logical_id', 'attempt_id', 'provider', 'account', 'model',\n"
+    "            'price_version', 'priced', 'wasted', 'cost', 'usage_detail')\n"
+    "def fail(msg):\n"
+    "    print(json.dumps({'error': msg}))\n"
+    "    sys.exit(2)\n"
+    "try:\n"
+    "    c = sqlite3.connect('file:' + path + '?mode=ro', uri=True)\n"
+    "except sqlite3.Error as exc:\n"
+    "    fail('cannot open ledger read-only: %s' % exc)\n"
+    "try:\n"
+    "    cols = [r[1] for r in c.execute('PRAGMA table_info(spend_entries)')]\n"
+    "    if not cols:\n"
+    "        fail('spend_entries table missing')\n"
+    "    missing = [col for col in REQUIRED if col not in cols]\n"
+    "    if missing:\n"
+    "        fail('spend_entries missing required columns: %s' % ','.join(missing))\n"
+    "    names = ','.join(REQUIRED)\n"
+    "    rows = [dict(zip(REQUIRED, r)) for r in c.execute(\n"
+    "        'SELECT ' + names + ' FROM spend_entries')]\n"
+    "    amounts = [r['cost'] for r in rows\n"
+    "               if r['priced'] == 1 and r['wasted'] == 0]\n"
+    "    print(json.dumps({'rows': rows, 'amounts': amounts}))\n"
+    "finally:\n"
+    "    c.close()\n"
+)
+
+
+def _rehearsal_terminate_child(proc: "subprocess.Popen") -> None:
+    """SIGTERM -> bounded wait -> kill -> wait; ALWAYS reap (finding 03)."""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.send_signal(signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=15)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        # Last-resort reap attempt; never leave the child unreaped silently.
+        pass
+
+
+def _rehearsal_shutdown_upstream(server: Any) -> None:
+    """Shut down a STARTED upstream server; close its socket either way."""
+    try:
+        server.shutdown()
+    finally:
+        server.server_close()
+
+
+def _rehearsal_extract_settlement_rows(
+    ledger_data: Mapping[str, Any],
+    logical_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Rehearsal settlement rows from a reader payload (finding 02).
+
+    The reader emits full named-column dicts; the correlation identity is the
+    row's ``logical_id`` field (never positional column zero, which for the
+    documented schema is the logical id but which table-scan readers could
+    reorder). When ``logical_id`` is given, only rows for that captured
+    gateway correlation identity are returned.
+    """
+    rows = [r for r in (ledger_data.get("rows") or [])
+            if isinstance(r, dict)
+            and (logical_id is None or r.get("logical_id") == logical_id)]
+    return rows
+
+
 def run_operational_release_pair_rollback_rehearsal(
     *,
     candidate_dir: Path,
@@ -1738,7 +1830,18 @@ def run_operational_release_pair_rollback_rehearsal(
     if not (repo_src / "cmd" / "concurrencyd").is_dir():
         raise ValueError(f"Go authority source tree missing: {repo_src}")
 
-    with tempfile.TemporaryDirectory(prefix="locus-op-rollback-rehearsal-") as tmp:
+    stack = contextlib.ExitStack()
+    cleanup_errors: list[BaseException] = []
+
+    def _register_cleanup(callback, *args, **kwargs) -> None:
+        def _safe() -> None:
+            try:
+                callback(*args, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 - collected, not masked
+                cleanup_errors.append(exc)
+        stack.callback(_safe)
+
+    with stack, tempfile.TemporaryDirectory(prefix="locus-op-rollback-rehearsal-") as tmp:
         root = Path(tmp)
         os.chmod(root, 0o700)
         state_dir = root / "authority-state"
@@ -1774,153 +1877,159 @@ def run_operational_release_pair_rollback_rehearsal(
             ],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )
-        try:
-            auth_deadline = time.time() + 30
-            auth_ready = False
-            while time.time() < auth_deadline:
-                if auth.poll() is not None:
-                    break
-                try:
-                    socket.socket(socket.AF_UNIX).connect(worker_sock) if False else None
-                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    s.settimeout(0.5)
-                    s.connect(worker_sock)
-                    s.close()
-                    auth_ready = True
-                    break
-                except OSError:
-                    time.sleep(0.1)
-            if not auth_ready:
-                out = _rehearsal_bounded_output(auth)
-                raise ValueError(f"Go authority never listened: {out[-300:]}")
+        _register_cleanup(_rehearsal_terminate_child, auth)
+        auth_deadline = time.time() + 30
+        auth_ready = False
+        while time.time() < auth_deadline:
+            if auth.poll() is not None:
+                break
+            try:
+                socket.socket(socket.AF_UNIX).connect(worker_sock) if False else None
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(0.5)
+                s.connect(worker_sock)
+                s.close()
+                auth_ready = True
+                break
+            except OSError:
+                time.sleep(0.1)
+        if not auth_ready:
+            out = _rehearsal_bounded_output(auth)
+            raise ValueError(f"Go authority never listened: {out[-300:]}")
 
-            # 1b. Private deterministic upstream (LOC-R35-02 follow-up, item 5):
-            # the serving evidence below must be a REAL chat completion with
-            # known usage settled at a KNOWN price -- not a liveness GET and
-            # not an unpriced ledger write.
-            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        # 1b. Private deterministic upstream (LOC-R35-02 follow-up, item 5):
+        # the serving evidence below must be a REAL chat completion with
+        # known usage settled at a KNOWN price -- not a liveness GET and
+        # not an unpriced ledger write.
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-            rehearsal_hits = {"n": 0}
+        rehearsal_hits = {"n": 0}
 
-            class _RehearsalUpstreamHandler(BaseHTTPRequestHandler):
-                def log_message(self, fmt, *args):  # noqa: A002
-                    return
+        class _RehearsalUpstreamHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):  # noqa: A002
+                return
 
-                def do_POST(self):  # noqa: N802
-                    length = int(self.headers.get("Content-Length") or 0)
-                    if length:
-                        self.rfile.read(length)
-                    rehearsal_hits["n"] += 1
-                    body = json.dumps({
-                        "id": "chatcmpl-rehearsal",
-                        "object": "chat.completion",
-                        "choices": [{
-                            "index": 0,
-                            "message": {"role": "assistant",
-                                        "content": "rehearsal-serving-ok"},
-                            "finish_reason": "stop",
-                        }],
-                        "usage": {"prompt_tokens": 2, "completion_tokens": 2,
-                                  "total_tokens": 4},
-                    }).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                rehearsal_hits["n"] += 1
+                body = json.dumps({
+                    "id": "chatcmpl-rehearsal",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant",
+                                    "content": "rehearsal-serving-ok"},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": {"prompt_tokens": 2, "completion_tokens": 2,
+                              "total_tokens": 4},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
-            upstream_port = _rehearsal_free_port()
-            upstream_srv = ThreadingHTTPServer(("127.0.0.1", upstream_port),
-                                               _RehearsalUpstreamHandler)
-            upstream_thread = threading.Thread(
-                target=upstream_srv.serve_forever, daemon=True)
-            upstream_thread.start()
+        upstream_port = _rehearsal_free_port()
+        upstream_srv = ThreadingHTTPServer(("127.0.0.1", upstream_port),
+                                           _RehearsalUpstreamHandler)
+        # Registered AFTER successful creation: shutdown only a started
+        # server (finding 03). The stack unwinds children first (later
+        # callbacks run first), then this server, then the authority.
+        _register_cleanup(_rehearsal_shutdown_upstream, upstream_srv)
+        upstream_thread = threading.Thread(
+            target=upstream_srv.serve_forever, daemon=True)
+        upstream_thread.start()
 
-            # Fixed test price catalog: the rehearsal model has one known
-            # price so settlement proves a PRICED request, not an unpriced
-            # observation row.
-            prices_file = root / "rehearsal-prices.json"
-            rehearsal_rate = "0.25"
-            prices_file.write_text(json.dumps({
-                "provider": "rehearsal",
-                "version": "rehearsal-1",
-                "currency": "USD",
-                "rates": {
-                    "post-cutover-rehearsal": {
-                        "input_rate": rehearsal_rate,
-                        "output_rate": rehearsal_rate,
-                    },
+        # Fixed test price catalog: the rehearsal model has one known
+        # price so settlement proves a PRICED request, not an unpriced
+        # observation row.
+        prices_file = root / "rehearsal-prices.json"
+        rehearsal_rate = "0.25"
+        prices_file.write_text(json.dumps({
+            "provider": "rehearsal",
+            "version": "rehearsal-1",
+            "currency": "USD",
+            "rates": {
+                "post-cutover-rehearsal": {
+                    "input_rate": rehearsal_rate,
+                    "output_rate": rehearsal_rate,
                 },
-            }), encoding="utf-8")
+            },
+        }), encoding="utf-8")
 
-            synth_env = {
-                # Each route gets a DISTINCT synthetic key: the gateway's
-                # credential-isolation invariant rejects two identities
-                # resolving to the same upstream key unless a shared policy
-                # explicitly allows the pair, and the rehearsal must exercise
-                # the same fail-closed default production runs under.
-                "LOCUS_API_KEY": "synthetic-local-key",
-                "LOCUS_FREETHEAI_API_KEY": "synthetic-freetheai-key",
-                "LOCUS_JEV_API_KEY": "synthetic-jev-key-alpha",
-                "LOCUS_META_API_KEY": "synthetic-meta-key",
-                "LOCUS_NVIDIA_NIM_API_KEY": "synthetic-nim-key",
-                "LOCUS_OPENROUTER_API_KEY": "synthetic-openrouter-key",
-                "LOCUS_STAGING_API_KEY": "synthetic-staging-key",
+        synth_env = {
+            # Each route gets a DISTINCT synthetic key: the gateway's
+            # credential-isolation invariant rejects two identities
+            # resolving to the same upstream key unless a shared policy
+            # explicitly allows the pair, and the rehearsal must exercise
+            # the same fail-closed default production runs under.
+            "LOCUS_API_KEY": "synthetic-local-key",
+            "LOCUS_FREETHEAI_API_KEY": "synthetic-freetheai-key",
+            "LOCUS_JEV_API_KEY": "synthetic-jev-key-alpha",
+            "LOCUS_META_API_KEY": "synthetic-meta-key",
+            "LOCUS_NVIDIA_NIM_API_KEY": "synthetic-nim-key",
+            "LOCUS_OPENROUTER_API_KEY": "synthetic-openrouter-key",
+            "LOCUS_STAGING_API_KEY": "synthetic-staging-key",
+        }
+
+        def gateway_env(release_dir: Path) -> dict[str, str]:
+            env = {
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(root),
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "LOCUS_BIND": "127.0.0.1",
+                "LOCUS_PORT": str(gw_port),
+                "LOCUS_LOG_FILE": str(root / "requests.jsonl"),
+                "LOCUS_STATUS_API_KEY": "synthetic-status-key",
+                "LOCUS_CONTROL_SOCKET": str(root / "c.sock"),
+                "LOCUS_CAPACITY_MODE": "go",
+                "LOCUS_CAPACITY_SOCKET": worker_sock,
+                # Deterministic private upstream + fixed price catalog so
+                # the serving evidence is a real PRICED completion with
+                # known usage (LOC-R35-02 follow-up).
+                "LOCUS_PROVIDER_ID": "rehearsal",
+                "LOCUS_UPSTREAM": f"http://127.0.0.1:{upstream_port}",
+                "LOCUS_ALLOW_LOOPBACK_HTTP": "1",
+                "LOCUS_ALLOW_INSECURE_UPSTREAM_AUTH": "1",
+                "LOCUS_PRICES_PATH": str(prices_file),
+                # Single-identity rehearsal mode: gateway and sidecar run
+                # under the SAME unprivileged UID on a private socket
+                # directory, so direct operator publication on the worker
+                # socket is authorized by --allow-inferred-operators. No
+                # separate operator socket (that would require the operator
+                # broker) and no broker in this scratch environment.
+                # Production keeps split_identity + operator broker.
+                "LOCUS_OPERATOR_IDENTITY_MODE": "single_identity",
+                "LOCUS_ACCOUNTING_MODE": "durable",
+                "LOCUS_LEDGER_PATH": str(ledger_path),
+                "LOCUS_BATCH_ENABLED": "0",
+                "LOCUS_PROVIDER_PROBE_INTERVAL_SECONDS": "0",
+                "PYTHONPATH": str(release_dir),
+            }
+            env.update(synth_env)
+            return env
+
+        def dashboard_env() -> dict[str, str]:
+            return {
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(root),
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "LOCUS_STATE_DIR": str(root / "dash-state"),
+                "LOCUS_DASHBOARD_GATEWAY": f"http://127.0.0.1:{gw_port}",
+                "LOCUS_DASHBOARD_LOG_FILE": str(root / "requests.jsonl"),
             }
 
-            def gateway_env(release_dir: Path) -> dict[str, str]:
-                env = {
-                    "PATH": "/usr/bin:/bin",
-                    "HOME": str(root),
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "LOCUS_BIND": "127.0.0.1",
-                    "LOCUS_PORT": str(gw_port),
-                    "LOCUS_LOG_FILE": str(root / "requests.jsonl"),
-                    "LOCUS_STATUS_API_KEY": "synthetic-status-key",
-                    "LOCUS_CONTROL_SOCKET": str(root / "c.sock"),
-                    "LOCUS_CAPACITY_MODE": "go",
-                    "LOCUS_CAPACITY_SOCKET": worker_sock,
-                    # Deterministic private upstream + fixed price catalog so
-                    # the serving evidence is a real PRICED completion with
-                    # known usage (LOC-R35-02 follow-up).
-                    "LOCUS_PROVIDER_ID": "rehearsal",
-                    "LOCUS_UPSTREAM": f"http://127.0.0.1:{upstream_port}",
-                    "LOCUS_ALLOW_LOOPBACK_HTTP": "1",
-                    "LOCUS_ALLOW_INSECURE_UPSTREAM_AUTH": "1",
-                    "LOCUS_PRICES_PATH": str(prices_file),
-                    # Single-identity rehearsal mode: gateway and sidecar run
-                    # under the SAME unprivileged UID on a private socket
-                    # directory, so direct operator publication on the worker
-                    # socket is authorized by --allow-inferred-operators. No
-                    # separate operator socket (that would require the operator
-                    # broker) and no broker in this scratch environment.
-                    # Production keeps split_identity + operator broker.
-                    "LOCUS_OPERATOR_IDENTITY_MODE": "single_identity",
-                    "LOCUS_ACCOUNTING_MODE": "durable",
-                    "LOCUS_LEDGER_PATH": str(ledger_path),
-                    "LOCUS_BATCH_ENABLED": "0",
-                    "LOCUS_PROVIDER_PROBE_INTERVAL_SECONDS": "0",
-                    "PYTHONPATH": str(release_dir),
-                }
-                env.update(synth_env)
-                return env
-
-            def dashboard_env() -> dict[str, str]:
-                return {
-                    "PATH": "/usr/bin:/bin",
-                    "HOME": str(root),
-                    "PYTHONDONTWRITEBYTECODE": "1",
-                    "LOCUS_STATE_DIR": str(root / "dash-state"),
-                    "LOCUS_DASHBOARD_GATEWAY": f"http://127.0.0.1:{gw_port}",
-                    "LOCUS_DASHBOARD_LOG_FILE": str(root / "requests.jsonl"),
-                }
-
-            # 2. Start the ACTUAL candidate gateway + dashboard.
-            # A tiny launcher-side diagnostic module (written into the private
-            # scratch dir, never into either release) chains the swallowed
-            # publication failure cause into the gateway's stderr so a failed
-            # rehearsal names the real error instead of a bare effect_error.
-            diag_dir = root / "diag"
+        # 2. Start the ACTUAL candidate gateway + dashboard.
+        # Opt-in launcher-side diagnostic module (LOC-R35 finding 03: the
+        # monkey-patch diagnostic is OFF by default in acceptance mode; it is
+        # written into the private scratch dir, never into either release,
+        # and only when LOCUS_REHEARSAL_PUBLISH_DIAGNOSTICS=1).
+        cand_env = gateway_env(candidate_dir)
+        diag_dir = root / "diag"
+        if os.environ.get("LOCUS_REHEARSAL_PUBLISH_DIAGNOSTICS") == "1":
             diag_dir.mkdir()
             (diag_dir / "sitecustomize.py").write_text(
                 "import traceback\n"
@@ -1935,347 +2044,414 @@ def run_operational_release_pair_rollback_rehearsal(
                 "_gp.publish_go_policy_for_generation = _wrapped\n",
                 encoding="utf-8",
             )
-            cand_env = gateway_env(candidate_dir)
             cand_env["PYTHONPATH"] = cand_env.get("PYTHONPATH", "") + os.pathsep + str(diag_dir)
-            cand_gw = subprocess.Popen(
-                [str(cand_python), str(cand_launcher), "--port", str(gw_port)],
-                cwd=candidate_dir, env=cand_env,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        cand_gw = subprocess.Popen(
+            [str(cand_python), str(cand_launcher), "--port", str(gw_port)],
+            cwd=candidate_dir, env=cand_env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        _register_cleanup(_rehearsal_terminate_child, cand_gw)
+        dash_script = candidate_dir / "venv" / "bin" / "locus-dashboard"
+        dash = subprocess.Popen(
+            [str(dash_script), "--bind", "127.0.0.1", "--port", str(dash_port),
+             "--gateway", f"http://127.0.0.1:{gw_port}"],
+            cwd=candidate_dir, env=dashboard_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        _register_cleanup(_rehearsal_terminate_child, dash)
+        candidate_ready = _rehearsal_wait_health(gw_port, proc=cand_gw)
+        dash_ready = _rehearsal_wait_port(dash_port)
+        ready_status = _rehearsal_http_status(f"http://127.0.0.1:{gw_port}/__locus_gateway_readiness")
+        if not candidate_ready or not dash_ready or ready_status != 200:
+            gw_out = _rehearsal_bounded_output(cand_gw)
+            raise ValueError(
+                "candidate did not reach operational readiness: "
+                f"liveness={candidate_ready} dashboard={dash_ready} "
+                f"readiness_status={ready_status} output={gw_out[-2000:]}"
             )
-            dash_script = candidate_dir / "venv" / "bin" / "locus-dashboard"
-            dash = subprocess.Popen(
-                [str(dash_script), "--bind", "127.0.0.1", "--port", str(dash_port),
-                 "--gateway", f"http://127.0.0.1:{gw_port}"],
-                cwd=candidate_dir, env=dashboard_env(),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-            )
-            candidate_ready = _rehearsal_wait_health(gw_port, proc=cand_gw)
-            dash_ready = _rehearsal_wait_port(dash_port)
-            ready_status = _rehearsal_http_status(f"http://127.0.0.1:{gw_port}/__locus_gateway_readiness")
-            if not candidate_ready or not dash_ready or ready_status != 200:
-                gw_out = _rehearsal_bounded_output(cand_gw)
-                raise ValueError(
-                    "candidate did not reach operational readiness: "
-                    f"liveness={candidate_ready} dashboard={dash_ready} "
-                    f"readiness_status={ready_status} output={gw_out[-2000:]}"
-                )
-            candidate_gateway_ready_observed = True
-            candidate_dashboard_ready_observed = dash_ready
+        candidate_gateway_ready_observed = True
+        candidate_dashboard_ready_observed = dash_ready
 
-            # 4. REAL priced settlement through the candidate gateway
-            #    (LOC-R35-02 follow-up): an actual authorized chat completion
-            #    against the deterministic upstream, with known usage settled
-            #    at the known rehearsal price through the production path.
-            req_body = json.dumps({
-                "model": "post-cutover-rehearsal",
-                "messages": [{"role": "user", "content": "rehearsal-ping"}],
-                "stream": False,
-            })
+        # 4. REAL priced settlement through the candidate gateway
+        #    (LOC-R35-02 follow-up): an actual authorized chat completion
+        #    against the deterministic upstream, with known usage settled
+        #    at the known rehearsal price through the production path.
+        req_body = json.dumps({
+            "model": "post-cutover-rehearsal",
+            "messages": [{"role": "user", "content": "rehearsal-ping"}],
+            "stream": False,
+        })
 
-            def _send_rehearsal_completion() -> tuple[int, str]:
-                import http.client
-                conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=15.0)
-                try:
-                    conn.request(
-                        "POST", "/v1/chat/completions", body=req_body,
-                        headers={
-                            "Content-Type": "application/json",
-                            "X-Locus-Local-Client": "locus-rollback-rehearsal",
-                        },
-                    )
-                    resp = conn.getresponse()
-                    payload = resp.read().decode("utf-8", errors="replace")
-                    return resp.status, payload
-                finally:
-                    conn.close()
-
-            cand_status, cand_payload = _send_rehearsal_completion()
-            if cand_status != 200:
-                gw_out = _rehearsal_bounded_output(cand_gw)
-                raise ValueError(
-                    "candidate synthetic completion failed: "
-                    f"HTTP {cand_status} {cand_payload[-300:]} output={gw_out[-500:]}"
-                )
+        def _send_rehearsal_completion() -> tuple[int, str, str]:
+            import http.client
+            conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=15.0)
             try:
-                cand_completion = json.loads(cand_payload)
-            except ValueError as exc:
-                raise ValueError(
-                    f"candidate completion response was not valid JSON: {exc}"
-                ) from exc
-            if cand_completion.get("choices", [{}])[0].get("message", {}).get("content") \
-                    != "rehearsal-serving-ok":
-                raise ValueError(
-                    "candidate completion returned unexpected content: "
-                    f"{cand_payload[-300:]}"
+                conn.request(
+                    "POST", "/v1/chat/completions", body=req_body,
+                    headers={"Content-Type": "application/json"},
                 )
-            if rehearsal_hits["n"] != 1:
-                raise ValueError(
-                    "candidate completion did not reach the deterministic "
-                    f"upstream (hits={rehearsal_hits['n']})"
-                )
+                resp = conn.getresponse()
+                payload = resp.read().decode("utf-8", errors="replace")
+                # The gateway stamps each completion with the one authoritative
+                # internal logical-request id; capture it so the ledger reader
+                # results correlate to THESE requests (finding 02: distinct
+                # correlation identities, taken from the gateway's own result).
+                return resp.status, payload, str(
+                    resp.getheader("X-Locus-Gateway-Request-ID") or "")
+            finally:
+                conn.close()
 
-            # One priced settled ledger entry with the exact expected amount:
-            # (2 input + 2 output) tokens x 0.25 = 1.0.
-            expected_amount = Decimal("1.0")
-            settle_code = (
-                "import json, sqlite3, sys\n"
-                "path = sys.argv[1]\n"
-                "sys.path.insert(0, sys.argv[2])\n"
-                "from gateway.accounting.sqlite_ledger import SqliteSpendLedger\n"
-                "l = SqliteSpendLedger(path)\n"
-                "l.close()\n"
-                "c = sqlite3.connect(path)\n"
-                "out = {}\n"
-                "found = None\n"
-                "for (t,) in c.execute(\n"
-                "        \"SELECT name FROM sqlite_master WHERE type='table'\").fetchall():\n"
-                "    cols = [r[1] for r in c.execute('PRAGMA table_info(' + t + ')')]\n"
-                "    if 'model' in cols and 'logical_id' in cols:\n"
-                "        found = t\n"
-                "        break\n"
-                "if found:\n"
-                "    rows = [r for r in c.execute(\n"
-                "        'SELECT logical_id, model FROM ' + found)]\n"
-                "    out['rows'] = rows\n"
-                "    if found == 'spend_events':\n"
-                "        out['amounts'] = [r[0] for r in c.execute(\n"
-                "            'SELECT amount FROM spend_events')]\n"
-                "c.close()\n"
-                "print(json.dumps(out))\n"
+        cand_status, cand_payload, cand_logical_id = _send_rehearsal_completion()
+        if cand_status != 200:
+            gw_out = _rehearsal_bounded_output(cand_gw)
+            raise ValueError(
+                "candidate synthetic completion failed: "
+                f"HTTP {cand_status} {cand_payload[-300:]} output={gw_out[-500:]}"
             )
-            cand_check = subprocess.run(
-                [str(cand_python), "-c", settle_code, str(ledger_path), str(candidate_dir)],
-                capture_output=True, text=True, timeout=60, env=gateway_env(candidate_dir),
-                check=False,
+        try:
+            cand_completion = json.loads(cand_payload)
+        except ValueError as exc:
+            raise ValueError(
+                f"candidate completion response was not valid JSON: {exc}"
+            ) from exc
+        if cand_completion.get("choices", [{}])[0].get("message", {}).get("content") \
+                != "rehearsal-serving-ok":
+            raise ValueError(
+                "candidate completion returned unexpected content: "
+                f"{cand_payload[-300:]}"
             )
-            if cand_check.returncode != 0:
-                raise ValueError(
-                    "candidate ledger settlement check failed: "
-                    f"{cand_check.stderr.strip()[-300:]}"
-                )
-            cand_ledger = json.loads(cand_check.stdout.strip() or "{}")
-            rehearsal_rows = [
-                r for r in (cand_ledger.get("rows") or [])
-                if r and r[0] == "post-cutover-rehearsal"
-            ]
-            if len(rehearsal_rows) != 1:
-                raise ValueError(
-                    "expected exactly one priced rehearsal settlement, found "
-                    f"{len(rehearsal_rows)}: {cand_ledger.get('rows')}"
-                )
-            amounts = cand_ledger.get("amounts") or []
-            settlement_done = bool(amounts) and any(
-                _rehearsal_amount_matches(a, expected_amount) for a in amounts
+        if rehearsal_hits["n"] != 1:
+            raise ValueError(
+                "candidate completion did not reach the deterministic "
+                f"upstream (hits={rehearsal_hits['n']})"
             )
-            if not settlement_done:
-                raise ValueError(
-                    f"priced settlement amount not verified: amounts={amounts}"
-                )
-
-            # Real Go authority protocol exchange through the candidate's client
-            # (separate from ledger writes; judged on its own result): an
-            # actual Acquire -> wait_grant -> Release round trip.
-            probe_script = root / "authority_probe.py"
-            probe_script.write_text(
-                "import sys\n"
-                "sys.path.insert(0, sys.argv[1])\n"
-                "from gateway.runtime.capacity_registry import shared_go_authority\n"
-                "from gateway.runtime.capacity_authority import CapacityRequest\n"
-                "auth = shared_go_authority(socket_path=sys.argv[2])\n"
-                "req = CapacityRequest(\n"
-                "    logical_request_id='rehearsal-probe-1',\n"
-                "    attempt_id='rehearsal-probe-a1', client_id='probe',\n"
-                "    provider_id='rehearsal', environment='rehearsal',\n"
-                "    model_id='probe-model', workload_class='foreground')\n"
-                "res = auth.acquire(req)\n"
-                "# A directly ADMITTED verdict with a reservation id is the\n"
-                "# completed grant (wait_grant is for queued tickets only;\n"
-                "# passing a non-GoTicket AcquireResult raises ownership_mismatch).\n"
-                "if res.verdict == 'admitted':\n"
-                "    if res.ticket is not None:\n"
-                "        auth.wait_grant(res.ticket, timeout_s=5.0)\n"
-                "    auth.release(res.ticket)\n"
-                "    print('EXCHANGE-OK')\n"
-                "else:\n"
-                "    print('EXCHANGE-' + res.verdict + ':' + res.reason[:80])\n"
-                "    sys.exit(1)\n",
-                encoding="utf-8",
-            )
-            probe = subprocess.run(
-                [str(cand_python), str(probe_script), str(candidate_dir), worker_sock],
-                capture_output=True, text=True, timeout=60, env=gateway_env(candidate_dir),
-                check=False,
-            )
-            authority_exchange_observed = (
-                probe.returncode == 0 and "EXCHANGE-OK" in probe.stdout
-            )
-            if not authority_exchange_observed:
-                raise ValueError(
-                    "Go authority protocol exchange failed: "
-                    f"{(probe.stderr or probe.stdout).strip()[-300:]}"
-                )
-
-            # 5. Fence + quiesce the candidate: SIGTERM, observe exit. Forward
-            #    state (the ledger, authority WAL) stays on disk untouched.
-            # LOC-R35-02: "fenced" means the candidate actually EXITED, not
-            # merely that SIGTERM was delivered. A hung gateway that ignored
-            # the signal would silently read as unfenced here.
-            cand_gw.send_signal(signal.SIGTERM)
-            try:
-                cand_gw.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                cand_gw.kill()
-                cand_gw.wait(timeout=10)
-            dash.send_signal(signal.SIGTERM)
-            try:
-                dash.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                dash.kill()
-                dash.wait(timeout=10)
-            candidate_fenced_observed = (
-                cand_gw.poll() is not None and cand_gw.returncode is not None
+        if not cand_logical_id:
+            raise ValueError(
+                "candidate completion response carried no "
+                "X-Locus-Gateway-Request-ID correlation identity"
             )
 
-            # 6. Start the ACTUAL previous-release gateway + dashboard against
-            #    the SAME preserved forward state and the SAME authority.
-            rb_gw = subprocess.Popen(
-                [str(rb_python), str(rb_launcher), "--port", str(gw_port)],
-                cwd=rollback_dir, env=gateway_env(rollback_dir),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        # One priced settled ledger entry with the exact expected amount:
+        # (2 input + 2 output) tokens x 0.25 = 1.0.
+        expected_amount = Decimal("1.0")
+        settle_code = (
+        "import json, sqlite3, sys\n"
+        "path = sys.argv[1]\n"
+        "REQUIRED = ('logical_id', 'attempt_id', 'provider', 'account', 'model',\n"
+        "            'price_version', 'priced', 'wasted', 'cost', 'usage_detail')\n"
+        "def fail(msg):\n"
+        "    print(json.dumps({'error': msg}))\n"
+        "    sys.exit(2)\n"
+        "try:\n"
+        "    c = sqlite3.connect('file:' + path + '?mode=ro', uri=True)\n"
+        "except sqlite3.Error as exc:\n"
+        "    fail('cannot open ledger read-only: %s' % exc)\n"
+        "try:\n"
+        "    cols = [r[1] for r in c.execute('PRAGMA table_info(spend_entries)')]\n"
+        "    if not cols:\n"
+        "        fail('spend_entries table missing')\n"
+        "    missing = [col for col in REQUIRED if col not in cols]\n"
+        "    if missing:\n"
+        "        fail('spend_entries missing required columns: %s' % ','.join(missing))\n"
+        "    names = ','.join(REQUIRED)\n"
+        "    rows = [dict(zip(REQUIRED, r)) for r in c.execute(\n"
+        "        'SELECT ' + names + ' FROM spend_entries')]\n"
+        "    amounts = [r['cost'] for r in rows\n"
+        "               if r['priced'] == 1 and r['wasted'] == 0]\n"
+        "    print(json.dumps({'rows': rows, 'amounts': amounts}))\n"
+        "finally:\n"
+        "    c.close()\n"
+        )
+        cand_check = subprocess.run(
+            [str(cand_python), "-c", settle_code, str(ledger_path)],
+            capture_output=True, text=True, timeout=60, env=gateway_env(candidate_dir),
+            check=False,
+        )
+        if cand_check.returncode != 0:
+            raise ValueError(
+                "candidate ledger settlement check failed: "
+                f"{(cand_check.stderr or cand_check.stdout).strip()[-300:]}"
             )
-            rb_dash_script = rollback_dir / "venv" / "bin" / "locus-dashboard"
-            rb_dash = subprocess.Popen(
-                [str(rb_dash_script), "--bind", "127.0.0.1", "--port", str(dash_port),
-                 "--gateway", f"http://127.0.0.1:{gw_port}"],
-                cwd=rollback_dir, env=dashboard_env(),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        cand_ledger = json.loads(cand_check.stdout.strip() or "{}")
+        if cand_ledger.get("error"):
+            raise ValueError(
+                f"candidate settlement reader rejected the ledger schema: "
+                f"{cand_ledger['error']}"
             )
-            rb_ready = _rehearsal_wait_health(gw_port, proc=rb_gw)
-            rb_dash_ready = _rehearsal_wait_port(dash_port)
-            rb_ready_status = _rehearsal_http_status(f"http://127.0.0.1:{gw_port}/__locus_gateway_readiness")
-            if not rb_ready or not rb_dash_ready or rb_ready_status != 200:
-                # Bounded drain (LOC-R35-02): never an unbounded read on a
-                # still-running child; the helper terminates on EOF-on-buffer.
-                rb_gw_out = _rehearsal_bounded_output(rb_gw)
-                raise ValueError(
-                    "rollback release did not reach operational readiness against "
-                    f"preserved forward state: liveness={rb_ready} dashboard={rb_dash_ready} "
-                    f"readiness_status={rb_ready_status} output={rb_gw_out[-500:]}"
-                )
-            post_rollback_gateway_ready_observed = True
-            post_rollback_dashboard_ready_observed = rb_dash_ready
+        rehearsal_rows = _rehearsal_extract_settlement_rows(cand_ledger, cand_logical_id)
+        if len(rehearsal_rows) != 1:
+            raise ValueError(
+                "expected exactly one priced rehearsal settlement, found "
+                f"{len(rehearsal_rows)}: {cand_ledger.get('rows')}"
+            )
+        cand_row = rehearsal_rows[0]
+        if int(cand_row.get("priced") or 0) != 1 or int(cand_row.get("wasted") or 0) != 0:
+            raise ValueError(
+                f"rehearsal settlement is not a priced, non-wasted entry: {cand_row}"
+            )
+        if cand_row.get("provider") != "rehearsal" \
+                or cand_row.get("model") != "post-cutover-rehearsal":
+            raise ValueError(
+                "rehearsal settlement provider/model mismatch: "
+                f"provider={cand_row.get('provider')} model={cand_row.get('model')}"
+            )
+        if cand_row.get("cost") is None:
+            raise ValueError(f"rehearsal settlement has a null cost: {cand_row}")
+        if not _rehearsal_amount_matches(cand_row["cost"], expected_amount):
+            raise ValueError(
+                f"priced settlement amount not verified: cost={cand_row['cost']}"
+            )
+        settlement_done = True
 
-            # 8. The previous release's ledger reads the post-cutover record.
-            rb_check_script = root / "ledger_continuity_check.py"
-            rb_check_script.write_text(
-                "import json, sqlite3, sys\n"
-                "path = sys.argv[1]\n"
-                "sys.path.insert(0, sys.argv[2])\n"
-                "from gateway.accounting.sqlite_ledger import SqliteSpendLedger\n"
-                "l = SqliteSpendLedger(path)\n"
-                "l.close()\n"
-                "c = sqlite3.connect(path)\n"
-                "found = None\n"
-                "for (t,) in c.execute(\n"
-                "        \"SELECT name FROM sqlite_master WHERE type='table'\").fetchall():\n"
-                "    cols = [r[1] for r in c.execute('PRAGMA table_info(' + t + ')')]\n"
-                "    if 'model' in cols:\n"
-                "        found = t\n"
-                "        break\n"
-                "rows = []\n"
-                "if found:\n"
-                "    rows = [r[0] for r in c.execute('SELECT model FROM ' + found)]\n"
-                "c.close()\n"
-                "print(json.dumps({'table': found, 'models': rows}))\n",
-                encoding="utf-8",
+        # Real Go authority protocol exchange through the candidate's client
+        # (separate from ledger writes; judged on its own result): an
+        # actual Acquire -> wait_grant -> Release round trip.
+        probe_script = root / "authority_probe.py"
+        probe_script.write_text(
+            "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from gateway.runtime.capacity_registry import shared_go_authority\n"
+            "from gateway.runtime.capacity_authority import CapacityRequest\n"
+            "auth = shared_go_authority(socket_path=sys.argv[2])\n"
+            "req = CapacityRequest(\n"
+            "    logical_request_id='rehearsal-probe-1',\n"
+            "    attempt_id='rehearsal-probe-a1', client_id='probe',\n"
+            "    provider_id='rehearsal', environment='rehearsal',\n"
+            "    model_id='probe-model', workload_class='foreground')\n"
+            "res = auth.acquire(req)\n"
+            "# A directly ADMITTED verdict with a reservation id is the\n"
+            "# completed grant (wait_grant is for queued tickets only;\n"
+            "# passing a non-GoTicket AcquireResult raises ownership_mismatch).\n"
+            "if res.verdict == 'admitted':\n"
+            "    if res.ticket is not None:\n"
+            "        auth.wait_grant(res.ticket, timeout_s=5.0)\n"
+            "    auth.release(res.ticket)\n"
+            "    print('EXCHANGE-OK')\n"
+            "else:\n"
+            "    print('EXCHANGE-' + res.verdict + ':' + res.reason[:80])\n"
+            "    sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        probe = subprocess.run(
+            [str(cand_python), str(probe_script), str(candidate_dir), worker_sock],
+            capture_output=True, text=True, timeout=60, env=gateway_env(candidate_dir),
+            check=False,
+        )
+        authority_exchange_observed = (
+            probe.returncode == 0 and "EXCHANGE-OK" in probe.stdout
+        )
+        if not authority_exchange_observed:
+            raise ValueError(
+                "Go authority protocol exchange failed: "
+                f"{(probe.stderr or probe.stdout).strip()[-300:]}"
             )
-            rb_check = subprocess.run(
-                [str(rb_python), str(rb_check_script), str(ledger_path), str(rollback_dir)],
-                capture_output=True, text=True, timeout=60,
-                env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
-                check=False,
-            )
-            if rb_check.returncode != 0:
-                raise ValueError(
-                    f"previous release could not read preserved forward state: "
-                    f"{rb_check.stderr.strip()[-300:]}"
-                )
-            rb_obs = json.loads(rb_check.stdout.strip() or "{}")
-            accounting_continuity = "post-cutover-rehearsal" in (rb_obs.get("models") or [])
-            if not accounting_continuity:
-                raise ValueError("post-cutover accounting record not preserved across rollback")
 
-            # 9. REAL served completion through the rolled-back gateway
-            #    (LOC-R35-02 follow-up): a second priced request through the
-            #    restored release, proving serving behavior — not a liveness
-            #    GET. The upstream hit count confirms the request actually
-            #    traversed the gateway to the deterministic upstream.
-            hits_before_rb = rehearsal_hits["n"]
-            rb_status, rb_payload = _send_rehearsal_completion()
-            if rb_status != 200:
-                rb_gw_out = _rehearsal_bounded_output(rb_gw)
-                raise ValueError(
-                    "rolled-back release synthetic completion failed: "
-                    f"HTTP {rb_status} {rb_payload[-300:]} output={rb_gw_out[-500:]}"
-                )
-            try:
-                rb_completion = json.loads(rb_payload)
-            except ValueError as exc:
-                raise ValueError(
-                    f"rolled-back completion response was not valid JSON: {exc}"
-                ) from exc
-            if rb_completion.get("choices", [{}])[0].get("message", {}).get("content") \
-                    != "rehearsal-serving-ok":
-                raise ValueError(
-                    "rolled-back completion returned unexpected content: "
-                    f"{rb_payload[-300:]}"
-                )
-            post_rollback_serving_observed = (
-                rehearsal_hits["n"] == hits_before_rb + 1
-            )
-            if not post_rollback_serving_observed:
-                raise ValueError(
-                    "rolled-back request did not reach the deterministic upstream "
-                    f"(hits before={hits_before_rb}, after={rehearsal_hits['n']})"
-                )
-            # The second settlement must also be priced: two rows now.
-            rb_check2 = subprocess.run(
-                [str(rb_python), "-c", settle_code, str(ledger_path), str(rollback_dir)],
-                capture_output=True, text=True, timeout=60,
-                env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
-                check=False,
-            )
-            if rb_check2.returncode == 0:
-                rb_ledger2 = json.loads(rb_check2.stdout.strip() or "{}")
-                rb_rows = [
-                    r for r in (rb_ledger2.get("rows") or [])
-                    if r and r[0] == "post-cutover-rehearsal"
-                ]
-                if len(rb_rows) != 2:
-                    raise ValueError(
-                        "expected two settled rehearsal entries after the "
-                        f"restored serving request, found {len(rb_rows)}"
-                    )
+        # 5. Fence + quiesce the candidate: SIGTERM, observe exit. Forward
+        #    state (the ledger, authority WAL) stays on disk untouched.
+        # LOC-R35-02: "fenced" means the candidate actually EXITED, not
+        # merely that SIGTERM was delivered. A hung gateway that ignored
+        # the signal would silently read as unfenced here.
+        cand_gw.send_signal(signal.SIGTERM)
+        try:
+            cand_gw.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            cand_gw.kill()
+            cand_gw.wait(timeout=10)
+        dash.send_signal(signal.SIGTERM)
+        try:
+            dash.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            dash.kill()
+            dash.wait(timeout=10)
+        candidate_fenced_observed = (
+            cand_gw.poll() is not None and cand_gw.returncode is not None
+        )
 
-            rb_gw.send_signal(signal.SIGTERM)
-            try:
-                rb_gw.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                rb_gw.kill()
-            rb_dash.send_signal(signal.SIGTERM)
-            try:
-                rb_dash.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                rb_dash.kill()
-        finally:
-            upstream_srv.shutdown()
-            upstream_srv.server_close()
-            if auth.poll() is None:
-                auth.send_signal(signal.SIGTERM)
-                try:
-                    auth.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    auth.kill()
+        # 6. Start the ACTUAL previous-release gateway + dashboard against
+        #    the SAME preserved forward state and the SAME authority.
+        rb_gw = subprocess.Popen(
+            [str(rb_python), str(rb_launcher), "--port", str(gw_port)],
+            cwd=rollback_dir, env=gateway_env(rollback_dir),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        _register_cleanup(_rehearsal_terminate_child, rb_gw)
+        rb_dash_script = rollback_dir / "venv" / "bin" / "locus-dashboard"
+        rb_dash = subprocess.Popen(
+            [str(rb_dash_script), "--bind", "127.0.0.1", "--port", str(dash_port),
+             "--gateway", f"http://127.0.0.1:{gw_port}"],
+            cwd=rollback_dir, env=dashboard_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        _register_cleanup(_rehearsal_terminate_child, rb_dash)
+        rb_ready = _rehearsal_wait_health(gw_port, proc=rb_gw)
+        rb_dash_ready = _rehearsal_wait_port(dash_port)
+        rb_ready_status = _rehearsal_http_status(f"http://127.0.0.1:{gw_port}/__locus_gateway_readiness")
+        if not rb_ready or not rb_dash_ready or rb_ready_status != 200:
+            # Bounded drain (LOC-R35-02): never an unbounded read on a
+            # still-running child; the helper terminates on EOF-on-buffer.
+            rb_gw_out = _rehearsal_bounded_output(rb_gw)
+            raise ValueError(
+                "rollback release did not reach operational readiness against "
+                f"preserved forward state: liveness={rb_ready} dashboard={rb_dash_ready} "
+                f"readiness_status={rb_ready_status} output={rb_gw_out[-500:]}"
+            )
+        post_rollback_gateway_ready_observed = True
+        post_rollback_dashboard_ready_observed = rb_dash_ready
+
+        # 8. The previous release's ledger reads the post-cutover record.
+        rb_check_script = root / "ledger_continuity_check.py"
+        rb_check_script.write_text(
+            "import json, sqlite3, sys\n"
+            "path = sys.argv[1]\n"
+            "sys.path.insert(0, sys.argv[2])\n"
+            "from gateway.accounting.sqlite_ledger import SqliteSpendLedger\n"
+            "l = SqliteSpendLedger(path)\n"
+            "l.close()\n"
+            "c = sqlite3.connect(path)\n"
+            "found = None\n"
+            "for (t,) in c.execute(\n"
+            "        \"SELECT name FROM sqlite_master WHERE type='table'\").fetchall():\n"
+            "    cols = [r[1] for r in c.execute('PRAGMA table_info(' + t + ')')]\n"
+            "    if 'model' in cols:\n"
+            "        found = t\n"
+            "        break\n"
+            "rows = []\n"
+            "if found:\n"
+            "    rows = [r[0] for r in c.execute('SELECT model FROM ' + found)]\n"
+            "c.close()\n"
+            "print(json.dumps({'table': found, 'models': rows}))\n",
+            encoding="utf-8",
+        )
+        rb_check = subprocess.run(
+            [str(rb_python), str(rb_check_script), str(ledger_path), str(rollback_dir)],
+            capture_output=True, text=True, timeout=60,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
+            check=False,
+        )
+        if rb_check.returncode != 0:
+            raise ValueError(
+                f"previous release could not read preserved forward state: "
+                f"{rb_check.stderr.strip()[-300:]}"
+            )
+        rb_obs = json.loads(rb_check.stdout.strip() or "{}")
+        accounting_continuity = "post-cutover-rehearsal" in (rb_obs.get("models") or [])
+        if not accounting_continuity:
+            raise ValueError("post-cutover accounting record not preserved across rollback")
+
+        # 9. REAL served completion through the rolled-back gateway
+        #    (LOC-R35-02 follow-up): a second priced request through the
+        #    restored release, proving serving behavior — not a liveness
+        #    GET. The upstream hit count confirms the request actually
+        #    traversed the gateway to the deterministic upstream.
+        hits_before_rb = rehearsal_hits["n"]
+        rb_status, rb_payload, rb_logical_id = _send_rehearsal_completion()
+        if rb_status != 200:
+            rb_gw_out = _rehearsal_bounded_output(rb_gw)
+            raise ValueError(
+                "rolled-back release synthetic completion failed: "
+                f"HTTP {rb_status} {rb_payload[-300:]} output={rb_gw_out[-500:]}"
+            )
+        try:
+            rb_completion = json.loads(rb_payload)
+        except ValueError as exc:
+            raise ValueError(
+                f"rolled-back completion response was not valid JSON: {exc}"
+            ) from exc
+        if rb_completion.get("choices", [{}])[0].get("message", {}).get("content") \
+                != "rehearsal-serving-ok":
+            raise ValueError(
+                "rolled-back completion returned unexpected content: "
+                f"{rb_payload[-300:]}"
+            )
+        post_rollback_serving_observed = (
+            rehearsal_hits["n"] == hits_before_rb + 1
+        )
+        if not post_rollback_serving_observed:
+            raise ValueError(
+                "rolled-back request did not reach the deterministic upstream "
+                f"(hits before={hits_before_rb}, after={rehearsal_hits['n']})"
+            )
+        if not rb_logical_id:
+            raise ValueError(
+                "rolled-back completion response carried no "
+                "X-Locus-Gateway-Request-ID correlation identity"
+            )
+        if rb_logical_id == cand_logical_id:
+            raise ValueError(
+                "restored serving request reused the candidate's correlation "
+                f"identity ({cand_logical_id}); distinct identities required"
+            )
+        # The second settlement must also be priced: two distinct rows now.
+        # A nonzero reader exit must RAISE, never silently skip validation
+        # (finding 02).
+        rb_check2 = subprocess.run(
+            [str(rb_python), "-c", settle_code, str(ledger_path)],
+            capture_output=True, text=True, timeout=60,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
+            check=False,
+        )
+        if rb_check2.returncode != 0:
+            raise ValueError(
+                "post-rollback ledger settlement check failed: "
+                f"{(rb_check2.stderr or rb_check2.stdout).strip()[-300:]}"
+            )
+        rb_ledger2 = json.loads(rb_check2.stdout.strip() or "{}")
+        if rb_ledger2.get("error"):
+            raise ValueError(
+                "post-rollback settlement reader rejected the ledger schema: "
+                f"{rb_ledger2['error']}"
+            )
+        rb_rows = _rehearsal_extract_settlement_rows(rb_ledger2, rb_logical_id)
+        if len(rb_rows) != 1:
+            raise ValueError(
+                "expected exactly one additional distinct matching settlement "
+                f"after the restored serving request, found {len(rb_rows)}: "
+                f"{rb_ledger2.get('rows')}"
+            )
+        # The candidate's row must still be present and UNCHANGED after the
+        # rollback (verified independently of the new row above).
+        cand_rows_after = _rehearsal_extract_settlement_rows(
+            rb_ledger2, cand_logical_id)
+        if len(cand_rows_after) != 1 or cand_rows_after[0] != cand_row:
+            raise ValueError(
+                "candidate settlement row changed across rollback: "
+                f"before={cand_row} after={cand_rows_after}"
+            )
+        all_rows = _rehearsal_extract_settlement_rows(rb_ledger2)
+        if len(all_rows) != 2:
+            raise ValueError(
+                "expected exactly two distinct settled rehearsal entries in the "
+                f"preserved ledger, found {len(all_rows)}: {rb_ledger2.get('rows')}"
+            )
+        rb_row = rb_rows[0]
+        if rb_row.get("cost") is None:
+            raise ValueError(f"settled entry has a null cost: {rb_row}")
+        if not _rehearsal_amount_matches(rb_row["cost"], expected_amount):
+            raise ValueError(
+                "post-rollback settlement amount not verified: "
+                f"cost={rb_row['cost']}"
+            )
+
+        rb_gw.send_signal(signal.SIGTERM)
+        try:
+            rb_gw.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            rb_gw.kill()
+            rb_gw.wait(timeout=10)
+        rb_dash.send_signal(signal.SIGTERM)
+        try:
+            rb_dash.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            rb_dash.kill()
+            rb_dash.wait(timeout=10)
+
+    if cleanup_errors:
+        # Cleanup failures must not mask the original error (finding 03):
+        # they are raised only when the rehearsal body itself succeeded.
+        raise ValueError(
+            "rehearsal cleanup failed: "
+            + "; ".join(repr(e) for e in cleanup_errors)
+        ) from cleanup_errors[0]
 
     receipt = {
         "schema_version": 2,
