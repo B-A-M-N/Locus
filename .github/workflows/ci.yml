@@ -136,6 +136,9 @@ jobs:
         with:
           name: runaway-guard-pin
           path: ../guard-artifact
+        # A missing artifact (PR run: the trusted provisioning job never
+        # ran) must fail this step's outcome, not the job — the
+        # materialize step falls back to the credential-free public clone.
       - name: Materialize the pinned sibling
         env:
           RUNAWAY_GUARD_MIRROR: ${{ vars.RUNAWAY_GUARD_MIRROR }}
@@ -274,6 +277,9 @@ jobs:
         with:
           name: runaway-guard-pin
           path: ../guard-artifact
+        # A missing artifact (PR run: the trusted provisioning job never
+        # ran) must fail this step's outcome, not the job — the
+        # materialize step falls back to the credential-free public clone.
       - name: Materialize the pinned sibling
         env:
           RUNAWAY_GUARD_MIRROR: ${{ vars.RUNAWAY_GUARD_MIRROR }}
@@ -392,6 +398,9 @@ jobs:
         with:
           name: runaway-guard-pin
           path: ../guard-artifact
+        # A missing artifact (PR run: the trusted provisioning job never
+        # ran) must fail this step's outcome, not the job — the
+        # materialize step falls back to the credential-free public clone.
       - name: Materialize the pinned sibling
         env:
           RUNAWAY_GUARD_MIRROR: ${{ vars.RUNAWAY_GUARD_MIRROR }}
