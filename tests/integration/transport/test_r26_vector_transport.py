@@ -242,12 +242,22 @@ def test_r26_connection_pool_isolation_and_credential_drain(tmp_path: Path, synt
         assert ex3.response.transport_timings["connection_reused"] is False
 
         # Draining credential v1 closes only v1 idle sockets. The worker
-        # releases each connection on its own thread after the response
-        # frame is sent, so the v2 idle entry can land up to a few ms
-        # after execute() returns; wait bounded for it instead of racing.
-        deadline = time.monotonic() + 5.0
-        while pool.stats()["idle_connections"] < 1 and time.monotonic() < deadline:
-            time.sleep(0.01)
+        # releases each connection on its own thread AFTER the response
+        # frame reaches the client, so under runner load the v2 idle entry
+        # can land seconds after execute() returns. Wait bounded for the
+        # v2 release specifically: poll the pool's credential-scoped
+        # buckets until a live v2 socket is idle (a total-count wait can
+        # be satisfied by the wrong entry or expire on a starved worker
+        # thread; both produced intermittent hosted-CI failures).
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            idle = pool.stats()["idle_connections"]
+            if idle >= 1 and any(
+                key.credential_version == "v2" and bucket
+                for key, bucket in list(pool._pools.items())
+            ):
+                break
+            time.sleep(0.05)
         drained = pool.drain_credential(provider="openai", account="acct-a", credential_version="v1")
         assert drained == 1
         assert pool.stats()["idle_connections"] == 1
