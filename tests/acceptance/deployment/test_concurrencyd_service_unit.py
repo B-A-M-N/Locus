@@ -25,6 +25,8 @@ from __future__ import annotations
 import os
 import re
 
+import pytest  # noqa: F401 -- used by the daemon-build skip below
+
 UNIT = os.path.join(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")),
                      "ops", "systemd", "locus-concurrencyd.service")
 

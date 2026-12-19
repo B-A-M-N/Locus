@@ -39,6 +39,9 @@ class _LocalTestAdapter(ProviderSendMixin):
 
 
 class _ProtocolHandler(BaseHTTPRequestHandler):
+    # Explicit HTTP/1.1 keep-alive: the pool-isolation test depends on
+    # resp.will_close being False so an idle connection is re-pooled; never
+    # leave that to a handler default.
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args) -> None:
