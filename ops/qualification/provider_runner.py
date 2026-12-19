@@ -208,20 +208,52 @@ def verify_serving_target(
         raise InvariantViolationError(
             "serving target status unavailable; cannot verify release, generation, provider, account, and model"
         )
-    obs_release = str(
-        status_payload.get("release_id")
-        or (status_payload.get("release") or {}).get("release_id", "")
-        or ""
-    ).strip()
-    if not obs_release or obs_release != spec.release_id:
+    # Authenticated release identity may surface at the top level, under the
+    # 'release' alias, or inside the deployment projection. All present
+    # sources must agree; contradictions fail closed (LOC-R35 finding 06).
+    release_sources: list[str] = []
+    raw_release_values = [
+        status_payload.get("release_id"),
+        (status_payload.get("release") or {}).get("release_id")
+        if isinstance(status_payload.get("release"), Mapping) else None,
+        (status_payload.get("deployment") or {}).get("release_id")
+        if isinstance(status_payload.get("deployment"), Mapping) else None,
+    ]
+    for value in raw_release_values:
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text and text not in release_sources:
+            release_sources.append(text)
+    if not release_sources:
+        raise InvariantViolationError(
+            f"serving release_id mismatch: expected {spec.release_id!r}, observed None"
+        )
+    if len(release_sources) > 1:
+        raise InvariantViolationError(
+            f"contradictory serving release_id sources: {sorted(release_sources)}"
+        )
+    obs_release = release_sources[0]
+    if obs_release != spec.release_id:
         raise InvariantViolationError(
             f"serving release_id mismatch: expected {spec.release_id!r}, observed {obs_release!r}"
         )
-    raw_gen = status_payload.get("runtime_generation", status_payload.get("generation"))
-    try:
-        obs_gen = int(raw_gen) if raw_gen is not None else None
-    except (TypeError, ValueError):
-        obs_gen = None
+    # Generation must be an exact integer observation: booleans, floats, and
+    # numeric strings are rejected rather than coerced (LOC-R35 finding 06).
+    gen_present = [
+        value for value in (
+            status_payload.get("runtime_generation"),
+            status_payload.get("generation"),
+        ) if value is not None
+    ]
+    if len({repr(v) for v in gen_present}) > 1:
+        raise InvariantViolationError(
+            f"contradictory serving generation sources: {gen_present!r}"
+        )
+    raw_gen = gen_present[0] if gen_present else None
+    obs_gen = raw_gen if (
+        isinstance(raw_gen, int) and not isinstance(raw_gen, bool)
+    ) else None
     if obs_gen is None or obs_gen != int(spec.runtime_generation):
         raise InvariantViolationError(
             f"serving runtime_generation mismatch: expected {spec.runtime_generation}, observed {obs_gen!r}"

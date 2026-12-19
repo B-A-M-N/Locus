@@ -142,3 +142,68 @@ def test_credential_status_projection_rejects_unavailable_shape():
 
     with pytest.raises(ValueError, match="managed credential status is unavailable"):
         credential_status_projection({"credentials": None})
+
+
+def test_generation_emitted_from_pinned_generation_object():
+    from types import SimpleNamespace
+
+    class Config:
+        generation = 0
+
+        def __getattr__(self, _name):
+            return None
+
+    # Config carries no live generation; the pinned generation object does.
+    status = build_control_status(
+        {}, active_config=Config(),
+        active_generation=SimpleNamespace(generation=7),
+        application=None, admission_controllers={}, server=None,
+        batch_service=None, restart_required_fields=(),
+        health_service=None, operational_views=None,
+        log_degraded=False, deployment_receipt={},
+    )
+    assert status["generation"] == 7
+    assert isinstance(status["generation"], int)
+
+
+def test_generation_falls_back_to_config_without_generation_object():
+    from types import SimpleNamespace
+
+    class Config:
+        generation = 5
+
+        def __getattr__(self, _name):
+            return None
+
+    status = build_control_status(
+        {}, active_config=Config(),
+        active_generation=SimpleNamespace(),
+        application=None, admission_controllers={}, server=None,
+        batch_service=None, restart_required_fields=(),
+        health_service=None, operational_views=None,
+        log_degraded=False, deployment_receipt={},
+    )
+    assert status["generation"] == 5
+
+
+def test_bounded_environment_status_keeps_bounded_model_inventory():
+    from gateway.runtime.operator_status import bounded_environment_status
+
+    status = {
+        "environment": "env", "model": "m", "resolved_model": "m",
+        "models": ["a", "b", 7, None, "c"],
+    }
+    projected = bounded_environment_status(status)
+    assert projected["models"] == ["a", "b", "c"]
+    assert projected["model"] == "m"
+
+    # Inventory is capped; over-cap tails are dropped, never fabricated.
+    big = {"models": [f"model-{i}" for i in range(100)]}
+    projected_big = bounded_environment_status(big)
+    assert len(projected_big["models"]) == 64
+    assert projected_big["models"][0] == "model-0"
+    assert projected_big["models"][-1] == "model-63"
+
+    # Non-list inventory is dropped rather than passed through unfounded.
+    assert "models" not in bounded_environment_status({"models": "single"})
+    assert "models" not in bounded_environment_status({})

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
+import math
 from pathlib import Path
 import time
 from typing import Any, Callable
@@ -143,8 +144,11 @@ class QualificationBudgetGuard:
             raise ValueError("token limits must be >= 1")
         if not isinstance(max_budget_usd, Decimal) or not max_budget_usd.is_finite() or max_budget_usd < 0:
             raise ValueError("max_budget_usd must be a finite non-negative Decimal")
-        if deadline_seconds <= 0:
-            raise ValueError("deadline_seconds must be > 0")
+        if (isinstance(deadline_seconds, bool)
+                or not isinstance(deadline_seconds, (int, float))
+                or not math.isfinite(deadline_seconds)
+                or deadline_seconds <= 0):
+            raise ValueError("deadline_seconds must be a finite positive number")
 
         self.provider = provider
         self.model = model
@@ -217,46 +221,12 @@ class QualificationBudgetGuard:
             total += r.reserved_cost_usd
         return total
 
-    def reserve(
+    def _commit_reservation(
         self,
-        *,
         estimated_input_tokens: int,
         estimated_output_tokens: int,
+        est_cost: Decimal,
     ) -> BudgetReservation:
-        """Reserve request, token, and cost budget BEFORE submitting a probe."""
-        self.check_deadline()
-        if estimated_input_tokens < 0 or estimated_output_tokens < 0:
-            raise ValueError("estimated token counts must be non-negative")
-        if self.reserved_requests + 1 > self.max_requests:
-            raise BudgetExceededError(
-                f"request budget exhausted ({self.reserved_requests}/{self.max_requests})"
-            )
-        if (
-            self.used_input_tokens
-            + self.retained_uncertain_input_tokens
-            + self._reserved_input_tokens()
-            + estimated_input_tokens
-            > self.max_input_tokens
-        ):
-            raise BudgetExceededError(
-                f"input token budget exhausted (limit={self.max_input_tokens})"
-            )
-        if (
-            self.used_output_tokens
-            + self.retained_uncertain_output_tokens
-            + self._reserved_output_tokens()
-            + estimated_output_tokens
-            > self.max_output_tokens
-        ):
-            raise BudgetExceededError(
-                f"output token budget exhausted (limit={self.max_output_tokens})"
-            )
-        est_cost = self.estimate_cost_usd(estimated_input_tokens, estimated_output_tokens)
-        if self.spent_usd + self.retained_uncertain_usd + self._reserved_cost_usd() + est_cost > self.max_budget_usd:
-            raise BudgetExceededError(
-                f"cost budget exhausted (spent={self.spent_usd}, retained={self.retained_uncertain_usd}, "
-                f"est={est_cost}, limit={self.max_budget_usd})"
-            )
         rid = self._next_reservation_id
         self._next_reservation_id += 1
         self.reserved_requests += 1
@@ -274,6 +244,86 @@ class QualificationBudgetGuard:
             execution_state="reserved",
         )
         return res
+
+    def _validate_group_reservation(
+        self,
+        count: int,
+        estimated_input_tokens: int,
+        estimated_output_tokens: int,
+    ) -> Decimal:
+        """Validate one atomic reservation of `count` identical probes.
+
+        Raises WITHOUT holding anything when any bound would be exceeded.
+        """
+        self.check_deadline()
+        if count < 1:
+            raise ValueError("reservation count must be >= 1")
+        if estimated_input_tokens < 0 or estimated_output_tokens < 0:
+            raise ValueError("estimated token counts must be non-negative")
+        if self.reserved_requests + count > self.max_requests:
+            raise BudgetExceededError(
+                f"request budget exhausted ({self.reserved_requests}/{self.max_requests})"
+            )
+        if (
+            self.used_input_tokens
+            + self.retained_uncertain_input_tokens
+            + self._reserved_input_tokens()
+            + count * estimated_input_tokens
+            > self.max_input_tokens
+        ):
+            raise BudgetExceededError(
+                f"input token budget exhausted (limit={self.max_input_tokens})"
+            )
+        if (
+            self.used_output_tokens
+            + self.retained_uncertain_output_tokens
+            + self._reserved_output_tokens()
+            + count * estimated_output_tokens
+            > self.max_output_tokens
+        ):
+            raise BudgetExceededError(
+                f"output token budget exhausted (limit={self.max_output_tokens})"
+            )
+        est_cost = self.estimate_cost_usd(estimated_input_tokens, estimated_output_tokens)
+        if self.spent_usd + self.retained_uncertain_usd + self._reserved_cost_usd() + count * est_cost > self.max_budget_usd:
+            raise BudgetExceededError(
+                f"cost budget exhausted (spent={self.spent_usd}, retained={self.retained_uncertain_usd}, "
+                f"est={est_cost}, limit={self.max_budget_usd})"
+            )
+        return est_cost
+
+    def reserve(
+        self,
+        *,
+        estimated_input_tokens: int,
+        estimated_output_tokens: int,
+    ) -> BudgetReservation:
+        """Reserve request, token, and cost budget BEFORE submitting a probe."""
+        est_cost = self._validate_group_reservation(
+            1, estimated_input_tokens, estimated_output_tokens)
+        return self._commit_reservation(
+            estimated_input_tokens, estimated_output_tokens, est_cost)
+
+    def reserve_group(
+        self,
+        count: int,
+        *,
+        estimated_input_tokens: int,
+        estimated_output_tokens: int,
+    ) -> list[BudgetReservation]:
+        """Atomically reserve `count` identical probes.
+
+        Either every reservation is held on return, or BudgetExceededError
+        is raised with NO hold from this call (reserved_requests unchanged).
+        A probe group that fails partway must never leak the earlier holds.
+        """
+        est_cost = self._validate_group_reservation(
+            count, estimated_input_tokens, estimated_output_tokens)
+        return [
+            self._commit_reservation(
+                estimated_input_tokens, estimated_output_tokens, est_cost)
+            for _ in range(count)
+        ]
 
     def settle(
         self,
