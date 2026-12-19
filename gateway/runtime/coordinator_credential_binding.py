@@ -52,6 +52,13 @@ class CoordinatorCredentialBindingMixin:
             provider = (getattr(plan, "route_provider", "")
                         or getattr(plan, "target_provider", ""))
             account = route_account_identity(environment)
+        # A declared credential reference on the executable target is an
+        # EXECUTABLE binding, not diagnostic metadata: the manager must
+        # lease that exact logical credential, never a different one for
+        # the same provider/account. Only a bound target carries one --
+        # pre-routing plans resolve by provider/account/environment.
+        declared_credential_id = str(
+            getattr(target, "credential_id", "") or "") if target is not None else ""
         manager = getattr(generation, "credential_manager", None)
         if allow_passthrough is None:
             allow_passthrough = default_credential_passthrough_policy(
@@ -101,28 +108,40 @@ class CoordinatorCredentialBindingMixin:
                 # expose only the established atomic lease_for_target API.
                 # The live CredentialManager supports selection/revalidation;
                 # this path also keeps explicit passthrough policy intact.
+                # The declared reference is still FORWARDED: a legacy
+                # manager that cannot enforce it fails closed (typed
+                # ManagedCredentialUnavailable) instead of silently leasing
+                # a different credential for the same provider/account.
                 binding = resolve_credential_binding(
                     manager, provider, account, environment,
                     getattr(getattr(generation, "config", None),
                             "provider_id", ""),
                     allow_passthrough=allow_passthrough,
+                    credential_id=declared_credential_id,
                 )
             else:
                 if selected_credential is None:
                     # Direct coordinator callers (for example administrative
                     # probes) may not have an admission step. Select now; the
                     # request path passes its pre-admission selection explicitly
-                    # and revalidates that exact version after waiting.
-                    selected_credential = select(provider, account)
+                    # and revalidates that exact version after waiting. A
+                    # declared credential reference binds selection to that
+                    # exact lineage.
+                    selected_credential = select(
+                        provider, account,
+                        credential_id=declared_credential_id)
                 if selected_credential is None:
                     # Preserve the configured passthrough policy when no
                     # managed credential is assignable; normal production
                     # requests still fail closed unless explicitly enabled.
+                    # The declared reference is forwarded: the manager owns
+                    # reference enforcement, not the coordinator.
                     binding = resolve_credential_binding(
                         manager, provider, account, environment,
                         getattr(getattr(generation, "config", None),
                                 "provider_id", ""),
                         allow_passthrough=allow_passthrough,
+                        credential_id=declared_credential_id,
                     )
                 else:
                     lease = lease_selected(selected_credential)
@@ -163,6 +182,7 @@ class CoordinatorCredentialBindingMixin:
                 getattr(getattr(generation, "config", None),
                         "provider_id", ""),
                 allow_passthrough=allow_passthrough,
+                credential_id=declared_credential_id,
             )
         if binding.lease is not None:
             try:
@@ -199,7 +219,10 @@ class CoordinatorCredentialBindingMixin:
             account = route_account_identity(environment)
         manager = getattr(generation, "credential_manager", None)
         if manager is not None:
-            record = manager.select(provider, account)
+            declared_credential_id = str(
+                getattr(target, "credential_id", "") or "") if target is not None else ""
+            record = manager.select(
+                provider, account, credential_id=declared_credential_id)
             return (getattr(record, "credential_id", "") if record else "",
                     record)
         provider_id = getattr(getattr(generation, "config", None),

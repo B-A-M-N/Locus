@@ -118,6 +118,7 @@ class _CredentialHandler(socketserver.StreamRequestHandler):
     allowed_uids: frozenset[int]
     allowed_targets: frozenset[tuple[str, str]] | None
     require_provider_validation: Callable[[], bool] | bool
+    rotation_policy_for: Callable[[str, str], object] | None
 
     def handle(self) -> None:
         self.connection.settimeout(5.0)
@@ -141,15 +142,19 @@ class _CredentialHandler(socketserver.StreamRequestHandler):
     def _dispatch(self, request: object) -> dict:
         if not isinstance(request, dict):
             return {"ok": False, "error": "invalid_request"}
+        if request == {"op": "probe"}:
+            return {"ok": True, "available": True}
         op = request.get("op")
         provider = request.get("provider")
         account = request.get("account")
         operation_id = request.get("operation_id")
         credential = request.get("credential")
-        if (op not in ("apply", "reconcile")
+        if (op not in ("apply", "reconcile", "rotate")
                 or not isinstance(provider, str) or not _IDENTIFIER.fullmatch(provider)
                 or not isinstance(account, str) or not _IDENTIFIER.fullmatch(account)
-                or not isinstance(operation_id, str) or not _OPERATION_ID.fullmatch(operation_id)
+                or (op in ("apply", "reconcile") and
+                    (not isinstance(operation_id, str)
+                     or not _OPERATION_ID.fullmatch(operation_id)))
                 or not isinstance(credential, str) or not credential
                 or len(credential.encode("utf-8")) > 16 * 1024
                 or any(ch in credential for ch in "\x00\r\n")):
@@ -175,6 +180,41 @@ class _CredentialHandler(socketserver.StreamRequestHandler):
                     record, applied=applied, changed=changed,
                     replayed=replayed,
                 )
+            if op == "rotate":
+                require_validation = self.require_provider_validation
+                if callable(require_validation):
+                    require_validation = require_validation()
+                policy = None
+                if callable(self.rotation_policy_for):
+                    policy = self.rotation_policy_for(provider, account)
+                    require_validation = bool(
+                        require_validation
+                        or getattr(policy, "require_validation", False))
+                outcome = self.manager.rotate(
+                    provider, account, credential,
+                    actor="dashboard-native-bridge",
+                    require_provider_validation=bool(require_validation),
+                    validation_timeout_s=getattr(
+                        policy, "validation_timeout_seconds", None),
+                    drain_timeout_s=getattr(policy, "drain_timeout_seconds", None),
+                    require_provider_revocation=bool(getattr(
+                        policy, "require_provider_revocation", False)),
+                    max_age_seconds=getattr(policy, "max_age_seconds", None),
+                    retired_secret_retention_seconds=getattr(
+                        policy, "retired_secret_retention_seconds", 0),
+                )
+                return {
+                    "ok": bool(outcome.success),
+                    "success": bool(outcome.success),
+                    "validation_performed": bool(outcome.validation_performed),
+                    "provider_revocation_performed": bool(
+                        outcome.provider_revocation_performed),
+                    "provider_revocation_status": str(
+                        getattr(outcome, "provider_revocation_status", "unknown")
+                        or "unknown"),
+                    "failure_reason": "rotation rejected" if not outcome.success else "",
+                    "credential": _safe_rotation_record(outcome.promoted),
+                }
             record, matched, replayed = self.manager.reconcile_operation(
                 operation_id, provider, account, credential
             )
@@ -210,6 +250,14 @@ def _record_response(
         "account": record.account,
         "fingerprint": record.fingerprint,
     }
+
+
+def _safe_rotation_record(record) -> dict | None:
+    if record is None:
+        return None
+    return {key: getattr(record, key, None) for key in (
+        "credential_id", "provider", "account", "version", "status",
+        "fingerprint", "expires_at")}
 
 
 def _discard_partial_socket(
@@ -263,6 +311,7 @@ class CredentialRecipient:
         allowed_uids: Iterable[int],
         allowed_targets: Iterable[tuple[str, str]] | None = None,
         require_provider_validation: Callable[[], bool] | bool = False,
+        rotation_policy_for: Callable[[str, str], object] | None = None,
     ):
         socket_path = Path(path)
         _validate_parent(socket_path)
@@ -286,12 +335,16 @@ class CredentialRecipient:
             # Functions stored on a dynamic handler class become bound
             # methods; keep the zero-argument runtime policy callback static.
             policy_callback = staticmethod(policy_callback)
+        rotation_callback = rotation_policy_for
+        if callable(rotation_callback):
+            rotation_callback = staticmethod(rotation_callback)
 
         handler_type = type(
             "BoundCredentialHandler", (_CredentialHandler,),
             {"manager": manager, "allowed_uids": allowed,
              "allowed_targets": targets,
-             "require_provider_validation": policy_callback},
+             "require_provider_validation": policy_callback,
+             "rotation_policy_for": rotation_callback},
         )
         parent_fd = os.open(
             socket_path.parent,

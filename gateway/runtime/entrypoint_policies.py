@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, Optional
 
+from gateway.state_paths import locus_state_paths, state_dir_is_configured
+
 
 def _stop_receipt(already: bool, drained: bool,
                   grace_seconds: float) -> Dict[str, Any]:
@@ -34,6 +36,8 @@ def _stop_receipt(already: bool, drained: bool,
 def default_request_log_path(home: Optional[str] = None,
                              repo_root: Optional[str] = None) -> str:
     """Choose the operator state log; never infer the source from checkout files."""
+    if state_dir_is_configured():
+        return str(locus_state_paths(home=home).state_dir / "gateway-requests.jsonl")
     home = os.path.expanduser("~") if home is None else home
     locus_path = os.path.join(home, ".local", "state", "locus",
                               "gateway-requests.jsonl")

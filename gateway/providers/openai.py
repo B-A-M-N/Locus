@@ -52,6 +52,7 @@ from gateway.providers.base import (
     usage_block_from,
 )
 from gateway.providers.openai_compatible import _nested_cached_tokens
+from gateway.providers.types import FEATURE_NATIVE_BATCH
 
 RESPONSES_PATH = "/v1/responses"
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
@@ -105,7 +106,7 @@ class OpenAIAdapter(FramedStreamAdapter):
                 protocol_family="openai-chat-completions",
                 translation_mode=TranslationMode.NATIVE_PASSTHROUGH,
                 auth_scheme=AuthScheme.BEARER,
-                features=caps.features,
+                features=frozenset(set(caps.features) | {FEATURE_NATIVE_BATCH}),
                 stream_terminal_kinds=(DONE_SENTINEL,),
                 context_window=self.config.context_window,
                 extras={"surface": "chat_completions"},
@@ -116,14 +117,14 @@ class OpenAIAdapter(FramedStreamAdapter):
             FEATURE_STREAMING,
             FEATURE_MULTIMODAL,
             FEATURE_USAGE_IN_STREAM,
+            FEATURE_NATIVE_BATCH,
         }
         if self.config.supports_reasoning:
             features.add(FEATURE_REASONING)
-        # Native batch delegation is intentionally NOT declared here: this
-        # adapter surface has no documented, capability-gated /v1/batches API
-        # confirmed on this deployment, so batch jobs resolve to the
-        # gateway-managed strategy. The chat_completions branch above likewise
-        # carries only the shared adapter's declared features (no native batch).
+        # Native batch delegation IS declared (FEATURE_NATIVE_BATCH): the
+        # OpenAI native batch executor (Files -> Batches) is capability-gated
+        # here and remains default-off until the operator allowlists the
+        # provider and an executor is explicitly constructed.
         return ProviderCapabilities(
             provider=self.name,
             protocol_family="openai-responses",
@@ -195,6 +196,8 @@ class OpenAIAdapter(FramedStreamAdapter):
         body: bytes = b"",
         client_headers: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, str]:
+        # Endpoint registry credential policy enforces that only
+        # registered inference endpoints may carry a provider credential.
         headers = resolve_outbound_credential_headers(
             scheme="bearer",
             client_headers=client_headers,
@@ -202,6 +205,7 @@ class OpenAIAdapter(FramedStreamAdapter):
             body_length=len(body),
             adapter_name="openai",
             managed_route=getattr(credential, "managed_route", False),
+            endpoint_credential_policy=getattr(credential, "endpoint_credential_policy", None),
         )
         headers["Content-Type"] = "application/json"
         return headers
@@ -245,7 +249,9 @@ class OpenAIAdapter(FramedStreamAdapter):
         }
         if status == 401 or "invalid_api_key" in lowered or "incorrect api key" in lowered:
             return ProviderError(kind=ProviderErrorKind.AUTH_FAILURE, message=message, **common)
-        if "insufficient_quota" in lowered or "quota" in lowered and "exceed" in lowered:
+        if ("insufficient_quota" in lowered or "quota" in lowered and "exceed" in lowered
+                or status == 402 or "billing" in lowered or "credit balance" in lowered
+                or "spend limit" in lowered):
             return ProviderError(kind=ProviderErrorKind.QUOTA_EXHAUSTED, message=message, **common)
         if status == 429 or "rate limit" in lowered:
             return ProviderError(kind=ProviderErrorKind.RATE_LIMITED, message=message, **common)

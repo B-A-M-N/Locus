@@ -19,6 +19,8 @@ class BudgetQueriesMixin:
         """
         if limit.scope is BudgetScope.GLOBAL:
             return SpendQuery()
+        if limit.scope is BudgetScope.BATCH:
+            return SpendQuery(is_batch=True)
         if limit.scope is BudgetScope.PROVIDER:
             return SpendQuery(provider=limit.provider)
         if limit.scope is BudgetScope.ACCOUNT:
@@ -36,12 +38,18 @@ class BudgetQueriesMixin:
         client_identity: Optional[str],
         provider: Optional[str],
         account: Optional[str],
+        *,
+        is_batch: bool = False,
     ) -> Tuple[_Limit, ...]:
         """Applicable limits: every global/account/provider limit that matches
-        the request's scope attributes, plus the client's own limits."""
+        the request's scope attributes, plus the client's own limits.
+        BATCH scope limits apply only when is_batch is True."""
         applicable = []
         for lim in self._limits:
-            if lim.scope is BudgetScope.GLOBAL:
+            if lim.scope is BudgetScope.BATCH:
+                if is_batch:
+                    applicable.append(lim)
+            elif lim.scope is BudgetScope.GLOBAL:
                 applicable.append(lim)
             elif lim.scope is BudgetScope.ACCOUNT and lim.account == account:
                 applicable.append(lim)

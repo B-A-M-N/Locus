@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from gateway.runtime.request_scope import RequestScope
 from typing import Any
 
 from gateway.credentials.resolution import ManagedCredentialUnavailable
@@ -36,7 +37,14 @@ def execute_admitted_proxy_request(
     request_resources = None
     try:
         request_resources = coordinator.reserve_resources(plan)
-        if getattr(handler.config,
+        generation_config = getattr(
+            getattr(plan, "generation", None), "config", None)
+        # Production plans carry their immutable generation. Keep the handler
+        # config fallback only for legacy direct fixtures without one.
+        credential_config = (
+            generation_config if generation_config is not None
+            else getattr(handler, "config", None))
+        if getattr(credential_config,
                    "allow_legacy_credential_passthrough", False):
             credential_policy = True
         else:
@@ -67,24 +75,31 @@ def execute_admitted_proxy_request(
         # selected upstream secret, pass-through client credentials, and
         # configured gateway secrets in downstream-only redaction.
         downstream_secrets = handler._collect_downstream_secrets(
-            upstream_api_key,
+            upstream_api_key, config=credential_config,
         )
         # One shared-guard bridge per logical request: retries share state.
         new_guard_bridge()
 
         # The HTTP executor owns attempts, delivery and terminal accounting;
         # this scope owns the request resources until it returns.
-        _runtime_http_mod.execute_coordinator_request(
-            handler, coordinator, plan, request_resources,
-            credential_binding, method=method, body=body,
-            route_model=route_model,
-            route_model_resolved=route_model_resolved,
-            downstream_secrets=downstream_secrets,
-            log_entry=log_entry, request_id=request_id,
-            client=client, est_tokens=est_tokens,
-            size_bucket=size_bucket,
-            admission_holder=admission_holder,
-        )
+        _runtime_http_mod.execute_coordinator_request(handler,
+coordinator,
+plan,
+request_resources,
+credential_binding,
+scope=RequestScope(
+        method=method,
+        body=body,
+        route_model=route_model,
+        route_model_resolved=route_model_resolved,
+        downstream_secrets=downstream_secrets,
+        log_entry=log_entry,
+        request_id=request_id,
+        client=client,
+        est_tokens=est_tokens,
+        size_bucket=size_bucket,
+    ),
+admission_holder=admission_holder)
     except Exception:
         coordinator.settle_delegation(
             admission_holder, request_resources, log_entry)

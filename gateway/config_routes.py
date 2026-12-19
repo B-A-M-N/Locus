@@ -50,6 +50,38 @@ PRIMARY_ANTHROPIC_PREFIX = "/anthropic/v1"
 ROUTE_NAME_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 
 
+def environment_namespace(name: str) -> str:
+    """Canonical environment-variable namespace of an environment name.
+
+    This is the exact normalization used by environment-scoped settings,
+    credential identities (``env:FI_GW_<NAME>_API_KEY``) and route enable
+    flags: upper-cased with hyphens replaced by underscores. Two distinct
+    route names that normalize identically would share a credential and
+    control namespace.
+    """
+    return (name or "").upper().replace("-", "_")
+
+
+def validate_environment_namespaces(names) -> None:
+    """Reject distinct environment names that collapse onto one namespace.
+
+    Covers the primary, every secondary environment, and any name used to key
+    environment-bound settings, so limits, route flags, and credential
+    identities can never be silently shared. Existing route names are never
+    renamed or merged; the colliding pair is reported instead.
+    """
+    owners: Dict[str, str] = {}
+    for name in names:
+        namespace = environment_namespace(name)
+        owner = owners.setdefault(namespace, name)
+        if owner != name:
+            raise ValueError(
+                f"environment names {owner!r} and {name!r} collide on the "
+                f"credential/control namespace {namespace!r} "
+                f"(FI_GW_{namespace}_API_KEY); rename one route"
+            )
+
+
 def parse_upstream_spec(spec: str) -> Dict[str, str]:
     """Parse ``name=url,name=url`` into an ordered environment table, fail-closed.
 
@@ -386,7 +418,8 @@ def resolve_route(path: str, config: GatewayConfig) -> RouteContext:
                 upstream_root=environments[name],
                 forwarded_path="/api/alpha/decisions" + query_suffix,
             )
-        for prefix in (f"/{name}/v1", f"/{name}/anthropic/v1"):
+        for prefix in (f"/{name}/v1", f"/{name}/v1beta",
+                       f"/{name}/anthropic/v1"):
             if pathname == prefix or pathname.startswith(prefix + "/"):
                 forwarded = pathname[len(f"/{name}"):] or "/"
                 return RouteContext(
@@ -397,7 +430,9 @@ def resolve_route(path: str, config: GatewayConfig) -> RouteContext:
 
     if pathname in (PRIMARY_PREFIX, PRIMARY_ANTHROPIC_PREFIX) or pathname.startswith(
         PRIMARY_PREFIX + "/"
-    ) or pathname.startswith(PRIMARY_ANTHROPIC_PREFIX + "/") or pathname.startswith("/anthropic/"):
+    ) or pathname.startswith(PRIMARY_ANTHROPIC_PREFIX + "/") \
+            or pathname.startswith("/anthropic/") or pathname == "/v1beta" \
+            or pathname.startswith("/v1beta/"):
         return RouteContext(
             environment=config.provider_id,
             upstream_root=config.upstream,

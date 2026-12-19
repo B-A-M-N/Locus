@@ -62,6 +62,7 @@ class SpendQuery:
     model: Optional[str] = None
     credential_id: Optional[str] = None
     exclude_wasted: bool = False
+    is_batch: Optional[bool] = None
 
 
 def _parse_stored_ts(text: str) -> datetime:

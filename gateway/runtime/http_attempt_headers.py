@@ -73,7 +73,11 @@ def report_attempt_headers(context: HeaderPhaseContext, status: int,
     # The streaming tool-name translator owns a per-stream carry buffer: a
     # retry must never reuse a prior attempt's translator (its buffer holds
     # bytes from a stream that never reached this client).
-    state["_tool_name_stream_translator"] = None
+    reset_translator = getattr(state, "set_tool_name_stream_translator", None)
+    if callable(reset_translator):
+        reset_translator(None)
+    else:
+        state["_tool_name_stream_translator"] = None
     # A stale watchdog from a prior attempt must never touch this
     # one's fresh window: the generation token invalidates it.
     # Cancel the old timer; a fire already past the check carries

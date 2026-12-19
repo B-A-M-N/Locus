@@ -12,9 +12,35 @@ from gateway.admission_shared import (
 
 
 class AdmissionQueueRequestMixin:
+    def _decision_capacity_snapshot(self) -> Dict[str, int]:
+        """Capture local capacity evidence while the decision lock is held."""
+        values = {
+            "active_upstream": getattr(self, "_active_count", 0),
+            "queued": len(getattr(self, "_queue", ())),
+            "max_concurrent_global": getattr(
+                getattr(self, "config", None), "max_concurrent_global", 0),
+            "effective_max_concurrent": self._effective_max_concurrent(),
+        }
+        shared = getattr(self, "shared_budget", None)
+        if shared is not None:
+            values["gateway_wide_active"] = shared.gateway_active
+        else:
+            values["gateway_wide_active"] = values["active_upstream"]
+        return {key: int(value) for key, value in values.items()
+                if isinstance(value, (bool, int, float))}
+
     def _can_admit(self, client: str, priority: int, model: str = "",
-                   entry: Any = None) -> bool:
-        reason = self._admission_failure_reason(client, priority, model)
+                   entry: Any = None, provider: Optional[str] = None,
+                   account: Optional[str] = None,
+                   target_key: Optional[str] = None,
+                   endpoint: Optional[str] = None) -> bool:
+        reason = self._admission_failure_reason(
+            client, priority, model, entry=entry,
+            provider=provider or getattr(entry, "_budget_provider", None),
+            account=account or getattr(entry, "_budget_account", None),
+            endpoint=endpoint or getattr(entry, "_budget_endpoint", None),
+            target_key=target_key or getattr(entry, "_budget_target_key", None),
+        )
         if reason:
             self._last_rejection_reason = reason
             return False
@@ -37,6 +63,7 @@ class AdmissionQueueRequestMixin:
                 skip_rpm_count=bool(getattr(
                     entry, "_logical_ticket", None)) if entry is not None
                 else False,
+                is_background=(priority >= 2),
             )
             if shared_reason:
                 self._last_rejection_reason = shared_reason
@@ -106,6 +133,10 @@ class AdmissionQueueRequestMixin:
                           provider: Optional[str] = None,
                           account: Optional[str] = None,
                           credential: Optional[str] = None,
+                          target_key: Optional[str] = None,
+                          endpoint: Optional[str] = None,
+                          runtime_generation: Optional[int] = None,
+                          capture_decision_snapshot: bool = False,
                           ) -> Optional[threading.Event]:
         """Reserve a slot or enqueue a cancellable admission ticket.
 
@@ -133,17 +164,32 @@ class AdmissionQueueRequestMixin:
         # The validated executable target can differ from the inbound route
         # controller. Carry its identities on the ticket so immediate probes,
         # queued wakeups, and the final atomic reservation all use one scope.
+        prov_from_target = ""
+        acc_from_target = ""
+        ep_from_target = ""
+        if target_key:
+            try:
+                from gateway.router.target_identity import parse_target_identity
+                pinned = parse_target_identity(target_key)
+                prov_from_target = pinned.provider
+                acc_from_target = pinned.account
+                ep_from_target = pinned.endpoint
+            except ValueError:
+                pass
         entry._budget_provider = (
             provider if provider else
-            getattr(self, "shared_provider_id", self._provider_id))
-        entry._budget_account = account if account else self.account
+            (prov_from_target or getattr(self, "shared_provider_id", self._provider_id)))
+        entry._budget_account = account if account else (acc_from_target or self.account)
         entry._budget_credential = credential or ""
         entry._budget_model = model
+        entry._budget_target_key = target_key
+        entry._budget_endpoint = endpoint or ep_from_target or ""
         entry._recovery_probe = False
         entry._admission_timeout = max(0.0, timeout)
         entry._cancel_check = None
         entry._cancelled = False
         entry._logical_ticket = logical
+        entry._capture_decision_snapshot = bool(capture_decision_snapshot)
 
         with self._condition:
             self._last_rejection_reason = ""
@@ -154,6 +200,11 @@ class AdmissionQueueRequestMixin:
                 self._last_rejection_reason = reason
                 entry._admission_state = "rejected"
                 entry._rejection_reason = reason
+                if entry._capture_decision_snapshot:
+                    snapshot = self._decision_capacity_snapshot()
+                    entry._decision_capacity_snapshot = snapshot
+                    if result_diagnostic is not None:
+                        result_diagnostic["decision_capacity_snapshot"] = snapshot
                 if result_diagnostic is not None:
                     if diagnostic:
                         result_diagnostic.update(diagnostic)
@@ -163,6 +214,34 @@ class AdmissionQueueRequestMixin:
                     if retry_reason in ("", "ready"):
                         result_diagnostic["retry_admission_reason"] = reason
                 return None
+
+            try:
+                expected_generation = int(
+                    getattr(self, "_runtime_generation", 0) or 0)
+                stamped_generation = (
+                    expected_generation if runtime_generation is None
+                    else int(runtime_generation or 0))
+            except (TypeError, ValueError):
+                return reject("invalid_runtime_generation")
+            if (not getattr(self, "_runtime_generation_published", False)
+                    and expected_generation == 0 and stamped_generation > 0):
+                # Compatibility controllers constructed outside the runtime
+                # publication path bind to the first request's pinned plan.
+                # Serving controllers are stamped before publication and
+                # never take this bootstrap path.
+                self._runtime_generation = stamped_generation
+                expected_generation = stamped_generation
+            if stamped_generation != expected_generation:
+                return reject("stale_runtime_generation")
+
+            if target_key:
+                try:
+                    from gateway.router.target_identity import validate_pinned_target
+                    validate_pinned_target(
+                        target_key, provider=provider or "", account=account or "",
+                        model=model or "", endpoint=endpoint or "")
+                except (TypeError, ValueError):
+                    return reject("target_identity_mismatch")
 
             self._prune_windows()
             self._update_health_state()
@@ -176,9 +255,17 @@ class AdmissionQueueRequestMixin:
             if self._draining or is_gateway_draining():
                 return reject("gateway_draining")
 
+            planner = getattr(self, "_capacity_planner", None)
+            if planner is not None:
+                # Reconcile expired probes before both fast-path and queued
+                # admission. This keeps a stale candidate cap from limiting
+                # the next request when traffic has been serialized and no
+                # queue-release callback occurred after the deadline.
+                planner.expire_due_experiments(self, lock_held=True)
+
             self._discard_inactive_queued()
 
-            initial_reason = self._admission_failure_reason(client, priority, model)
+            initial_reason = self._admission_failure_reason(client, priority, model, entry=entry)
             if self.shared_budget is not None:
                 shared_reason = self.shared_budget.probe(
                     client,
@@ -187,6 +274,7 @@ class AdmissionQueueRequestMixin:
                     account=entry._budget_account,
                     credential=entry._budget_credential,
                     skip_rpm_count=logical is not None,
+                    is_background=(priority >= 2),
                 )
                 if shared_reason in {"client_rate_limit", "client_spend_limit"}:
                     return reject(shared_reason, {
@@ -208,16 +296,27 @@ class AdmissionQueueRequestMixin:
             # precedence. A waiter blocked on model A must not stall healthy
             # model B, but equal-priority eligible work still gets the queue's
             # fair turn.
-            eligible_queued = [
-                item for item in self._queue
-                if self._can_admit(item[1], item[2], item[3], item[0])
-            ]
-            can_admit_now = self._can_admit(client, priority, model, entry)
-            queued_priority = min((item[2] for item in eligible_queued), default=None)
+            queued_priority = None
+            for queued_entry, queued_client, queued_class, queued_model in self._queue:
+                if (self._can_admit(
+                        queued_client, queued_class, queued_model, queued_entry)
+                        and (queued_priority is None
+                             or queued_class < queued_priority)):
+                    queued_priority = queued_class
+            can_admit_now = self._can_admit(
+                client, priority, model, entry,
+                provider=provider, account=account,
+                target_key=target_key, endpoint=endpoint,
+            )
             if (
                 can_admit_now
                 and (queued_priority is None or priority < queued_priority)
             ):
+                if entry._capture_decision_snapshot:
+                    # Record the capacity state the verdict evaluated. The
+                    # admitted request has not yet consumed its reservation.
+                    entry._decision_capacity_snapshot = (
+                        self._decision_capacity_snapshot())
                 try:
                     self._admit(client, priority, model, entry)
                 except _SharedReservationDenied:
@@ -238,7 +337,15 @@ class AdmissionQueueRequestMixin:
             # 25 seconds) and only then returns a 503. Equality is also
             # impossible: the request would time out at the instant the probe
             # became eligible, leaving no budget to execute it.
-            route = self._route(model)
+            target_k = getattr(entry, "_budget_target_key", None) or target_key
+            target_ep = getattr(entry, "_budget_endpoint", None) or endpoint
+            route = self._route(
+                model,
+                target_key=target_k,
+                endpoint=target_ep,
+                provider=getattr(entry, "_budget_provider", None) or provider,
+                account=getattr(entry, "_budget_account", None) or account,
+            )
             now = self._clock()
             if initial_reason == "provider_circuit_open":
                 signal = self._circuit_retry_signal(route, now)
@@ -308,6 +415,13 @@ class AdmissionQueueRequestMixin:
             entry._queued_monotonic = self._clock()
             entry._queued_timestamp = time.time()
             entry._queue_entry = queue_entry
+            if entry._capture_decision_snapshot:
+                # The decision was to queue because capacity was unavailable
+                # in the state before this ticket entered the queue.
+                snapshot = self._decision_capacity_snapshot()
+                entry._decision_capacity_snapshot = snapshot
+                if result_diagnostic is not None:
+                    result_diagnostic["decision_capacity_snapshot"] = snapshot
             self._queue.append(queue_entry)
             self._client_queued[client] += 1
             return entry

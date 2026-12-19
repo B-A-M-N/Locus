@@ -77,7 +77,7 @@ def run_gateway_cli(
         config.log_file = log_path_factory()
         os.makedirs(os.path.dirname(config.log_file), mode=0o700, exist_ok=True)
 
-    handler.startup_config_source = record_startup_source(
+    startup_source = record_startup_source(
         kind="toml" if args.config is not None else "env",
         path=args.config,
         cli={
@@ -88,11 +88,18 @@ def run_gateway_cli(
         },
     )
 
-    initialize_gateway_runtime(config, handler, parser)
+    runtime = initialize_gateway_runtime(config, handler, parser)
+    runtime.startup_source = startup_source
+    # Compatibility for direct handler integrations. Production reload and
+    # diagnostics read the source from the serving Runtime.
+    handler.startup_config_source = startup_source
     credential_receiver = None
     credential_socket = (gateway_env("CREDENTIAL_SOCKET", "") or "").strip()
     if credential_socket:
-        if handler.credential_manager is None:
+        generation = getattr(runtime, "generation", None)
+        credential_manager = getattr(
+            generation, "credential_manager", None)
+        if credential_manager is None:
             parser.error(
                 "LOCUS_CREDENTIAL_SOCKET requires LOCUS_CREDENTIAL_MANAGER=1"
             )
@@ -109,9 +116,15 @@ def run_gateway_cli(
             def _require_provider_validation():
                 return _credential_rotation_requires_validation(handler)
 
+            def _rotation_policy_for(provider, account):
+                from gateway.credentials.rotation_policy import rotation_policy_for
+                config = handler._active_config()
+                return rotation_policy_for(config, provider, account)
+
             credential_receiver = CredentialRecipient(
-                handler.credential_manager, credential_socket, allowed_uids,
+                credential_manager, credential_socket, allowed_uids,
                 require_provider_validation=_require_provider_validation,
+                rotation_policy_for=_rotation_policy_for,
             )
         except Exception as exc:
             parser.error(
@@ -119,11 +132,11 @@ def run_gateway_cli(
                 f"({type(exc).__name__})"
             )
 
-    if handler.config_manager is not None:
+    if getattr(runtime, "manager", None) is not None:
         def _on_sighup(signum, frame):
             def _worker():
                 try:
-                    result = reload_config()
+                    result = reload_config(runtime=runtime)
                     if result is None:
                         return
                     previous, new_generation = result
@@ -155,7 +168,7 @@ def run_gateway_cli(
             signal.signal(signal.SIGHUP, _on_sighup)
 
     serve_gateway(
-        config, handler, parser,
+        config, handler, parser, runtime=runtime,
         credential_receiver=credential_receiver,
         stop_receipt=stop_receipt,
         server_factory=server_factory,

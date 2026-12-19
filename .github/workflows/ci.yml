@@ -1,0 +1,224 @@
+name: CI
+
+# The externally visible verification gate. Every job here runs the
+# repository's OWN declared commands (ops/test_impact.py and
+# ops/run_impact_groups.py), so CI and the local workflow cannot drift
+# apart: the manifest names the tests, this workflow runs them.
+#
+# The expensive endurance qualification is deliberately NOT here. It is a
+# separate release gate: .github/workflows/release-qualification.yml.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# LOC-R35-14: every job runs the repository's own impact commands against a
+# REAL environment: the pinned lock installs pytest/pytest-timeout (the
+# stack the impact commands require). Python 3.11 is the declared CI
+# interpreter; the release builder pins 3.13 separately.
+env:
+  LOCUS_CI: "1"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  manifest:
+    name: Impact manifest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pinned test stack
+        run: python3 -m pip install -r requirements-lock.txt
+      - name: Every declared test path exists
+        run: python3 ops/test_impact.py --check
+      - name: Repository layout invariants
+        run: python3 verify/check_repository_layout.py
+
+  imports:
+    name: Import integrity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pinned test stack
+        run: python3 -m pip install -r requirements-lock.txt
+      - run: python3 ops/run_impact_groups.py imports
+
+  security:
+    name: Security and identity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pinned test stack
+        run: python3 -m pip install -r requirements-lock.txt
+      - run: python3 ops/run_impact_groups.py security transport_security
+
+  routing:
+    name: Routing and providers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pinned test stack
+        run: python3 -m pip install -r requirements-lock.txt
+      - run: python3 ops/run_impact_groups.py routing provider_health
+
+  admission:
+    name: Admission and worker pool
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pinned test stack
+        run: python3 -m pip install -r requirements-lock.txt
+      - run: python3 ops/run_impact_groups.py admission worker_pool
+
+  streaming:
+    name: Streaming and precommit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pinned test stack
+        run: python3 -m pip install -r requirements-lock.txt
+      - run: python3 ops/run_impact_groups.py http_delivery precommit
+
+  accounting:
+    name: Accounting and settlement
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pinned test stack
+        run: python3 -m pip install -r requirements-lock.txt
+      - run: python3 ops/run_impact_groups.py accounting batch
+
+  publication:
+    name: Generation publication and operator control
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pinned test stack
+        run: python3 -m pip install -r requirements-lock.txt
+      - run: python3 ops/run_impact_groups.py publication operator_control
+
+  dashboard-telemetry:
+    # LOC-R35-14 (follow-up, item 3): the dashboard_telemetry group includes
+    # the browser smoke (ops/smoke_dashboard_browser.py), so this job needs
+    # Node for the JS syntax checks and Chrome for the headless browser.
+    name: Dashboard telemetry and browser boundary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Chrome
+        run: |
+          wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list
+          sudo apt-get update -q
+          sudo apt-get install -y -q google-chrome-stable
+      - name: Install pinned test stack
+        run: python3 -m pip install -r requirements-lock.txt
+      - run: python3 ops/run_impact_groups.py dashboard_telemetry
+
+  packaging:
+    name: Packaging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: Install pinned test stack
+        run: python3 -m pip install -r requirements-lock.txt
+      # LOC-R35-14 (follow-up, item 3): the packaging group builds the guard
+      # wheel from the pinned sibling checkout, so CI must provision it from
+      # the repository-level authorized mirror and fail early when absent.
+      - name: Provision the pinned guard checkout
+        env:
+          RUNAWAY_GUARD_MIRROR: ${{ vars.RUNAWAY_GUARD_MIRROR }}
+        run: |
+          PIN="$(python3 -c 'import tomllib,pathlib;print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["tool"]["locus"]["runaway_guard-commit"])')"
+          if [ -z "$RUNAWAY_GUARD_MIRROR" ]; then
+            echo "RUNAWAY_GUARD_MIRROR is not configured: the pinned guard source cannot be provisioned" >&2
+            exit 1
+          fi
+          if [ -d "$RUNAWAY_GUARD_MIRROR/.git" ]; then
+            git clone --no-tags --no-hardlinks "$RUNAWAY_GUARD_MIRROR" ../runaway_guard
+          else
+            git clone --no-tags "$RUNAWAY_GUARD_MIRROR" ../runaway_guard
+          fi
+          git -C ../runaway_guard switch --detach "$PIN"
+          test -z "$(git -C ../runaway_guard status --porcelain)"
+          echo "guard pin $PIN provisioned"
+      - run: python3 ops/run_impact_groups.py packaging
+
+  go:
+    name: Go concurrency authority
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: concurrency
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: go vet
+        run: go vet ./...
+      - name: go test (race)
+        run: go test -race -count=1 ./...
+
+  full-suite:
+    name: Full suite (advisory)
+    # The full suite is the repository-wide regression gate, but it still
+    # carries the OPEN load-sensitive failures recorded in TASK-LEDGER.md.
+    # It runs and REPORTS on every push without blocking the workflow, so
+    # a regression is visible while the recorded flakes are still open.
+    # It becomes a required gate once those failures are dispositioned.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Full pytest suite
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider

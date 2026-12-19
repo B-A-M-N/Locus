@@ -267,7 +267,7 @@ def _documented_names():
     """Names mentioned by the operator-facing documentation."""
     paths = [REPO / "README.md"]
     paths += sorted((REPO / "ops").glob("*.md"))
-    paths += sorted((REPO / "docs").glob("*.md"))
+    paths += sorted((REPO / "docs").rglob("*.md"))
     names: set[str] = set()
     for path in paths:
         names.update(_DOCUMENTED_RE.findall(_read(path)))

@@ -50,10 +50,17 @@ class ModelCapabilities:
     """
 
     features: FrozenSet[str] = frozenset()
+    unsupported: FrozenSet[str] = frozenset()
     context_window: int | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "features", frozenset(self.features))
+        object.__setattr__(self, "unsupported", frozenset(self.unsupported))
+        if self.features & self.unsupported:
+            raise ValueError(
+                f"model capability features overlap: {sorted(self.features & self.unsupported)}"
+            )
         for key in ("input_token_hard_limit", "input_token_warn_limit"):
             if key not in self.metadata:
                 continue
@@ -63,6 +70,13 @@ class ModelCapabilities:
 
     def has_feature(self, feature: str) -> bool:
         return feature in self.features
+
+    def support_status(self, feature: str) -> str:
+        if feature in self.features:
+            return "supported"
+        if feature in self.unsupported:
+            return "unsupported"
+        return "unknown"
 
     def supports_all(self, required) -> bool:
         """True when every required feature is present."""
@@ -80,6 +94,7 @@ class ModelCapabilities:
     def as_dict(self) -> dict:
         return {
             "features": tuple(sorted(self.features)),
+            "unsupported_features": tuple(sorted(self.unsupported)),
             "context_window": self.context_window,
             "metadata": dict(self.metadata),
         }
@@ -90,8 +105,15 @@ class ModelCapabilities:
         features = raw.get("features", ())
         if isinstance(features, str):
             features = (features,)
+        unsupported = raw.get("unsupported_features", ())
+        if isinstance(unsupported, str) or not isinstance(unsupported, (list, tuple)):
+            raise ValueError("model capability 'unsupported_features' must be a list/tuple of strings")
+        for item in unsupported:
+            if not isinstance(item, str) or not item:
+                raise ValueError("model capability 'unsupported_features' must be a list/tuple of nonempty strings")
         return cls(
             features=frozenset(features),
+            unsupported=frozenset(unsupported),
             context_window=raw.get("context_window"),
             metadata=dict(raw.get("metadata", {})),
         )

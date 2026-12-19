@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from gateway.providers.base import CacheTelemetry, TokenCount, UsageProvenance
@@ -47,7 +48,11 @@ __all__ = [
 #: Version of the persisted usage-detail schema (see
 #: :func:`encode_usage_detail`). Bump when the encoded shape changes; the
 #: decoder rejects unknown versions loudly instead of misreading them.
-USAGE_DETAIL_VERSION = 1
+USAGE_DETAIL_VERSION = 2
+_LEGACY_USAGE_DETAIL_VERSION = 1
+_OPENCODE_BILLING_SOURCES = frozenset({
+    "free", "balance", "go", "go-plus", "byok",
+})
 
 #: Canonical token fields persisted with per-field provenance.
 TOKEN_FIELDS = (
@@ -63,11 +68,10 @@ def encode_usage_detail(observation: Any) -> str:
     """Serialize an observation's token detail (versioned JSON, no secrets).
 
     Persists each canonical token field as ``{value, provenance}`` (or
-    ``None`` when unobserved) plus attempt attribution (attempt, wasted).
-    Identity fields, money, and price version live in ledger columns, not
-    here. ``raw_usage`` is deliberately EXCLUDED: it can carry arbitrary
-    provider payload (prompt echoes, request IDs) that must never be
-    persisted blindly.
+    ``None`` when unobserved), attempt attribution, and a narrow validated
+    OpenCode billing projection. Arbitrary ``raw_usage`` is deliberately
+    EXCLUDED: it can carry prompt echoes, request IDs, or secrets and must
+    never be persisted blindly.
     """
     tokens = {}
     for name in TOKEN_FIELDS:
@@ -81,12 +85,58 @@ def encode_usage_detail(observation: Any) -> str:
                                   if hasattr(tc.provenance, "value")
                                   else tc.provenance),
             }
+    billing_source = str(
+        getattr(observation, "opencode_billing_source", "") or "")
+    if billing_source and billing_source not in _OPENCODE_BILLING_SOURCES:
+        raise ValueError("unsupported OpenCode billing source")
+    estimated = getattr(observation, "opencode_cost_estimated", None)
+    if estimated is not None and not isinstance(estimated, bool):
+        raise ValueError("OpenCode estimated-cost marker must be boolean")
+    opencode = {
+        "cost_usd": _encode_nonnegative_decimal(
+            getattr(observation, "opencode_cost_usd", None)),
+        "list_cost_usd": _encode_nonnegative_decimal(
+            getattr(observation, "opencode_list_cost_usd", None)),
+        "billing_source": billing_source,
+        "estimated": estimated,
+        "allowance_usd": _encode_nonnegative_decimal(
+            getattr(observation, "opencode_allowance_usd", None)),
+    }
     return json.dumps({
         "version": USAGE_DETAIL_VERSION,
         "tokens": tokens,
         "attempt": int(getattr(observation, "attempt", 1)),
         "wasted": bool(getattr(observation, "wasted", False)),
+        "opencode": opencode,
     }, sort_keys=True)
+
+
+def _encode_nonnegative_decimal(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("OpenCode money must be a non-negative Decimal")
+    try:
+        parsed = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError("OpenCode money must be a non-negative Decimal") from exc
+    if not parsed.is_finite() or parsed < 0:
+        raise ValueError("OpenCode money must be finite and non-negative")
+    return str(parsed)
+
+
+def _decode_nonnegative_decimal(value: Any) -> Optional[Decimal]:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value or len(value) > 64:
+        raise ValueError("unreadable OpenCode money field")
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError("unreadable OpenCode money field") from exc
+    if not parsed.is_finite() or parsed < 0:
+        raise ValueError("unreadable OpenCode money field")
+    return parsed
 
 
 def decode_usage_detail(text: str) -> Dict[str, Any]:
@@ -102,10 +152,11 @@ def decode_usage_detail(text: str) -> Dict[str, Any]:
         raise ValueError("unreadable usage detail: %s" % (exc,)) from exc
     if not isinstance(payload, dict):
         raise ValueError("unreadable usage detail: not an object")
-    if payload.get("version") != USAGE_DETAIL_VERSION:
+    version = payload.get("version")
+    if version not in {USAGE_DETAIL_VERSION, _LEGACY_USAGE_DETAIL_VERSION}:
         raise ValueError(
             "unsupported usage detail version: %r"
-            % (payload.get("version"),))
+            % (version,))
     tokens = payload.get("tokens")
     if not isinstance(tokens, dict):
         raise ValueError("unreadable usage detail: missing tokens")
@@ -127,6 +178,27 @@ def decode_usage_detail(text: str) -> Dict[str, Any]:
         else:
             raise ValueError(
                 "unreadable usage detail for field %r" % (name,))
+    if version == _LEGACY_USAGE_DETAIL_VERSION:
+        return out
+    opencode = payload.get("opencode")
+    if not isinstance(opencode, dict):
+        raise ValueError("unreadable usage detail: missing OpenCode metrics")
+    source = opencode.get("billing_source", "")
+    estimated = opencode.get("estimated")
+    if (not isinstance(source, str)
+            or source not in ("", *_OPENCODE_BILLING_SOURCES)
+            or estimated is not None and not isinstance(estimated, bool)):
+        raise ValueError("unreadable OpenCode billing metadata")
+    out.update({
+        "opencode_cost_usd": _decode_nonnegative_decimal(
+            opencode.get("cost_usd")),
+        "opencode_list_cost_usd": _decode_nonnegative_decimal(
+            opencode.get("list_cost_usd")),
+        "opencode_billing_source": source,
+        "opencode_cost_estimated": estimated,
+        "opencode_allowance_usd": _decode_nonnegative_decimal(
+            opencode.get("allowance_usd")),
+    })
     return out
 
 
@@ -168,6 +240,11 @@ class UsageObservation:
     cache_write_tokens: Optional[TokenCount] = None
     cache_telemetry: CacheTelemetry = field(default_factory=CacheTelemetry)
     raw_usage: Mapping[str, Any] = field(default_factory=dict)
+    opencode_cost_usd: Optional[Decimal] = None
+    opencode_list_cost_usd: Optional[Decimal] = None
+    opencode_billing_source: str = ""
+    opencode_cost_estimated: Optional[bool] = None
+    opencode_allowance_usd: Optional[Decimal] = None
 
     def reported_fields(self) -> tuple:
         """Names of the canonical fields the provider actually REPORTED."""
@@ -193,6 +270,7 @@ def observation_from_attempt(
     account: str,
     model: str,
     route_id: str,
+    provider: str = "",
     credential_id: str = "",
     credential_version: str = "",
     attempt: int = 1,
@@ -209,6 +287,11 @@ def observation_from_attempt(
     """
     usage = getattr(result, "usage", None)
     cache = getattr(usage, "cache_telemetry", None)
+    effective_provider = (
+        provider
+        or getattr(getattr(result, "target", None), "provider", "")
+        or str(getattr(usage, "provider", "") or "")
+    )
     if (not isinstance(cache, CacheTelemetry)
             or (cache.observation_state == "UNKNOWN" and any(
                 getattr(usage, name, None) is not None
@@ -218,9 +301,7 @@ def observation_from_attempt(
         read_tc = (getattr(usage, "cache_read_tokens", None)
                    or getattr(usage, "cached_input_tokens", None))
         write_tc = getattr(usage, "cache_write_tokens", None)
-        provider_name = str(getattr(usage, "provider", "") or
-                            getattr(getattr(result, "target", None),
-                                    "provider", ""))
+        provider_name = effective_provider
         if "anthropic" in provider_name.lower():
             if all(tc is not None and tc.provenance is UsageProvenance.REPORTED
                    for tc in (input_tc, read_tc, write_tc)):
@@ -239,7 +320,7 @@ def observation_from_attempt(
             accounting_basis=basis,
         )
     return UsageObservation(
-        provider=getattr(getattr(result, "target", None), "provider", ""),
+        provider=effective_provider,
         account=account,
         model=model,
         route_id=route_id,
@@ -259,6 +340,11 @@ def observation_from_attempt(
         ),
         cache_write_tokens=getattr(usage, "cache_write_tokens", None),
         cache_telemetry=cache,
+        opencode_cost_usd=getattr(usage, "opencode_cost_usd", None),
+        opencode_list_cost_usd=getattr(usage, "opencode_list_cost_usd", None),
+        opencode_billing_source=getattr(usage, "opencode_billing_source", ""),
+        opencode_cost_estimated=getattr(usage, "opencode_cost_estimated", None),
+        opencode_allowance_usd=getattr(usage, "opencode_allowance_usd", None),
     )
 
 

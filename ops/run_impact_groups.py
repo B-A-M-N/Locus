@@ -40,20 +40,26 @@ for name in groups:
     if not tests and not commands:
         print("=== %s: no commands declared" % name)
         continue
-    for command in commands:
-        proc = subprocess.run(command, shell=True, cwd=str(ROOT),
-                              capture_output=True, text=True, timeout=900)
-        if proc.returncode != 0:
-            failed.append("%s:%s" % (name, command))
-            print("=== %s: FAIL rc=%d %s" % (name, proc.returncode, command))
-            print((proc.stdout or "")[-1500:])
-            print((proc.stderr or "")[-800:])
-        else:
-            summary = ""
-            for line in (proc.stdout or "").splitlines():
-                if "passed" in line or "failed" in line:
-                    summary = line.strip()
-            print("=== %s: PASS %s" % (name, summary or command))
+    # All commands in one group share the wheels and smoke environment.
+    with tempfile.TemporaryDirectory(prefix="locus-build-") as build_dir:
+        cmd_env = dict(os.environ)
+        cmd_env.setdefault("LOCUS_BUILD_DIR", build_dir)
+        cmd_env.setdefault("RUNAWAY_GUARD_SOURCE", str(ROOT.parent / "runaway_guard"))
+        for command in commands:
+            proc = subprocess.run(command, shell=True, cwd=str(ROOT),
+                                  capture_output=True, text=True, timeout=900,
+                                  env=cmd_env)
+            if proc.returncode != 0:
+                failed.append("%s:%s" % (name, command))
+                print("=== %s: FAIL rc=%d %s" % (name, proc.returncode, command))
+                print((proc.stdout or "")[-1500:])
+                print((proc.stderr or "")[-800:])
+            else:
+                summary = ""
+                for line in (proc.stdout or "").splitlines():
+                    if "passed" in line or "failed" in line:
+                        summary = line.strip()
+                print("=== %s: PASS %s" % (name, summary or command))
     if tests:
         cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"] + tests
         env = dict(os.environ)
@@ -62,11 +68,21 @@ for name in groups:
         # under such a directory, which fails those tests for an
         # environment reason rather than a product defect. Use a private
         # temp root so the ancestor chain is trusted by construction.
+        # Mode 0711 (not 0700): unlistable and unwritable by others, but
+        # traversable, so distinct-uid probe subprocesses can reach the
+        # per-test directories created for them.
+        # LOC-R35-14: the temp root is created and removed inside a
+        # finally-guarded scope so a failing group or a KeyboardInterrupt
+        # cannot leak /tmp/locus-trusted-tmp-* directories.
         trusted = tempfile.mkdtemp(prefix="locus-trusted-tmp-", dir="/tmp")
-        os.chmod(trusted, 0o700)
-        env["TMPDIR"] = trusted
-        proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
-                              text=True, timeout=1800, env=env)
+        try:
+            os.chmod(trusted, 0o711)
+            env["TMPDIR"] = trusted
+            proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
+                                  text=True, timeout=1800, env=env)
+        finally:
+            import shutil
+            shutil.rmtree(trusted, ignore_errors=True)
         summary = ""
         for line in (proc.stdout or "").splitlines():
             if "passed" in line or "failed" in line or "error" in line.lower():

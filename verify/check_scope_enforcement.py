@@ -11,6 +11,8 @@ Every client carries `traffic:use` plus the scopes under test:
 - model:code-fast POSTing a body with NO `model` field is denied 403 with
   error code `gateway_forbidden` and ZERO upstream hits, while
   GET /v1/models on the same client is still 200 with exactly one upstream hit;
+- when a model-scoped client has no configured model registry, its catalog
+  request fails closed without contacting the upstream;
 - a client holding NO `model:` grants is unrestricted in the model family
   (a POST without a model succeeds).
 """
@@ -190,14 +192,14 @@ def scenario():
                 headers={"X-Locus-Gateway-Credential": SECRETS["modeler"]},
             )
             check(
-                status == 200,
-                f"GET /v1/models on the model-scoped client must still be 200, "
-                f"got {status}",
+                status == 503,
+                f"GET /v1/models must fail closed when the model-scoped "
+                f"client has no configured catalog, got {status}",
             )
             check(
-                production.hit_count() == 3,
-                f"GET /v1/models must produce exactly ONE new upstream hit, "
-                f"got {production.hit_count()} total hits",
+                production.hit_count() == 2,
+                f"a catalog without authorized model evidence must not reach "
+                f"the upstream, got {production.hit_count()} total hits",
             )
 
             # -- unscoped client: model family unrestricted ----------------------
@@ -211,7 +213,7 @@ def scenario():
                 f"{status}",
             )
             check(
-                production.hit_count() == 4,
+                production.hit_count() == 3,
                 f"expected the unrestricted POST to hit the upstream, got "
                 f"{production.hit_count()} hits",
             )

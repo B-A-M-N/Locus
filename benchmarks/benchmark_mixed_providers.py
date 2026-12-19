@@ -91,6 +91,14 @@ def _phase_distribution(values):
     return {"samples": len(values), **distribution(values, digits=3)}
 
 
+def bind_serving_application(server, runtime):
+    """Bind the same request-generation owner used by the real serve loop."""
+    from gateway.runtime.application import GatewayApplication
+
+    server.application = GatewayApplication(runtime=runtime)
+    return server.application
+
+
 ATTEMPT_PHASE_FIELDS = (
     "upstream_service_ms", "header_latency_ms",
     "first_upstream_byte_latency_ms", "first_reasoning_latency_ms",
@@ -423,6 +431,60 @@ def summarize_model_capacity(samples):
                                 for state in states), default=0),
             }
     return summary
+
+
+def validate_qualification_result(result):
+    """Fail the soak gate on request errors or violated capacity bounds."""
+    failures = []
+    configuration = result.get("configuration") or {}
+    observed = result.get("observed") or {}
+    cleanup = result.get("cancellation_cleanup") or {}
+    clients = (result.get("single_client_summary") or {}).get("clients") or {}
+
+    if set(clients) != set(CLIENTS):
+        failures.append("client result inventory is incomplete")
+    for client in CLIENTS:
+        row = clients.get(client) or {}
+        if int(row.get("errors", 0) or 0) != 0:
+            failures.append(f"{client} had {row.get('errors')} request error(s)")
+        if int(row.get("rejected", 0) or 0) != 0:
+            failures.append(f"{client} had {row.get('rejected')} admission rejection(s)")
+
+    global_peak = int(observed.get("global_active_peak", 0) or 0)
+    global_limit = int(configuration.get("global_limit", 0) or 0)
+    if global_limit <= 0 or global_peak > global_limit:
+        failures.append("global active capacity exceeded or was not measured")
+    active_by_provider = observed.get("active_by_provider_peak") or {}
+    provider_caps = configuration.get("provider_caps") or {}
+    for provider in PROVIDERS:
+        peak = int(active_by_provider.get(provider, 0) or 0)
+        cap = int(provider_caps.get(provider, 0) or 0)
+        if cap <= 0 or peak > cap:
+            failures.append(f"{provider} active capacity exceeded or was not measured")
+    queue_peak = int(observed.get("queue_depth_peak", 0) or 0)
+    queue_limit = int(configuration.get("queue_size", 0) or 0)
+    if queue_limit <= 0 or queue_peak > queue_limit:
+        failures.append("queue capacity exceeded or was not measured")
+    model_ceiling = int(configuration.get("model_ceiling", 0) or 0)
+    model_peaks = observed.get("model_capacity_peak") or {}
+    if not model_peaks:
+        failures.append("model capacity was not measured")
+    for target, state in model_peaks.items():
+        peak = int((state or {}).get("active_peak", 0) or 0)
+        if model_ceiling <= 0 or peak > model_ceiling:
+            failures.append(f"{target} active capacity exceeded or was not measured")
+
+    if cleanup.get("shutdown_drained") is not True:
+        failures.append("gateway shutdown did not prove a clean drain")
+    if int(cleanup.get("shared_active_after_cleanup", -1)) != 0:
+        failures.append("active reservations remained after cleanup")
+    if int(cleanup.get("queue_after_cleanup", -1)) != 0:
+        failures.append("queued reservations remained after cleanup")
+    if int(cleanup.get("worker_threads_remaining", -1)) != 0:
+        failures.append("request worker threads remained after cleanup")
+
+    return {"status": "PASS" if not failures else "FAIL",
+            "failures": failures}
 
 
 def request_url(gateway_url, provider):
@@ -840,6 +902,7 @@ def run(args):
             server = BoundedThreadingHTTPServer(
                 ("127.0.0.1", 0), GatewayHandler,
                 max_workers=args.workers, header_timeout=5)
+            bind_serving_application(server, runtime)
             serve_thread = threading.Thread(target=server.serve_forever,
                                             name="gateway-listener", daemon=True)
             serve_thread.start()
@@ -919,6 +982,7 @@ def run(args):
         "rss_peak_bytes": max((s["rss_bytes"] for s in samples if s["rss_bytes"] is not None), default=None),
         "sample_count": len(samples),
     }
+    result["qualification"] = validate_qualification_result(result)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -930,7 +994,11 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
     try:
-        run(args)
+        result = run(args)
+        if result["qualification"]["status"] != "PASS":
+            for failure in result["qualification"]["failures"]:
+                print("QUALIFICATION FAILURE: " + failure, file=sys.stderr)
+            raise SystemExit(1)
     except KeyboardInterrupt:
         raise SystemExit(130)
 

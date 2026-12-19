@@ -120,9 +120,15 @@ def pytest_runtest_logreport(report):
                                                    "skipped": False,
                                                    "skip_reason": ""})
     current["failed"] |= report.outcome == "failed"
-    current["skipped"] |= report.outcome == "skipped"
-    if report.outcome == "skipped" and not current["skip_reason"]:
-        current["skip_reason"] = _skip_reason(report)
+    # An XFAIL is an EXPECTED failure: the test ran and produced its
+    # documented outcome, so it is evidence, not a skip. Pytest reports
+    # the call phase of an xfail test with outcome "skipped" and
+    # wasxfail set; counting it as a skip would make a designed xfail
+    # an unexplained (required) skip that can never pass a gate.
+    if report.outcome == "skipped" and not getattr(report, "wasxfail", False):
+        current["skipped"] = True
+        if not current["skip_reason"]:
+            current["skip_reason"] = _skip_reason(report)
     _write({"type": "phase", "nodeid": report.nodeid, "phase": report.when,
             "duration_seconds": report.duration, "outcome": report.outcome})
     if report.when == "teardown":

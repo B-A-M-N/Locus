@@ -110,7 +110,6 @@ from gateway.retries import (
 )
 
 from gateway.lifecycle import (
-    LifecycleCoordinator,
     ExecutionOutcome,
     LogicalRequest,
     RequestState,
@@ -182,7 +181,6 @@ from gateway.providers import (
     ProviderUnavailableError,
     UnknownProviderError,
     capabilities_for,
-    get,
 )
 from gateway.observability.logentry import (
     MAX_LOG_FIELD_LENGTH,
@@ -209,7 +207,10 @@ from gateway.observability.health import (
 _seed_health_providers = seed_provider_health
 from gateway.observability.views import OperationalViews
 from gateway.observability.audit import OperationalAuditLog
-from gateway.observability.logging import WatchedLogFile as _RuntimeWatchedLogFile
+from gateway.observability.logging import (
+    WatchedLogFile as _RuntimeWatchedLogFile,
+    report_telemetry_log_failure,
+)
 from gateway.runtime.composition import (
     rebuild_runtime_bindings,
     restart_required_changes,
@@ -477,10 +478,34 @@ BoundedThreadingHTTPServer = _RuntimeBoundedServer
 WatchedLogFile = _RuntimeWatchedLogFile
 
 
-class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayMuseCatalogMixin, GatewayControlMixin, GatewayLoggingMixin, GatewayBatchMixin, AdmissionCoordinator, LifecycleCoordinator,
+class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayMuseCatalogMixin, GatewayControlMixin, GatewayLoggingMixin, GatewayBatchMixin, AdmissionCoordinator,
                    StreamResponseWriter, RequestIdentity,
                    ProviderHealthReporter, BaseHTTPRequestHandler):
     """HTTP handler for Locus."""
+
+    def _init_telemetry_state(self) -> None:
+        """Give THIS handler its own telemetry state.
+
+        The lock and the degradation flags were CLASS-level mutable
+        state: one handler's degraded telemetry silenced every other
+        handler's, and the lock serialised unrelated handlers.
+        """
+        self.log_lock = threading.Lock()
+        self.log_degraded = False
+        self.log_failure_reported = False
+
+    def __init__(self, *args, **kwargs):
+        self._init_telemetry_state()
+        # The default resolver is also per instance: a resolver may
+        # carry per-deployment state, and a shared one would leak it
+        # between handlers.
+        # Preserve an explicit subclass/legacy fixture binding, but never
+        # mistake the class's None sentinel for instance-owned state.
+        if "principal_resolver" not in self.__dict__:
+            resolver = getattr(type(self), "principal_resolver", None)
+            self.principal_resolver = (
+                resolver if resolver is not None else PrincipalResolver())
+        super().__init__(*args, **kwargs)
 
     # Class-level references (set by main())
     #: Primary upstream's controller, kept for backwards compatibility and
@@ -493,37 +518,36 @@ class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayMuseCatalogM
     #: Environment table keyed by environment name. Set by main().
     environments: Dict[str, str] = MappingProxyType({})
     log_file_handle = None
+    #: The telemetry lock and the degradation flags are set PER INSTANCE
+    #: in ``__init__``. The class-level names are the DEFAULTS: the lock
+    #: here serves only objects built without ``__init__`` (the test
+    #: doubles), and the flags are shadowed by the instance's own.
     log_lock = threading.Lock()
-    log_degraded = False
-    log_failure_reported = False
-    #: Resolver that turns a validated credential -- or a cooperative label --
-    #: into a Principal carrying permissions, quotas and audit metadata.
-    #: Rebound by main() from the effective configuration. The default grants
-    #: traffic access with no quotas, which preserves the pre-Principal
-    #: behaviour for an unconfigured deployment.
-    principal_resolver: PrincipalResolver = PrincipalResolver()
-    #: OPT-IN managed upstream credentials. When None (the default), the
-    #: gateway resolves upstream keys from environment variables exactly as
-    #: before (resolve_upstream_credential). When set, the ACTIVE credential
-    #: record for the route's EXACT (provider, account) is selected, bracketed
-    #: with acquire()/release(), and its real secret forwarded upstream.
+    log_degraded: bool = False
+    log_failure_reported: bool = False
+    #: Legacy fixture/subclass override. None means __init__ creates the
+    #: mutable resolver for this handler instance.
+    principal_resolver: Optional[PrincipalResolver] = None
+    #: Compatibility fallback for direct handler fixtures. Production request
+    #: leases use the credential manager from the pinned RuntimeGeneration.
+    #: When no managed record applies, legacy upstream-key resolution remains
+    #: owned by the provider credential-binding path.
     credential_manager: Optional[CredentialManager] = None
-    #: OPT-IN model router (gateway.router.Router). When None (the default),
-    #: model resolution is unchanged. When set, a request naming a model must
-    #: resolve through it or FAIL LOUDLY — the live path never silently
-    #: substitutes a different model (conservative fallback stays opt-in).
+    #: Legacy fixture binding for gateway.router.Router. Production requests
+    #: read the router from their pinned RequestPlan generation; publication
+    #: does not mirror this service onto the handler class.
     model_router: Optional[object] = None
     #: Authoritative runtime (gateway.runtime.composition.Runtime) attached
     #: by main() / reload publication. When None (tests, pre-runtime
     #: wiring), reload paths adopt the current handler bindings once and
     #: then use the single publication API.
     runtime: Optional[object] = None
-    #: Enforced-budget accounting service of the active generation (or None
-    #: when accounting is not enabled). Mirrored by the publish boundary;
-    #: the live forwarding path does not consult it yet (Wave E).
+    #: Legacy-fixture fallback for the enforced-budget accounting service.
+    #: Production request accounting reads the service from its pinned
+    #: RuntimeGeneration; publication does not mirror it onto the handler.
     accounting_service: Optional[object] = None
-    #: Dispatched-but-unsettled attempt IDs carried by the active
-    #: generation for crash-recovery reconciliation.
+    #: Legacy-fixture fallback for dispatched-but-unsettled attempt IDs.
+    #: Production recovery reads the registry from RuntimeGeneration.
     uncertain_attempts: tuple = ()
     #: OPT-IN provider adapter (gateway.providers.ProviderAdapter). When None
     #: (the default), the outbound auth scheme is the historical Bearer and
@@ -580,7 +604,9 @@ class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayMuseCatalogM
     _route_provider_fn = staticmethod(_route_provider)
     #: OPT-IN operational views (gateway.observability.views.OperationalViews).
     #: When None (the default) nothing is recorded and the status payload has
-    #: no ``operational_views`` key. When set, the live path feeds it:
+    #: no ``operational_views`` key. Compatibility fallback for direct
+    #: handler fixtures; serving requests resolve it from their pinned
+    #: RuntimeGeneration:
     #: record_provider_result on upstream success/failure, set_route_capacity
     #: from the admission controller status, record_client_request per
     #: completed request, record_stream_opened/closed around each stream, and
@@ -591,6 +617,8 @@ class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayMuseCatalogM
     #: HealthService). When None (the default) the new /__locus_gateway_liveness
     #: and /__locus_gateway_readiness endpoints report structural defaults and
     #: the plain-text health endpoint is exactly as before.
+    # Compatibility fallback for direct handler fixtures. The serving
+    # application resolves the active generation's service explicitly.
     health_service: Optional[object] = None
     #: OPT-IN configuration generation management (gateway.config.ConfigManager
     #: + SIGHUP + POST admin reload). When None (the default) the startup
@@ -603,15 +631,23 @@ class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayMuseCatalogM
     #: FI_GW_CONFIG_RELOAD opt-in wires it in main().
     operational_audit_log: Optional[object] = None
 
-    @classmethod
-    def _report_log_failure(cls, exc: Exception):
-        cls.log_degraded = True
-        if not cls.log_failure_reported:
+    def _report_log_failure(self, exc: Exception):
+        # The degradation flags belong to THIS handler: a failure in one
+        # handler's diagnostics are local; the shared sink also records
+        # process-level health for the next authenticated status request.
+        self.log_degraded = True
+        try:
+            from gateway.observability.logging import request_log_sink_for_handler
+            report_telemetry_log_failure(
+                request_log_sink_for_handler(self))
+        except Exception:
+            pass
+        if not self.log_failure_reported:
             print(
                 f"[locus] telemetry logging degraded ({type(exc).__name__})",
                 file=sys.stderr,
             )
-            cls.log_failure_reported = True
+            self.log_failure_reported = True
 
     protocol_version = "HTTP/1.1"
 
@@ -654,9 +690,11 @@ class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayMuseCatalogM
 
 
 
-    def _new_guard_bridge(self, logical_request_id: str):
+    def _new_guard_bridge(self, logical_request_id: str, config=None):
         """One bridge per logical request: retries share logical-turn state."""
-        bridge = _make_guard_bridge(logical_request_id, self.config)
+        bridge = _make_guard_bridge(
+            logical_request_id,
+            config if config is not None else self.config)
         self.guard_bridge = bridge
         return bridge
 
@@ -689,14 +727,19 @@ class GatewayHandler(GatewayProxyMixin, GatewayRequestMixin, GatewayMuseCatalogM
 def build_reload_candidate(previous_key: str):
     """Compatibility delegate to the runtime reload source builder."""
     from gateway.runtime.reload import build_reload_candidate as build
+    runtime = getattr(GatewayHandler, "runtime", None)
+    source = (getattr(runtime, "startup_source", None)
+              if runtime is not None else None)
+    if source is None:
+        source = getattr(GatewayHandler, "startup_config_source", None)
     return build(
-        previous_key, getattr(GatewayHandler, "startup_config_source", None))
+        previous_key, source)
 
 
-def _reload_config_from_env():
+def _reload_config_from_env(runtime=None):
     """Compatibility delegate for the active runtime reload transaction."""
     from gateway.runtime.reload import reload_config
-    return reload_config(GatewayHandler)
+    return reload_config(GatewayHandler, runtime=runtime)
 
 
 def _bind_provider_adapter_from_env(handler=GatewayHandler) -> None:
@@ -734,4 +777,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

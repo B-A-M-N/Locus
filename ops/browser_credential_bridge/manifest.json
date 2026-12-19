@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Locus credential handoff",
+  "version": "1.0.0",
+  "description": "Forwards operator-entered provider keys to the local Locus credential socket.",
+  "permissions": ["nativeMessaging"],
+  "host_permissions": ["http://127.0.0.1:18800/*", "http://localhost:18800/*"],
+  "background": {"service_worker": "background.js"},
+  "content_scripts": [{
+    "matches": ["http://127.0.0.1:18800/*", "http://localhost:18800/*"],
+    "js": ["content.js"],
+    "run_at": "document_start"
+  }]
+}

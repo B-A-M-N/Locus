@@ -13,8 +13,28 @@ class ProviderSendMixin:
         request: ProviderRequest,
         *,
         timeout: float = 60.0,
+        transport_backend: str = "python",
+        vector_socket: str = "",
+        vector_expected_uid: int | None = None,
+        transport_context: object = None,
     ) -> Execution:
-        """Send one serialized request under the adapter's transport policy."""
+        """Send one serialized request under the adapter's transport policy.
+
+        When ``transport_backend`` is ``"vector"`` or ``"shadow"`` (pinned by
+        the serving ``RuntimeGeneration``), delegates through
+        :func:`gateway.providers.transport_backend.select_transport_backend`.
+        Never falls back to Python after a possibly dispatched Vector attempt.
+        """
+        backend_name = str(transport_backend or "python").strip().lower()
+        if backend_name in {"vector", "shadow"} and transport_context is not None:
+            from gateway.providers.transport_backend import select_transport_backend
+            backend = select_transport_backend(
+                backend_name,
+                adapter=self,
+                vector_socket=vector_socket,
+                expected_uid=vector_expected_uid,
+            )
+            return backend.execute(request, context=transport_context)
         from gateway.providers.base import (
             Execution, PreDispatchValidationError, ProviderResponse,
             _DIRECT_CONNECTION_POOL, _connection_reuse_enabled,
