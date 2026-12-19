@@ -152,8 +152,11 @@ jobs:
             tar -C .. -xzf ../guard-artifact/runaway_guard.tar.gz
             echo "restored the pinned guard from the trusted provision artifact"
           elif [ -n "$RUNAWAY_GUARD_MIRROR" ]; then
-            echo "::warning::no trusted guard provision; falling back to a credential-free PUBLIC mirror clone. Guard groups are enforced only on the trusted post-merge run." >&2
-            git clone --no-tags --no-hardlinks "$RUNAWAY_GUARD_MIRROR" ../runaway_guard
+            echo "::warning::no trusted guard provision; attempting a credential-free PUBLIC mirror clone. Guard groups are enforced only on the trusted post-merge run." >&2
+            if ! git clone --no-tags --no-hardlinks "$RUNAWAY_GUARD_MIRROR" ../runaway_guard 2>/dev/null; then
+              echo "::warning::the mirror is not anonymously cloneable; guard-dependent tests are enforced only on the trusted post-merge run." >&2
+              exit 0
+            fi
           else
             echo "::warning::no trusted guard provision and no public RUNAWAY_GUARD_MIRROR; guard-dependent tests are enforced only on the trusted post-merge run." >&2
             exit 0
@@ -293,8 +296,11 @@ jobs:
             tar -C .. -xzf ../guard-artifact/runaway_guard.tar.gz
             echo "restored the pinned guard from the trusted provision artifact"
           elif [ -n "$RUNAWAY_GUARD_MIRROR" ]; then
-            echo "::warning::no trusted guard provision; falling back to a credential-free PUBLIC mirror clone. Guard groups are enforced only on the trusted post-merge run." >&2
-            git clone --no-tags --no-hardlinks "$RUNAWAY_GUARD_MIRROR" ../runaway_guard
+            echo "::warning::no trusted guard provision; attempting a credential-free PUBLIC mirror clone. Guard groups are enforced only on the trusted post-merge run." >&2
+            if ! git clone --no-tags --no-hardlinks "$RUNAWAY_GUARD_MIRROR" ../runaway_guard 2>/dev/null; then
+              echo "::warning::the mirror is not anonymously cloneable; guard-dependent tests are enforced only on the trusted post-merge run." >&2
+              exit 0
+            fi
           else
             echo "::warning::no trusted guard provision and no public RUNAWAY_GUARD_MIRROR; guard-dependent tests are enforced only on the trusted post-merge run." >&2
             exit 0
@@ -414,8 +420,11 @@ jobs:
             tar -C .. -xzf ../guard-artifact/runaway_guard.tar.gz
             echo "restored the pinned guard from the trusted provision artifact"
           elif [ -n "$RUNAWAY_GUARD_MIRROR" ]; then
-            echo "::warning::no trusted guard provision; falling back to a credential-free PUBLIC mirror clone. Guard groups are enforced only on the trusted post-merge run." >&2
-            git clone --no-tags --no-hardlinks "$RUNAWAY_GUARD_MIRROR" ../runaway_guard
+            echo "::warning::no trusted guard provision; attempting a credential-free PUBLIC mirror clone. Guard groups are enforced only on the trusted post-merge run." >&2
+            if ! git clone --no-tags --no-hardlinks "$RUNAWAY_GUARD_MIRROR" ../runaway_guard 2>/dev/null; then
+              echo "::warning::the mirror is not anonymously cloneable; guard-dependent tests are enforced only on the trusted post-merge run." >&2
+              exit 0
+            fi
           else
             echo "::warning::no trusted guard provision and no public RUNAWAY_GUARD_MIRROR; guard-dependent tests are enforced only on the trusted post-merge run." >&2
             exit 0
