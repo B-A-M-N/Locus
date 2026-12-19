@@ -51,6 +51,8 @@ from gateway.providers.base import (
     usage_block_from,
 )
 
+from gateway.providers.types import FEATURE_NATIVE_BATCH
+
 MESSAGES_PATH = "/v1/messages"
 MODELS_PATH = "/v1/models"
 ANTHROPIC_VERSION = "2023-06-01"
@@ -86,6 +88,7 @@ class AnthropicAdapter(FramedStreamAdapter):
                 FEATURE_MULTIMODAL,
                 FEATURE_REASONING,
                 FEATURE_USAGE_IN_STREAM,
+                FEATURE_NATIVE_BATCH,
             }),
             stream_terminal_kinds=(TERMINAL_EVENT,),
             context_window=self._context_window,
@@ -152,6 +155,8 @@ class AnthropicAdapter(FramedStreamAdapter):
         body: bytes = b"",
         client_headers: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, str]:
+        # Endpoint registry credential policy enforces that only
+        # registered inference endpoints may carry a provider credential.
         headers = resolve_outbound_credential_headers(
             scheme="x-api-key",
             client_headers=client_headers,
@@ -159,6 +164,7 @@ class AnthropicAdapter(FramedStreamAdapter):
             body_length=len(body),
             adapter_name="anthropic",
             managed_route=getattr(credential, "managed_route", False),
+            endpoint_credential_policy=getattr(credential, "endpoint_credential_policy", None),
         )
         headers["anthropic-version"] = self.anthropic_version
         headers["Content-Type"] = "application/json"
@@ -217,10 +223,18 @@ class AnthropicAdapter(FramedStreamAdapter):
             return ProviderError(kind=ProviderErrorKind.AUTH_FAILURE, message=message, **common)
         if code == "permission_error":
             return ProviderError(kind=ProviderErrorKind.AUTH_FAILURE, message=message, **common)
+        if (code == "billing_error" or "insufficient_quota" in lowered
+                or "quota" in lowered and "exceed" in lowered
+                or "credit balance" in lowered
+                or "spend limit" in lowered or status == 402):
+            # Account spend exhaustion (Bifrost `quota`, LiteLLM billing):
+            # explicit quota signal wins over a generic 429 so a spent
+            # account suppresses its credential instead of riding the
+            # rate-limit cooldown. Anthropic reports an empty credit
+            # balance as a 400 and spend limits as 402/429.
+            return ProviderError(kind=ProviderErrorKind.QUOTA_EXHAUSTED, message=message, **common)
         if status == 429 or code == "rate_limit_error" or "rate limit" in lowered:
             return ProviderError(kind=ProviderErrorKind.RATE_LIMITED, message=message, **common)
-        if code == "billing_error" or "credit balance" in lowered:
-            return ProviderError(kind=ProviderErrorKind.QUOTA_EXHAUSTED, message=message, **common)
         if status == 529 or "overloaded" in lowered:
             return ProviderError(kind=ProviderErrorKind.OVERLOAD, message=message, **common)
         if status in (500, 502, 503, 504) or code == "api_error":

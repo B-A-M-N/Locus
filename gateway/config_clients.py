@@ -179,6 +179,65 @@ def parse_provider_limits(raw: str) -> Dict[str, int]:
     return limits
 
 
+def parse_provider_batch_profiles(raw: str) -> Dict[str, Any]:
+    """Parse ``LOCUS_BATCH_PROVIDER_PROFILES`` into per-provider batch profiles.
+
+    Accepts JSON (e.g. ``{"openai": {"max_active_jobs": 4, ...}}``) or
+    semicolon/comma separated segments:
+    ``openai:max_active_jobs=4:max_background_inflight=8,anthropic:max_requests_per_batch=500``.
+    """
+    from gateway.config import ProviderBatchProfile
+    import json
+    if not raw or not raw.strip():
+        return {}
+    text = raw.strip()
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except Exception as exc:
+            raise ValueError(f"malformed LOCUS_BATCH_PROVIDER_PROFILES JSON: {exc}") from None
+        if not isinstance(data, dict):
+            raise ValueError("LOCUS_BATCH_PROVIDER_PROFILES JSON must be an object")
+        profiles = {}
+        for provider, conf in data.items():
+            if not isinstance(conf, dict):
+                raise ValueError(f"profile for provider {provider!r} must be an object")
+            profiles[provider] = ProviderBatchProfile(
+                max_active_jobs=int(conf["max_active_jobs"]) if conf.get("max_active_jobs") is not None else None,
+                max_background_inflight=int(conf["max_background_inflight"]) if conf.get("max_background_inflight") is not None else None,
+                foreground_reserve=int(conf["foreground_reserve"]) if conf.get("foreground_reserve") is not None else None,
+                max_requests_per_batch=int(conf["max_requests_per_batch"]) if conf.get("max_requests_per_batch") is not None else None,
+                max_payload_bytes=int(conf["max_payload_bytes"]) if conf.get("max_payload_bytes") is not None else None,
+            )
+        return profiles
+
+    profiles = {}
+    for segment in text.split(","):
+        segment = segment.strip()
+        if not segment:
+            continue
+        parts = segment.split(":")
+        provider = parts[0].strip()
+        if not provider:
+            raise ValueError(f"missing provider name in {segment!r}")
+        kwargs = {}
+        for kv in parts[1:]:
+            kv = kv.strip()
+            if not kv:
+                continue
+            k, eq, v = kv.partition("=")
+            k = k.strip()
+            v = v.strip()
+            if not eq or not k or not v:
+                raise ValueError(f"malformed option {kv!r} in {segment!r}")
+            if k not in {"max_active_jobs", "max_background_inflight", "foreground_reserve",
+                         "max_requests_per_batch", "max_payload_bytes"}:
+                raise ValueError(f"unknown provider batch profile setting {k!r}")
+            kwargs[k] = int(v)
+        profiles[provider] = ProviderBatchProfile(**kwargs)
+    return profiles
+
+
 def parse_client_quotas(raw: str) -> Dict[str, Dict[str, float]]:
     """Parse ``LOCUS_CLIENT_QUOTAS`` into per-client numeric quota grants.
 
@@ -231,3 +290,39 @@ def parse_client_quotas(raw: str) -> Dict[str, Dict[str, float]]:
     return quotas
 
 
+def parse_latency_ratio_per_model(raw: str) -> Dict[str, float]:
+    """Parse LOCUS_LATENCY_RATIO_PER_MODEL into per-model ratio overrides.
+
+    Format: model=ratio,model=ratio (e.g. minimax-m3.1-flash=3.0). A model
+    id may contain /, : and - but never , or =; a malformed entry, a
+    duplicate, a non-numeric or non-positive value raises ValueError so a
+    typo fails at startup instead of silently keeping the global ratio.
+    """
+    result: Dict[str, float] = {}
+    for segment in (raw or "").split(","):
+        segment = segment.strip()
+        if not segment:
+            continue
+        name, eq, value_text = segment.partition("=")
+        name = name.strip()
+        value_text = value_text.strip()
+        if not eq or not name or not value_text:
+            raise ValueError(
+                f"LOCUS_LATENCY_RATIO_PER_MODEL entry {segment!r} "
+                "must be 'model=ratio'"
+            )
+        if name in result:
+            raise ValueError(f"duplicate latency-ratio model {name!r}")
+        try:
+            value = float(value_text)
+        except ValueError:
+            raise ValueError(
+                f"latency ratio for {name!r} is not a number"
+            ) from None
+        import math as _math
+        if not _math.isfinite(value) or value <= 0:
+            raise ValueError(
+                f"latency ratio for {name!r} must be positive and finite"
+            )
+        result[name] = value
+    return result

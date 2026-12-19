@@ -42,7 +42,6 @@ from gateway.credentials.store import (
     new_secret_ref,
     _require_identifier,
 )
-from gateway.security.principal import Principal
 
 #: Statuses that still mark a live credential LINEAGE: rotating such a
 #: lineage reuses its id so the new generation replaces it. Revoked
@@ -87,6 +86,22 @@ class CredentialManager(
         # In-flight reference counts per (credential_id, version): a
         # promoted-over version keeps its secret until drained and purged.
         self._inflight: Dict[Tuple[str, int], int] = {}
+        # A persisted provider-call intent left in `revoking` belongs to a
+        # process that did not record a terminal result. Convert it to an
+        # operator-reconciliation state on manager startup; live calls never
+        # expose reconciliation controls while their process is running.
+        for operation in self._store.list_operations():
+            if (operation.get("kind") == "rotation_revocation"
+                    and operation.get("status") in {"revoking", "pending"}):
+                self._store.transition_operation(
+                    operation["operation_id"],
+                    expected_status=operation["status"],
+                    status="reconciliation_required",
+                    updated_at=self._now(),
+                    detail=("provider revocation may have been sent before "
+                            "the previous process stopped; automatic replay "
+                            "is prohibited"),
+                )
         # Updated only when a validated runtime generation is published.
         # Runtime managed-key writes check against these environment keys.
         self._external_identity_credentials: dict = {}

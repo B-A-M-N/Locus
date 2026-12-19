@@ -46,6 +46,7 @@ __all__ = [
     "AccountingService",
     "BudgetReservation",
     "UnpricedEstimateDenied",
+    "UnboundedOutputDenied",
 ]
 
 
@@ -60,6 +61,10 @@ def _utc_day_bounds(now: datetime) -> tuple[datetime, datetime]:
 class UnpricedEstimateDenied(BudgetExceededError):
     """Strict-mode denial: no price exists for the model, so the spend
     cannot be proven within budget. A missing price never counts as zero."""
+
+
+class UnboundedOutputDenied(UnpricedEstimateDenied):
+    """Strict-mode denial: request has no enforceable output-token ceiling."""
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,7 @@ class BudgetReservation:
     route_id: str = ""
     attempt_id: str = ""
     estimated_input_tokens: Optional[int] = None
+    model: str = ""
     _release_input_tokens: Any = field(
         default=None, compare=False, repr=False)
     _hold: Optional[BudgetHold] = field(
@@ -203,6 +209,22 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
         """The budget guard holding this service's reservations."""
         return self._guard
 
+    def durability_health(self) -> Dict[str, str]:
+        """Return the ledger owner's bounded durability health evidence."""
+        observer = getattr(self._ledger, "durability_health", None)
+        if not callable(observer):
+            return {"state": "UNKNOWN", "evidence": "ledger_health_unavailable"}
+        try:
+            result = observer()
+        except Exception:
+            return {"state": "UNKNOWN", "evidence": "ledger_health_unavailable"}
+        if (not isinstance(result, dict)
+                or result.get("state") not in {
+                    "PASS", "FAIL", "UNKNOWN", "NOT_CONFIGURED"}
+                or not isinstance(result.get("evidence"), str)):
+            return {"state": "UNKNOWN", "evidence": "ledger_health_invalid"}
+        return {"state": result["state"], "evidence": result["evidence"][:64]}
+
     @property
     def degraded(self) -> bool:
         """Whether accounting correctness is currently unconfirmed.
@@ -229,6 +251,7 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
         estimate: Optional[Decimal],
         attempt_id: str = "",
         estimated_input_tokens: Optional[int] = None,
+        unpriced_reason: Optional[str] = None,
     ) -> BudgetReservation:
         """Reserve ``estimate`` across every applicable budget scope.
 
@@ -246,6 +269,43 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
             account=account, model=model)
         if estimate is None:
             if self._strict_unpriced:
+                diag = unpriced_reason or "unpriced_model"
+                if diag == "unbounded_output":
+                    raise UnboundedOutputDenied(
+                        BudgetDecision(
+                            allowed=False,
+                            scope=BudgetScope.GLOBAL,
+                            period=BudgetPeriod.DAILY,
+                            limit=Decimal("0"),
+                            spend_so_far=Decimal("0"),
+                            projected_spend=Decimal("0"),
+                            client_identity=client_identity,
+                            provider=provider,
+                            diagnostic_reason="unbounded_output",
+                            reason=(
+                                "strict monetary enforcement: request has no enforceable "
+                                "maximum output tokens; unbounded spend cannot be proven within budget"
+                            ),
+                        )
+                    )
+                if diag == "invalid_usage_estimate":
+                    raise UnpricedEstimateDenied(
+                        BudgetDecision(
+                            allowed=False,
+                            scope=BudgetScope.GLOBAL,
+                            period=BudgetPeriod.DAILY,
+                            limit=Decimal("0"),
+                            spend_so_far=Decimal("0"),
+                            projected_spend=Decimal("0"),
+                            client_identity=client_identity,
+                            provider=provider,
+                            diagnostic_reason="invalid_usage_estimate",
+                            reason=(
+                                f"strict monetary enforcement: invalid usage estimate for model {model!r}; "
+                                "cannot be proven within budget"
+                            ),
+                        )
+                    )
                 raise UnpricedEstimateDenied(
                     BudgetDecision(
                         allowed=False,
@@ -256,6 +316,7 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
                         projected_spend=Decimal("0"),
                         client_identity=client_identity,
                         provider=provider,
+                        diagnostic_reason="unpriced_model",
                         reason=(
                             "strict monetary enforcement: no price for "
                             f"model {model!r}; unpriced spend cannot be "
@@ -342,6 +403,7 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
             estimated_input_tokens=(
                 int(estimated_input_tokens)
                 if token_limit is not None else None),
+            model=model,
             _hold=hold,
             _release_input_tokens=token_release,
         )
@@ -379,14 +441,14 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
     ) -> SpendEntry:
         """Persist one physical attempt with its actual observed usage.
 
-        The cost comes from the price table's CURRENT version applied to the
-        observation's own fields; REPORTED numbers stay reported (provenance
-        is on the observation, never rewritten here). ``cost=None`` when the
-        model has no price -- or when the input/output pair is not fully
-        provider-REPORTED (P0-03: priceability is not proof of actual
-        usage; an estimated fill is a provisional number, never an
-        authoritative actual, so it must not price into the durable
-        books). Unpriced observations keep their counts and provenance
+        Most costs come from the price table's CURRENT version applied to the
+        observation's own fields; OpenCode uses its reported charged cost and
+        keeps list cost and Go allowance in separate typed usage fields.
+        REPORTED token numbers stay reported (provenance is on the observation,
+        never rewritten here). ``cost=None`` when the model has no price -- or
+        when input/output is not fully provider-REPORTED (P0-03: priceability
+        is not proof of actual usage; an estimated fill is provisional and
+        cannot price into durable books). Unpriced observations keep counts and provenance
         for audit, and enforcement relies on the retained conservative
         liability instead of a released hold. The write is idempotent
         on ``attempt_id``: a restart that replays the same attempt never
@@ -400,17 +462,28 @@ class AccountingService(AccountingRecoveryMixin, AccountingSettlementMixin):
         except Exception:
             reported = ()
         cost = None
-        if "input_tokens" in reported and "output_tokens" in reported:
+        price_version = ""
+        if str(observation.provider or "") in {"opencode_zen", "opencode_go"}:
+            # OpenCode reports the actual amount charged separately from its
+            # list price. A BYOK estimate is retained in typed usage detail,
+            # never promoted to actual spend. Missing cost is unknown, not free.
+            estimated = (
+                observation.opencode_cost_estimated is True
+                or (observation.opencode_cost_estimated is None
+                    and observation.opencode_billing_source == "byok"))
+            if observation.opencode_cost_usd is not None and not estimated:
+                cost = observation.opencode_cost_usd
+                price_version = "opencode-console-reported"
+        elif "input_tokens" in reported and "output_tokens" in reported:
             cost = observation_cost(observation, self._prices)
-        version = ""
-        if cost is not None:
+        if cost is not None and not price_version:
             result = lookup_result(self._prices, observation)
-            version = getattr(result, "version", "") or ""
+            price_version = getattr(result, "version", "") or ""
         entry = SpendEntry(
             observation=observation,
             cost=cost,
             priced=cost is not None,
-            price_version=version,
+            price_version=price_version,
             provider=observation.provider,
             account=observation.account,
             model=observation.model,

@@ -9,6 +9,10 @@ import threading
 import time
 from typing import Any
 
+from gateway.security.http_framing import (
+    HttpFramingError, header_values, inspect_framing,
+)
+
 
 _CONTROL_BODY_CHUNK = 16 * 1024
 
@@ -31,94 +35,25 @@ class CommitViolationError(Exception):
 
 
 def _control_declared_length(headers) -> int:
-    """Parse Content-Length case-insensitively; raise ControlBodyError(400).
+    """Return the validated Content-Length; raise ControlBodyError(400).
 
-    Never touches the body stream: pure header validation so callers can
-    reject garbage without consuming a byte.
+    Delegates to the single framing authority
+    (:func:`gateway.security.http_framing.inspect_framing`) so repeated,
+    signed, comma-listed or contradictory framing is rejected rather than
+    resolved by a single-value lookup. Never touches the body stream.
     """
-    raw = None
-    if headers is not None:
-        get = getattr(headers, "get", None)
-        if callable(get):
-            for key in ("Content-Length", "content-length", "CONTENT-LENGTH"):
-                try:
-                    value = get(key)
-                except Exception:
-                    value = None
-                if value is not None:
-                    raw = value
-                    break
-            else:
-                # Mapping with other casing: fall back to a linear scan.
-                try:
-                    items = headers.items()
-                except Exception:
-                    items = None
-                if items is not None:
-                    for k, v in items:
-                        try:
-                            match = isinstance(k, str) and k.lower() == "content-length"
-                        except Exception:
-                            match = False
-                        if match:
-                            raw = v
-                            break
-        else:
-            try:
-                raw = headers["Content-Length"]
-            except Exception:
-                raw = None
-    if raw is None:
+    try:
+        framing = inspect_framing(headers)
+    except HttpFramingError as exc:
+        raise ControlBodyError(exc.message, status=400) from exc
+    if framing.content_length is None:
         raise ControlBodyError("missing Content-Length", status=400)
-    if isinstance(raw, int) and not isinstance(raw, bool):
-        length = raw
-    elif isinstance(raw, str):
-        text = raw.strip()
-        if not text or not text.isdigit():
-            raise ControlBodyError(
-                "invalid Content-Length: %r" % (raw,), status=400
-            )
-        try:
-            length = int(text, 10)
-        except ValueError:
-            raise ControlBodyError(
-                "invalid Content-Length: %r" % (raw,), status=400
-            )
-    else:
-        raise ControlBodyError(
-            "invalid Content-Length: %r" % (raw,), status=400
-        )
-    if length < 0:
-        raise ControlBodyError("negative Content-Length", status=400)
-    return length
+    return framing.content_length
 
 
 def _control_transfer_encoding(headers) -> str:
-    """Return the raw Transfer-Encoding header value, or "" when absent."""
-    if headers is None:
-        return ""
-    get = getattr(headers, "get", None)
-    if callable(get):
-        for key in ("Transfer-Encoding", "transfer-encoding"):
-            try:
-                value = get(key)
-            except Exception:
-                value = None
-            if value is not None:
-                return value if isinstance(value, str) else str(value)
-        try:
-            items = headers.items()
-        except Exception:
-            return ""
-        for k, v in items:
-            try:
-                match = isinstance(k, str) and k.lower() == "transfer-encoding"
-            except Exception:
-                match = False
-            if match:
-                return v if isinstance(v, str) else str(v)
-        return ""
-    return ""
+    """Return the raw Transfer-Encoding value(s), or "" when absent."""
+    return ", ".join(str(v) for v in header_values(headers, "Transfer-Encoding"))
 
 
 def read_control_body(rfile, headers, *, max_bytes: int, deadline: float) -> bytes:
@@ -139,16 +74,6 @@ def read_control_body(rfile, headers, *, max_bytes: int, deadline: float) -> byt
         monotonic deadline raises ControlBodyError(408) -- never hangs;
       * success returns exactly the declared bytes.
     """
-    transfer = _control_transfer_encoding(headers)
-    if transfer and any(
-        token.strip().lower() not in ("", "identity")
-        for token in transfer.split(",")
-    ):
-        raise ControlBodyError(
-            "conflicting Transfer-Encoding with Content-Length: %r"
-            % (transfer,),
-            status=400,
-        )
     declared = _control_declared_length(headers)
     if declared > max_bytes:
         raise ControlBodyError(

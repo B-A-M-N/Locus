@@ -1,7 +1,7 @@
 """Hierarchical capacity checks and atomic admission decisions."""
 from __future__ import annotations
 
-from typing import Optional
+from typing import Dict, Optional
 
 from gateway.admission_shared_reservation import (
     AdmissionReservationKeys,
@@ -18,12 +18,14 @@ class SharedAdmissionPolicyMixin:
 
     def probe(self, client: str, provider: str = "", model: str = "",
               account: str = "", credential: str = "",
-              skip_rpm_count: bool = False) -> str:
+              skip_rpm_count: bool = False,
+              is_background: bool = False) -> str:
         """Check whether a reservation would succeed.
 
         Returns "" when a reservation would succeed, otherwise the rejection
         reason ("gateway_capacity", "provider_capacity", "client_capacity",
-        "client_rate_limit", "client_spend_limit" or "account_capacity").
+        "client_rate_limit", "client_spend_limit", "account_capacity", or
+        "background_capacity").
         Side-effect-free with respect to CAPACITY -- it reserves nothing and
         changes no counter -- but a non-empty result is recorded in
         ``_last_rejection_reason`` so the budget's diagnostic does not claim
@@ -33,17 +35,19 @@ class SharedAdmissionPolicyMixin:
         with self._lock:
             reason = self._probe_locked(client, provider, model, account,
                                        skip_rpm_count=skip_rpm_count,
-                                       credential=credential)
+                                       credential=credential,
+                                       is_background=is_background)
             self._last_rejection_reason = reason
             return reason
 
     def _probe_locked(self, client: str, provider: str, model: str,
                       account: str = "",
                       skip_rpm_count: bool = False,
-                      credential: str = "") -> str:
+                      credential: str = "",
+                      is_background: bool = False) -> str:
         provider_key = self._provider_key(provider)
         quota_key = self._client_key(client)
-        account_key = self._account_key(account)
+        account_key = self._account_key(provider, account)
         rpm_limit = self._client_rpm_limit_locked(quota_key)
         rpm_window = self._client_rpm.get(quota_key) or ()
         rpm_cutoff = self._clock() - 60.0
@@ -60,6 +64,14 @@ class SharedAdmissionPolicyMixin:
         else:
             credential_limit = 0
 
+        fg_reserve = 0
+        if getattr(self.config, "batch_foreground_headroom_enabled", False):
+            fg_reserve = max(fg_reserve, int(getattr(self.config, "batch_foreground_headroom_reserve", 1)))
+        if getattr(self.config, "foreground_reserve", None) is not None:
+            fg_reserve = max(fg_reserve, int(self.config.foreground_reserve or 0))
+        bg_limit = int(getattr(self.config, "max_concurrent_background", 0) or 0)
+        bg_active = int(getattr(self, "_background_active", 0))
+
         snapshot = AdmissionPolicySnapshot(
             gateway_active=self._gateway_active,
             gateway_limit=self.config.max_concurrent_global,
@@ -72,12 +84,16 @@ class SharedAdmissionPolicyMixin:
             client_spend=self._client_spend_usd.get(quota_key, 0.0),
             client_spend_limit=self._client_spend_limit_locked(quota_key),
             account_active=self._active_by_account.get(account_key, 0),
-            account_limit=self._account_limit_locked(account_key),
+            account_limit=self._account_limit_locked(provider, account),
             credential_active=self._active_by_credential.get(
                 credential_key, 0) if has_credential else 0,
             credential_limit=credential_limit,
             has_credential=has_credential,
             skip_rpm_count=skip_rpm_count,
+            background_active=bg_active,
+            background_limit=bg_limit,
+            foreground_reserve=fg_reserve,
+            is_background=bool(is_background),
         )
         reason = evaluate_admission_policy(snapshot)
 
@@ -110,29 +126,43 @@ class SharedAdmissionPolicyMixin:
         with self._lock:
             return self._provider_limit_locked(self._provider_key(provider))
 
-    def effective_account_limit(self, account: str) -> int:
+    def provider_capacity(self, provider: str) -> Dict[str, Optional[int]]:
+        """Return authoritative provider ceiling and currently available slots.
+
+        The effective ceiling includes the shared gateway ceiling. A configured
+        provider limit larger than gateway capacity therefore cannot advertise
+        more usable slots than the gateway can dispatch.
+        """
+        with self._lock:
+            key = self._provider_key(provider)
+            configured = self._provider_limit_locked(key)
+            ceiling = min(
+                max(1, int(self.config.max_concurrent_global)),
+                configured if configured > 0 else max(1, int(self.config.max_concurrent_global)),
+            )
+            active = int(self._active_by_provider.get(key, 0) or 0)
+            return {
+                "configured_limit": configured or None,
+                "effective_limit": ceiling,
+                "active": active,
+                "remaining": max(0, ceiling - active),
+            }
+
+    def effective_account_limit(self, account: str, provider: str = "") -> int:
         """Return the installed account cap; zero means tracked-only."""
         with self._lock:
-            return self._account_limit_locked(self._account_key(account))
+            return self._account_limit_locked(provider, account)
 
     def effective_client_limit(self, client: str) -> int:
         """Return the installed gateway-wide client concurrency cap."""
         with self._lock:
             return self._client_limit_locked(self._client_key(client))
 
-    def _account_limit_locked(self, account_key: str) -> int:
-        """Per-account concurrency limit, or 0 when TRACKED-only.
+    def _account_limit_locked(self, provider: str, account: str) -> int:
+        """Exact provider/account concurrency limit; zero is tracked-only."""
+        from gateway.physical_capacity_policy import account_capacity_limit
 
-        Enforcement is discoverable from the EXISTING ``client_quotas`` map
-        using the account name as the quota key (the same
-        ``max_concurrent_requests`` key the per-client level reads). No
-        configured quota for the account means the level is tracked but not
-        independently limited.
-        """
-        for name, quotas in self.config.client_quotas.items():
-            if self._account_key(name) == account_key:
-                return max(0, int(quotas.get("max_concurrent_requests") or 0))
-        return 0
+        return account_capacity_limit(self.config, provider, account)
 
     def _client_limit_locked(self, client_key: str) -> int:
         # Per-client quota override (configured spending/quota grants) wins
@@ -189,12 +219,14 @@ class SharedAdmissionPolicyMixin:
         "client_spend_limit": "client",
         "account_capacity": "account",
         "credential_capacity": "provider_credential",
+        "background_capacity": "gateway_background",
     }
 
     def decide(self, client: str, provider: str = "", model: str = "",
                account: str = "",
                logical: Optional["LogicalRequestTicket"] = None,
-               credential: str = ""
+               credential: str = "",
+               is_background: bool = False,
                ) -> "AdmissionDecision":
         """Atomically attempt every applicable budget level, or none.
 
@@ -226,7 +258,7 @@ class SharedAdmissionPolicyMixin:
         # environments must not multiply its shared concurrency allowance.
         client_key = self._client_key(client)
         provider_key = self._provider_key(provider)
-        account_key = self._account_key(account)
+        account_key = self._account_key(provider, account)
         model_key = self._scoped_model_key(provider, account, model)
         credential_key = (self._credential_key(provider, account, credential)
                           if credential else "")
@@ -234,7 +266,8 @@ class SharedAdmissionPolicyMixin:
             reason = self._probe_locked(
                 client, provider, model, account,
                 skip_rpm_count=logical is not None,
-                credential=credential)
+                credential=credential,
+                is_background=is_background)
             if reason:
                 self._last_rejection_reason = reason
                 return AdmissionDecision(
@@ -253,6 +286,7 @@ class SharedAdmissionPolicyMixin:
                     account=account_key,
                     model=model_key,
                     credential=credential_key,
+                    is_background=bool(is_background),
                 ),
                 logical=logical,
             )
@@ -262,6 +296,7 @@ class SharedAdmissionPolicyMixin:
                 account_key=account_key,
                 model_key=model_key,
                 credential_key=credential_key,
+                is_background=bool(is_background),
             )
             self._last_rejection_reason = ""
             return AdmissionDecision(reservation=reservation)
@@ -269,7 +304,8 @@ class SharedAdmissionPolicyMixin:
     def reserve(self, client: str, provider: str = "", model: str = "",
                 account: str = "",
                 logical: Optional["LogicalRequestTicket"] = None,
-                credential: str = ""
+                credential: str = "",
+                is_background: bool = False,
                 ) -> Optional["SharedReservation"]:
         """Compatibility wrapper around :meth:`decide`.
 
@@ -281,5 +317,6 @@ class SharedAdmissionPolicyMixin:
         """
         return self.decide(
             client, provider, model, account=account,
-            logical=logical, credential=credential).reservation
+            logical=logical, credential=credential,
+            is_background=is_background).reservation
 

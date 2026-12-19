@@ -163,14 +163,18 @@ def scenario():
     # -- 4b. Active 429 cooldown survives eviction --------------------------
     controller = AdmissionController(_admission_config())
     try:
+        from gateway.runtime.coordinator_attempt_execution import make_target_dispatch_key
+        target = make_target_dispatch_key("provider", "account", "env", "paused-model", "/v1")
         controller.report_429(
             retry_after="60",
             model="paused-model",
             scope="model",
             scope_source="header",
+            target_key=target,
         )
+        rate_key = controller._model_rate_limit_key("paused-model", target)
         check(
-            controller._model_paused_until.get("paused-model", 0.0)
+            controller._model_rate_limits[rate_key].not_before
             > controller._clock(),
             "report_429 with scope='model' must open a live cooldown for the "
             "model",
@@ -178,12 +182,12 @@ def scenario():
         for i in range(3 * MAX_TRACKED_MODELS):
             controller.record_token_usage(f"filler-{i}", 100, 100)
         check(
-            controller._model_paused_until.get("paused-model", 0.0)
+            controller._model_rate_limits[rate_key].not_before
             > controller._clock(),
             "the 429 cooldown must survive the eviction flood",
         )
         check(
-            controller._model_pause_reason.get("paused-model") == "429",
+            controller._model_rate_limits[rate_key].reason == "upstream_429",
             "the cooldown reason ('429') must survive the flood",
         )
     finally:

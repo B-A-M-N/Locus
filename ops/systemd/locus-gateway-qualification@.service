@@ -1,0 +1,51 @@
+[Unit]
+Description=Locus isolated gateway qualification release %i
+After=network-online.target locus-concurrencyd.service locus-operator-broker.service
+ConditionPathIsDirectory=/usr/local/share/locus/applications/%i
+ConditionPathExists=/etc/locus-gateway-qualification/%i/runtime.env
+
+[Service]
+Type=simple
+User=locus-gateway
+Group=locus-gateway
+WorkingDirectory=/usr/local/share/locus/applications/%i
+StateDirectory=locus-gateway-qualification/%i
+StateDirectoryMode=0700
+RuntimeDirectory=locus-gateway-qualification/%i
+RuntimeDirectoryMode=0700
+LogsDirectory=locus-gateway-qualification/%i
+LogsDirectoryMode=0700
+UMask=0077
+
+Environment=HOME=/nonexistent
+Environment=LOCUS_STATE_DIR=/var/lib/locus-gateway-qualification/%i
+Environment=LOCUS_RUNTIME_DIR=/run/locus-gateway-qualification/%i
+Environment=LOCUS_LOG_FILE=/var/log/locus-gateway-qualification/%i/gateway-requests.jsonl
+Environment=LOCUS_OPERATOR_IDENTITY_MODE=split_identity
+Environment=LOCUS_CAPACITY_SOCKET=/run/locus-concurrency/concurrency.sock
+Environment=LOCUS_CAPACITY_OPERATOR_SOCKET=/run/locus-concurrency/operator.sock
+Environment=LOCUS_OPERATOR_BROKER_SOCKET=/run/locus-operator-broker/broker.sock
+EnvironmentFile=/etc/locus-gateway-qualification/%i/runtime.env
+LoadCredential=freeinference-production-api-key:/etc/locus-gateway-qualification/%i/credentials/provider-key
+
+ExecStart=/usr/local/share/locus/applications/%i/venv/bin/python /usr/local/share/locus/applications/%i/ops/launch_locus.py --bind 127.0.0.1 --port 18770
+Restart=no
+KillSignal=SIGTERM
+TimeoutStopSec=90
+
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+ReadWritePaths=/var/lib/locus-gateway-qualification/%i /run/locus-gateway-qualification/%i /var/log/locus-gateway-qualification/%i

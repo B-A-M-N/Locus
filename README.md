@@ -50,7 +50,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider
 # 3. Start locally and observe
 locus start
 locus status
-locus dashboard   # http://127.0.0.1:18800
+locus dashboard   # open the existing managed UI
 locus stop
 ```
 
@@ -64,15 +64,29 @@ python3 ops/probe_isolated_readiness.py --release-root ~/.local/share/locus/rele
 
 ## Meta technology usage
 
-Locus ships a Meta provider surface alongside its other adapters:
+Locus ships TWO distinct Meta provider identities. They are different hosts
+with different API surfaces, so a route binds one of them:
 
-- **`Meta` adapter** (`gateway/providers/meta.py`) — Meta's OpenAI-compatible
-  chat-completions surface (`https://api.meta.com/v1`, bearer auth). It is a
-  first-class adapter, not a special case: it inherits the shared
-  `OpenAICompatibleAdapter` stream/error/usage parsing, declares its own
-  terminal-event vocabulary, and registers under `meta` with its own
-  provider identity so health, limits, and accounting stay separate from
-  every other route.
+- **`Meta` adapter** (`gateway/providers/meta.py`, provider id `meta`) —
+  Meta's hosted **Llama API** chat-completions surface, base URL
+  `https://api.llama.com/v1` with bearer auth. It is a first-class adapter,
+  not a special case: it inherits the shared `OpenAICompatibleAdapter`
+  stream/error/usage parsing, declares its own terminal-event vocabulary,
+  and registers under `meta` with its own provider identity so health,
+  limits, and accounting stay separate from every other route.
+- **`meta_model_api` adapter** (`gateway/providers/meta_model_api.py`,
+  provider id `meta_model_api`) — Meta's **Model API** Responses surface
+  (`https://api.meta.ai`), an OpenAI Responses-compatible API with native
+  reasoning support. It is a separate provider identity, not a second name
+  for the Llama API route, and it is also distinct from the Muse Code
+  subscription backend.
+
+The installed launcher's `meta` route binds `meta_model_api`
+(`meta=meta_model_api`, upstream `https://api.meta.ai/v1`). A deployment
+that serves the hosted Llama API binds the `meta` adapter to a route whose
+upstream is `https://api.llama.com/v1` instead. Bind the route to the
+adapter whose upstream and API surface the deployment actually serves.
+
 - **Substantive contribution:** Meta is not a token passthrough. Requests
   bound to the Meta environment flow through the same admission, retry,
   circuit-breaker, and usage-evidence owners as every other route, so a
@@ -80,7 +94,8 @@ Locus ships a Meta provider surface alongside its other adapters:
   recorded with the same reported-vs-estimated provenance discipline.
 - **Routing evidence:** `tests` cover Meta URL composition, bearer auth,
   capability refusal, error classification, and streamed text/tool/usage —
-  see `test_gateway_providers_meta.py`.
+  see `test_gateway_providers_meta.py`; the Model API identity is covered by
+  `test_gateway_meta_model_api.py`.
 
 ## Integrated architecture
 
@@ -139,8 +154,8 @@ alongside per-component deep links.
 **Experimental / incomplete (documented as such, never claimed as
 production):**
 
-- Batch budget enforcement does not exist — positive `LOCUS_BATCH_BUDGET_USD`
-  is rejected instead of being advertised as enforced.
+- Batch budget enforcement is operational for native batch execution under
+  `LOCUS_BUDGET_MODE=enforce` with durable accounting storage.
 - Native provider batch delegation fails closed where the provider does not
   declare native batch support.
 - Connection reuse is opt-in and disabled by default.
@@ -160,8 +175,9 @@ OpenCode ─────┘                 └──→ Jev / OpenRouter route
 - **Global admission control** — shared inflight budget across all clients
 - **Per-model scheduling** — starts each model at one in-flight request and
   grows only after stable upstream signals
-- **429 backoff** — model-specific only when the provider declares model scope;
-  otherwise enforced conservatively account-wide and labelled unknown
+- **429 backoff** — model-specific when declared, otherwise scoped to the
+  known provider/account. An unverified identity or a full scoped deadline
+  table fails closed controller-wide; status identifies table exhaustion.
 - **5xx circuit-breaking** — degrades gracefully on upstream failures
 - **Per-client fairness** — no single client can starve others
 - **Priority queueing** — primary inference > required > optional/background
@@ -227,7 +243,7 @@ locus start
 # See whether it is running and what is busy
 locus status
 
-# Open the local dashboard
+# Open the existing local dashboard
 locus dashboard
 
 # Pause new requests, then allow them again
@@ -243,9 +259,80 @@ flags still work (`locus --port 18770`), and `locus help` lists the everyday
 commands. Route controls are available as `locus route pause jev` and
 `locus route resume jev`. Operator commands use the gateway's existing
 authenticated local control socket; they do not start a second service.
+`locus status` reports process presence, global admission state, and route
+provider health separately. When admission is paused, the status also shows
+the pause provenance (origin, reason, when the pause began, and the release
+it applies to), so a paused deployment can be attributed — a protected
+`LOCUS_START_PAUSED=1` start, an operator pause, or deployment-recovery
+rollback protection. A pause applies to the current gateway process
+and survives runtime publication, but resets on process restart unless the
+service starts with `LOCUS_START_PAUSED=1`. `locus start` is foreground and
+`locus stop` shuts down the connected process; neither command manages
+systemd units.
+For a shadow qualification window, capture a content-free counter baseline
+with `locus status --capture-shadow-baseline /tmp/locus-shadow-baseline.json`,
+run the synthetic workload, then inspect `locus status --shadow-baseline
+/tmp/locus-shadow-baseline.json --json`. The authenticated status response
+reports preview integration and decision parity separately; the baseline file
+is created with mode `0600` and is never overwritten.
+`locus doctor` summarizes authenticated status and managed-credential snapshots
+with PASS, FAIL, UNKNOWN, and NOT_CONFIGURED checks. It is read-only; provider
+inference is never used as a health probe. OpenCode Go and Zen credential
+configuration is reported separately by account; an active managed credential
+does not qualify endpoint usability. Missing broker or ledger evidence remains
+UNKNOWN, and an unset or invalid Go operator identity mode is a configuration
+failure rather than permission for direct publication. Ledger health comes
+from the accounting storage owner: an in-memory
+ledger is NOT_CONFIGURED, while SQLite reports a bounded WAL, full-sync, and
+readability probe. This does not verify storage hardware or scan ledger rows.
+Its exit codes are 0 for PASS, 1 for FAIL, and 2 when evidence is incomplete.
+Use `locus config validate --config PATH` to parse a TOML file with startup's
+environment precedence and run the shared gateway validator. It does not
+start services, open key storage, or prove runtime dependencies are available.
+`locus stop --grace N` accepts 0–3600 seconds (default 30) and waits through
+the requested drain period plus a bounded receipt allowance. If its receipt is
+lost, inspect the process before issuing another stop.
+`locus deployment history` shows saved deployment operations, state
+transitions, and release IDs without printing unit commands or configuration details. Use
+`--journal PATH` to inspect a specific transaction record.
+Adaptive capacity can be frozen during an investigation with
+`locus capacity freeze` and resumed with `locus capacity unfreeze`. A bounded
+target override uses `locus capacity override --target-key
+provider:account:environment:model:endpoint --model MODEL --limit N
+--ttl-seconds SECONDS --reason NOTE`; limits are capped by configured model,
+provider, and gateway ceilings, expire automatically within one hour, and are
+recorded in the bounded controller audit and durable operational audit. Each
+change is scoped to the runtime generation reported by `locus status`; freezes
+and still-valid overrides transfer to a replacement generation. A target
+override is rejected when its model admission scope is shared by multiple
+targets. `locus capacity clear` removes one override early. These controls do
+not bypass route circuits, rate-limit deadlines, or shared admission budgets.
+`locus capacity inspect` reports, per provider target, the configured,
+qualified, learned and effective concurrency limits, the adjustment reason and
+the recovery state. It is read-only: it changes nothing, and `--json` prints
+the whole report.
 Set `LOCUS_START_PAUSED=1` when launching a service that must not accept
 requests until its operator has checked startup evidence. The existing
-`locus resume` control opens admission after that check.
+`locus resume` control opens admission after that check. Deployment
+activation is tracked as a forward-only transaction
+(`ops/deployment_recovery.py`): the candidate's paused start is verified,
+activation is authorized against the approved release manifest, and
+serving is verified against fresh live evidence before the deployment is
+closed; see `ops/PRODUCTION_ACTIVATION_RUNBOOK.md`.
+An abandoned compatibility-format checkpoint may be marked superseded only
+before candidate start or activation authorization, through
+`ops/deployment_recovery.py reconcile-legacy`. The command requires the
+original journal hash and stage, content-free evidence of the current serving
+release and route set, inspected candidate overrides, independently
+recoverable rollback material, and an explicit operator approval reference.
+It archives the original bytes before writing the terminal disposition;
+ambiguous or changed state remains blocked. Typed journals use their separate
+`reconcile_superseded_transaction()` path.
+The readiness probe (`ops/probe_production_state.py`) attributes a
+planned drain as `deployment_activation_pending` separately from provider
+failure and source drift, and writes a durable alert when a pending
+activation exceeds its window (`LOCUS_ACTIVATION_WINDOW_SECONDS`, default
+1800); an intentional drain still exits non-zero.
 
 ## Configuration
 
@@ -258,6 +345,8 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_TRUSTED_PROXY_CIDRS` | (empty) | Optional comma-separated trusted ingress networks for X-Forwarded-For attribution; empty means forwarding headers are ignored. Does not change the local-only bind default. |
 | `LOCUS_UPSTREAM` | https://freeinference.org | FreeInference base URL |
 | `LOCUS_PROVIDER_ID` | freeinference | Non-secret provider identity |
+| `LOCUS_ROUTING_MODE` | `provider_routes` | `provider_routes` keeps environment-specific route boundaries; `unified` allows a neutral `/v1` frontdoor to route configured model IDs across providers after exact target authorization. It does not use caller keys to select providers. |
+| `LOCUS_MAX_CONCURRENT_BACKGROUND` | (unset) | Optional gateway-wide cap for background inference reservations; enforced by both Python and Go physical admission. |
 | `LOCUS_FREEINFERENCE_TOOL_NAME_TRANSLATION` | 0 | Opt in to translating invalid dotted FreeInference function names to deterministic provider-safe aliases and mapping responses back to the caller's names. Valid names remain unchanged. |
 | `LOCUS_API_KEY` | (unset) | Primary upstream API key; when set, replaces client auth on forwarded requests |
 | `LOCUS_STAGING_API_KEY` | (unset) | Staging upstream API key; when set, replaces client auth on `/staging/...` requests |
@@ -286,12 +375,21 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_REQUEST_COST_WARN_USD` | 0 (unset) | Optional per-request estimated-cost investigation threshold; it reports a signal and never blocks delivery |
 | `LOCUS_CLIENT_IDENTITY_MODE` | cooperative | `cooperative` (self-declared local labels) or `authenticated` (gateway credential required) |
 | `LOCUS_SECURITY_PROFILE` | `compatibility` | `compatibility` preserves existing policy; `hardened` requires authenticated identity on every route and explicit traffic/provider/account/model grants per client |
+| `LOCUS_DEPLOYMENT_PROFILE` | `local` | `service` requires a loopback bind, hardened authenticated clients, an application-key store, status credential, explicit trusted proxy CIDRs, HTTPS external ingress declaration, and inference-only public routes |
+| `LOCUS_EXTERNAL_INGRESS_URL` | (unset) | HTTPS origin for the separately deployed TLS ingress; required by the `service` profile |
+| `LOCUS_EXTERNAL_INGRESS_AUTHENTICATION` | (unset) | Non-empty declaration of the ingress authentication mechanism; required by the `service` profile |
+| `LOCUS_EXTERNAL_INGRESS_PUBLIC_ROUTES` | (unset) | Comma-separated allowlist from `/v1/*` and `/anthropic/*`; required by the `service` profile |
 | `LOCUS_ALLOW_UNVERIFIED_CREDENTIAL_ROTATION` | 0 | In `hardened` mode, explicitly allow promoting a managed replacement when its provider has no validation API; otherwise rotation is denied |
+
 | `LOCUS_CLIENT_CREDENTIALS` | (unset) | Comma-separated `name:secret` pairs; required for `authenticated` mode unless `LOCUS_CLIENT_KEY_STORE` is configured |
-| `LOCUS_CLIENT_KEY_STORE` | (unset) | Absolute path to a 0600 verifier-only store for dashboard-issued `locus_*` application keys; requires authenticated mode and an explicit production environment inventory |
+| `LOCUS_CLIENT_KEY_STORE` | (unset) | Absolute path to a verifier-only store for dashboard-issued `locus_*` application keys; `.sqlite3`/`.sqlite`/`.db` paths select transactional SQLite, other paths retain the JSON backend; requires authenticated mode and an explicit production environment inventory |
+| `LOCUS_CLIENT_KEY_MODE` | `hybrid` | `unified` keys inherit the client's full explicit grants; `provider_isolated` requires each key's assigned routes to resolve to one provider; `hybrid` also permits narrower per-key provider/account/model restrictions |
+| `LOCUS_CLIENT_KEY_MAX_AGE_SECONDS` | (unset) | Optional application-key expiry; expired keys stop authenticating. Rotation remains an explicit staged delivery action. |
+| `LOCUS_CLIENT_KEY_RENEW_BEFORE_SECONDS` | 0 | Mark application keys due this many seconds before expiry; requires a maximum key age. |
 | `LOCUS_PRODUCTION_ENVIRONMENTS` | (unset) | Comma-separated exact route names eligible for dashboard-issued application keys; required with `LOCUS_CLIENT_KEY_STORE`; `staging` is always excluded |
 | `LOCUS_CLIENT_PERMISSIONS` | (empty) | Per-client permission grants, format `name:perm,perm;other:perm` |
 | `LOCUS_CLIENT_QUOTAS` | (empty) | Per-client quotas, format `name:key=value;other:key=value`; `max_input_tokens_per_request` overrides the selected model and global hard limit |
+| `LOCUS_ACCOUNT_CAPACITY_LIMITS` | (empty) | JSON array of `{ "provider": "…", "account": "…", "max_concurrent_requests": N }` operator concurrency ceilings; each limit applies to that exact provider/account pair. Empty means no configured account ceiling, not a verified upstream entitlement. TOML supports repeated `[[account_capacity_limits]]` records with the same three fields. |
 | `LOCUS_PRIORITY_CLIENTS` | (empty) | Authenticated client names allowed to assert request priority |
 | `LOCUS_ACCOUNTING_MODE` | `memory` | `disabled`, `memory`, `durable`, or `sqlite`; durable modes require `LOCUS_LEDGER_PATH` |
 | `LOCUS_BUDGET_MODE` | `observe` | `observe` records usage without denying requests; `enforce` requires durable accounting, a valid price file, and at least one spend limit |
@@ -302,6 +400,13 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_PROCESS_COUNT` | 1 | Declared gateway process count; enforced budgets refuse values above one because no shared cross-process reservation authority is implemented |
 | `LOCUS_STATUS_API_KEY` | (unset) | Separate credential required by detailed status and mutating operator control endpoints |
 | `LOCUS_CONTROL_SOCKET` | state-directory default | Authenticated Unix socket for operator status, drain, stop, and route enable/disable commands; uses `LOCUS_STATUS_API_KEY` |
+| `LOCUS_ACTIVE_RELEASE_DESCRIPTOR` | `/usr/local/share/locus/active-release.json` | Root-controlled active-application descriptor read by the canonical CLI launcher and operator profile resolver |
+| `LOCUS_SYSTEM_OPERATOR_SOCKET` | `/run/locus-operator/control.sock` | Dedicated `SO_PEERCRED`-authenticated human-operator Unix socket path for system-service deployments |
+| `LOCUS_OPERATOR_AUTH_MODE` | (unset) | Optional explicit operator control authentication mode override (`peercred`) for isolated testing |
+| `LOCUS_QUALIFICATION_MODE` | 0 | Marks isolated qualification profile resolution for non-production rehearsal environments |
+| `LOCUS_DEV_STATE_DIR` | `~/.local/state/locus-dev` | Isolated per-user state and control socket directory used by `locus-dev` (never targets production paths) |
+| `LOCUS_DEV_PORT` | `18869` | Default loopback HTTP port used by `locus-dev` (distinct from installed production) |
+| `LOCUS_CONTROL_URL` | (unset) | Explicit remote control URL declaration; currently rejected fail-closed as unsupported by the Unix-socket CLI |
 | `LOCUS_START_PAUSED` | 0 | Initialize the existing admission authority in draining state before opening the listener; only an authenticated operator `locus resume` accepts requests |
 | `LOCUS_OPERATIONAL_VIEWS` | 0 | Enable opt-in operational views and provider readiness; the deprecated gateway aliases remain accepted. |
 | `LOCUS_PROVIDER_PROBE_INTERVAL_SECONDS` | 0 | Opt-in body-free GET model-metadata probes; 60–86400 seconds, requires `LOCUS_OPERATIONAL_VIEWS=1`, max 16 routes per cycle and 2-second request timeout. Evidence is marked stale after two intervals. Probes establish metadata API reachability only, not inference readiness, and may count against provider API rate limits. |
@@ -314,7 +419,7 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_MAX_PER_CLIENT` | 64 | Max concurrent per client |
 | `LOCUS_MAX_PER_CREDENTIAL` | 64 | Max concurrent requests using one upstream credential |
 | `LOCUS_MAX_PER_MODEL` | 32 | Initial concurrent requests per model |
-| `LOCUS_PROVIDER_LIMITS` | (empty) | Independent per-provider ceilings as `name=int,name=int` (for example `meta=8,openrouter=4`); 0 disables that provider-specific cap while the global ceiling still applies. Empty means no provider-specific cap is configured: the global `LOCUS_MAX_CONCURRENT` ceiling applies, and when more than one provider is configured each also receives a derived fair ceiling of `max(1, global - (providers - 1))` so a saturated provider cannot consume every gateway slot |
+| `LOCUS_PROVIDER_LIMITS` | (empty) | Independent per-provider ceilings as `name=int,name=int` (for example `meta=8,openrouter=4`); 0 disables that provider-specific cap while the global ceiling still applies. Empty means no provider-specific cap is configured: the global `LOCUS_MAX_CONCURRENT` ceiling applies, and when more than one provider is configured each also receives a derived fair ceiling of `max(1, global - (providers - 1))` so a saturated provider cannot consume every gateway slot. The installed launcher supplies a BOOTSTRAP safety bound of 32 per bundled route when this is unset: that bound is a limit, not a calibrated throughput claim, and a measured limit replaces it |
 | `LOCUS_MAX_QUEUE_WAIT` | 25 | Queue wait seconds; values above 25 are capped |
 | `LOCUS_MODEL_CEILING` | 128 | Adaptive per-model ceiling; bounded by provider and gateway capacity |
 | `LOCUS_CB_THRESHOLD` | 3 | qualifying failures in the sliding window to open a route |
@@ -342,11 +447,18 @@ All settings use the canonical `LOCUS_*` environment prefix. Existing `FI_GW_*` 
 | `LOCUS_JEV_CREDENTIAL_FINGERPRINT` | (empty) | One-way fingerprint the operator declares for the active JEV credential. The startup receipt reports `source_fingerprint_matches` only when this equals the fingerprint computed from the live secret; a mismatch leaves the source label `unverified`. The value is a one-way digest, never the secret. |
 | `LOCUS_JEV_CREDENTIAL_SOURCE_LABEL` | (empty) | Human-readable source label reported for the JEV credential in the startup receipt. It is published only when `LOCUS_JEV_CREDENTIAL_FINGERPRINT` matches the live secret; otherwise the label stays `unverified`. |
 
+The authenticated `locus doctor` report and dashboard overview show the
+effective security profile, client identity mode, and whether legacy
+credential passthrough is enabled. Compatibility mode remains available for
+development; it must not be mistaken for the hardened production profile.
+
 Additional settings the gateway reads through the canonical environment
 resolver. Every default below is the value the code actually applies.
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `LOCUS_CAPACITY_MODE` | python | Physical admission authority for each installed runtime generation: python, shadow, or go. The setting is validated before publication and snapshotted into the generation. |
+| `LOCUS_ADAPTIVE_CAPACITY_MODE` | shadow | Adaptive capacity controller mode: shadow (recommendations only, no learned-target mutation), enforce (planner-only changes from comparable concurrency/throughput evidence), or disabled |
 | `LOCUS_ALLOW_UNREGISTERED_PROVIDER_PASSTHROUGH` | 0 | Allow a provider that is not registered in the configured environment map to pass through; off by default |
 | `LOCUS_CB_MAX_OPEN_CYCLES` | 3 | Maximum circuit-breaker OPEN cooldown cycles before the route is treated as exhausted |
 | `LOCUS_CLIENT_TIMEOUT` | 150 | Total client-side request timeout in seconds |
@@ -358,19 +470,29 @@ resolver. Every default below is the value the code actually applies.
 | `LOCUS_DASHBOARD_INDEX_PATH` | (empty) | Explicit telemetry index path for the local dashboard; empty uses the default state location |
 | `LOCUS_BATCH_JOB_STORE_PATH` | (empty) | Explicit SQLite path for durable batch job records; empty uses the default `~/.local/state/locus/batch-jobs.sqlite3` state location |
 | `LOCUS_BATCH_ENABLED` | 0 | Master switch for batch inference; disabled by default and never enabled implicitly. When 0, `/v1/batches` submissions are rejected with a typed `batch_disabled` error |
-| `LOCUS_BATCH_EXECUTION_MODE` | provider_default | Default batch execution mode when a submission does not declare one: `provider_default` (resolve from the provider's declared capability), `native` (require a native batch API), or `gateway_managed` (local executor under admission control) |
+| `LOCUS_BATCH_EXECUTION_MODE` | provider_default | Default batch execution mode when a submission does not declare one: `provider_default` (native only if the provider declares a native batch API AND is allowlisted in `LOCUS_BATCH_NATIVE_PROVIDERS`), `native` (require both declaration and allowlist, fail-closed), or `gateway_managed` (local executor under admission control) |
+| `LOCUS_BATCH_NATIVE_PROVIDERS` | (empty) | Operator allowlist of providers permitted to use native batch delegation (comma-separated). Empty means native is never auto-selected and explicit native fails closed |
+| `LOCUS_BATCH_MAX_TOTAL_PAYLOAD_BYTES` | 16777216 | Total serialized payload cap for one batch job's staged requests (not only per-request) |
+| `LOCUS_BATCH_STAGING_RETENTION_SECONDS` | 86400 | Retention before a staged resume payload expires and is deleted |
 | `LOCUS_BATCH_MAX_JOB_SIZE` | 1000 | Hard ceiling on the number of requests one batch job may carry |
 | `LOCUS_BATCH_MAX_ACTIVE_JOBS` | 4 | Ceiling on simultaneous active (pending/queued/running/uncertain) jobs; 0 is unlimited |
 | `LOCUS_BATCH_SCHEDULING_PRIORITY` | 2 | Admission priority the gateway-managed executor uses per request (0=primary .. 2=background, 3=lowest) so batch work yields to interactive traffic |
-| `LOCUS_BATCH_BUDGET_USD` | 0 | Not enforced. Positive values are rejected at reload because batch has no budget enforcement path; 0 is the only accepted value. |
+| `LOCUS_BATCH_BUDGET_USD` | 0 | Daily USD spending ceiling enforced across native batch execution under enforce budget mode. Zero is unlimited/unset. |
 | `LOCUS_BATCH_RETENTION_SECONDS` | 0 | Retention window for terminal (completed/cancelled/failed) jobs before a list/read prunes them; 0 keeps them indefinitely |
 | `LOCUS_BATCH_CLIENT_PERMISSIONS` | (empty) | Per-client batch allow/deny grants as `name:allow,name:deny`; `deny` rejects a client's submissions even when batch is enabled |
 | `LOCUS_BATCH_PROVIDER_PERMISSIONS` | (empty) | Per-provider batch allow/deny grants as `name:allow,name:deny`; `deny` rejects submissions against that provider |
+| `LOCUS_BATCH_FOREGROUND_HEADROOM_ENABLED` | 0 | Opt-in foreground headroom reservation for native batch submission. Disabled by default |
+| `LOCUS_BATCH_FOREGROUND_HEADROOM_RESERVE` | 1 | Foreground admission slots kept free when headroom reservation is enabled |
+| `LOCUS_BATCH_SUPERVISOR_MAX_CONCURRENT_POLLS` | 10 | Maximum number of concurrent remote status polls executed by the batch supervisor |
+| `LOCUS_BATCH_SUPERVISOR_BASE_BACKOFF_SECONDS` | 1.0 | Initial backoff delay in seconds between remote batch polling attempts |
+| `LOCUS_BATCH_SUPERVISOR_MAX_BACKOFF_SECONDS` | 60.0 | Maximum backoff delay ceiling in seconds between remote batch polling attempts |
+| `LOCUS_BATCH_SUPERVISOR_SCAN_INTERVAL_SECONDS` | 5.0 | Interval in seconds between background supervisor scans for active batch jobs |
 | `LOCUS_DEFAULT_MAX_OUTPUT_TOKENS` | 0 | Default output-token reservation when the request declares none; 0 leaves it unset |
 | `LOCUS_DEGRADED_MAX` | 2 | Concurrent requests permitted while a route is degraded |
 | `LOCUS_DEGRADE_MIN_MODELS` | 2 | Minimum eligible models required before a route is treated as degraded |
 | `LOCUS_DOWNSTREAM_WRITE_TIMEOUT` | 30 | Downstream write timeout in seconds |
 | `LOCUS_FIRST_BYTE_TIMEOUT` | 30 | Upstream first-byte timeout in seconds |
+| `LOCUS_FOREGROUND_RESERVE` | (empty) | Dedicated foreground capacity reserve; background requests cannot consume reserved slots |
 | `LOCUS_FUSE` | 1 | Enable the runaway/stub fuse |
 | `LOCUS_FUSE_BACKSTOP_TOKENS` | 2000000 | Absolute token backstop before the fuse stops a request |
 | `LOCUS_FUSE_LARGE_PROMPT` | 32000 | Input-token threshold that counts a prompt as large |
@@ -380,11 +502,13 @@ resolver. Every default below is the value the code actually applies.
 | `LOCUS_LATENCY_HOLD` | 10 | Seconds a contracted-latency baseline is held before it can be rebuilt |
 | `LOCUS_LATENCY_MIN_SAMPLES` | 8 | Minimum samples required before a latency baseline is used |
 | `LOCUS_LATENCY_RATIO` | 2.0 | Latency contraction ratio that triggers degradation |
+| `LOCUS_LATENCY_RATIO_PER_MODEL` | (empty) | Per-model ratio overrides (model=ratio,…). TOML config-file form: `[gateway]` `latency_contraction_ratio_by_model = {"model-id" = 3.0}` |
 | `LOCUS_LATENCY_WINDOW` | 32 | Sliding window of samples used for the latency baseline |
 | `LOCUS_LONG_FAILURE_THRESHOLD` | 2 | Consecutive long failures that mark a route unhealthy |
 | `LOCUS_LONG_FAILURE_WINDOW` | 180 | Window in seconds for the long-failure threshold |
 | `LOCUS_MAX_BODY` | 67108864 | Maximum accepted request body size in bytes (64 MiB) |
 | `LOCUS_MAX_CLIENT_HISTORY` | 256 | Bounded number of tracked client identities |
+| `LOCUS_MAX_CONCURRENT_BACKGROUND` | (empty) | Dedicated ceiling on concurrent background requests; empty leaves background concurrency unconstrained |
 | `LOCUS_MAX_QUEUE` | 64 | Maximum queued requests |
 | `LOCUS_MAX_QUEUED_PER_CLIENT` | 16 | Maximum queued requests per client |
 | `LOCUS_PRECOMMIT_BEST_EFFORT` | 0 | Best-effort precommit mode: release a stalled stream instead of failing it; off by default |
@@ -409,6 +533,57 @@ environment value takes precedence for that same provider identity. Keys are
 never borrowed from another provider, and the launcher does not read the old
 shared plaintext `upgrade.txt` file. The service unit must provision any
 required systemd credentials before this source can start with them.
+
+The gateway launcher normally stores its private client/status secrets and
+durable state under the invoking user's Locus state directory. A system
+service can set `LOCUS_STATE_DIR` to its systemd-managed private
+`StateDirectory`, `LOCUS_CONFIG_DIR` to its external configuration directory,
+and `LOCUS_RUNTIME_DIR` to its systemd-managed runtime directory. State and
+runtime paths must be absolute; the launcher verifies the configured state
+path and enforces mode `0700`. Gateway, CLI, batch and credential owners resolve
+the gateway service state root while keeping their per-store overrides. The
+system dashboard has a separate UID and state root; it receives only the
+gateway status key through `LoadCredential=` and reads sanitized request logs
+from the `locus-logs` group. It does not share the gateway's credential or
+authority-socket access. Interactive installs retain their existing defaults.
+
+`ops/systemd/locus-gateway-qualification@.service` is a temporary service
+template for exercising an installed application release as `locus-gateway`.
+It binds only to `127.0.0.1:18770`, allows loopback network traffic only,
+uses separate state/runtime/log directories, and has no boot-install section.
+Its root-managed per-release runtime environment and synthetic credential
+belong under `/etc/locus-gateway-qualification/<release-id>/`; never point
+that credential source at production credentials. The
+`LOCUS_CAPACITY_MODE` in that environment selects Python, shadow, or Go for
+the same release.
+
+`ops/migrate_locus_state.py` handles content-free state inventories. Use
+`inventory --discover` to enumerate existing state through current path
+owners, or `inventory --inventory FILE` to validate an explicit inventory.
+Discovery refuses configured durable sources that are missing and excludes
+systemd-delivered credentials, whose source files remain owned by credential
+delivery. Use `prepare` or `rehearse` to make a verified snapshot, `verify` to
+recheck it, and `apply` or `restore` only with quiesced writers. SQLite files
+use SQLite's backup API so committed WAL data is included; other files require
+writer quiescence. Mutating operations take the existing deployment execution
+lock. Applying or restoring always creates a new state root and refuses to
+overwrite an existing one. Applying copies the verified snapshot and leaves
+the original available as rollback evidence after the candidate writes new
+state. `apply` and `restore` accept `--owner UID:GID` to assign a dedicated
+service identity to the new tree; changing ownership to another identity
+requires root. This is a snapshot tool; it does not stop services, change
+service configuration, or authorize production migration.
+
+The launcher forwards its command-line arguments to the gateway parser, so
+`--config FILE` (and other gateway flags) take effect in production launches.
+A `LOCUS_CONFIG_FILE` variable is a persistent alternative with lower
+precedence than an explicit `--config`; the resolved file is checked for
+existence and readability, then its TOML, schema, declared-model syntax, and
+`GatewayConfig` rules are validated before launcher key loading, local state
+initialization, or listener startup. Generation-specific reference and
+credential-isolation checks still run when the gateway builds the serving
+generation. A missing or invalid config file aborts startup with a nonzero
+exit.
 
 Traffic attribution records the accepted TCP peer and a separately classified
 effective source IP. `X-Forwarded-For` is ignored unless the socket peer is
@@ -506,7 +681,9 @@ audit file location. Settings covers
 admission/retry and provider limits. Policies also edits client permissions,
 quotas, priority grants, provider/model routing data, and route enablement;
 config changes publish through the authenticated, generation-checked reload
-path, which requires `LOCUS_CONFIG_RELOAD`. Credentials lists safe metadata
+path, which requires `LOCUS_CONFIG_RELOAD`, and update only the active runtime
+generation; update the startup TOML separately to preserve changes across
+restarts. Credentials lists safe metadata
 for managed provider keys, creates a provider/account key, and rotates keys in
 the managed credential store. Provider validation and revocation are reported
 only when the provider adapter supports them. Environment-based keys still
@@ -519,7 +696,9 @@ provider keys (live deployment keys, changed only in deployment
 configuration), optional managed provider credentials (available only when
 the managed store is configured; actions are disabled with the reason
 otherwise, and nothing is auto-enabled or migrated), and application keys
-(caller credentials, not provider keys). The Batches view includes a
+(caller credentials, not provider keys). Each application-key version shows
+its latest successful use observed in the indexed request history; incomplete
+or unverifiable telemetry is shown as Unknown. The Batches view includes a
 composer (provider/route, account, model, execution mode, JSON/JSONL
 requests, preview-before-submit) and job inspection; batch submission
 remains disabled until explicitly enabled in policy. Submitted gateway-managed
@@ -576,9 +755,14 @@ runtime write failures emit one warning and set
   When `LOCUS_CLIENT_KEY_STORE` is enabled, a Locus-issued
   `Authorization: Bearer locus_<key-id>_<secret>` is also accepted. The bearer secret is
   returned only when created or rotated; only a salted verifier is persisted.
-  Its exact allowed environment set is checked before request-body processing,
-  and the key is always stripped before upstream forwarding. Dashboard issuance
-  requires `LOCUS_PRODUCTION_ENVIRONMENTS`, an explicit inventory of configured
+  For explicitly environment-prefixed routes, including a prefix naming the
+  primary environment, its allowed environment set is checked before
+  request-body processing. Only the unprefixed primary `/v1`
+  frontdoor with unified routing, the key is authenticated before body read;
+  its environment, provider, account, and model scopes are then intersected
+  with the resolved executable target before admission. The key is always
+  stripped before upstream forwarding. Dashboard issuance requires
+  `LOCUS_PRODUCTION_ENVIRONMENTS`, an explicit inventory of configured
   production routes; the environment named `staging` is never eligible.
 
 Application keys authenticate an existing configured client identity; they do
@@ -587,10 +771,129 @@ client name and distribute it to the tools or provider profiles that should
 share that identity and its policy. MuseFI is a Muse provider profile and can
 use the `muse` identity; it does not need a separate client name. To isolate a
 separate application, configure a distinct client name with its own explicit
-permissions and quotas, then issue a key for that name. The store allows one
-active key per name, so rotation replaces that name's key and revocation
-disables it. Application keys authorize inference only; dashboard
+permissions and quotas, then issue a key for that name. Creation allows one
+active key per name by default; an operator may explicitly allow multiple.
+When grants are missing, the dashboard plan shows the exact permission
+additions for the principal and the policy generation they were reviewed
+against. An explicit review action can publish those permissions through the
+generation-checked policy path; it changes grants for every credential using
+that principal and does not issue a key. This is a runtime-only publication;
+quota limits remain an operator choice, with an optional positive concurrency
+limit in the guided draft. Other quota dimensions can be edited in Policies.
+The operator reviews the updated key plan and issues a key as a separate step.
+Staged rotation also creates a temporary overlap so the replacement can be
+distributed and verified before the predecessor is revoked. When several
+keys are active, rotation or revocation requires an exact `key_id`.
+Rotated keys retain one `key_family_id` and record predecessor/successor
+links; only one live staged rotation may be pending in a family. Revoking the
+staged candidate cancels that attempt, keeps the predecessor active, and
+allows a replacement stage. The
+dashboard's **Retire predecessor** action asks for the staged replacement key
+and retires the predecessor only after verifying possession of that active
+successor. The submitted value is not stored or included in audit metadata.
+Application keys authorize inference only; dashboard
 administration uses the separate operator session and gateway status key.
+
+The operator CLI uses the same key administration service:
+
+```sh
+locus credentials list
+locus credentials list --json
+locus keys list
+locus keys create muse --environment prod --provider opencode_go --account primary --model <model-id>
+locus keys rotate <key-id> --stage
+locus keys rotation status <candidate-key-id>
+locus keys rotation commit <candidate-key-id>
+locus keys rotation cancel <candidate-key-id>
+locus keys retire <predecessor-key-id>
+locus keys revoke <key-id>
+```
+
+`locus credentials list` reads the active gateway generation through its
+authenticated local control socket. It shows provider, account, version,
+status, expiry, fingerprint, and in-flight count; it never reads a credential
+file or returns a secret reference or provider key.
+
+Pass `--config <path>` after `keys` when the gateway uses a TOML file. Key
+creation prints a validated grants, quotas, restrictions, and lifetime preview
+without initializing or writing the key store, then asks for confirmation.
+Repeat `--environment`, `--application`, `--model`, `--provider`, and
+`--account` to set the same per-key fields available in the dashboard.
+Rotation, retirement, revocation, staged cancellation, and rotation commit
+also require confirmation. Use `--yes` only after reviewing the action and
+key ID when running non-interactively. Creation and rotation print the one-time
+secret to the terminal; retirement prompts for successor proof with hidden
+input, never as a command-line argument. The staged candidate key ID is also
+the rotation ID. Status reads its persisted predecessor link; cancel revokes
+that candidate while preserving the predecessor only while the rotation is
+pending, and commit checks hidden successor proof before retiring it.
+
+`LOCUS_CLIENT_KEY_MODE` selects the issuance contract without adding another
+authentication path. In `unified` mode, one Locus key inherits its named
+client's complete explicit grants, which can cover multiple providers,
+accounts, and models; key-specific narrowing fields are rejected. In
+`provider_isolated` mode, each key's assigned routes must resolve to one
+provider; that provider may still have multiple accounts. Each key stores that
+provider and its assigned account scope, even when the named client has wider
+grants, so requests cannot cross to another provider through the same route.
+`hybrid` supports both unified grants and narrower per-key
+provider/account/model restrictions.
+On every request, principal grants, key restrictions, and the selected
+executable target are intersected before admission; rotating or reloading a
+key cannot widen an in-flight request's pinned policy.
+
+The JSON application-key verifier store is limited to 1,000 records and 1 MiB.
+For transactional storage, choose a `.sqlite3` path. To migrate a JSON store
+without changing issued tokens, first stop writers, then run
+`python3 ops/migrate_client_api_keys.py --source-json <old-path> --destination-sqlite <new-path>`.
+The migration copies salted verifiers and metadata only; it never recovers or
+prints plaintext keys. Verify the destination before setting
+`LOCUS_CLIENT_KEY_STORE` to it and restarting through the normal deployment
+workflow. Keep the source offline after cutover. SQLite verifier and
+revocation rows are written transactionally inside the database. Rotation
+also uses a separate append-only `<store>.revocations` journal to prevent a
+stale database restore from reactivating a revoked key; a crash can leave the
+journal and database at different generations, so cross-store rotation
+reconciliation remains an open limitation. Rotation tombstones include the
+expected successor ID, and SQLite fails closed if restored database state
+cannot prove the reciprocal successor lineage; legacy tombstones rely on
+lineage still present in SQLite. This detects an unreconciled restore but does
+not make journal and database updates atomic. Do not restore the database alone
+or treat a failed or uncertain rotation response as a completed rotation.
+
+The `service` deployment profile does not open the Locus listener externally.
+It requires the gateway to stay on loopback and declares an authenticated TLS
+ingress that exposes only `/v1/*` and/or `/anthropic/*`. The declaration is
+validated at startup; qualify the deployed ingress separately with
+`python3 ops/probe_external_ingress.py https://<ingress-origin> --public-routes /v1/*`.
+Supply ingress authorization and a Locus client key through the
+`LOCUS_EXTERNAL_PROBE_AUTHORIZATION` and `LOCUS_EXTERNAL_PROBE_CLIENT_KEY`
+environment variables. The probe reads model catalogs and verifies that
+status, credential, application-key, reload, route, and batch control paths
+are blocked; it sends no inference request.
+The same fresh-store recovery applies when the active file is corrupt or
+truncated: preserve it offline for investigation; do not repair it or restore
+a backup in place. If an atomic replacement becomes visible but its directory
+fsync fails, the authenticated create/rotate response returns the generated key once with
+`durability_status: uncertain`; verify it before relying on it. If the process
+stops before delivering that response, refresh the inventory and rotate the
+visible key again. Use staged rotation when the old key must remain usable
+until the replacement has been delivered and verified.
+
+Never restore an application-key backup directly to the active store path.
+An older snapshot can omit a later revocation and make a still-known token
+valid again. For recovery, keep the snapshot offline for records, start with a
+new empty store path, and issue new keys; do not merge old verifier records
+into the active store. A verification that already opened the old atomic file
+may finish while a revoke is in progress; verifications started after the
+revoke returns read the replaced store and reject the revoked key.
+
+For callers with provider, account, or model scope grants (including
+application keys), `GET /v1/models` and `GET /anthropic/v1/models` return only
+configured models whose executable targets pass that same effective policy
+and credential-readiness check. `/muse-code/models` uses the same filtered
+catalog. Unscoped compatibility callers continue to receive the selected
+provider's native model listing.
 
 A key can also be issued as a SHARED credential that fronts several
 applications. It owns its own identity and serves every listed application
@@ -602,17 +905,17 @@ can never claim the same principal. A shared credential is managed
 independently: revoking or rotating it does not touch the application
 credentials it fronts, and revoking an application credential does not affect
 the others sharing the secret. Shared issuance fails closed. The shared
-identity must hold its own explicit grants and quota, and every served
-application must be a configured client with its own explicit grants and
-quota, so sharing a secret can never widen an application's access. Those
-grants are revalidated on every request, so an application that loses its
-grants stops the shared credential immediately.
+identity must hold its own explicit grants and quota. The listed application
+names are descriptive metadata: they do not authenticate or impersonate those
+applications, and they do not create separate grant or quota requirements.
+Every request uses the shared principal's current grants and quota, intersected
+with the key restrictions and bound route target.
 
-    LOCUS_CLIENT_PERMISSIONS="muse-fleet:traffic:use,provider:freeinference,account:freeinference,model:code-fast;muse:traffic:use,provider:freeinference,account:freeinference,model:code-fast"
-    LOCUS_CLIENT_QUOTAS="muse-fleet:max_concurrent_requests=4;muse:max_concurrent_requests=4"
+    LOCUS_CLIENT_PERMISSIONS="muse-fleet:traffic:use,provider:freeinference,account:freeinference,model:code-fast"
+    LOCUS_CLIENT_QUOTAS="muse-fleet:max_concurrent_requests=4"
 
     curl -sS -X POST http://127.0.0.1:18769/__locus_gateway_client_keys/create \
-      -H "X-Locus-Gateway-Status-Key: $LOCUS_STATUS_KEY" \
+      -H "X-Locus-Gateway-Status-Key: $LOCUS_STATUS_API_KEY" \
       -H 'Content-Type: application/json' \
       -d '{"name":"muse-fleet","applications":["muse"]}'
 
@@ -642,7 +945,9 @@ Per-client grants come from `LOCUS_CLIENT_PERMISSIONS`
 allowlist**: a scope family with no grants is unrestricted, and a family is
 enforced only when the client holds at least one grant in it. A client granted
 only `traffic:use` may therefore use any configured provider, account
-(environment), and model.
+(environment), and model. This is the compatibility rule for ordinary
+authenticated credentials; dashboard-issued application keys require
+explicit provider, account, and model grants and are deny-by-default.
 
 **REPLACE RULE: for an authenticated client, a configured grant list REPLACES
 the default permission set — and the default set is just `traffic:use`. If
@@ -873,9 +1178,10 @@ reach the upstream.
 #### Upstream secret redaction
 
 An upstream can echo the credential the gateway sent it — under an arbitrary
-header name or inside the response body. To stop that value crossing the
-gateway→client boundary, the gateway redacts its own secret values from
-upstream responses.
+header name or inside the response body. Successful content is redacted by
+credential value before delivery. Buffered upstream error responses are
+normalized to status and failure category; their free-text bodies and
+diagnostic headers are withheld, except for a bounded numeric `Retry-After`.
 
 **What is redacted** (value-based, not name-based):
 
@@ -888,18 +1194,18 @@ upstream responses.
 - as defence in depth, every configured client credential secret and the
   status API key.
 
-**Where**: a single choke point in `_proxy`, immediately after the upstream
-response is received — before any consumer (log fields, provider metadata,
-the 429 path, the downstream response) can observe the value.
+**Where**: successful buffered and streamed responses pass through
+value-based redaction before downstream delivery. Error responses use the
+normalized contract above. Log error fields are reduced to known categories;
+unclassified upstream text is not retained.
 
 **Direction**: redaction is DOWNSTREAM-ONLY. What is sent upstream is never
 modified; the upstream always receives the real credential.
 
-**Headers**: a response header that carries a secret keeps its NAME and
-shape — only the secret substring is replaced with `[redacted]` (e.g.
-`Bearer [redacted]`). Non-secret upstream headers (`content-type`,
-`retry-after`, `x-request-id`) reach the client unchanged. A response
-containing no secret reaches the client byte-identical.
+**Headers**: successful response headers that carry a secret keep their NAME
+and shape — only the secret substring is replaced with `[redacted]` (e.g.
+`Bearer [redacted]`). Error responses retain only JSON content type and a
+bounded numeric `Retry-After` value.
 
 **Bodies**: response bodies are redacted with a sliding window, so a secret
 split across two chunks of the same response is still caught. The carry is
@@ -1015,10 +1321,21 @@ Guarantees:
   candidate stays inactive and the rotation reports failure instead of
   replacing the newer key.
 - A retry after a pre-promotion restart reuses the exact latest inactive
-  candidate for the same provider/account and secret. Retrying an already
-  active value is a no-op. If interruption occurs after a provider revocation
-  may have been sent, Locus does not replay that uncertain side effect; the
-  prior revocation result must be reconciled with the provider.
+  candidate for the same provider/account and secret. An already-active value
+  is otherwise a no-op; an explicit retry resumes only recorded promotion,
+  drain, or deferred states whose provider call has not begun. If interruption
+  occurs after a provider revocation
+  may have been sent, Locus does not replay that uncertain side effect. A
+  secret-free operation record is written before the provider call and remains
+  visible as requiring reconciliation in authenticated credential status and
+  the dashboard until its outcome is known. The dashboard reconciliation
+  action records an operator's external check; it does not call the provider
+  or retry the uncertain operation.
+- A completed rotation reports provider-side revocation as `verified`,
+  `failed`, `deferred`, `unsupported`, or `not_applicable` in the authenticated
+  operator response and dashboard. An interrupted revocation is shown as
+  `reconciliation_required`, is never labeled verified, and is never replayed
+  automatically.
 - Expiration is detected from the record's expiry time
   (`CredentialRecord.is_expired`); a confirmed upstream auth failure moves the
   version to `quarantined`.
@@ -1212,6 +1529,31 @@ feature requested only through a near-native body key (`tools`,
 > usage error: the gateway never silently falls back to a default adapter.
 >
 
+### Dashboard provider-key entry
+
+Agents should continue to use SeqPass for provider-key handoffs. Operators can
+enter or rotate a key from the dashboard through the Chromium native-messaging
+bridge. The extension sends the key to a local native host, which forwards it
+to `LOCUS_CREDENTIAL_SOCKET`; the dashboard's HTTP server never receives the
+key. The browser/native-host user must be listed in `LOCUS_CREDENTIAL_UIDS`
+and able to connect to that socket.
+
+1. In Chromium, enable developer mode at `chrome://extensions` and load the
+   unpacked extension from `ops/browser_credential_bridge`.
+2. Copy the extension ID shown on that page.
+3. Install the native-host registration, pointing it at the gateway socket:
+
+   ```bash
+   locus-install-credential-bridge \
+     --browser chromium \
+     --extension-id <extension-id> \
+     --socket "$LOCUS_CREDENTIAL_SOCKET"
+   ```
+
+4. Reload the extension and dashboard. The provider-key form checks the bridge
+   before sending a key. A timed-out handoff has an unknown outcome; inspect
+   the credential inventory before retrying.
+
 ### OpenRouter and NVIDIA NIM adapters
 
 Two additional OpenAI-compatible adapters ship in `gateway/providers/`:
@@ -1231,12 +1573,42 @@ Two additional OpenAI-compatible adapters ship in `gateway/providers/`:
   surface (base `https://integrate.api.nvidia.com/v1`, bearer auth via
   `LOCUS_NIM_API_KEY` for an environment named `nim`).
 
-Hosted aggregator gateways ship in **`aggregators.py`** (thin
-`OpenAICompatibleAdapter` subclasses with owned `/v1` URL composition and
-Bearer auth; all usage/stream/error parsing is inherited):
+Hosted aggregator gateways ship in **`aggregators.py`**. Most use the shared
+OpenAI-compatible chat implementation with owned `/v1` URL composition and
+Bearer auth. OpenCode uses the current Console profile and selects its
+OpenAI Chat, OpenAI Embeddings, OpenAI Responses, OpenAI Decisions, System One,
+Anthropic Messages, Gemini, or model-list endpoint from the inbound protocol.
+The gateway routes `/v1/decisions` and `/v1/systemone` only to OpenCode Go/Zen;
+both use generation accounting and reject streaming. Embeddings are available on
+the current Console profile, are non-streaming, and use generation accounting;
+the explicit legacy Zen profile does not advertise them. Gemini is routed only
+to Go/Zen; its path model and stream operation are checked before admission
+and body fields cannot override them. Go and Zen keep
+distinct provider/account identities;
+Go requests carry a caller/account-scoped `x-opencode-session` value that is
+stable across requests when the harness supplies session metadata. Go text
+generation without valid session metadata fails before dispatch;
+embeddings, System One, and OpenAI Decisions do not require a session header.
+OpenCode's
+reported charge, list cost, billing source, estimate marker, and Go allowance
+are stored separately from Locus's price-table cost. Explicit legacy Zen base
+URLs remain supported. In the dashboard, provider setup offers `opencode_go`
+and `opencode_zen` as separate managed identities and passes the key through
+the local credential bridge. The model inventory is fetched only after an
+operator click; it displays only supported protocol names, disables unsupported
+model types, and registers selected compatible IDs into the TOML source with
+generation and source-digest checks. Catalog visibility confirms list access,
+not model entitlement. The operator dashboard's session-gated
+`GET /api/opencode-go/usage` reads the account's rolling, weekly, and monthly
+Go entitlement meters through the active managed Go credential and gateway
+status credential. When more than one Go account is configured, the snapshot
+reports the available account names and requires an explicit `?account=`
+choice;
+the route never falls back to Zen or an application key. It is a manual
+operator read, not part of inference dispatch or request accounting.
 
-- `opencode_zen` (`https://opencode.ai/zen/v1`), `opencode_go`
-  (`https://opencode.ai/zen/go/v1`), `kilo`
+- `opencode_zen` (`https://opencode.ai/inference`), `opencode_go`
+  (`https://opencode.ai/inference/go`), `kilo`
   (`https://ai-gateway.kilo.ai/api/v1`), `cline`
   (`https://api.cline.bot/api/v1`, sends `X-Response-Format: openai`),
   `gemini` (`https://generativelanguage.googleapis.com/v1beta/openai`),
@@ -1324,8 +1696,13 @@ and credential ownership cannot drift mid-request.
 > attribute `GatewayHandler.model_router` is `None` by default, so the live
 > gateway keeps resolving routes through `gateway.config.resolve_route` /
 > `RouteContext` exactly as before. When a router IS configured it resolves
-> the requested model, and an explicit model that the router does not resolve
-> fails loudly: the gateway never silently substitutes a different model.
+> the requested model. In `strict` mode an explicit model that the router
+> does not resolve fails loudly (404 unknown, 403 not permitted, 422
+> requirement mismatch, 503 only for temporary health failures): the gateway
+> never silently substitutes a different model. In `provider_passthrough`
+> mode an undeclared, non-alias model id instead binds to its selected,
+> authorized inbound provider after the same authorization, adapter
+> capability, schema, and (downstream) budget/credential/admission checks.
 
 The pre-dispatch input guard defaults to `observe`. In `enforce` mode it
 rejects an estimate above the effective hard limit before admission and
@@ -1471,8 +1848,16 @@ The config file format supported by `build_config_from_file` is TOML
 - `[[models]]` — `id` (unique) and `provider` (must reference a declared
   provider);
 - `[routing]` — optional `preferred_targets`, `permitted_fallbacks`,
-  `required_features`, `context_tokens`, and `max_cost_budget`; model
-  references must name declared model ids;
+  `required_features`, `context_tokens`, `max_cost_budget`, and
+  `routing_mode` (`provider_routes` or `unified`, default `provider_routes`),
+  `direct_model_mode` (`strict` or `provider_passthrough`, default
+  `strict`, environment `LOCUS_DIRECT_MODEL_MODE`); model references must
+  name declared model ids. In
+  `provider_passthrough` mode an explicitly requested model that is
+  neither a declared alias nor a declared model id binds to its
+  selected, authorized inbound provider without a `[[models]]` entry;
+  `strict` keeps registry-only resolution. The mode is explicit only,
+  never inferred from registry population.
 - `[secrets]` — name = reference string.
 
 Unknown tables and unknown keys are rejected loudly. Precedence: a key
@@ -1575,12 +1960,18 @@ provider's route, not the whole gateway.
 > whether or not the views are enabled. Liveness is unchanged by all of this.
 >
 > HTTP ingress and provider execution use separate bounded pools. A request
-> WAITING for admission holds an ingress slot but not an execution slot, so a
-> request queued against one provider cannot starve an eligible request on
-> another provider that still has capacity. Admission granted releases the
-> ingress slot and takes an execution slot; a retry release reverses it. The
-> status surface reports both counts plus workers waiting for admission,
-> admitted in-flight streams, and admission queue depth.
+> releases its ingress slot when it enters a provider's admission queue, so a
+> full provider queue does not hold request parsing capacity. Admission
+> granted takes an execution slot; retry release returns to ingress before
+> retry admission. Ordinary and control handlers have separate bounded pools,
+> and a global parked-admission budget preserves normal handler headroom for
+> other routes. Complete liveness request lines use
+> reserved control slots; authorization remains enforced by the handlers.
+> Aggregate header deadlines bound incomplete requests. Excess connections get
+> a best-effort nonblocking HTTP 503. Accept-to-handler timing starts after
+> accept and excludes kernel backlog time, so it is not client latency. Status
+> reports handler, control, ingress and execution occupancy, admission and
+> execution waiters, overload rejections, and admitted in-flight streams.
 >
 > The authenticated status API and readiness endpoint expose the same
 > versioned operational-health snapshot. Each configured route includes its
@@ -1609,9 +2000,14 @@ model_provider = "freeinference"
 [model_providers.freeinference]
 name = "FreeInference"
 base_url = "http://127.0.0.1:18769/v1"
-env_key = "FREEINFERENCE_API_KEY"
+env_key = "LOCUS_API_KEY"
 wire_api = "responses"
 ```
+
+Set `LOCUS_API_KEY` in the Codex process environment to the Locus application
+key issued for the `codex` client. Do not put a provider key in this variable;
+Locus-issued keys use the `locus_...` format and are sent to the gateway as
+caller authentication.
 
 ### Claude Code
 
@@ -1619,6 +2015,7 @@ Set the Anthropic base URL to the gateway:
 
 ```bash
 export ANTHROPIC_BASE_URL="http://127.0.0.1:18769/anthropic"
+export ANTHROPIC_AUTH_TOKEN="<Locus application key>"
 ```
 
 ### OpenAI-compatible clients
@@ -1627,6 +2024,7 @@ Set the OpenAI base URL to the gateway:
 
 ```bash
 export OPENAI_BASE_URL="http://127.0.0.1:18769/v1"
+export OPENAI_API_KEY="<Locus application key>"
 ```
 
 ## Client identity
@@ -1797,6 +2195,18 @@ Admission behavior is tested against the live `gateway.admission.AdmissionContro
 and gateway request paths. The superseded `fi_governor.py` implementation and
 its standalone tests were archived outside this release checkout.
 
+### Hosted CI
+
+The same declared groups run in hosted CI, so CI and the local workflow
+cannot drift apart: `.github/workflows/ci.yml` runs the impact groups
+through `ops/run_impact_groups.py` (imports, security, routing, admission,
+streaming, accounting, publication, packaging) and the Go race suite. The
+candidate and endurance qualification is a SEPARATE release gate:
+`.github/workflows/release-qualification.yml` qualifies one frozen commit
+and verifies the attestation against that commit. The full-suite CI job is
+advisory while the load-sensitive failures recorded in `TASK-LEDGER.md`
+remain open.
+
 ## Reproducible packaging
 
 The gateway core is standard-library only. Every third-party import in the
@@ -1818,6 +2228,10 @@ the acceptance harness (`verify/`) nor the top-level test modules.
 `requirements-lock.txt` pins every third-party distribution to an exact
 version. There are no version ranges and no compatible-release operators, so
 a rebuild from the file resolves to the same distributions.
+
+The `packaging` impact group builds the gateway and pinned `runaway_guard`
+wheels, installs them from local wheel files with `--no-index`, runs `pip check`,
+and exercises the installed package against synthetic local fixtures.
 
 ### The runaway guard dependency
 

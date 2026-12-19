@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass, replace
-from typing import Any, Optional
+from typing import Any
 
-from gateway.runtime.context import (
-    RequestPlan, RequestResources, RuntimeGeneration, new_logical_request_id,
-)
+from gateway.runtime.context import RequestResources
 from gateway.runtime.coordinator_support import *  # shared protocol helpers
 from gateway.runtime.coordinator_support import _attempt_category
 
@@ -46,8 +42,19 @@ class CoordinatorSettlementMixin:
                 # the worker pools.  Any still-held execution slot is
                 # balanced exactly once by the terminal execution cleanup,
                 # so settlement can never block on saturated ingress.
+                #
+                # The release carries the classified gateway outcome,
+                # not a blanket success: a failed attempt settles as
+                # failed, an uncertain execution stays uncertain (never
+                # silently converted to success), and only an
+                # unclassified request falls back to the cancelled flag.
                 try:
-                    holder.release(cancelled=cancelled, transition=False)
+                    holder.release(cancelled=cancelled, transition=False,
+                                   outcome=authority_release_outcome(
+                                       getattr(log_entry,
+                                               "final_gateway_outcome",
+                                               None),
+                                       cancelled=cancelled))
                 except Exception:
                     # Terminal path: nobody will retry this holder, and
                     # its ticket is the only handle on a still-charged
@@ -77,57 +84,3 @@ class CoordinatorSettlementMixin:
                     handler, "_complete_request_log", None)
                 if complete is not None:
                     complete(log_entry)
-
-
-    def _legacy_generation(self) -> RuntimeGeneration:
-        from gateway.config import freeze_config
-
-        handler = self.handler
-        config = getattr(handler, "config", None)
-        # Pin an immutable snapshot, not the live mutable handler config:
-        # otherwise a reload mid-request mixes the new config with the
-        # old generation's components. Freeze a copy; the handler's own
-        # object is left untouched for the legacy path.
-        if config is not None:
-            try:
-                config = freeze_config(config)
-            except Exception:
-                pass
-        try:
-            from gateway.providers.base import (
-                snapshot_transport_policy_from_env as _snap_tp_legacy,
-            )
-            _legacy_tp = _snap_tp_legacy()
-            _legacy_loop = bool(getattr(
-                _legacy_tp, "allow_loopback_plaintext", False))
-            _legacy_insec = bool(getattr(
-                _legacy_tp, "allow_insecure_upstream_auth", False))
-            _legacy_reuse = bool(getattr(
-                _legacy_tp, "allow_upstream_connection_reuse", False))
-            _legacy_reuse_providers = tuple(getattr(
-                _legacy_tp, "upstream_connection_reuse_providers", ()) or ())
-        except Exception:
-            _legacy_loop = False
-            _legacy_insec = False
-            _legacy_reuse = False
-            _legacy_reuse_providers = ()
-        return RuntimeGeneration(
-            generation=getattr(config, "generation", 0) or 0,
-            config=config,
-            environments=dict(getattr(handler, "environments", {}) or {}),
-            controllers=dict(getattr(handler, "admission_controllers", {}) or {}),
-            principal_resolver=getattr(handler, "principal_resolver", None),
-            credential_manager=getattr(handler, "credential_manager", None),
-            model_router=getattr(handler, "model_router", None),
-            provider_adapter=getattr(handler, "provider_adapter", None),
-            environment_adapters=dict(
-                getattr(handler, "environment_adapters", None) or {}),
-            operational_views=getattr(handler, "operational_views", None),
-            health_service=getattr(handler, "health_service", None),
-            shared_budget=None,
-            transport_allow_loopback_plaintext=_legacy_loop,
-            transport_allow_insecure_auth=_legacy_insec,
-            transport_allow_connection_reuse=_legacy_reuse,
-            transport_connection_reuse_providers=_legacy_reuse_providers,
-            source="legacy-handler",
-        )

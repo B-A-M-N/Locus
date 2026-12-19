@@ -2,7 +2,16 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from typing import Any
+
+from gateway.providers.base import ProviderError, ProviderErrorKind
+from gateway.routing import retry_after_from_headers
+from gateway.runtime.http_precommit_stall import (
+    amend_stalled_precommit_result,
+)
+from gateway.streaming import TerminalGuardVerdict, scan_precommit_window
+from gateway.transport import OutcomeEvidence
 
 
 def settle_precommit_result(context: Any, result: Any) -> Any:
@@ -30,13 +39,8 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
     # spend stays uncertain liability, never proven non-execution.
     # Retry sees an uncommitted, explicitly rejected attempt (never
     # an ambiguous possibly-executed one) via the attached verdict.
-    from gateway.runtime.http_precommit_stall import (
-        amend_stalled_precommit_result,
-    )
-
     result = amend_stalled_precommit_result(context, result)
     try:
-        from gateway.routing import retry_after_from_headers
         state["retry_after"] = retry_after_from_headers(
             dict(getattr(result, "headers", None) or {}))
     except Exception:
@@ -57,7 +61,6 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
                 and 200 <= int(result.status or 0) < 300
                 and not bool(getattr(
                     result, "terminal_incomplete", False))):
-            from gateway.streaming import scan_precommit_window
             try:
                 terminal_event, _progress, _frames = (
                     scan_precommit_window(
@@ -66,10 +69,7 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
                 # Settle-time scan failure is CLASSIFICATION_ERROR:
                 # fail closed (never commit held bytes as success).
                 try:
-                    from gateway.streaming import (
-                        TerminalGuardVerdict as _TGV2,
-                    )
-                    verdict = _TGV2(
+                    verdict = TerminalGuardVerdict(
                         no_progress=True,
                         classification_error=True,
                         classification_error_reason=(
@@ -111,12 +111,7 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
             # AttemptResult is frozen: amend by copy. The
             # coordinator consumes the returned object.
             try:
-                import dataclasses as _dataclasses
-                from gateway.providers.base import (
-                    ProviderError, ProviderErrorKind,
-                )
-                from gateway.transport import OutcomeEvidence
-                result = _dataclasses.replace(
+                result = replace(
                     result,
                     guard_verdict=verdict,
                     error=ProviderError(
@@ -182,12 +177,9 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
             # retry policy see an incomplete stream, never a
             # recorded success.
             try:
-                from gateway.streaming import (
-                    scan_precommit_window as _scan_held,
-                )
                 for _ep in ("/v1/messages",
                             "/v1/chat/completions", ""):
-                    _term, _, _ = _scan_held(
+                    _term, _, _ = scan_precommit_window(
                         held, endpoint=_ep)
                     if _term is not None:
                         terminated_marker = True
@@ -219,10 +211,7 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
                     _ev_level = ""
             if withheld_now is None and (
                     _ev_frame_error or _ev_level == "confirmed"):
-                from gateway.streaming import (
-                    TerminalGuardVerdict as _TGV3,
-                )
-                withheld_now = _TGV3(
+                withheld_now = TerminalGuardVerdict(
                     no_progress=True,
                     classification_error=bool(_ev_frame_error),
                     classification_error_reason=(
@@ -243,19 +232,11 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
                 # fuse logic. Without this the withheld bytes would
                 # settle as a verified success.
                 try:
-                    import dataclasses as _dataclasses_eof
-                    from gateway.providers.base import (
-                        ProviderError as _PEOF,
-                        ProviderErrorKind as _PEKOF,
-                    )
-                    from gateway.transport import (
-                        OutcomeEvidence as _OEOF,
-                    )
-                    result = _dataclasses_eof.replace(
+                    result = replace(
                         result,
                         guard_verdict=withheld_now,
-                        error=_PEOF(
-                            kind=_PEKOF.UPSTREAM_OUTAGE,
+                        error=ProviderError(
+                            kind=ProviderErrorKind.UPSTREAM_OUTAGE,
                             message=(
                                 "upstream returned non-progressing "
                                 "completion (%s)" % (
@@ -264,7 +245,7 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
                                     or "no_progress")),
                             status=int(result.status or 0),
                         ),
-                        evidence=_OEOF.EXECUTED,
+                        evidence=OutcomeEvidence.EXECUTED,
                     )
                 except Exception:
                     pass
@@ -305,18 +286,7 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
                 except Exception:
                     pass
                 try:
-                    from gateway.streaming import (
-                        TerminalGuardVerdict as _TGVflush,
-                    )
-                    from gateway.providers.base import (
-                        ProviderError as _PEFlush,
-                        ProviderErrorKind as _PEKFlush,
-                    )
-                    from gateway.transport import (
-                        OutcomeEvidence as _OEFlush,
-                    )
-                    import dataclasses as _dc_flush
-                    _flush_verdict = _TGVflush(
+                    _flush_verdict = TerminalGuardVerdict(
                         no_progress=True,
                         classification_error=True,
                         classification_error_reason=_flush_reason,
@@ -326,11 +296,11 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
                     _safe_flush_reason = "".join(
                         ch for ch in str(_flush_reason or "")
                         if ch.isalnum() or ch in " _:.-")[:160]
-                    result = _dc_flush.replace(
+                    result = replace(
                         result,
                         guard_verdict=_flush_verdict,
-                        error=_PEFlush(
-                            kind=_PEKFlush.UPSTREAM_OUTAGE,
+                        error=ProviderError(
+                            kind=ProviderErrorKind.UPSTREAM_OUTAGE,
                             message=(
                                 "upstream incomplete before commit "
                                 "(%s)" % (_safe_flush_reason or
@@ -338,7 +308,7 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
                             status=int(
                                 getattr(result, "status", 0) or 0),
                         ),
-                        evidence=_OEFlush.EXECUTED,
+                        evidence=OutcomeEvidence.EXECUTED,
                         terminal_incomplete=True,
                     )
                 except Exception:
@@ -381,8 +351,7 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
                     and (_err_now is not None or _truncated)
                     and 200 <= int(result.status or 0) < 300):
                 if _flush_precommit_settle():
-                    import dataclasses as _dataclasses_intr
-                    result = _dataclasses_intr.replace(
+                    result = replace(
                         result, body=b"")
         except Exception:
             pass
@@ -390,15 +359,14 @@ def settle_precommit_result(context: Any, result: Any) -> Any:
                 and withheld_now is None
                 and state.get("withheld_guard_verdict") is None
                 and not state.get("precommit_flush_failed")):
-            import dataclasses as _dataclasses_flush
             if _flush_precommit_settle():
                 # result.body already carries these bytes:
                 # blank it so the relay branch below cannot
                 # send them twice.
-                result = _dataclasses_flush.replace(
+                result = replace(
                     result, body=b"")
                 if clean_marker and terminated_marker:
-                    result = _dataclasses_flush.replace(
+                    result = replace(
                         result, error=None,
                         terminal_incomplete=False)
     except Exception:

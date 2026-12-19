@@ -20,7 +20,7 @@ import hmac
 from collections.abc import Mapping
 from dataclasses import dataclass
 from email.message import Message
-from typing import Optional
+from typing import Any, Optional
 
 from gateway.config import (
     GATEWAY_CREDENTIAL_HEADER, LEGACY_GATEWAY_CREDENTIAL_HEADER,
@@ -31,10 +31,9 @@ from gateway.config import RouteProviderConfigError as ConfigRouteProviderError
 from gateway.config import route_provider
 from gateway.retries import classify_request_kind, kind_to_priority
 from gateway.security.authorization import (
+    EffectiveAccessPolicy,
     PERMISSION_MODEL_PREFIX,
-    allows_account_scope,
-    allows_model_scope,
-    allows_provider_scope,
+    decide_effective_access,
     scope_family_present,
 )
 from gateway.security.auth import (
@@ -43,8 +42,11 @@ from gateway.security.auth import (
     AuthorizationDenied,
     MalformedAuthenticationHeaders,
     Principal,
+    PrincipalResolverUnavailable,
     RouteProviderUnconfigured,
 )
+
+_RESOLVER_UNSET = object()
 from gateway.security.client_labels import (
     CLIENT_LABEL_PATTERN,
     MAX_CLIENT_LABEL_BYTES,
@@ -216,8 +218,60 @@ class RequestIdentity:
     """Resolves the caller and enforces the scope grants for one request.
 
     The host supplies ``config``, ``headers``, ``path``, ``route``,
-    ``principal_resolver`` and ``_ctl()``.
+    ``principal_resolver`` and ``_ctl()``. Production requests resolve the
+    principal owner from their pinned generation; the handler field is a
+    compatibility fallback for legacy fixtures.
     """
+
+    def _principal_resolver_for_request(
+            self, explicit_resolver=_RESOLVER_UNSET):
+        if explicit_resolver is not _RESOLVER_UNSET:
+            if explicit_resolver is None:
+                raise PrincipalResolverUnavailable(
+                    "the pinned runtime generation has no principal resolver")
+            return explicit_resolver
+        bindings = getattr(self, "__dict__", {})
+        generation = bindings.get("_request_generation")
+        if generation is None:
+            return self.principal_resolver
+        resolver = getattr(generation, "principal_resolver", None)
+        if resolver is None:
+            raise PrincipalResolverUnavailable(
+                "the pinned runtime generation has no principal resolver")
+        return resolver
+
+    def _is_neutral_unified_ingress(self, route=None, config=None) -> bool:
+        """Whether this request entered through the primary unified frontdoor.
+
+        Secondary ``/<environment>/v1`` paths remain environment-scoped even
+        when unified model routing is enabled. The primary ``/v1`` surface is
+        neutral: destination grants are checked against the resolved target.
+        """
+        route = route or getattr(self, "active_route", None)
+        if route is None:
+            return False
+        if config is None:
+            config = self._ctl().config
+        provider_id = str(getattr(config, "provider_id", "") or "")
+        path = str(getattr(self, "path", "") or "").split("?", 1)[0]
+        # resolve_route() uses the primary route for both unprefixed /v1 and
+        # /<primary-environment>/v1. The former is the neutral frontdoor; the
+        # latter is an explicit environment selection and must retain the
+        # early ingress-scope check. Decode conservatively to match the
+        # endpoint registry's treatment of escaped path separators.
+        try:
+            from urllib.parse import unquote
+            path = unquote(path, errors="strict")
+        except (UnicodeDecodeError, ValueError):
+            return False
+        if provider_id and (path == f"/{provider_id}"
+                            or path.startswith(f"/{provider_id}/")):
+            return False
+        return bool(
+            getattr(config, "routing_mode", "provider_routes") == "unified"
+            and getattr(route, "environment", "")
+            and getattr(route, "environment", "") == provider_id
+        )
 
     def _resolve_authenticated_credential(self, config) -> Optional[ClientCredential]:
         """Return the configured credential matching the presented secret.
@@ -234,9 +288,6 @@ class RequestIdentity:
         presented = channels.explicit_credential or channels.locus_bearer_key
         if not presented:
             return None
-        for credential in config.client_credentials:
-            if hmac.compare_digest(presented, credential.secret):
-                return credential
         self._resolved_client_key = None
         if presented.startswith("locus_"):
             try:
@@ -252,11 +303,19 @@ class RequestIdentity:
                 raise ClientKeyStoreUnavailable() from None
             if key is not None:
                 self._resolved_client_key = key
-                return ClientCredential(name=key.name, secret=presented)
+                return ClientCredential(name=key.principal_id, secret=presented)
+        for credential in config.client_credentials:
+            if hmac.compare_digest(presented, credential.secret):
+                return credential
         return None
 
 
-    def _identify_client(self) -> Principal:
+    def _identify_client(self, *, principal_resolver=_RESOLVER_UNSET,
+                         config: Any = None) -> Principal:
+        # Handler instances may process more than one keep-alive request and
+        # a generation reload can change the identity mode between them.
+        # Clear the verifier-backed key reference before resolving this call.
+        self._resolved_client_key = None
         # Resolve the effective identity policy for THIS request's environment.
         # Environment overrides (including CLIENT_IDENTITY_MODE) are applied to
         # each environment's admission controller config, not to the shared base
@@ -266,7 +325,9 @@ class RequestIdentity:
         # _ctl() resolves the active route's controller, whose config already
         # carries the merged overrides; fall back to the base config only when no
         # route is bound yet.
-        effective = self._ctl().config
+        effective = config if config is not None else self._ctl().config
+        principal_resolver = RequestIdentity._principal_resolver_for_request(
+            self, principal_resolver)
         if effective.client_identity_mode == "authenticated":
             # Throttle key is the authentication domain (environment), not
             # the guessed secret: keying by secret fingerprint would give
@@ -276,13 +337,12 @@ class RequestIdentity:
             # window decays so the throttle cannot lock out forever.
             throttle_key = "auth-env:" + str(
                 getattr(getattr(self, "route", None), "environment", ""))
-            self.principal_resolver.check_auth_throttle(throttle_key)
-            self._resolved_client_key = None
+            principal_resolver.check_auth_throttle(throttle_key)
             credential = self._resolve_authenticated_credential(effective)
             if credential is None:
                 # Never fall back to cooperative mode: that would let a caller
                 # opt out of authentication simply by omitting the credential.
-                self.principal_resolver.record_auth_failure(throttle_key)
+                principal_resolver.record_auth_failure(throttle_key)
                 raise AuthenticationFailed(
                     f"a valid gateway client credential is required when "
                     f"client_identity_mode is 'authenticated' for environment "
@@ -292,18 +352,21 @@ class RequestIdentity:
             # rotating the secret changes the id (a credential-version audit
             # trail) and the secret itself is never recorded.
             client_key = getattr(self, "_resolved_client_key", None)
-            self.principal_resolver.reset_auth_failures(throttle_key)
+            principal_resolver.reset_auth_failures(throttle_key)
             if client_key is not None:
                 active_production = getattr(
                     effective, "production_environments", ())
                 if not isinstance(active_production, (tuple, list, set, frozenset)):
                     active_production = ()
-                if (self.route.environment not in client_key.environments
+                neutral_ingress = self._is_neutral_unified_ingress(
+                    self.route, effective)
+                if (not neutral_ingress and (
+                        self.route.environment not in client_key.environments
                         or self.route.environment not in active_production
-                        or self.route.environment.lower() == "staging"):
+                        or self.route.environment.lower() == "staging")):
                     raise AuthorizationDenied(
                         "this application key is not authorized for the requested environment")
-            principal = self.principal_resolver.resolve_authenticated(
+            principal = principal_resolver.resolve_authenticated(
                 credential.name, credential_fingerprint(credential.secret)
             )
             if client_key is not None:
@@ -312,7 +375,10 @@ class RequestIdentity:
                 )
                 grant_error = application_key_grant_error(
                     effective, credential.name, client_key.environments,
-                    client_key.applications)
+                    client_key.applications,
+                    models=client_key.models,
+                    providers=client_key.providers,
+                    accounts=client_key.accounts)
                 if grant_error:
                     raise AuthorizationDenied(
                         "application key no longer has its required client grants")
@@ -328,13 +394,14 @@ class RequestIdentity:
         # a prefix into one fairness bucket. An unusable label is a client
         # error, reported before admission.
         label = _validate_client_label(explicit)
-        return self.principal_resolver.resolve_cooperative(
+        return principal_resolver.resolve_cooperative(
             label, source="client_label"
         )
 
 
     def _authorize_destination(self, principal: Principal,
-                               route: RouteContext) -> None:
+                               route: RouteContext, *,
+                               config: Any = None) -> None:
         """Enforce this principal's provider/account scope grants.
 
         A scope family with NO grants is unrestricted: a grant list describes
@@ -358,7 +425,9 @@ class RequestIdentity:
         # privilege leak. With FI_GW_ENVIRONMENT_PROVIDERS unset the route's
         # provider IS config.provider_id, so legacy behaviour is identical.
         try:
-            provider = route_provider(self.config, environment)
+            effective = (config if config is not None
+                         else self._ctl().config)
+            provider = route_provider(effective, environment)
         except ConfigRouteProviderError as exc:
             # gateway.config cannot import gateway.security, so it raises its
             # own error. Translate it here, at the boundary, into the
@@ -372,18 +441,64 @@ class RequestIdentity:
         # accepted alternative spelling of the provider (an operator thinks of
         # "which deployment" as the provider) and of the account (the
         # environment owns the credential and the rate-limit budget).
-        if not allows_provider_scope(permissions, provider, environment):
+        policy = self._effective_access_policy(
+            principal, environment=environment, config=effective)
+        decision = decide_effective_access(
+            policy, provider=provider, account=environment,
+            environment=environment,
+            provider_aliases=(environment,), account_aliases=(environment,),
+            check_model=False,
+        )
+        if not decision.allowed:
+            if not decision.principal_allowed:
+                raise AuthorizationDenied(
+                    f"provider/account destination '{environment}' is not "
+                    "permitted for this client")
             raise AuthorizationDenied(
-                f"provider '{provider}' is not permitted for this client"
+                f"provider/account destination '{environment}' is not "
+                "permitted for this client key")
+
+    def _effective_access_policy(self, principal: Principal,
+                                 environment: str = "", *,
+                                 config: Any = None):
+        """Return this request's one principal/key scope intersection."""
+        if not environment:
+            active_route = getattr(self, "active_route", None)
+            environment = str(getattr(active_route, "environment", "") or "")
+        # Some coordinator call sites authorize only the model and do not
+        # carry a route/config object (for example legacy metadata checks).
+        # The ordinary-principal compatibility policy still applies there;
+        # environment aliases are added only when the active config can bind
+        # that environment to its actual provider.
+        if config is None:
+            config = getattr(self._ctl(), "config", None)
+        provider_environment_aliases = ()
+        if environment and config is not None:
+            provider_environment_aliases = (
+                (environment, route_provider(config, environment)),)
+        client_key = getattr(self, "_resolved_client_key", None)
+        if client_key is None:
+            # Ordinary credentials retain the compatibility grant semantics:
+            # absent scope families are unrestricted.
+            return EffectiveAccessPolicy(
+                principal_permissions=principal.permissions,
+                provider_environment_aliases=provider_environment_aliases,
             )
-        if not allows_account_scope(permissions, environment):
-            raise AuthorizationDenied(
-                f"account '{environment}' is not permitted for this client"
-            )
+        return EffectiveAccessPolicy(
+            principal_permissions=principal.permissions,
+            key_providers=tuple(client_key.providers),
+            key_accounts=tuple(client_key.accounts),
+            key_environments=tuple(client_key.environments),
+            key_models=tuple(client_key.models),
+            application_key=True,
+            provider_environment_aliases=provider_environment_aliases,
+        )
 
 
     def _authorize_model(self, principal: Principal, raw_model: str,
-                         route_model: str, method: str) -> None:
+                         route_model: str, method: str, *,
+                         access_policy: Any = None,
+                         config: Any = None) -> None:
         """Enforce this principal's model-scope grants.
 
         The model a client asks for lives in the request body, so this check
@@ -411,10 +526,16 @@ class RequestIdentity:
         canonical coincide.
         """
         permissions = principal.permissions
-        # Unrestricted when the principal holds no model grant at all: the
-        # shared scope policy owns that rule, so the request path and the
-        # model router can never disagree about it.
-        if not scope_family_present(permissions, PERMISSION_MODEL_PREFIX):
+        has_principal_model_grant = scope_family_present(permissions, PERMISSION_MODEL_PREFIX)
+        policy = (access_policy if access_policy is not None else
+                  self._effective_access_policy(
+                      principal, config=config))
+        is_application_key = (
+            isinstance(policy, EffectiveAccessPolicy)
+            and policy.application_key)
+        has_key_model_restriction = (
+            is_application_key and bool(policy.key_models))
+        if not has_principal_model_grant and not has_key_model_restriction:
             return
         identifier = route_model or raw_model
         if not identifier:
@@ -425,16 +546,23 @@ class RequestIdentity:
                 "request carries no model; the provider default is not "
                 "permitted for this client"
             )
-        if allows_model_scope(permissions, identifier, raw_model):
-            return
-        raise AuthorizationDenied(
-            f"model '{identifier}' is not permitted for this client"
+        decision = decide_effective_access(
+            policy, model=identifier, model_aliases=(raw_model,),
+            check_provider=False, check_account=False,
+            check_environment=False,
         )
+        if not decision.allowed:
+            if not decision.principal_allowed:
+                raise AuthorizationDenied(
+                    f"model '{identifier}' is not permitted for this client")
+            raise AuthorizationDenied(
+                f"model '{identifier}' is not permitted for this client key")
 
 
-    def _request_priority(self, body: bytes, client: str) -> int:
+    def _request_priority(self, body: bytes, client: str, *,
+                          config: Any = None) -> int:
         """Keep P0 behind auth while assigning background work to P2."""
-        effective = self._ctl().config
+        effective = config if config is not None else self._ctl().config
         trusted = (
             effective.client_identity_mode == "authenticated"
             and client in effective.priority_clients

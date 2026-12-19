@@ -58,8 +58,11 @@ all = [
 
 [project.scripts]
 locus = "gateway.runtime.entrypoint:main"
+locus-dev = "gateway.runtime.dev_cli:main"
 fi-gateway = "gateway.runtime.entrypoint:main"
 locus-dashboard = "gateway.dashboard:main"
+locus-credential-native-host = "gateway.credentials.native_host:main"
+locus-install-credential-bridge = "gateway.credentials.bridge_install:main"
 
 [tool.setuptools]
 # Explicit package list.  A new subpackage under gateway/ must be added here
@@ -69,8 +72,10 @@ packages = [
     "gateway",
     "gateway.accounting",
     "gateway.batch",
+    "gateway.context",
     "gateway.control",
     "gateway.credentials",
+    "gateway.deployment",
     "gateway.models",
     "gateway.observability",
     "gateway.providers",
@@ -82,6 +87,7 @@ py-modules = ["locus_gateway", "fi_gateway"]
 
 [tool.setuptools.package-data]
 gateway = ["dashboard.html", "dashboard.css", "dashboard.js",
+           "dashboard_modules/*.js",
            "dashboard_fonts/*.woff2", "dashboard_fonts/LICENSE.txt"]
 
 [tool.locus]
@@ -90,3 +96,8 @@ gateway = ["dashboard.html", "dashboard.css", "dashboard.js",
 #   python3 ops/build_runaway_guard_wheel.py --source <checkout> --outdir dist
 runaway_guard-version = "0.1.0"
 runaway_guard-commit = "ee3969adc03e1ad3fae7c13876873615e42a7844"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "--strict-markers"

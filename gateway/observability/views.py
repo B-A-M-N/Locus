@@ -124,6 +124,14 @@ class OperationalViews(OperationalViewsReadMixin):
         self._active_streams: Dict[str, Dict[str, Any]] = {}
         self._recent_errors: List[Dict[str, Any]] = []
         self._cost_entries: List[Dict[str, Any]] = []
+        # Last reported Go sidecar snapshot for the separate authority
+        # projection (read via authority_view()). Pull model like every
+        # other view: the gateway reports it in; the builders never fetch.
+        # None means the authority has not reported (or reported failure)
+        # and the section renders unknown — never zero, never Python
+        # physical counters.
+        self._authority_snapshot: Any = None
+        self._authority_error: Optional[BaseException] = None
 
     # -- recording (write side, called by the gateway) ----------------------
 
@@ -376,5 +384,19 @@ class OperationalViews(OperationalViewsReadMixin):
             # state (no live reservation or cooldown lives here).
             while len(self._cost_entries) > _MAX_COST_ENTRIES:
                 self._cost_entries.pop(0)
+
+    def set_go_authority_snapshot(self, snapshot: Any = None,
+                                  error: Optional[BaseException] = None) -> None:
+        """Report the latest Go sidecar snapshot (or its failure).
+
+        Stores the snapshot for the separate ``authority_view()``
+        projection. Passing ``error`` (or neither argument) marks the
+        authority unknown; the typed error code is preserved for the
+        section's ``error`` field. Never touches the Python physical
+        counters in ``provider_health``.
+        """
+        with self._lock:
+            self._authority_snapshot = snapshot
+            self._authority_error = error
 
     # -- views (read side, independent and separately queryable) ------------

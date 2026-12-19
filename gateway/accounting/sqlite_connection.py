@@ -5,6 +5,11 @@ from gateway.accounting.ledger_support import (
     _EXCLUSIVE_HOLDERS, _EXCLUSIVE_HOLDERS_LOCK
 )
 
+from gateway.security.private_files import (
+    prepare_private_sqlite_path, secure_sqlite_companions,
+)
+
+
 class SqliteConnectionMixin:
     @staticmethod
     def _proc_start_time(pid: Any) -> Optional[str]:
@@ -70,15 +75,32 @@ class SqliteConnectionMixin:
         if in_memory or path is None or str(path) == ":memory:":
             name = ":memory:"
         else:
-            target = Path(path)
-            parent = target.parent
-            if str(parent) not in ("", "."):
-                parent.mkdir(parents=True, exist_ok=True)
-            name = str(target)
+            # Spend history is confidential: private directory/file policy
+            # (0700 new parent, 0600 file, no symlinks) before SQLite opens.
+            name = prepare_private_sqlite_path(Path(path))
+        self._in_memory = name == ":memory:"
         conn = sqlite3.connect(name, check_same_thread=False)
         self._conn = conn
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
+            # SQLite may return BUSY immediately while another connection is
+            # switching a new database into WAL, even with its busy timeout.
+            # Retry only this idempotent setup operation, within a fixed bound.
+            deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                    break
+                except sqlite3.OperationalError as exc:
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    busy = ((code & 0xff) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                            if code is not None else str(exc) in {
+                                "database is locked", "database table is locked"})
+                    if not busy:
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    time.sleep(min(0.02, remaining))
             conn.execute(self._SCHEMA)
             conn.execute(self._LIFECYCLE_SCHEMA)
             conn.execute(
@@ -114,6 +136,8 @@ class SqliteConnectionMixin:
                 "CREATE INDEX IF NOT EXISTS lifecycle_client_created "
                 "ON attempt_lifecycle(client_identity, created_at)")
             conn.commit()
+            if name != ":memory:":
+                secure_sqlite_companions(name)
             if exclusive and name != ":memory:":
                 self._claim_exclusive_locked(name)
         except Exception:
@@ -312,6 +336,33 @@ class SqliteConnectionMixin:
                 "lock_wait_max_s": self._lock_wait_max_s,
                 "operations": ops,
             }
+
+
+    def durability_health(self) -> Dict[str, str]:
+        """Boundedly verify the configured SQLite durability posture.
+
+        This is a content-free connection/configuration probe. It does not
+        scan ledger rows or claim that storage hardware cannot lose data.
+        """
+        if getattr(self, "_in_memory", False):
+            return {"state": "NOT_CONFIGURED", "evidence": "sqlite_memory"}
+        try:
+            with self._timed("durability_health"):
+                self._ensure_open()
+                assert self._conn is not None
+                journal = self._conn.execute("PRAGMA journal_mode").fetchone()
+                synchronous = self._conn.execute("PRAGMA synchronous").fetchone()
+                readable = self._conn.execute(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'spend_entries' "
+                    "LIMIT 1").fetchone()
+                if (not journal or str(journal[0]).lower() != "wal"
+                        or not synchronous or int(synchronous[0]) < 2
+                        or not readable or not isinstance(readable[0], str)):
+                    return {"state": "FAIL", "evidence": "sqlite_posture_invalid"}
+        except Exception:
+            return {"state": "FAIL", "evidence": "sqlite_probe_failed"}
+        return {"state": "PASS", "evidence": "sqlite_wal_full_sync_readable"}
 
 
     def _ensure_open(self) -> None:

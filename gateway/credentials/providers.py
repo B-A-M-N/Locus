@@ -47,6 +47,7 @@ class ValidationOutcome:
     performed: bool
     ok: bool
     detail: str
+    classification: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -112,6 +113,17 @@ class ProviderCredentialAdapter:
         """Whether credentials can be validated via the provider's API."""
         return False
 
+    # Stable capability vocabulary for status/control surfaces. The
+    # supports_* methods remain for existing transaction callers.
+    def can_create(self) -> bool:
+        return self.supports_create()
+
+    def can_revoke(self) -> bool:
+        return self.supports_revoke()
+
+    def can_validate(self) -> bool:
+        return self.supports_validate()
+
     def validate(
         self, record: CredentialRecord, secret: SecretValue | None
     ) -> ValidationOutcome:
@@ -140,6 +152,191 @@ class UnsupportedProviderAdapter(ProviderCredentialAdapter):
 
     def __init__(self, provider_id: str = "unknown") -> None:
         self.provider_id = provider_id
+
+
+class OpenRouterCredentialAdapter(ProviderCredentialAdapter):
+    """OpenRouter key validation through its authenticated metadata endpoint.
+
+    This is credential management, not inference: it sends one bounded GET
+    to OpenRouter's current-key endpoint and never invokes a model. OpenRouter
+    exposes key administration endpoints, but those require a separate
+    management key and this adapter holds only the candidate/serving key. It
+    must not infer management authority from an ordinary key.
+    """
+
+    provider_id = "openrouter"
+    VALIDATION_URL = "https://openrouter.ai/api/v1/key"
+
+    def __init__(self, transport=None) -> None:
+        if transport is None:
+            from gateway.providers.openrouter import OpenRouterAdapter
+            transport = OpenRouterAdapter()
+        self._transport = transport
+
+    def supports_validate(self) -> bool:
+        return True
+
+    def validate(self, record, secret) -> ValidationOutcome:
+        if secret is None:
+            return ValidationOutcome(
+                True, False, "credential secret is unavailable",
+                "invalid_credentials")
+        from gateway.providers.types import ProviderRequest
+
+        request = ProviderRequest(
+            method="GET",
+            url=self.VALIDATION_URL,
+            headers={"Authorization": f"Bearer {secret.reveal()}",
+                     "Accept": "application/json"},
+            body=b"",
+        )
+        try:
+            execution = self._transport.send(request, timeout=10.0)
+            response = execution.response
+            if response is None:
+                return ValidationOutcome(
+                    True, False, "provider returned no validation response",
+                    "protocol_error")
+            status = int(response.status)
+            if response.stream is not None:
+                try:
+                    # The body is intentionally not parsed or retained. A
+                    # bounded read also ensures the provider response is
+                    # closed through the adapter's normal transport path.
+                    response.stream.read(4096)
+                finally:
+                    close = getattr(response.stream, "close", None)
+                    if callable(close):
+                        close()
+            if status == 200:
+                return ValidationOutcome(
+                    True, True, "provider confirmed credential validity",
+                    "valid")
+            if status in (401, 403):
+                return ValidationOutcome(
+                    True, False, "provider rejected the credential",
+                    "invalid_credentials")
+            if status == 429:
+                return ValidationOutcome(
+                    True, False, "provider validation was rate limited",
+                    "rate_limited")
+            if status >= 500:
+                return ValidationOutcome(
+                    True, False, "provider validation service is unavailable",
+                    "provider_unavailable")
+            return ValidationOutcome(
+                True, False, "provider returned an unexpected validation status",
+                "protocol_error")
+        except Exception as exc:
+            # Never propagate exception text: URL/header details can include
+            # sensitive transport context. Classification remains typed.
+            import urllib.error
+            if isinstance(exc, (TimeoutError, urllib.error.URLError, OSError)):
+                return ValidationOutcome(
+                    True, False, "provider validation transport failed",
+                    "provider_unavailable")
+            return ValidationOutcome(
+                True, False, "provider validation failed unexpectedly",
+                "protocol_error")
+
+
+class OpenCodeCredentialAdapter(ProviderCredentialAdapter):
+    """Validate an OpenCode credential through its model catalog endpoint.
+
+    This is a bounded metadata request, not inference. A successful catalog
+    response confirms that the credential is accepted for catalog access; it
+    does not prove that a particular model is entitled or executable.
+    """
+
+    _CATALOG_URLS = {
+        "opencode_zen": "https://opencode.ai/inference/v1/models",
+        "opencode_go": "https://opencode.ai/inference/go/v1/models",
+    }
+
+    def __init__(self, provider_id: str, transport=None) -> None:
+        if provider_id not in self._CATALOG_URLS:
+            raise ValueError("unsupported OpenCode provider identity")
+        self.provider_id = provider_id
+        if transport is None:
+            from gateway.providers.registry import create
+            transport = create(provider_id)
+        self._transport = transport
+
+    def supports_validate(self) -> bool:
+        return True
+
+    def validate(self, record, secret) -> ValidationOutcome:
+        if secret is None:
+            return ValidationOutcome(
+                True, False, "credential secret is unavailable",
+                "invalid_credentials")
+        from gateway.providers.types import ProviderRequest
+
+        request = ProviderRequest(
+            method="GET",
+            url=self._CATALOG_URLS[self.provider_id],
+            headers={"Authorization": f"Bearer {secret.reveal()}",
+                     "Accept": "application/json"},
+            body=b"",
+        )
+        try:
+            execution = self._transport.send(request, timeout=10.0)
+            response = execution.response
+            if response is None:
+                return ValidationOutcome(
+                    True, False, "provider returned no validation response",
+                    "protocol_error")
+            status = int(response.status)
+            if response.stream is not None:
+                try:
+                    response.stream.read(4096)
+                finally:
+                    close = getattr(response.stream, "close", None)
+                    if callable(close):
+                        close()
+            if status == 200:
+                return ValidationOutcome(
+                    True, True,
+                    "OpenCode accepted the credential for model catalog access",
+                    "valid")
+            if status == 401:
+                return ValidationOutcome(
+                    True, False, "OpenCode rejected the credential",
+                    "invalid_credentials")
+            if status == 403:
+                return ValidationOutcome(
+                    True, False,
+                    "OpenCode denied model catalog access; model entitlement remains unverified",
+                    "forbidden_or_unentitled")
+            if status == 429:
+                return ValidationOutcome(
+                    True, False, "OpenCode credential validation was rate limited",
+                    "rate_limited")
+            if status >= 500:
+                return ValidationOutcome(
+                    True, False, "OpenCode validation service is unavailable",
+                    "provider_unavailable")
+            return ValidationOutcome(
+                True, False, "OpenCode returned an unexpected validation status",
+                "protocol_error")
+        except Exception as exc:
+            import urllib.error
+            if isinstance(exc, (TimeoutError, urllib.error.URLError, OSError)):
+                return ValidationOutcome(
+                    True, False, "OpenCode validation transport failed",
+                    "provider_unavailable")
+            return ValidationOutcome(
+                True, False, "OpenCode validation failed unexpectedly",
+                "protocol_error")
+
+
+def build_provider_credential_registry() -> ProviderRegistry:
+    """Compose the credential-management adapters registered at runtime."""
+    registry = ProviderRegistry()
+    registry.register_adapter(OpenRouterCredentialAdapter())
+    registry.register_adapter(OpenCodeCredentialAdapter("opencode_go"))
+    registry.register_adapter(OpenCodeCredentialAdapter("opencode_zen"))
+    return registry
 
 
 class ProviderRegistry:

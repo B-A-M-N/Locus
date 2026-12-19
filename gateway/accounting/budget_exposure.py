@@ -40,6 +40,10 @@ class BudgetExposureMixin:
         for hold in self._holds:
             if hold.released:
                 continue
+            if query.is_batch is not None:
+                is_hold_batch = bool(getattr(hold, "is_batch", False) or str(getattr(hold, "reservation_id", "")).startswith("res-batch") or str(getattr(hold, "attempt_id", "")).startswith("batch-"))
+                if query.is_batch != is_hold_batch:
+                    continue
             if (
                 query.client_identity is not None
                 and hold.client_identity != query.client_identity
@@ -59,6 +63,10 @@ class BudgetExposureMixin:
             if hold_start < end and start < hold_end:
                 total += hold.amount
         for liability in self._liabilities:
+            if query.is_batch is not None:
+                is_liab_batch = bool(getattr(liability, "is_batch", False) or str(getattr(liability, "attempt_id", "")).startswith("batch-"))
+                if query.is_batch != is_liab_batch:
+                    continue
             if (
                 query.client_identity is not None
                 and liability.client_identity != query.client_identity
@@ -95,6 +103,10 @@ class BudgetExposureMixin:
                     # The in-memory liability above already counts
                     # this exposure; the row is its crash-backup.
                     continue
+                if query.is_batch is not None:
+                    is_row_batch = bool(str(row.get("attempt_id") or "").startswith("batch-") or row.get("is_batch"))
+                    if query.is_batch != is_row_batch:
+                        continue
                 if (
                     query.client_identity is not None
                     and row.get("client_identity")
@@ -146,6 +158,10 @@ class BudgetExposureMixin:
         for row in outstanding():
             if not row.get("unquantified"):
                 continue
+            if query.is_batch is not None:
+                is_row_batch = bool(str(row.get("attempt_id") or "").startswith("batch-") or row.get("is_batch"))
+                if query.is_batch != is_row_batch:
+                    continue
             if (
                 query.client_identity is not None
                 and row.get("client_identity")

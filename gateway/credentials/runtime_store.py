@@ -7,8 +7,10 @@ import stat
 from pathlib import Path
 
 from gateway.credentials.manager import CredentialManager
+from gateway.credentials.providers import build_provider_credential_registry
 from gateway.credentials.store import open_credential_store
 from gateway.environment import gateway_env
+from gateway.state_paths import locus_state_paths, state_dir_is_configured
 
 
 ENABLE_ENV = "LOCUS_CREDENTIAL_MANAGER"
@@ -23,10 +25,11 @@ def _enabled(value: str) -> bool:
 
 def _default_store_directory() -> Path:
     """Use Locus state by default, preserving an existing FI store in place."""
-    legacy = Path.home() / ".local" / "state" / "fi-gateway" / "credentials"
-    if legacy.exists():
-        return legacy
-    return Path.home() / ".local" / "state" / "locus" / "credentials"
+    if not state_dir_is_configured():
+        legacy = Path.home() / ".local" / "state" / "fi-gateway" / "credentials"
+        if legacy.exists():
+            return legacy
+    return locus_state_paths().state_dir / "credentials"
 
 
 def _configured_settings_key() -> tuple | None:
@@ -85,16 +88,10 @@ def credential_manager_from_env(previous: CredentialManager | None = None):
     if backend in ("plaintext-file", "memory"):
         raise ValueError("the gateway runtime requires a durable, non-plaintext credential backend")
 
+    # The metadata database's ownership rule belongs to the store that
+    # opens it (gateway/credentials/store.py), so every path that opens
+    # it gets the rule; this path only owns the DIRECTORY check above.
     metadata_path = directory / "credentials.sqlite3"
-    try:
-        metadata_info = metadata_path.lstat()
-    except FileNotFoundError:
-        metadata_info = None
-    if metadata_info is not None:
-        if (not stat.S_ISREG(metadata_info.st_mode)
-                or metadata_info.st_uid != os.geteuid()):
-            raise ValueError("credential metadata database must be a recipient-owned regular file")
-        os.chmod(metadata_path, 0o600)
 
     # No os.umask() here: the process umask is global and mutating it
     # races every other thread. Permissions are enforced explicitly with
@@ -108,7 +105,8 @@ def credential_manager_from_env(previous: CredentialManager | None = None):
     )
     if metadata_path.exists():
         os.chmod(metadata_path, 0o600)
-    manager = CredentialManager(store)
+    manager = CredentialManager(
+        store, providers=build_provider_credential_registry())
     # Stamp the effective settings so a later reload can tell a stale
     # manager from a current one (C2-03).
     manager.gateway_settings_key = _configured_settings_key()

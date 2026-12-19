@@ -28,6 +28,16 @@ MAX_GATEWAY_QUEUE_WAIT_SECONDS = (
 )
 
 
+@dataclass(frozen=True)
+class ProviderBatchProfile:
+    """Per-provider dynamic batch throughput optimization knobs."""
+    max_active_jobs: Optional[int] = None
+    max_background_inflight: Optional[int] = None
+    foreground_reserve: Optional[int] = None
+    max_requests_per_batch: Optional[int] = None
+    max_payload_bytes: Optional[int] = None
+
+
 @dataclass
 class GatewayConfig:
     """Gateway settings read from canonical LOCUS_* variables."""
@@ -89,6 +99,10 @@ class GatewayConfig:
     #: its label. A missing or invalid credential is rejected rather than falling
     #: back to cooperative mode.
     client_identity_mode: str = "cooperative"
+    #: Application-key issuance policy. All modes use the same identity and
+    #: authorization path; this controls whether keys inherit full principal
+    #: grants, isolate one provider, or add per-key restrictions.
+    client_key_mode: str = "hybrid"
     #: Compatibility preserves the existing local identity policy. Hardened
     #: requires authenticated clients and explicit provider/account/model
     #: grants on every configured credential.
@@ -97,6 +111,9 @@ class GatewayConfig:
     #: cannot validate keys is denied unless this explicit operator policy is
     #: enabled. Compatibility profile retains the historical honest warning.
     allow_unverified_credential_rotation: bool = False
+    #: Durable operator policy keyed by provider/account, provider/*, or
+    #: default. Parsing and lifecycle semantics live in rotation_policy.py.
+    credential_rotation_policies: Dict[str, Mapping[str, Any]] = field(default_factory=dict)
     #: Operator-managed ``name:secret`` pairs, separate from the FreeInference upstream key.
     #: Never logged, and stripped before forwarding upstream.
     client_credentials: Tuple[ClientCredential, ...] = ()
@@ -104,6 +121,10 @@ class GatewayConfig:
     #: Empty disables Locus key issuance; configured keys authenticate through
     #: the same principal resolver as static client credentials.
     client_key_store_path: str = ""
+    #: Optional application-key expiry lifecycle. New keys are marked due at
+    #: expires_at - renew_before; plaintext is still delivered once only.
+    client_key_max_age_seconds: Optional[int] = None
+    client_key_renew_before_seconds: int = 0
     #: Explicit production environment inventory for application-key scopes.
     #: Empty is fail-closed when client key management is enabled.
     production_environments: Tuple[str, ...] = ()
@@ -117,6 +138,13 @@ class GatewayConfig:
     #: Format: ``name:key=value,key=value``. Values are numeric; zero or an
     #: absent key means unlimited.
     client_quotas: Dict[str, Dict[str, float]] = field(default_factory=dict)
+    #: Operator-owned physical concurrency limits for exact provider/account
+    #: scopes. This is distinct from client quotas and provider entitlements.
+    #: Configured by LOCUS_ACCOUNT_CAPACITY_LIMITS JSON or repeated TOML
+    #: ``[[account_capacity_limits]]`` records. Records use
+    #: ``{provider, account, max_concurrent_requests}``; absence means no
+    #: configured account ceiling, not a verified unlimited allowance.
+    account_capacity_limits: Tuple[Mapping[str, Any], ...] = ()
     #: Per-provider concurrency caps, parsed from ``LOCUS_PROVIDER_LIMITS``.
     #: Format: ``name=int``. Zero or an absent provider means tracked but
     #: not independently limited. Each upstream gets its own enforceable
@@ -134,6 +162,23 @@ class GatewayConfig:
     #: Declarative router policy compiled with the model catalog. Empty by
     #: default so existing deployments keep their historical routing order.
     routing_policy: Mapping[str, Any] = field(default_factory=dict)
+    #: ``provider_routes`` binds an inbound environment to its provider route;
+    #: ``unified`` treats /v1 as a neutral frontdoor and relies on the exact
+    #: model registry target plus caller authorization for provider selection.
+    routing_mode: str = "provider_routes"
+    #: Optional deployment contract. ``service`` keeps the listener private and
+    #: requires a separately authenticated TLS ingress allowlist.
+    deployment_profile: str = "local"
+    external_ingress_url: str = ""
+    external_ingress_authentication: str = ""
+    external_ingress_public_routes: Tuple[str, ...] = ()
+    #: Explicit-model routing mode. ``strict`` keeps the historical
+    #: registry-only behavior: an explicitly named model must be declared
+    #: in ``[[models]]``. ``provider_passthrough`` lets an explicitly named
+    #: model that is NOT a declared alias and NOT in the registry bind to
+    #: its selected, authorized inbound provider without a ``[[models]]``
+    #: declaration. Never inferred from registry population; explicit only.
+    direct_model_mode: str = "strict"
     #: The status credential. Excluded from ``repr()``/``str()`` for the same
     #: reason as :attr:`ClientCredential.secret`: the configuration object is
     #: printed in diagnostics and must not carry the credential.
@@ -177,6 +222,35 @@ class GatewayConfig:
     #: Per-provider batch allow/deny grants keyed by provider name. A ``"deny"``
     #: rejects submissions against that provider; ``"allow"``/absent permit it.
     batch_provider_permissions: Dict[str, str] = field(default_factory=dict)
+    #: Operator allowlist of providers permitted to use native batch
+    #: delegation. Capability (FEATURE_NATIVE_BATCH) alone never activates
+    #: native traffic: ``provider_default`` resolves native only when the
+    #: provider both declares it AND appears here. Empty (default) means
+    #: native is never auto-selected and explicit native fails closed.
+    batch_native_providers: Tuple[str, ...] = ()
+    #: Total serialized payload cap in bytes for one batch job's staged
+    #: requests (not only per-request). Zero/negative is invalid when
+    #: batch is enabled; staging is bounded by construction.
+    batch_max_total_payload_bytes: int = 16 * 1024 * 1024
+    #: Seconds a staged payload is retained for restart resume before it
+    #: expires and is deleted. Must be positive when batch is enabled.
+    batch_staging_retention_seconds: float = 86400.0
+    #: Opt-in foreground headroom reservation for native batch submission.
+    #: Disabled by default; when enabled, native submission is refused
+    #: unless a foreground admission slot is provably free (see
+    #: gateway.batch.headroom). Background/gateway-managed work is
+    #: unaffected.
+    batch_foreground_headroom_enabled: bool = False
+    #: Admission slots kept free for foreground traffic when headroom is
+    #: enabled. Must be a positive int when headroom is enabled.
+    batch_foreground_headroom_reserve: int = 1
+    #: Per-provider batch profile configurations (throughput, inflight, reserves, batch limits).
+    batch_provider_profiles: Dict[str, ProviderBatchProfile] = field(default_factory=dict)
+    #: Native batch supervisor configuration
+    batch_supervisor_max_concurrent_polls: int = 10
+    batch_supervisor_base_backoff_seconds: float = 1.0
+    batch_supervisor_max_backoff_seconds: float = 60.0
+    batch_supervisor_scan_interval_seconds: float = 5.0
 
     # --- 429 cooldown ---
     cooldown_base_seconds: float = 5.0
@@ -200,6 +274,13 @@ class GatewayConfig:
     circuit_breaker_max_open_cycles: int = 3
 
     # --- Adaptive backpressure ---
+    adaptive_capacity_mode: str = "shadow"
+    #: Physical admission authority selected for this installed generation.
+    #: None preserves environment selection for explicitly constructed legacy
+    #: configs; environment-built configs always snapshot a concrete value.
+    capacity_authority_mode: Optional[str] = None
+    max_concurrent_background: Optional[int] = None
+    foreground_reserve: Optional[int] = None
     adaptive_probe_concurrency: int = 1
     adaptive_recovery_step: int = 1
     adaptive_recovery_interval_seconds: float = 5.0
@@ -212,6 +293,11 @@ class GatewayConfig:
     latency_baseline_window: int = 32
     latency_baseline_min_samples: int = 8
     latency_contraction_ratio: float = 2.0
+    #: Per-model override for latency contraction ratio, parsed from
+    #: LOCUS_LATENCY_RATIO_PER_MODEL as model=ratio pairs. Models absent
+    #: from the map use latency_contraction_ratio. Keys are canonical
+    #: model ids (as resolved by canonical_model_id); values must be > 0.
+    latency_contraction_ratio_by_model: Dict[str, float] = field(default_factory=dict)
     #: Minimum seconds between latency-triggered contractions of one model.
     #: Without a hold-down, a heavy-tailed latency distribution re-triggers the
     #: contraction on nearly every completion and the limit cannot settle.
@@ -343,7 +429,23 @@ class GatewayConfig:
     # --- Logging ---
     log_file: str = ""
     log_enabled: bool = True
+    log_retention_days: int = 14
+    log_max_bytes: int = 0
     allow_insecure_upstream_auth: bool = False
+
+    # --- Transport backend (LOC-R26) ---
+    #: Generation-pinned transport backend: ``python`` (default), ``vector``, or ``shadow``.
+    transport_backend: str = "python"
+    vector_transport_socket: str = ""
+    vector_transport_expected_uid: Optional[int] = None
+
+    # --- Cache optimization & preservation (LOC-R29 / R30-006 / R32-013) ---
+    #: Rollout mode: ``disabled``, ``observe`` (default), ``advisory``, or ``active``.
+    cache_optimization_mode: str = "observe"
+    cache_optimization_objective: str = "balanced"
+    cache_preservation_enabled: bool = False
+    #: Typed model-specific adaptive operating envelopes keyed by canonical target_key.
+    adaptive_target_profiles: Dict[str, Any] = field(default_factory=dict)
 
     # --- Configuration generation ---
     #: Opaque, monotonically increasing identifier of the configuration
@@ -417,7 +519,7 @@ def freeze_config(config: GatewayConfig) -> FrozenGatewayConfig:
     """
     from types import MappingProxyType
 
-    def _freeze(value):
+    def _freeze(value: Any) -> Any:
         if isinstance(value, Mapping):
             return MappingProxyType(
                 {key: _freeze(item) for key, item in value.items()})
@@ -502,12 +604,21 @@ def active_generation_config(handler) -> GatewayConfig:
     """The ACTIVE configuration generation for `handler` (module helper).
 
     Shared by the control-plane handlers and ``GatewayHandler._active_config``.
-    Module-level (attribute-based, not method-based) so test doubles that
-    invoke the control-plane handlers without the full class API resolve the
-    same semantics: the ConfigManager's current snapshot when the reload
-    opt-in is configured, otherwise the handler's own ``config``.
+    A serving application owns the active generation; the handler manager is
+    consulted only for startup/CLI calls before serving and direct legacy
+    fixtures. Module-level (attribute-based, not method-based) so test doubles
+    that invoke control-plane handlers without the full class API resolve the
+    same semantics.
     """
-    manager = getattr(handler, "config_manager", None)
+    application = getattr(
+        getattr(handler, "server", None), "application", None)
+    generation = getattr(application, "generation", None)
+    config = getattr(generation, "config", None)
+    if config is not None:
+        return config
+    runtime = getattr(application, "runtime", None)
+    manager = (getattr(runtime, "manager", None) if runtime is not None
+               else getattr(handler, "config_manager", None))
     if manager is not None:
         try:
             return manager.snapshot.config
@@ -545,7 +656,7 @@ from gateway.config_clients import (
     GATEWAY_STATUS_HEADER, LEGACY_GATEWAY_STATUS_HEADER, ClientCredential,
     _is_known_permission, _permission_token_error, _valid_client_name,
     parse_client_credentials, parse_client_permissions, parse_client_quotas,
-    parse_provider_limits,
+    parse_latency_ratio_per_model, parse_provider_limits,
 )
 
 # Route topology and request-path selection are separated from the config model.

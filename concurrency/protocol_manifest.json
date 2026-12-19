@@ -1,0 +1,102 @@
+{
+  "_comment": "Canonical wire contract shared by the Go sidecar and the Python client. concurrency/protocol_manifest_test.go asserts the Go constants against this file; verify/check_protocol_conformance.py asserts the Python owner (gateway/runtime/go_protocol.py) against it. Change the Go source first, then this file, then the Python owner.",
+  "protocol_version": 1,
+  "supported_versions": [
+    1
+  ],
+  "max_frame_bytes": 65536,
+  "max_requests_per_conn": 4096,
+  "limits": {
+    "max_id_length": 128,
+    "max_idempotency_key_length": 256,
+    "max_reason_length": 256,
+    "max_drain_message_length": 512,
+    "max_priority": 7
+  },
+  "ops": {
+    "acquire": "Acquire",
+    "activatepolicy": "ActivatePolicy",
+    "cancelpending": "CancelPending",
+    "claimrecovery": "ClaimRecovery",
+    "getcapacity": "GetCapacity",
+    "gethealth": "GetHealth",
+    "getqueuestate": "GetQueueState",
+    "observe": "ObserveAttempt",
+    "observeop": "ObserveOp",
+    "observeticket": "ObserveTicket",
+    "preparepolicy": "PreparePolicy",
+    "previewacquire": "PreviewAcquire",
+    "publishpolicy": "PublishPolicy",
+    "reconcile": "Reconcile",
+    "recoverauthority": "RecoverAuthority",
+    "release": "Release",
+    "renewlease": "RenewLease",
+    "resolve": "ResolveReservation",
+    "setdrain": "SetDrain",
+    "updategen": "UpdateGeneration",
+    "waitgrant": "WaitGrant"
+  },
+  "op_statuses": {
+    "granted": "granted",
+    "notcommitted": "not_committed",
+    "settled": "settled",
+    "unknown": "unknown"
+  },
+  "vocabularies": {
+    "workload_classes": {
+      "WorkloadBackground": "background",
+      "WorkloadForeground": "foreground"
+    },
+    "attempt_kinds": {
+      "AttemptInitial": "initial",
+      "AttemptRetry": "retry"
+    },
+    "decisions": {
+      "DecisionAdmitted": "admitted",
+      "DecisionQueued": "queued",
+      "DecisionRejected": "rejected"
+    },
+    "grant_verdicts": {
+      "GrantCancelled": "cancelled",
+      "GrantExpired": "expired",
+      "GrantGranted": "granted",
+      "GrantPending": "queued",
+      "GrantUnavailable": "authority_unavailable"
+    },
+    "outcomes": {
+      "OutcomeCancelled": "cancelled",
+      "OutcomeFailed": "failed",
+      "OutcomeSucceeded": "succeeded",
+      "OutcomeUncertain": "uncertain"
+    },
+    "error_codes": {
+      "ErrAlreadyGranted": "ALREADY_GRANTED",
+      "ErrAlreadyReleased": "ALREADY_RELEASED",
+      "ErrAuthorityUnavailable": "AUTHORITY_UNAVAILABLE",
+      "ErrBadFrame": "BAD_FRAME",
+      "ErrCapacity": "CAPACITY_EXHAUSTED",
+      "ErrDeadlineExceeded": "DEADLINE_EXCEEDED",
+      "ErrDraining": "DRAINING",
+      "ErrInvalidRequest": "INVALID_REQUEST",
+      "ErrNotFound": "NOT_FOUND",
+      "ErrOpIndexFull": "OP_INDEX_FULL",
+      "ErrOversize": "OVERSIZE_MESSAGE",
+      "ErrOwnershipUnavailable": "OWNERSHIP_UNAVAILABLE",
+      "ErrPeerDenied": "PEER_DENIED",
+      "ErrQueueFull": "QUEUE_FULL",
+      "ErrRecoveryPending": "RECOVERY_PENDING",
+      "ErrReserve": "FOREGROUND_RESERVE",
+      "ErrRetryBudget": "RETRY_BUDGET_EXHAUSTED",
+      "ErrStaleEpoch": "STALE_EPOCH",
+      "ErrStaleGeneration": "STALE_GENERATION",
+      "ErrUnsupportedVersion": "UNSUPPORTED_VERSION"
+    },
+    "ticket_states": [
+      "queued",
+      "granted",
+      "cancelled",
+      "expired",
+      "unknown"
+    ]
+  }
+}

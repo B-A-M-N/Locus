@@ -13,20 +13,26 @@ def build_reload_candidate(previous_key: str, startup_source: Any) -> Any:
     return build(previous_key, startup_source)
 
 
-def reload_config(handler: Any):
+def reload_config(handler: Any, *, runtime: Any = None):
     """Prepare, install, and publish one reload generation atomically."""
-    manager = handler.config_manager
+    explicit_runtime = runtime is not None
+    manager = (getattr(runtime, "manager", None) if runtime is not None
+               else getattr(handler, "config_manager", None))
     if manager is None:
         return None
+    startup_source = (
+        getattr(runtime, "startup_source", None)
+        if explicit_runtime
+        else getattr(handler, "startup_config_source", None))
     previous = manager.generation
     previous_key = manager.snapshot.config.status_api_key
     candidate = build_reload_candidate(
-        previous_key, getattr(handler, "startup_config_source", None))
+        previous_key, startup_source)
 
     from gateway.runtime.composition import (
         adopt_handler_runtime, publish_runtime_to_handler,
     )
-    runtime = getattr(handler, "runtime", None)
+    runtime = runtime or getattr(handler, "runtime", None)
     if runtime is None or getattr(runtime, "manager", None) is not manager:
         runtime = adopt_handler_runtime(
             handler, manager, getattr(handler, "operational_audit_log", None))
@@ -43,10 +49,16 @@ def reload_config(handler: Any):
     installed = runtime.install_generation(prepared, expected=previous)
     new_generation = installed.generation
     publish_runtime_to_handler(runtime, handler)
-    audit_log = getattr(handler, "operational_audit_log", None)
+
+    from gateway.runtime.batch_lifecycle import refresh_batch_supervisor
+    refresh_batch_supervisor(runtime, handler)
+
+    audit_log = getattr(runtime, "audit_log", None)
+    if not explicit_runtime and audit_log is None:
+        audit_log = getattr(handler, "operational_audit_log", None)
     if audit_log is not None:
         try:
-            source = (getattr(handler, "startup_config_source", None) or {})
+            source = startup_source or {}
             audit_log.record_configuration_change(
                 actor="sighup", target="gateway.config",
                 detail={

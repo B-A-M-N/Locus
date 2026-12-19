@@ -82,8 +82,13 @@ class SharedAdmissionIndexMixin:
         return _bounded_model_state_key(model or "__unknown__")
 
     @staticmethod
-    def _account_key(account: str) -> str:
-        return _bounded_budget_identity_key(account or "__no_account__")
+    def _account_key(provider: str, account: str) -> str:
+        """Render the exact provider/account scope used by Go policy."""
+        from gateway.runtime.go_protocol import scope_key
+
+        raw_scope = scope_key(
+            provider or "__unknown__", account or "__no_account__")
+        return _bounded_budget_identity_key(raw_scope)
 
     @classmethod
     def _credential_key(cls, provider: str, account: str,
@@ -91,7 +96,8 @@ class SharedAdmissionIndexMixin:
         """Bounded credential scope; logical ID deliberately omits version."""
         return cls._SCOPE_SEP.join((
             cls._scoped_segment(cls._provider_key(provider)),
-            cls._scoped_segment(cls._account_key(account)),
+            cls._scoped_segment(
+                _bounded_budget_identity_key(account or "__no_account__")),
             cls._scoped_segment(_bounded_budget_identity_key(
                 credential or "__unknown_credential__")),
         ))
@@ -127,7 +133,8 @@ class SharedAdmissionIndexMixin:
         """
         return cls._SCOPE_SEP.join((
             cls._scoped_segment(cls._provider_key(provider)),
-            cls._scoped_segment(cls._account_key(account)),
+            cls._scoped_segment(
+                _bounded_budget_identity_key(account or "__no_account__")),
             cls._scoped_segment(cls._model_key(model)),
         ))
 

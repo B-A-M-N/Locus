@@ -18,6 +18,7 @@ class BudgetCheckMixin:
         account: Optional[str] = None,
         route_id: Optional[str] = None,
         projected_cost: Decimal = Decimal("0"),
+        is_batch: bool = False,
         at: Optional[datetime] = None,
     ) -> BudgetDecision:
         """Evaluate every applicable limit; DENY on the first breach.
@@ -34,7 +35,7 @@ class BudgetCheckMixin:
         projected_amount = Decimal(projected_cost)
         best_allow: Optional[BudgetDecision] = None
         with self._lock:
-            for lim in self._limits_for(client_identity, provider, account):
+            for lim in self._limits_for(client_identity, provider, account, is_batch=is_batch):
                 query = self._query_for(lim)
                 start, end = period_bounds(lim.period, at_dt)
                 if self._deny_unquantified and self._has_unquantified(

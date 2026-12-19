@@ -158,6 +158,21 @@ def _compile_spend_limits(config: Any, ledger: Any) -> list:
             raise RuntimeError(
                 "LOCUS_GLOBAL_DAILY_SPEND_USD must be non-negative")
         limits.append(_Limit(BudgetScope.GLOBAL, BudgetPeriod.DAILY, cap))
+    batch_budget = getattr(config, "batch_budget_usd", 0.0)
+    if not batch_budget:
+        raw_batch = _gateway_setting("BATCH_BUDGET_USD").strip()
+        if raw_batch:
+            try:
+                batch_budget = float(raw_batch)
+            except Exception:
+                pass
+    if batch_budget and batch_budget > 0:
+        limits.append(_Limit(
+            BudgetScope.BATCH,
+            BudgetPeriod.DAILY,
+            Decimal(str(batch_budget)),
+            is_batch=True,
+        ))
     return limits
 
 
@@ -223,7 +238,7 @@ def _accounting_policy_signature(config: Any, ledger_path: Any,
         key.append((
             lim.scope.name, lim.period.name, str(lim.limit),
             lim.client_identity or "", lim.provider or "",
-            lim.account or "",
+            lim.account or "", bool(getattr(lim, "is_batch", False)),
         ))
     return (
         ledger_path, prices_path, prices_digest, tuple(sorted(key)),
@@ -351,7 +366,7 @@ def _build_accounting_service(config: Any, previous: Any = None) -> Any:
         raise RuntimeError(
             "LOCUS_BUDGET_MODE=enforce has no configured spend "
             "limits: set per-client max_daily/max_monthly_spend_usd "
-            "quotas or LOCUS_GLOBAL_DAILY_SPEND_USD."
+            "quotas, LOCUS_GLOBAL_DAILY_SPEND_USD, or LOCUS_BATCH_BUDGET_USD."
         )
     signature = (
         mode, budget,

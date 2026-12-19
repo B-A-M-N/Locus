@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 from typing import Any, Optional
 
@@ -47,13 +48,54 @@ _OUTPUT_CAP_FIELD_BY_INTENT = {
     "responses": "max_output_tokens",
 }
 
+NON_BILLABLE_METADATA_INTENTS = frozenset({"models"})
+SUPPORTED_CATALOG_ENDPOINTS = frozenset({"/v1/models", "/anthropic/v1/models"})
+
+
+def is_supported_catalog_path(raw_path: str) -> bool:
+    """Whether raw_path is a supported catalog endpoint, with or without an environment prefix."""
+    pathname = (raw_path or "").split("?", 1)[0].rstrip("/")
+    if pathname in SUPPORTED_CATALOG_ENDPOINTS:
+        return True
+    segments = [seg for seg in pathname.split("/") if seg]
+    if len(segments) == 2 and segments == ["v1", "models"]:
+        return True
+    if len(segments) == 3:
+        if segments == ["anthropic", "v1", "models"]:
+            return True
+        if segments[1:] == ["v1", "models"] and re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", segments[0]
+        ):
+            return True
+    elif len(segments) == 4:
+        if segments[1:] == ["anthropic", "v1", "models"] and re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", segments[0]
+        ):
+            return True
+    return False
+
+
+def is_non_billable_metadata_intent(intent: Any) -> bool:
+    """Whether an endpoint intent represents non-billable metadata."""
+    return intent in NON_BILLABLE_METADATA_INTENTS
+
+
+def is_non_billable_metadata_request(method: str, raw_path: str, body: bytes = b"") -> bool:
+    """Explicit classification: bodyless GET to a supported catalog endpoint."""
+    if method != "GET" or body:
+        return False
+    if not is_supported_catalog_path(raw_path):
+        return False
+    intent = intent_for(method, raw_path)
+    return is_non_billable_metadata_intent(intent)
+
 
 def output_cap_field_for_intent(intent: Any) -> Optional[str]:
     """Request field enforcing an output cap for one intent, if known."""
     return _OUTPUT_CAP_FIELD_BY_INTENT.get(intent)
 
 
-def intent_for(method: str, raw_path: str) -> Optional[str]:
+def intent_for(method: str, raw_path: str, *, provider: str = "") -> Optional[str]:
     """Adapter endpoint intent for an HTTP method + path, if mappable.
 
     Returns ``None`` when the path/method is outside the adapter's
@@ -64,8 +106,24 @@ def intent_for(method: str, raw_path: str) -> Optional[str]:
     an adapter that cannot preserve it.
     """
     path = raw_path.split("?", 1)[0]
+    # OpenCode Console exposes embeddings on the OpenAI protocol surface.
+    # Keep the intent provider-scoped: other adapters retain their existing
+    # pass-through or refusal behavior until they own embedding semantics.
+    if (method == "POST" and path == "/v1/embeddings"
+            and provider in {"opencode_zen", "opencode_go"}):
+        return "embeddings"
+    if (method == "POST" and path in {"/v1/systemone", "/v1/decisions"}
+            and provider in {"opencode_zen", "opencode_go"}):
+        return "systemone" if path == "/v1/systemone" else "decisions"
+    if method == "POST":
+        from gateway.security.endpoint_policy import gemini_endpoint_from_path
+        if (gemini_endpoint_from_path(path) is not None
+                and provider in {"opencode_zen", "opencode_go"}):
+            return "gemini"
     for suffix, want_method, name in _ADAPTER_INTENT_BY_SUFFIX:
         if method == want_method and path.endswith(suffix):
+            if name == "models" and not is_supported_catalog_path(path):
+                continue
             return name
     return None
 
@@ -99,7 +157,8 @@ def forward_via_adapter(*, adapter: Any, base_url: str, raw_path: str,
         # adapter-owned transport policy.
         return (0, {"content-type": "application/json"},
                 _iter_bytes(b""), "adapter_refused", "not_sent", None)
-    intent = intent_for(method, raw_path)
+    intent = intent_for(
+        method, raw_path, provider=getattr(adapter, "name", ""))
     if intent is None:
         return None
     try:

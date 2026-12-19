@@ -11,6 +11,58 @@ from gateway.accounting.budget_types import (
 )
 
 class BudgetReservationsMixin:
+    def restore_hold(
+        self,
+        *,
+        reservation_id: str,
+        amount: Decimal,
+        client_identity: Optional[str] = None,
+        provider: Optional[str] = None,
+        account: Optional[str] = None,
+        is_batch: bool = False,
+        at: Optional[datetime] = None,
+    ) -> BudgetHold:
+        """Restore an already-authorized durable reservation into memory.
+
+        Unlike :meth:`reserve`, restoration does not re-run limit checks or
+        create a new reservation identity. It is safe to call repeatedly for
+        the same live reservation. A released in-memory hold can be rebuilt
+        when durable state still says the reservation is active.
+        """
+        amount = Decimal(str(amount)) if isinstance(amount, float) else Decimal(amount)
+        if amount < Decimal("0"):
+            raise ValueError("reservation amount must be non-negative")
+        reservation_id = str(reservation_id)
+        if not reservation_id:
+            raise ValueError("reservation_id must be non-empty")
+        at_dt = _as_utc(at) if at is not None else _as_utc(self._now())
+        with self._lock:
+            for hold in self._holds:
+                if hold.reservation_id != reservation_id or hold.released:
+                    continue
+                expected = (amount, client_identity, provider, account, bool(is_batch))
+                actual = (
+                    hold.amount, hold.client_identity, hold.provider,
+                    hold.account, bool(hold.is_batch),
+                )
+                if actual != expected:
+                    raise ValueError(
+                        f"active reservation {reservation_id!r} conflicts with durable hold"
+                    )
+                return hold
+            hold = BudgetHold(
+                reservation_id=reservation_id,
+                amount=amount,
+                client_identity=client_identity,
+                provider=provider,
+                account=account,
+                at=at_dt,
+                is_batch=is_batch,
+                _guard=self,
+            )
+            self._holds.append(hold)
+            return hold
+
     def reserve(
         self,
         *,
@@ -18,6 +70,7 @@ class BudgetReservationsMixin:
         provider: Optional[str] = None,
         account: Optional[str] = None,
         amount: Decimal,
+        is_batch: bool = False,
         at: Optional[datetime] = None,
     ) -> BudgetHold:
         """Atomically reserve ``amount`` against every applicable limit.
@@ -38,8 +91,26 @@ class BudgetReservationsMixin:
             raise ValueError("reservation amount must be non-negative")
         at_dt = _as_utc(at) if at is not None else _as_utc(self._now())
         with self._lock:
+            if getattr(self, "degraded", False):
+                from gateway.accounting.budgets import AccountingDegradedError
+                from gateway.accounting.budget_types import BudgetScope, BudgetPeriod
+                decision = BudgetDecision(
+                    allowed=False,
+                    scope=BudgetScope.GLOBAL,
+                    period=BudgetPeriod.DAILY,
+                    limit=Decimal("0"),
+                    spend_so_far=Decimal("0"),
+                    projected_spend=amount,
+                    client_identity=client_identity,
+                    provider=provider,
+                    reason=(
+                        "accounting degraded: settlement persistence failed; "
+                        "new billable dispatches are refused"
+                    ),
+                )
+                raise AccountingDegradedError(decision)
             applicable = self._limits_for(
-                client_identity, provider, account
+                client_identity, provider, account, is_batch=is_batch
             )
             for lim in applicable:
                 query = self._query_for(lim)
@@ -87,6 +158,7 @@ class BudgetReservationsMixin:
                 provider=provider,
                 account=account,
                 at=at_dt,
+                is_batch=is_batch,
                 _guard=self,
             )
             self._holds.append(hold)
