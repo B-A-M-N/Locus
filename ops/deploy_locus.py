@@ -20,6 +20,7 @@ import getpass
 import hashlib
 import json
 import os
+import re
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import shutil
@@ -36,6 +37,9 @@ import time
 from typing import Any, Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# LOC-R35-005 (finding 04): a bound artifact digest is always a 64-hex string.
+_REHEARSAL_HEX64 = re.compile(r"^[a-f0-9]{64}$")
 
 
 def _rehearsal_amount_matches(raw: Any, expected: Decimal) -> bool:
@@ -803,6 +807,7 @@ def validate_rollback_rehearsal_receipt(
     expected_rollback_release_id: str,
     expected_rollback_artifact_digest: str,
     expected_rollback_exec_env_digest: str | None = None,
+    expected_candidate_artifact_digest: str | None = None,
     require_operational: bool = False,
 ) -> dict[str, Any]:
     """Validate an explicit release-pair rollback rehearsal receipt (LOC-R21-03, LOC-R35-004/005).
@@ -835,6 +840,21 @@ def validate_rollback_rehearsal_receipt(
         raise ValueError("rollback rehearsal rollback_artifact_digest mismatch")
     if expected_rollback_exec_env_digest and str(rehearsal.get("rollback_execution_environment_digest") or "") != expected_rollback_exec_env_digest:
         raise ValueError("rollback rehearsal execution_environment_digest mismatch")
+    if expected_candidate_artifact_digest is not None:
+        # LOC-R35-005 (finding 04): bind the receipt to the candidate's
+        # independently verified staged artifact identity.
+        cand_digest = rehearsal.get("candidate_artifact_digest")
+        if not isinstance(cand_digest, str) or not _REHEARSAL_HEX64.fullmatch(
+            cand_digest.lower()
+        ):
+            raise ValueError(
+                "rollback rehearsal candidate_artifact_digest must be a 64-hex digest"
+            )
+        if cand_digest.lower() != expected_candidate_artifact_digest.lower():
+            raise ValueError(
+                "rollback rehearsal candidate_artifact_digest does not match the "
+                "candidate's verified artifact identity"
+            )
 
     # LOC-R35-005: an operational gate must NEVER be satisfied by a
     # compatibility-only receipt, whatever boolean fields it happens to carry.
@@ -849,6 +869,28 @@ def validate_rollback_rehearsal_receipt(
                 "operational rollback requires operational_rollback_verified=true "
                 "from an actual isolated release-pair rehearsal"
             )
+        # LOC-R35-005 (finding 04): operational scope must affirmatively
+        # demonstrate rehearsal isolation — private ports, sockets, state
+        # directory and synthetic credentials, with zero production contact.
+        isolation = rehearsal.get("isolation")
+        if not isinstance(isolation, Mapping):
+            raise ValueError(
+                "operational rollback requires the rehearsal isolation record "
+                "(private ports, sockets, state directory and synthetic credentials)"
+            )
+        for iso_flag in ("private_ports", "private_sockets", "private_state_dir",
+                         "synthetic_credentials_only"):
+            if isolation.get(iso_flag) is not True:
+                raise ValueError(
+                    f"operational rollback requires rehearsal isolation flag "
+                    f"{iso_flag}=true"
+                )
+        for prod_flag in ("production_authority_touched", "production_ledger_touched"):
+            if isolation.get(prod_flag) is not False:
+                raise ValueError(
+                    f"operational rollback requires rehearsal isolation flag "
+                    f"{prod_flag}=false"
+                )
     compatibility_booleans = (
         "artifact_compatibility_verified",
         "import_compatibility_verified",
@@ -929,6 +971,7 @@ def qualify_rollback_release(
     app_parent: Path = Path("/usr/local/share/locus/applications"),
     preferred_release_id: str | None = None,
     candidate_release_id: str | None = None,
+    candidate_artifact_identity: str | None = None,
     rehearsal_receipt: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Qualify an independent rollback release separating artifact, algorithm, and operational evidence (LOC-R15, LOC-R20-07, LOC-R21-03)."""
@@ -1044,6 +1087,7 @@ def qualify_rollback_release(
             expected_rollback_release_id=selected["release_id"],
             expected_rollback_artifact_digest=selected["artifact_digest"],
             expected_rollback_exec_env_digest=selected.get("execution_environment_digest"),
+            expected_candidate_artifact_digest=candidate_artifact_identity,
         )
 
     # LOC-R21-03: Operational qualification requires actual release-pair rehearsal evidence,
@@ -1212,6 +1256,7 @@ def build_cutover_plan(
         exclude_release_ids={release_id, str(legacy_tx.get("candidate_release_id") or "")},
         exclude_commits={source_commit},
         exclude_digests={artifact_identity},
+        candidate_artifact_identity=artifact_identity,
     )
 
     plan: dict[str, Any] = {
@@ -1354,6 +1399,7 @@ def build_upgrade_plan(
         app_parent=app_parent,
         preferred_release_id=current_release if (app_parent / current_release).is_dir() else None,
         candidate_release_id=release_id,
+        candidate_artifact_identity=artifact_identity,
         rehearsal_receipt=rollback_rehearsal_receipt,
     )
 

@@ -3850,20 +3850,115 @@ def verify_rollback_qualification_gate(plan: Mapping[str, Any]) -> dict[str, Any
                     "embedded rehearsal receipt authority_protocol_verified is not true "
                     "(LOC-R35-005)"
                 )
-        cand = rehearsal.get("candidate_release_id")
-        if cand is not None:
+            # LOC-R35-005 (finding 04): the supported schema is the exact
+            # integer 2. String "2", float 2.5 and bool values are coercible
+            # fakes and must never satisfy an operational claim. An absent
+            # schema defaults to 1 (compatibility-only, rejected below).
+            raw_schema = rehearsal.get("schema_version")
+            if raw_schema is not None and (
+                isinstance(raw_schema, bool) or not isinstance(raw_schema, int) or raw_schema != 2
+            ):
+                raise DeployExecutorError(
+                    f"embedded rehearsal receipt schema_version {raw_schema!r} is not "
+                    "the exact integer 2 (LOC-R35-005)"
+                )
+            # LOC-R35-005 (finding 04): bind the receipt to BOTH releases and
+            # BOTH artifacts. IDs and digests are REQUIRED on operational
+            # receipts — absence is a rejection, not an unknown.
+            cand = rehearsal.get("candidate_release_id")
             plan_cand = plan.get("release_id")
+            if not cand:
+                raise DeployExecutorError(
+                    "embedded rehearsal receipt candidate_release_id is missing "
+                    "(LOC-R35-005)"
+                )
             if plan_cand and str(cand) != str(plan_cand):
                 raise DeployExecutorError(
                     f"embedded rehearsal receipt candidate_release_id {cand!r} does not "
                     f"match the plan's release {plan_cand!r} (LOC-R35-005)"
                 )
-        rrb = rehearsal.get("rollback_release_id")
-        if rrb is not None and str(rrb) != str(rb["release_id"]):
-            raise DeployExecutorError(
-                f"embedded rehearsal receipt rollback_release_id {rrb!r} does not "
-                f"match the plan's rollback release {rb['release_id']!r} (LOC-R35-005)"
-            )
+            rrb = rehearsal.get("rollback_release_id")
+            if not rrb:
+                raise DeployExecutorError(
+                    "embedded rehearsal receipt rollback_release_id is missing "
+                    "(LOC-R35-005)"
+                )
+            if str(rrb) != str(rb["release_id"]):
+                raise DeployExecutorError(
+                    f"embedded rehearsal receipt rollback_release_id {rrb!r} does not "
+                    f"match the plan's rollback release {rb['release_id']!r} (LOC-R35-005)"
+                )
+            cand_digest = rehearsal.get("candidate_artifact_digest")
+            if not isinstance(cand_digest, str) or not _HEX64.fullmatch(cand_digest.lower()):
+                raise DeployExecutorError(
+                    "embedded rehearsal receipt candidate_artifact_digest is missing "
+                    "or not a 64-hex digest (LOC-R35-005)"
+                )
+            if plan.get("artifact_identity") and cand_digest.lower() != str(
+                plan["artifact_identity"]
+            ).lower():
+                raise DeployExecutorError(
+                    "embedded rehearsal receipt candidate_artifact_digest does not "
+                    f"match the plan's artifact_identity {plan['artifact_identity']!r} "
+                    "(LOC-R35-005)"
+                )
+            rb_digest = rehearsal.get("rollback_artifact_digest")
+            if not isinstance(rb_digest, str) or not _HEX64.fullmatch(rb_digest.lower()):
+                raise DeployExecutorError(
+                    "embedded rehearsal receipt rollback_artifact_digest is missing "
+                    "or not a 64-hex digest (LOC-R35-005)"
+                )
+            if rb.get("artifact_digest") and rb_digest.lower() != str(
+                rb["artifact_digest"]
+            ).lower():
+                raise DeployExecutorError(
+                    "embedded rehearsal receipt rollback_artifact_digest does not "
+                    f"match the rollback release artifact_digest {rb['artifact_digest']!r} "
+                    "(LOC-R35-005)"
+                )
+            env_digest = rehearsal.get("rollback_execution_environment_digest")
+            if rb.get("execution_environment_digest"):
+                if not isinstance(env_digest, str) or not _HEX64.fullmatch(env_digest.lower()):
+                    raise DeployExecutorError(
+                        "embedded rehearsal receipt rollback_execution_environment_digest "
+                        "is missing or not a 64-hex digest (LOC-R35-005)"
+                    )
+                if env_digest.lower() != str(rb["execution_environment_digest"]).lower():
+                    raise DeployExecutorError(
+                        "embedded rehearsal receipt rollback_execution_environment_digest "
+                        f"{env_digest!r} does not match the rollback release execution "
+                        f"environment digest {rb['execution_environment_digest']!r} "
+                        "(LOC-R35-005)"
+                    )
+            elif env_digest is not None and (
+                not isinstance(env_digest, str) or not _HEX64.fullmatch(env_digest.lower())
+            ):
+                raise DeployExecutorError(
+                    "embedded rehearsal receipt rollback_execution_environment_digest "
+                    "is not a 64-hex digest (LOC-R35-005)"
+                )
+            # LOC-R35-005 (finding 04): operational isolation must be affirmatively
+            # demonstrated — private ports, sockets, state dir and synthetic
+            # credentials, with zero production authority or ledger contact.
+            isolation = rehearsal.get("isolation")
+            if not isinstance(isolation, Mapping):
+                raise DeployExecutorError(
+                    "embedded operational rehearsal receipt is missing the isolation "
+                    "record (LOC-R35-005)"
+                )
+            for iso_flag in ("private_ports", "private_sockets", "private_state_dir",
+                             "synthetic_credentials_only"):
+                if isolation.get(iso_flag) is not True:
+                    raise DeployExecutorError(
+                        f"embedded operational rehearsal receipt isolation {iso_flag} "
+                        "is not true (LOC-R35-005)"
+                    )
+            for prod_flag in ("production_authority_touched", "production_ledger_touched"):
+                if isolation.get(prod_flag) is not False:
+                    raise DeployExecutorError(
+                        f"embedded operational rehearsal receipt isolation {prod_flag} "
+                        "is not false (LOC-R35-005)"
+                    )
         try:
             rv = int(rehearsal.get("schema_version") or rehearsal.get("_rehearsal_schema_version") or 1)
         except (TypeError, ValueError):
