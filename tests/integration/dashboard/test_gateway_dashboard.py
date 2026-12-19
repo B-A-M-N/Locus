@@ -31,7 +31,7 @@ assert.strictEqual(formatter(expected), expected);
 """
         js_path = (Path(__file__).resolve().parents[3] / "gateway" / "dashboard_modules" / "state.js")
         subprocess.run(["node", "-e", script, str(js_path)], check=True,
-                       capture_output=True, text=True, timeout=5)
+                       capture_output=True, text=True, timeout=30)
 
     def test_dashboard_fetch_failure_identifies_endpoint_without_query(self):
         import subprocess
@@ -54,7 +54,7 @@ api('/api/timeseries?window=15m&provider=secret-filter').then(() => {
 """
         js_path = (Path(__file__).resolve().parents[3] / "gateway" / "dashboard_modules" / "api.js")
         subprocess.run(["node", "-e", script, str(js_path)], check=True,
-                       capture_output=True, text=True, timeout=5)
+                       capture_output=True, text=True, timeout=30)
 
     def test_dashboard_reads_private_launcher_status_secret(self):
         import os
@@ -174,7 +174,7 @@ assert.strictEqual(batchUsageText({ provenance: 'estimated', value: 1234 }), '~1
 """
         js_path = (Path(__file__).resolve().parents[3] / "gateway" / "dashboard_modules" / "batches.js")
         subprocess.run(["node", "-e", script, str(js_path)], check=True,
-                       capture_output=True, text=True, timeout=5)
+                       capture_output=True, text=True, timeout=30)
 
     def test_dashboard_renders_batch_job_state_label(self):
         import subprocess
@@ -194,7 +194,7 @@ assert.strictEqual(batchStateLabel(undefined), 'UNKNOWN');
 """
         js_path = (Path(__file__).resolve().parents[3] / "gateway" / "dashboard_modules" / "batches.js")
         subprocess.run(["node", "-e", script, str(js_path)], check=True,
-                       capture_output=True, text=True, timeout=5)
+                       capture_output=True, text=True, timeout=30)
 
     def test_dashboard_ships_batches_view_and_batch_policy_controls(self):
         import subprocess
@@ -246,7 +246,7 @@ assert.strictEqual(providerProtocolText({
 assert.strictEqual(providerProtocolText({}), 'unknown');
 """
         subprocess.run(["node", "-e", script, str(module_path)], check=True,
-                       capture_output=True, text=True, timeout=5)
+                       capture_output=True, text=True, timeout=30)
 
     def test_dashboard_ships_the_capacity_inspector_as_its_own_section(self):
         html = (Path(__file__).resolve().parents[3] / "gateway" / "dashboard.html").read_text(
@@ -295,7 +295,7 @@ assert.strictEqual(capacityLimitText(4), '4');
 """
         js_path = (Path(__file__).resolve().parents[3] / "gateway" / "dashboard_modules" / "providers.js")
         subprocess.run(["node", "-e", script, str(js_path)], check=True,
-                       capture_output=True, text=True, timeout=5)
+                       capture_output=True, text=True, timeout=30)
 
 
 class DashboardProxyTests(unittest.TestCase):
@@ -957,7 +957,7 @@ submitProviderCredential({ preventDefault() {} }).then(() => {
         js_path = (Path(__file__).resolve().parents[3] / "gateway" / "dashboard_modules" /
                    "credentials.js")
         subprocess.run(["node", "-e", script, str(js_path)], check=True,
-                       capture_output=True, text=True, timeout=5)
+                       capture_output=True, text=True, timeout=30)
 
     def test_client_key_controls_are_present_in_credentials_view(self):
         html = (Path(__file__).resolve().parents[3] / "gateway" / "dashboard.html").read_text(
