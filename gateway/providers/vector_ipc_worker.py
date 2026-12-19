@@ -28,6 +28,7 @@ import urllib.parse
 
 from gateway.providers.transport_backend import (
     IPC_PROTOCOL_VERSION,
+    decode_ipc_chunk_b64,
     IsolatedConnectionPool,
     IsolatedConnectionPoolKey,
     recv_ipc_frame,
@@ -245,7 +246,7 @@ class ManagedVectorIPCWorker:
             security_policy_hash=str(policy.get("security_policy_hash", "")),
         )
         method = str(req.get("method", "POST"))
-        body = base64.b64decode(req.get("body_b64", ""))
+        body = decode_ipc_chunk_b64(req.get("body_b64"))
         stream = bool(req.get("stream", False))
         max_resp = int(attempt.get("max_response_bytes", 4 * 1024 * 1024))
         max_stream = int(attempt.get("max_stream_bytes", 16 * 1024 * 1024))
