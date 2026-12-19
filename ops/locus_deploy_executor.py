@@ -5324,6 +5324,35 @@ def _assert_recovery_preconditions(plan: Mapping[str, Any], *, journal_path: Pat
         )
 
 
+def _assert_running_executor_matches_plan(plan: dict[str, Any]) -> None:
+    """LOC-R35-05: the running executor must match the plan's executor_digest pin.
+
+    Shared by apply/resume, preflight-accounting and recover-and-resume so the
+    comparison and messages stay identical across every host-changing entry
+    point: a plan may only be executed, preflighted or resumed by the exact
+    reviewed executor it pins — never an older installed copy or mutable
+    user-writable source with the expected filename.
+    """
+    # LOC-R35-003: the privileged executor is a verified deployment
+    # artifact. Every executable plan MUST pin the reviewed executor
+    # identity (verify_plan_integrity enforces the field); the
+    # running executor must match it.
+    pinned = str(plan.get("executor_digest") or "").strip().lower()
+    running = _sha256_file(Path(__file__).resolve())
+    if not pinned:
+        raise DeployExecutorError(
+            "plan has no executor_digest pin: refusing to execute "
+            "unapproved deployment tooling (LOC-R35-03)"
+        )
+    if running != pinned:
+        raise DeployExecutorError(
+            "executor digest mismatch: the approved plan pins "
+            f"{pinned[:16]}… but the executing executor is "
+            f"{running[:16]}…; install the reviewed executor first "
+            "(install-executor with --expect-executor-sha256)"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -5431,18 +5460,43 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 if plan["release_id"] != args.expect_release_id:
                     raise DeployExecutorError("recover-and-resume plan/release mismatch")
+                # LOC-R35-05: recovery must execute only with the approved
+                # executor matching the plan it resumes. This pin check is
+                # independent of --expect-executor-sha256 (which governs the
+                # reinstall of the target binary) and never replaces it.
+                _assert_running_executor_matches_plan(plan)
                 _assert_recovery_preconditions(plan, journal_path=Path(args.journal))
             target = Path("/usr/local/sbin/locus-deploy")
+            # LOC-R35-05: read the approved installer payload ONCE from the
+            # trusted location, hash those exact bytes, and install the same
+            # bytes object — never a second read that could observe different
+            # content than the digest verified above.
+            payload = self_path.read_bytes()
+            payload_sha = hashlib.sha256(payload).hexdigest()
+            if payload_sha != self_sha:
+                raise DeployExecutorError(
+                    "installer payload changed while it was being read: "
+                    f"hashed={self_sha} re-read={payload_sha}"
+                )
             tmp_fd, tmp_name = tempfile.mkstemp(prefix=".locus-deploy-", dir=target.parent)
             tmp_path = Path(tmp_name)
             try:
                 with os.fdopen(tmp_fd, "wb") as out:
-                    out.write(self_path.read_bytes())
+                    out.write(payload)
                     out.flush()
                     os.fsync(out.fileno())
                 os.chown(tmp_path, 0, 0)
                 os.chmod(tmp_path, 0o755)
+                if _sha256_file(tmp_path) != payload_sha:
+                    raise DeployExecutorError(
+                        "temporary installer copy failed post-write verification"
+                    )
                 os.rename(tmp_path, target)
+                # Verify the installed result after the atomic replace.
+                if _sha256_file(target) != payload_sha:
+                    raise DeployExecutorError(
+                        "installed executor failed post-install verification"
+                    )
             except Exception:
                 tmp_path.unlink(missing_ok=True)
                 raise
@@ -5475,6 +5529,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "preflight-accounting":
             plan = verify_plan_integrity(Path(args.plan), args.expect_plan_sha256)
             installed_app = TRUSTED_APP_PARENT / str(plan["release_id"])
+            # LOC-R35-05: accounting preflight produces trusted evidence about
+            # host state; it must only run under the executor the plan pins.
+            _assert_running_executor_matches_plan(plan)
             if not installed_app.is_dir():
                 raise DeployExecutorError(
                     f"candidate application is not installed: {installed_app}; "
@@ -5488,25 +5545,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command in {"apply", "resume"}:
             plan = verify_plan_integrity(Path(args.plan), args.expect_plan_sha256)
-            # LOC-R35-003: the privileged executor is a verified deployment
-            # artifact. Every executable plan MUST pin the reviewed executor
-            # identity (verify_plan_integrity enforces the field); the
-            # running executor must match it — never an older installed copy
-            # or mutable user-writable source with the expected filename.
-            pinned = str(plan.get("executor_digest") or "").strip().lower()
-            running = _sha256_file(Path(__file__).resolve())
-            if not pinned:
-                raise DeployExecutorError(
-                    "plan has no executor_digest pin: refusing to execute "
-                    "unapproved deployment tooling (LOC-R35-03)"
-                )
-            if running != pinned:
-                raise DeployExecutorError(
-                    "executor digest mismatch: the approved plan pins "
-                    f"{pinned[:16]}… but the executing executor is "
-                    f"{running[:16]}…; install the reviewed executor first "
-                    "(install-executor with --expect-executor-sha256)"
-                )
+            # LOC-R35-05: identical running-vs-pinned comparison for every
+            # host-changing entry point, via the shared helper.
+            _assert_running_executor_matches_plan(plan)
             if plan["phase"] == "qualification":
                 receipt = execute_qualification_phase(plan)
             elif plan["phase"] == "cli_upgrade":
