@@ -39,6 +39,9 @@ class _LocalTestAdapter(ProviderSendMixin):
 
 
 class _ProtocolHandler(BaseHTTPRequestHandler):
+    # Explicit HTTP/1.1 keep-alive: the pool-isolation test depends on
+    # resp.will_close being False so an idle connection is re-pooled; never
+    # leave that to a handler default.
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args) -> None:
@@ -238,7 +241,13 @@ def test_r26_connection_pool_isolation_and_credential_drain(tmp_path: Path, synt
         ex3 = vec_be.execute(req, context=_ctx("p3", cred_ver="v2"))
         assert ex3.response.transport_timings["connection_reused"] is False
 
-        # Draining credential v1 closes only v1 idle sockets.
+        # Draining credential v1 closes only v1 idle sockets. The worker
+        # releases each connection on its own thread after the response
+        # frame is sent, so the v2 idle entry can land up to a few ms
+        # after execute() returns; wait bounded for it instead of racing.
+        deadline = time.monotonic() + 5.0
+        while pool.stats()["idle_connections"] < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
         drained = pool.drain_credential(provider="openai", account="acct-a", credential_version="v1")
         assert drained == 1
         assert pool.stats()["idle_connections"] == 1
@@ -282,3 +291,68 @@ def test_r26_http2_never_inferred_and_generation_defaults_to_python():
     caps = vec.capabilities()
     assert caps.http2_qualified_for("https://api.openai.com:443") is True
     assert caps.http2_qualified_for("https://unqualified.example:443") is False
+
+
+# ---------------------------------------------------------------------------
+# LOC finding 10: strict chunk payload validation at the reader boundary.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def _reader_pair():
+    import socket
+
+    from gateway.providers.transport_backend import _IPCStreamReader, send_ipc_frame
+
+    a, b = socket.socketpair()
+    a.settimeout(0.3)
+    reader = _IPCStreamReader(a, 4096)
+    yield a, b, reader, send_ipc_frame
+    for s in (a, b):
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+@pytest.mark.parametrize("payload", ["!!!", "", "x", "eA==extra", "!!!!", "  eA==  "])
+def test_r26_ipc_malformed_chunk_raises_uncertain_and_closes(_reader_pair, payload):
+    import socket
+
+    a, b, reader, send = _reader_pair
+    send(b, {"type": "chunk", "data_b64": payload})
+    send(b, {"type": "chunk", "data_b64": "eA=="})
+    with pytest.raises(VectorTransportUncertainError):
+        reader.read(1024)
+    assert a.fileno() == -1
+    # The valid chunk after the malformed one must NOT be delivered: the
+    # reader is closed, so no further read returns any buffered data.
+    assert reader._closed and not reader._buf
+
+
+def test_r26_ipc_nonstring_data_b64_raises_uncertain_and_closes(_reader_pair):
+    a, b, reader, send = _reader_pair
+    send(b, {"type": "chunk", "data_b64": 120})
+    with pytest.raises(VectorTransportUncertainError):
+        reader.read(1024)
+    assert a.fileno() == -1
+
+
+def test_r26_ipc_cumulative_stream_limit_raises_uncertain_and_closes(_reader_pair):
+    a, b, reader, send = _reader_pair
+    send(b, {"type": "chunk", "data_b64": "eHh4eHh4eHg="})  # 8 bytes
+    assert reader.read(1024) == b"xxxxxxxx"
+    # 8 + 12 > max_stream_bytes(16 for this reader) -> uncertain + close.
+    reader._max_stream_bytes = 16
+    send(b, {"type": "chunk", "data_b64": "eHh4eHh4eHh4"})
+    with pytest.raises(VectorTransportUncertainError):
+        reader.read(1024)
+    assert a.fileno() == -1
+
+
+def test_r26_ipc_end_frame_is_clean_eof(_reader_pair):
+    a, b, reader, send = _reader_pair
+    send(b, {"type": "chunk", "data_b64": "eA=="})
+    assert reader.read(1024) == b"x"
+    send(b, {"type": "end"})
+    assert reader.read(1024) == b""
+    assert a.fileno() == -1

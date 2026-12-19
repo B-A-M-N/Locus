@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections import deque
 import base64
+import binascii
 from dataclasses import dataclass, field
 import hashlib
 import http.client
@@ -334,6 +335,23 @@ def send_ipc_frame(sock: socket.socket, payload: Mapping[str, Any]) -> None:
     sock.sendall(_HEADER_STRUCT.pack(len(raw)) + raw)
 
 
+def decode_ipc_chunk_b64(value: Any) -> bytes:
+    """Strictly decode an IPC chunk ``data_b64`` payload.
+
+    Requires a ``str`` that decodes under strict base64 validation and is
+    nonempty; any other shape raises :class:`VectorTransportUncertainError`.
+    """
+    if not isinstance(value, str):
+        raise VectorTransportUncertainError("managed vector IPC chunk data_b64 must be a string")
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise VectorTransportUncertainError("managed vector IPC chunk has invalid base64 payload") from exc
+    if not data:
+        raise VectorTransportUncertainError("managed vector IPC chunk decoded to empty payload")
+    return data
+
+
 def recv_ipc_frame(sock: socket.socket) -> dict[str, Any]:
     hdr = _recv_exact(sock, 4)
     (length,) = _HEADER_STRUCT.unpack(hdr)
@@ -421,6 +439,28 @@ class _IPCStreamReader:
             # Read at most ONE frame; deliver it even when smaller than size.
             try:
                 frame = recv_ipc_frame(self._sock)
+                ftype = frame.get("type")
+                if ftype == "chunk":
+                    # Decode/shape/size validation inside the same cleanup
+                    # boundary: any malformed chunk discards the connection.
+                    data = decode_ipc_chunk_b64(frame.get("data_b64"))
+                    self._bytes_read += len(data)
+                    if self._bytes_read > self._max_stream_bytes:
+                        raise VectorTransportUncertainError(
+                            "managed vector stream exceeded max_stream_bytes")
+                    self._buf.extend(data)
+                elif ftype == "end":
+                    self._eof = True
+                    self.close()
+                elif ftype == "error":
+                    self._eof = True
+                    self.close()
+                    raise VectorTransportUncertainError(str(frame.get("message", "stream error")))
+                else:
+                    self._eof = True
+                    self.close()
+                    raise VectorTransportUncertainError(
+                        f"unknown IPC frame type: {str(ftype)[:32]!r}")
             except (EOFError, OSError, VectorTransportError) as exc:
                 self._eof = True
                 self.close()
@@ -429,26 +469,6 @@ class _IPCStreamReader:
                 raise VectorTransportUncertainError(
                     "managed vector stream ended before a valid end frame"
                 ) from exc
-            ftype = frame.get("type")
-            if ftype == "chunk":
-                data = base64.b64decode(frame.get("data_b64", ""))
-                self._bytes_read += len(data)
-                if self._bytes_read > self._max_stream_bytes:
-                    self.close()
-                    raise VectorTransportUncertainError("managed vector stream exceeded max_stream_bytes")
-                self._buf.extend(data)
-            elif ftype == "end":
-                self._eof = True
-                self.close()
-            elif ftype == "error":
-                self._eof = True
-                self.close()
-                raise VectorTransportUncertainError(str(frame.get("message", "stream error")))
-            else:
-                self._eof = True
-                self.close()
-                raise VectorTransportUncertainError(
-                    f"unknown IPC frame type: {str(ftype)[:32]!r}")
         out = bytes(self._buf[:size])
         del self._buf[:size]
         return out
