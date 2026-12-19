@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Callable, FrozenSet, Optional, Sequence
 
 from gateway.router.rejections import (
@@ -12,6 +13,27 @@ from gateway.router.rejections import (
     REJECT_PERMISSION,
     Rejection,
 )
+
+
+def _finite_nonnegative_amount(value: Any) -> Optional[float]:
+    """Parse a cost amount strictly: numeric or numeric string, finite, >= 0.
+
+    Booleans, NaN, infinity, negatives, and non-numeric values are rejected.
+    """
+    if isinstance(value, bool) or isinstance(value, (bytes, bytearray)):
+        return None
+    if isinstance(value, (int, float)):
+        amount = float(value)
+    elif isinstance(value, str):
+        try:
+            amount = float(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(amount) or amount < 0:
+        return None
+    return amount
 
 
 def evaluate_candidate(
@@ -119,15 +141,45 @@ def evaluate_candidate(
             ),
         )
 
-    effective_budget = spec.capabilities.metadata.get(
-        "max_cost_budget", policy.max_cost_budget
-    )
-    target_cost = spec.capabilities.metadata.get("cost")
-    if target_cost is not None:
-        try:
-            target_cost = float(target_cost)
-        except (ValueError, TypeError):
-            target_cost = None
+    # Cost-budget enforcement (LOC-R35 finding 09). A policy cap is HARD:
+    # the applicable ceiling is the strictest of the policy cap, any target
+    # metadata cap, and the request limit. Under a hard policy cap, a
+    # missing, malformed, or non-finite cost estimate makes the candidate
+    # ineligible; the estimate must be parsed, never trusted. Without a
+    # policy cap, metadata stays advisory and the prior behavior holds.
+    policy_cap = _finite_nonnegative_amount(policy.max_cost_budget)
+    hard_cap = policy.max_cost_budget is not None
+    meta_cap_raw = spec.capabilities.metadata.get("max_cost_budget")
+    meta_cap = _finite_nonnegative_amount(meta_cap_raw)
+    if hard_cap and meta_cap_raw is not None and meta_cap is None:
+        # Malformed metadata cap under a hard policy cannot widen the limit.
+        return Rejection(
+            model_id=spec.model_id,
+            provider=spec.provider,
+            account=spec.account,
+            reason=REJECT_BUDGET,
+            detail=f"malformed target max_cost_budget {meta_cap_raw!r} under hard policy cap",
+        )
+    applicable_caps = [cap for cap in (policy_cap, meta_cap) if cap is not None]
+    effective_budget = min(applicable_caps) if applicable_caps else None
+    target_cost_raw = spec.capabilities.metadata.get("cost")
+    target_cost = _finite_nonnegative_amount(target_cost_raw)
+    if hard_cap and target_cost_raw is not None and target_cost is None:
+        return Rejection(
+            model_id=spec.model_id,
+            provider=spec.provider,
+            account=spec.account,
+            reason=REJECT_BUDGET,
+            detail=f"malformed target cost estimate {target_cost_raw!r} under hard policy cap",
+        )
+    if hard_cap and target_cost is None:
+        return Rejection(
+            model_id=spec.model_id,
+            provider=spec.provider,
+            account=spec.account,
+            reason=REJECT_BUDGET,
+            detail="missing target cost estimate under hard policy cap",
+        )
     if target_cost is not None:
         if effective_budget is not None and target_cost > effective_budget:
             return Rejection(

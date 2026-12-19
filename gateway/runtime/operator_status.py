@@ -17,7 +17,7 @@ from gateway.observability.health import operational_health_snapshot
 
 _ENVIRONMENT_STATUS_FIELDS = (
     "environment", "provider_id", "provider_ids", "endpoint_id",
-    "account", "model", "resolved_model",
+    "account", "model", "resolved_model", "models",
     "active_upstream", "queued", "max_concurrent_global",
     "max_concurrent_per_client", "max_concurrent_per_credential",
     "max_concurrent_per_model", "model_max_concurrent",
@@ -35,6 +35,8 @@ _ENVIRONMENT_STATUS_FIELDS = (
     "effective_max_concurrent", "effective_queue_wait_seconds",
     "rate_limit_scope_source", "request_log_source",
 )
+
+_ENVIRONMENT_MODEL_INVENTORY_CAP = 64
 
 _ENVIRONMENT_MAP_CAPS = {
     "model_capacity": 64,
@@ -186,6 +188,14 @@ def bounded_environment_status(status: Any) -> Dict[str, Any]:
             kept = dict(list(value.items())[:cap])
             kept["__truncated__"] = len(value) - cap
             bounded[name] = kept
+    models = bounded.get("models")
+    if isinstance(models, (list, tuple, set)):
+        # Bounded, string-only executable model inventory. Non-string
+        # entries and over-cap tails are dropped, never fabricated.
+        kept = [m for m in models if isinstance(m, str)][:_ENVIRONMENT_MODEL_INVENTORY_CAP]
+        bounded["models"] = kept
+    else:
+        bounded.pop("models", None)
     return bounded
 
 
@@ -353,7 +363,14 @@ def build_control_status(
         if getattr(controller, "shared_provider_id",
                    getattr(controller, "_provider_id", ""))
     })
-    status["generation"] = getattr(active_config, "generation", 0)
+    # The pinned generation object owns the authoritative serving
+    # generation; config alone may lag it (LOC-R35 finding 06).
+    gen_obj = getattr(active_generation, "generation", None)
+    status["generation"] = (
+        int(gen_obj)
+        if isinstance(gen_obj, int) and not isinstance(gen_obj, bool)
+        else int(getattr(active_config, "generation", 0) or 0)
+    )
     route_environments = sorted(
         {str(getattr(active_config, "provider_id", ""))}
         | set((getattr(active_config, "upstreams", {}) or {}).keys()))

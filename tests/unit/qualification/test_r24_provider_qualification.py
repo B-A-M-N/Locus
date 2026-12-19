@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+import io
 import json
 from pathlib import Path
 import pytest
@@ -480,3 +481,205 @@ def test_r31_013_014_concurrency_requires_authoritative_occupancy_and_allows_que
     assert res_queued.status == CapabilityQualification.VERIFIED
     assert res_queued.evidence["succeeded"] == 3
     assert res_queued.evidence["max_observed_active"] == 2
+
+
+def test_r35_deployment_release_id_and_strict_generation():
+    """LOC-R35 finding 06: deployment projection release, contradictory sources, strict generation."""
+    from ops.qualification.provider_budget import InvariantViolationError
+    from ops.qualification.provider_runner import verify_serving_target
+
+    spec = _spec(capabilities=("non_streaming_completion",))
+
+    def _payload(**extra):
+        payload = {
+            "release_id": spec.release_id,
+            "runtime_generation": spec.runtime_generation,
+            "environments": {
+                spec.environment: {
+                    "provider_id": spec.provider,
+                    "account": spec.account,
+                    "models": [spec.model],
+                }
+            },
+        }
+        payload.update(extra)
+        return payload
+
+    # Release read from the deployment projection alone verifies.
+    deployment_only = _payload()
+    del deployment_only["release_id"]
+    deployment_only["deployment"] = {"release_id": spec.release_id}
+    verified = verify_serving_target(spec, deployment_only)
+    assert verified.serving_release == spec.release_id
+
+    # Contradictory release sources fail closed.
+    try:
+        verify_serving_target(spec, _payload(
+            deployment={"release_id": "other-release"}))
+        assert False, "expected contradictory release failure"
+    except InvariantViolationError as exc:
+        assert "contradictory" in str(exc)
+
+    # Generation must be an exact int: bool, float, and numeric strings rejected.
+    for bad_gen in (True, 7.0, "7"):
+        try:
+            verify_serving_target(spec, _payload(runtime_generation=bad_gen))
+            assert False, f"expected generation rejection for {bad_gen!r}"
+        except InvariantViolationError as exc:
+            assert "runtime_generation mismatch" in str(exc)
+
+    # Generation 0 never matches a nonzero expected generation.
+    try:
+        verify_serving_target(spec, _payload(runtime_generation=0))
+        assert False, "expected generation 0 rejection"
+    except InvariantViolationError as exc:
+        assert "runtime_generation mismatch" in str(exc)
+
+
+def test_r35_capacity_snapshot_requires_exact_generation():
+    """LOC-R35 finding 07: a capacity snapshot without an exact int generation is never known."""
+    from unittest.mock import patch
+
+    from ops.qualification.provider_cases import HTTPProbeTransport
+
+    transport = HTTPProbeTransport(
+        gateway_url="http://localhost", status_headers={"X-Fixture": "only"})
+
+    def _snapshot(cap, top=None):
+        body = json.dumps({"runtime_capacity": cap, **(top or {})}).encode()
+        opener = patch("urllib.request.build_opener")
+        mock = opener.start()
+        mock.return_value.open.return_value = io.BytesIO(body)
+        try:
+            return transport.query_capacity()
+        finally:
+            opener.stop()
+
+    # Snapshot without generation -> unknown.
+    missing = _snapshot({"admitted_inflight_streams": 1,
+                         "admission_snapshot_available": True})
+    assert missing.known is False
+
+    # Boolean or float generation -> unknown.
+    for bad in (True, 3.0):
+        obs = _snapshot({"admitted_inflight_streams": 1,
+                         "admission_snapshot_available": True},
+                        top={"generation": bad})
+        assert obs.known is False
+
+    # Bool active count or missing snapshot flag -> unknown.
+    obs = _snapshot({"admitted_inflight_streams": True,
+                     "admission_snapshot_available": True},
+                    top={"generation": 7})
+    assert obs.known is False
+    obs = _snapshot({"admitted_inflight_streams": 1,
+                     "admission_snapshot_available": False},
+                    top={"generation": 7})
+    assert obs.known is False
+
+    # Complete snapshot with exact int generation -> known.
+    good = _snapshot({"admitted_inflight_streams": 2,
+                      "admission_snapshot_available": True},
+                     top={"generation": 7})
+    assert good.known is True
+    assert good.active_permits == 2
+    assert good.generation == 7
+
+
+def test_r35_concurrency_case_requires_ceiling_plus_one_headroom():
+    """LOC-R35 finding 07: budget below ceiling+1 is BLOCKED before any dispatch."""
+    from ops.qualification.provider_budget import QualificationBudgetGuard
+    from ops.qualification.provider_cases import _run_concurrency_case
+
+    class _CountingHarness:
+        max_observed_active = 0
+        total_probes = 0
+
+        def send_probe(self, **kwargs):
+            self.total_probes += 1
+            raise AssertionError("no probe may be dispatched without headroom")
+
+    guard = QualificationBudgetGuard(
+        provider="p", model="m", max_requests=1,
+        max_input_tokens=500, max_output_tokens=500,
+        max_budget_usd=Decimal("1.00"), deadline_seconds=30.0,
+        mode="synthetic",
+    )
+    harness = _CountingHarness()
+    result = _run_concurrency_case(
+        provider="p", account="a", model="m",
+        chat_path="/v1/chat/completions", base_headers={},
+        transport=harness, budget=guard,
+        concurrency_ceiling=2, corr_id="local",
+    )
+    assert result.status == CapabilityQualification.BLOCKED
+    assert "headroom" in result.reason
+    assert harness.total_probes == 0
+    assert harness.max_observed_active == 0
+    # No reservation was held by the failed case.
+    assert guard.reserved_requests == 0
+
+    # A sufficient budget still verifies against the ceiling.
+    ok_guard = QualificationBudgetGuard(
+        provider="p", model="m", max_requests=3,
+        max_input_tokens=500, max_output_tokens=500,
+        max_budget_usd=Decimal("1.00"), deadline_seconds=30.0,
+        mode="synthetic",
+    )
+    harness_ok = SyntheticProviderHarness(
+        provider="p", account="a", model="m", concurrency_ceiling=2)
+    ok = _run_concurrency_case(
+        provider="p", account="a", model="m",
+        chat_path="/v1/chat/completions", base_headers={},
+        transport=harness_ok, budget=ok_guard,
+        concurrency_ceiling=2, corr_id="local",
+    )
+    assert ok.status == CapabilityQualification.VERIFIED
+
+
+def test_r35_budget_guard_atomic_group_reservation():
+    """LOC-R35 finding 08: a failed group reserve holds nothing."""
+    from ops.qualification.provider_budget import (
+        BudgetExceededError,
+        QualificationBudgetGuard,
+    )
+
+    guard = QualificationBudgetGuard(
+        provider="p", model="m", max_requests=5,
+        max_input_tokens=20, max_output_tokens=20,
+        max_budget_usd=Decimal("1.00"), deadline_seconds=30.0,
+        mode="synthetic",
+    )
+    with pytest.raises(BudgetExceededError):
+        guard.reserve_group(
+            3, estimated_input_tokens=16, estimated_output_tokens=16)
+    assert guard.reserved_requests == 0
+    assert not guard._active_reservations
+    # The full group fits once the limits allow it.
+    reservations = guard.reserve_group(
+        1, estimated_input_tokens=16, estimated_output_tokens=16)
+    assert len(reservations) == 1
+    assert guard.reserved_requests == 1
+
+
+def test_r35_budget_guard_rejects_nonfinite_deadline():
+    """LOC-R35 finding 08: NaN, infinity, and non-numeric deadlines are invalid."""
+    from ops.qualification.provider_budget import QualificationBudgetGuard
+
+    for value in (float("nan"), float("inf"), float("-inf"), "10", None, True):
+        with pytest.raises(ValueError):
+            QualificationBudgetGuard(
+                provider="p", model="m", max_requests=5,
+                max_input_tokens=200, max_output_tokens=200,
+                max_budget_usd=Decimal("1.00"), deadline_seconds=value,
+                mode="synthetic",
+            )
+    # Zero and negative remain invalid too.
+    for value in (0, -1.0):
+        with pytest.raises(ValueError):
+            QualificationBudgetGuard(
+                provider="p", model="m", max_requests=5,
+                max_input_tokens=200, max_output_tokens=200,
+                max_budget_usd=Decimal("1.00"), deadline_seconds=value,
+                mode="synthetic",
+            )

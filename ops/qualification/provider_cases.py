@@ -254,23 +254,28 @@ class HTTPProbeTransport:
                 gen = data.get("generation")
                 # LOC-R35-005: read the CANONICAL aggregate. An absent or
                 # incomplete admission snapshot is UNKNOWN, never zero.
+                # A snapshot without an exact integer generation cannot be
+                # tied to the pinned serving generation and is never known
+                # (LOC-R35 finding 07).
                 raw_active = cap.get("admitted_inflight_streams")
                 snapshot_available = cap.get("admission_snapshot_available")
+                gen_valid = isinstance(gen, int) and not isinstance(gen, bool)
                 if (isinstance(raw_active, bool)
                         or not isinstance(raw_active, int)
                         or raw_active < 0
-                        or snapshot_available is not True):
+                        or snapshot_available is not True
+                        or not gen_valid):
                     with self._occ_lock:
-                        if gen is not None and isinstance(gen, int):
+                        if gen_valid:
                             self.observed_generation = gen
                     return CapacityObservation(
                         known=False, active_permits=None,
-                        generation=gen if isinstance(gen, int) else None,
+                        generation=gen if gen_valid else None,
                         observed_at=now,
                         error="admission_snapshot_unavailable",
                     )
                 active = raw_active
-                gen_int = int(gen) if isinstance(gen, int) else None
+                gen_int = gen
                 with self._occ_lock:
                     if self.max_observed_active is None or active > self.max_observed_active:
                         self.max_observed_active = active
@@ -1179,10 +1184,31 @@ def _run_concurrency_case(
     corr_id: str,
 ) -> CapabilityResult:
     probe_count = min(concurrency_ceiling + 1, max(1, budget.max_requests - budget.reserved_requests))
-    reservations = [
-        budget.reserve(estimated_input_tokens=16, estimated_output_tokens=16)
-        for _ in range(probe_count)
-    ]
+    # LOC-R35 finding 07: the case only proves the ceiling when the budget can
+    # admit at least ceiling+1 simultaneous attempts. A smaller budget would
+    # serialize dispatch and can never evidence respect of the ceiling, so the
+    # case is BLOCKED before anything is dispatched or reserved.
+    if probe_count < concurrency_ceiling + 1:
+        return CapabilityResult(
+            capability="concurrency",
+            status=CapabilityQualification.BLOCKED,
+            observations=(),
+            reason=(
+                f"insufficient request budget headroom: concurrency verification requires "
+                f"capacity for at least {concurrency_ceiling + 1} concurrent attempts "
+                f"(ceiling {concurrency_ceiling} + 1), but the request budget admits only "
+                f"{max(0, budget.max_requests - budget.reserved_requests)}; nothing dispatched"
+            ),
+            evidence={
+                "ceiling": concurrency_ceiling,
+                "required_attempts": concurrency_ceiling + 1,
+                "available_requests": max(
+                    0, budget.max_requests - budget.reserved_requests),
+                "max_observed_active": getattr(transport, "max_observed_active", None),
+            },
+        )
+    reservations = budget.reserve_group(
+        probe_count, estimated_input_tokens=16, estimated_output_tokens=16)
     responses: list[ProbeResponse | None] = [None] * probe_count
     errors: list[Exception] = []
 
