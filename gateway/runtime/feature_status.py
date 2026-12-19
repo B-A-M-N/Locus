@@ -19,6 +19,9 @@ def _entry(
     synthetic_qualification: str,
     live_qualification: str,
     detail: str = "",
+    observing: bool | None = None,
+    partial: bool | None = None,
+    reason: str = "",
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "implemented": bool(implemented),
@@ -30,9 +33,80 @@ def _entry(
         "synthetic_qualification": str(synthetic_qualification),
         "live_qualification": str(live_qualification),
     }
+    if observing is not None:
+        out["observing"] = bool(observing)
+    if partial is not None:
+        out["partial"] = bool(partial)
+    if reason:
+        out["reason"] = str(reason)
     if detail:
         out["detail"] = str(detail)
     return out
+
+
+def _adaptive_enforce_evidence(active_generation: Any) -> dict[str, Any]:
+    """Generation-bound evidence that enforce mode is actually enforcing.
+
+    ``adaptive_capacity_mode="enforce"`` alone is a configuration word, not an
+    operational fact. The planner applies decisions through each admission
+    controller (gateway/admission_outcomes.py ``apply_decision``), and a
+    controller is fenced to a runtime generation via
+    ``publish_runtime_generation`` at publication. Operational evidence is a
+    controller fenced to THIS generation that either carries an installed
+    capacity mutation authority (Go-authoritative deployments, installed by
+    gateway/runtime/admission_publication.py) or already shows an applied
+    planner adjustment (python-authority deployments). Discovery,
+    observations, or a controller from a retired generation prove nothing.
+    """
+    controllers = getattr(active_generation, "controllers", None)
+    if not isinstance(controllers, Mapping):
+        return {"enforced": False, "controller_generation": None}
+    try:
+        generation_num = int(getattr(active_generation, "generation", 0) or 0)
+    except (TypeError, ValueError):
+        generation_num = 0
+    for controller in controllers.values():
+        if not getattr(controller, "_runtime_generation_published", False):
+            continue
+        try:
+            fenced = int(getattr(controller, "_runtime_generation", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if fenced != generation_num:
+            continue
+        mutator_reader = getattr(controller, "get_capacity_policy_mutator", None)
+        mutator = (
+            mutator_reader() if callable(mutator_reader)
+            else getattr(controller, "_capacity_policy_mutator", None)
+        )
+        if getattr(mutator, "apply_target_limit", None) is not None:
+            return {"enforced": True, "controller_generation": fenced}
+        adjustments = getattr(controller, "_last_capacity_adjustment", None)
+        if isinstance(adjustments, Mapping) and adjustments:
+            return {"enforced": True, "controller_generation": fenced}
+    return {"enforced": False, "controller_generation": None}
+
+
+def _vector_worker_check(active_generation: Any) -> dict[str, Any]:
+    """Generation-bound vector worker verification projection.
+
+    ``vector_worker_verified`` had NO producer: every gateway reference was a
+    read of that attribute, so any True value was a manually asserted flag,
+    not evidence. Until a real generation-bound worker check exists (a socket
+    probe is deliberately NOT invented here), report an explicit unavailable
+    projection. The generation number is part of the projection so the check
+    is invalidated on every generation change (restart, UID or socket change
+    all publish a new generation).
+    """
+    try:
+        generation_num = int(getattr(active_generation, "generation", 0) or 0)
+    except (TypeError, ValueError):
+        generation_num = 0
+    return {
+        "verified": False,
+        "reason": "unavailable_no_worker_check",
+        "generation": generation_num,
+    }
 
 
 def build_feature_status(
@@ -104,11 +178,13 @@ def build_feature_status(
         getattr(active_generation, "cache_preservation_enabled", False)
         or getattr(active_config, "cache_preservation_enabled", False)
     )
-    pres_ctrl = getattr(active_generation, "preservation_controller", None)
     adaptive_profiles = getattr(active_config, "adaptive_target_profiles", None) or {}
-    vector_worker_verified = bool(
-        getattr(active_generation, "vector_worker_verified", False)
-    )
+    # R35 finding 12: no producer ever wrote ``vector_worker_verified``; the
+    # only references were reads, so the bare flag was unsupported. Report an
+    # explicit, generation-bound projection instead of an invented check.
+    adaptive_evidence = _adaptive_enforce_evidence(active_generation)
+    vector_worker = _vector_worker_check(active_generation)
+    vector_worker_verified = bool(vector_worker["verified"])
 
     return {
         "provider_qualification": _entry(
@@ -142,18 +218,32 @@ def build_feature_status(
             live_qualification=_live_state("vector_transport"),
             detail=(
                 f"active_backend={transport_backend}, socket_configured={bool(vector_socket)}, "
-                f"worker_verified={vector_worker_verified}"
+                f"worker_verified={vector_worker['verified']}"
+                f"({vector_worker['reason']}), generation={vector_worker['generation']}"
             ),
         ),
+        # LOC-R35-008 / review finding 12: disabled and shadow modes are NOT
+        # operational; only enforce with generation-bound authority evidence
+        # is. Shadow reports the observing mode explicitly.
         "adaptive_capacity": _entry(
             implemented=True,
             implementation="complete",
             runtime_wired=True,
             enabled=adaptive_enabled,
-            operational=adaptive_enabled,
+            operational=bool(
+                adaptive_mode == "enforce" and adaptive_evidence["enforced"]
+            ),
+            observing=(adaptive_mode == "shadow"),
             synthetic_qualification=_syn_state("adaptive_capacity"),
             live_qualification=_live_state("adaptive_capacity"),
-            detail=f"adaptive_capacity_mode={adaptive_mode}",
+            detail=(
+                f"adaptive_capacity_mode={adaptive_mode}"
+                + (
+                    f", enforce_controller_generation={adaptive_evidence['controller_generation']}"
+                    if adaptive_mode == "enforce"
+                    else ""
+                )
+            ),
         ),
         "cache_aware_adaptive_profiles": _entry(
             implemented=True,
@@ -222,12 +312,22 @@ def build_feature_status(
             live_qualification=_live_state("cache_affinity"),
             detail=f"mode={cache_opt_mode}",
         ),
+        # Review finding 12: the presence of a controller is NOT completion.
+        # ``schedule_if_eligible`` / ``run_due_once`` currently have no
+        # gateway caller -- no owner schedules, runs, accounts for, and
+        # cancels preservation work. Completion condition: an owner that
+        # schedules eligible intents, runs due work, accounts for its
+        # outcomes (settlement/uncertain cost), and cancels work on
+        # generation retirement, auth change, and foreground demand. Until
+        # that owner is wired, report the partial, not-operational state.
         "predictive_preservation": _entry(
             implemented=True,
-            implementation="complete",
-            runtime_wired=(pres_ctrl is not None),
+            implementation="partial",
+            runtime_wired=False,
             enabled=pres_enabled,
-            operational=bool(pres_enabled and pres_ctrl is not None),
+            operational=False,
+            partial=True,
+            reason="no_qualified_provider_path",
             synthetic_qualification=_syn_state("cache_affinity"),
             live_qualification=_live_state("cache_affinity"),
             detail="disabled by default until separately qualified",
