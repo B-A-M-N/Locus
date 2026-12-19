@@ -55,7 +55,15 @@ def _send_unix_json(sock_path: str, payload: dict) -> dict:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as cli:
         cli.settimeout(3.0)
         cli.connect(sock_path)
-        cli.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        try:
+            cli.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+        except BrokenPipeError:
+            # The server may reply to an unauthorized peer and close before
+            # this send completes; the denial response is still queued on
+            # the socket. Fall through and read it rather than failing on
+            # the transport error (observed as an intermittent hosted-CI
+            # BrokenPipeError at roughly 1 in 300 exchanges).
+            pass
         chunks = bytearray()
         while True:
             part = cli.recv(4096)
