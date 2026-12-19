@@ -30,6 +30,7 @@ from gateway.models.capabilities import (
 )
 from gateway.router.errors import (
     CrossEnvironmentFallbackDenied,
+    NoCapabilityMatchError,
     NotPermittedError,
     RoutingError,
     UnknownRequestModelError,
@@ -48,33 +49,23 @@ __all__ = [
 
 
 def check_provider_schema_compatibility(
-    body: bytes, provider_id: str,
+    body: bytes, adapter: Any,
 ) -> Optional[Tuple[int, str, str]]:
     """Refuse tool schemas the bound provider cannot represent (F-01).
 
     Returns ``(http_status, error_code, message)`` when the body uses
     regular-expression constructs the bound provider rejects with no
     semantics-preserving translation, else ``None``. Provider knowledge
-    stays with the owning adapter: this function only resolves the
-    provider name and delegates. Unknown providers get no opinion here;
-    other layers decide their fate.
+    stays with the owning adapter: this function asks the ADAPTER that
+    dispatch would use -- the one the shared selector binds for this
+    ``(provider, environment)`` -- and translates its refusal. An
+    adapter with no such constraint gets no opinion here; other layers
+    decide its fate.
     """
-    try:
-        from gateway.providers.registry import resolve_name
-    except Exception:
+    if adapter is None:
         return None
     try:
-        canonical = resolve_name(provider_id or "")
-    except Exception:
-        return None
-    if canonical != "freeinference":
-        return None
-    try:
-        from gateway.providers.freeinference import schema_incompatibility_reason
-    except Exception:
-        return None
-    try:
-        reason = schema_incompatibility_reason(body)
+        reason = adapter.schema_incompatibility_reason(body)
     except Exception:
         return None
     if reason is None:
@@ -188,9 +179,13 @@ def resolve_executable_target(
     requested_model: str,
     permissions: Any,
     inbound_environment: str,
+    routing_mode: str = "provider_routes",
     required_features: Sequence[str] = (),
     context_tokens: Optional[int] = None,
     max_cost: Optional[float] = None,
+    affinity_hint: Any = None,
+    adapter_features_for: Any = None,
+    cache_scores: Any = None,
 ) -> RoutingDecision:
     """Capture the RoutingDecision and validate it as the execution target.
 
@@ -202,6 +197,11 @@ def resolve_executable_target(
     - :class:`AuthorizationDenied` when the executable
       provider/account/model is outside the principal's scopes, checked on
       BOTH the requested identity and the executable target.
+
+    ``adapter_features_for`` ((provider, environment) -> feature set) is forwarded
+    to the router so unknown model-level capability claims can be checked
+    against the candidate's own provider adapter; ``None`` keeps strict
+    registry-only evaluation.
     """
     # Imported here so gateway.router stays importable without the security
     # package at module load; resolver.py already depends on it.
@@ -210,15 +210,26 @@ def resolve_executable_target(
     resolve = getattr(router, "resolve_with_fallback", None)
     if not callable(resolve):
         resolve = router.resolve
-    decision = resolve(
-        requested_model,
-        permissions=permissions,
-        required_features=required_features,
-        context_tokens=context_tokens,
-        max_cost=max_cost,
-    )
+    # One resolution per request: the router interface always accepts
+    # ``adapter_features_for`` (``None`` = strict registry evaluation).
+    # Test doubles must match the interface instead of relying on a
+    # TypeError fallback, which could mask a genuine resolver defect.
+    resolve_kwargs: Dict[str, Any] = {
+        "permissions": permissions,
+        "required_features": required_features,
+        "context_tokens": context_tokens,
+        "max_cost": max_cost,
+        "affinity_hint": affinity_hint,
+        "adapter_features_for": adapter_features_for,
+    }
+    if cache_scores is not None:
+        resolve_kwargs["cache_scores"] = cache_scores
+    decision = resolve(requested_model, **resolve_kwargs)
     target = decision.target
-    if target.environment and target.environment != inbound_environment:
+    if routing_mode not in {"provider_routes", "unified"}:
+        raise ValueError("routing_mode must be 'provider_routes' or 'unified'")
+    if (routing_mode != "unified" and target.environment
+            and target.environment != inbound_environment):
         raise CrossEnvironmentFallbackDenied(
             f"routing target for {requested_model!r} leaves environment "
             f"{inbound_environment!r} for {target.environment!r} without "
@@ -231,6 +242,7 @@ def resolve_executable_target(
         permissions,
         provider=target.provider,
         account=target.account,
+        environment=target.environment,
         model=target.registry_model or target.model_id,
         account_aliases=(target.environment,) if target.environment else (),
         model_aliases=(target.model_id,) if target.model_id else (),
@@ -276,7 +288,10 @@ def routing_http_status(exc: BaseException) -> Tuple[int, str]:
 
     Preserves the live path's historical mapping (unknown/disallowed ->
     404 ``model_not_routed``; other routing failures -> 503
-    ``model_unroutable``) and adds 403 for boundary/reauthorization
+    ``model_unroutable``), adds 422 ``model_requirements_unsatisfied``
+    for permanent requirement mismatches (no capable candidate for the
+    requested features, context, or budget — retrying the same request
+    cannot succeed), and adds 403 for boundary/reauthorization
     failures. PrincipalErrors keep their own status/code.
     """
     from gateway.security.auth import PrincipalError
@@ -287,6 +302,8 @@ def routing_http_status(exc: BaseException) -> Tuple[int, str]:
         return 403, "cross_environment_fallback_denied"
     if isinstance(exc, (UnknownRequestModelError, NotPermittedError)):
         return 404, "model_not_routed"
+    if isinstance(exc, NoCapabilityMatchError):
+        return 422, "model_requirements_unsatisfied"
     if isinstance(exc, RoutingError):
         return 503, "model_unroutable"
     raise exc

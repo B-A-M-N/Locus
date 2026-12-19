@@ -1,0 +1,70 @@
+[Unit]
+Description=Locus inference gateway release %i
+After=network-online.target locus-concurrencyd.service locus-operator-broker.service
+Requires=locus-concurrencyd.service locus-operator-broker.service
+ConditionPathIsDirectory=/usr/local/share/locus/applications/%i
+
+[Service]
+Type=simple
+User=locus-gateway
+Group=locus-logs
+SupplementaryGroups=locus-gateway
+WorkingDirectory=/usr/local/share/locus/applications/%i
+StateDirectory=locus-gateway
+StateDirectoryMode=0700
+LogsDirectory=locus
+LogsDirectoryMode=0750
+RuntimeDirectory=locus-gateway
+RuntimeDirectoryMode=0700
+UMask=0027
+
+# The template instance is the immutable application release ID. It is
+# deliberately separate from /usr/local/share/locus/current, which belongs
+# to the independently versioned Go authority bundle.
+Environment=HOME=/nonexistent
+Environment=LOCUS_STATE_DIR=/var/lib/locus-gateway
+Environment=LOCUS_CONFIG_DIR=/etc/locus
+Environment=LOCUS_RUNTIME_DIR=/run/locus-gateway
+Environment=LOCUS_CONFIG_FILE=/etc/locus/gateway.toml
+Environment=LOCUS_CONTROL_SOCKET=/run/locus-gateway/control.sock
+Environment=LOCUS_OPERATOR_CONTROL_SOCKET=/run/locus-operator/control.sock
+Environment=LOCUS_OPERATOR_GROUP=locus-operators
+Environment=LOCUS_OPERATOR_PERMISSIONS=observe,operate
+Environment=LOCUS_LOG_FILE=/var/log/locus/gateway-requests.jsonl
+Environment=LOCUS_BIND=127.0.0.1
+Environment=LOCUS_PORT=18769
+Environment=LOCUS_CAPACITY_MODE=go
+Environment=LOCUS_OPERATOR_IDENTITY_MODE=split_identity
+Environment=LOCUS_CAPACITY_SOCKET=/run/locus-concurrency/concurrency.sock
+Environment=LOCUS_CAPACITY_OPERATOR_SOCKET=/run/locus-concurrency/operator.sock
+Environment=LOCUS_OPERATOR_BROKER_SOCKET=/run/locus-operator-broker/broker.sock
+# Provider credentials are NOT hardcoded in the base template (LOC-D14).
+# They are generated into a configuration-aware drop-in
+# (/etc/systemd/system/locus-gateway@%i.service.d/10-provider-credentials.conf)
+# from the approved effective provider configuration so disabled/unconfigured
+# providers never cause startup failures and missing required credentials fail
+# readiness. The operator broker deliberately receives none of them.
+
+ExecStart=/usr/local/share/locus/applications/%i/venv/bin/python /usr/local/share/locus/applications/%i/ops/launch_locus.py --bind 127.0.0.1 --port 18769
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=90
+
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/locus-gateway /run/locus-gateway -/run/locus-operator /var/log/locus
+
+[Install]
+WantedBy=multi-user.target

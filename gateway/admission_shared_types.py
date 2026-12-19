@@ -31,15 +31,17 @@ class SharedReservation:
     """
 
     __slots__ = ("client_key", "provider_key", "account_key", "model_key",
-                 "credential_key", "_released")
+                 "credential_key", "_released", "is_background")
 
     def __init__(self, client_key: str, provider_key: str, model_key: str,
-                 account_key: str = "", credential_key: str = ""):
+                 account_key: str = "", credential_key: str = "",
+                 is_background: bool = False):
         self.client_key = client_key
         self.provider_key = provider_key
         self.account_key = account_key
         self.model_key = model_key
         self.credential_key = credential_key
+        self.is_background = is_background
         self._released = False
 
     def __repr__(self) -> str:  # pragma: no cover - diagnostics only

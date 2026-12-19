@@ -7,12 +7,18 @@ systemd credentials directory and never logged. The old shared plaintext
 upgrade.txt file is deliberately not a credential source.
 Existing ~/.fi-gateway state is reused in place; new installs use
 ~/.local/state/locus.
+
+Operator CLI arguments are forwarded to the gateway entrypoint, so
+gateway flags (notably ``--config``) reach the real parser; a
+``LOCUS_CONFIG_FILE`` environment variable is an alternative config
+source with lower precedence than an explicit ``--config``.
 """
 import os
 import secrets
 import stat
 import sys
 import hashlib
+from pathlib import Path
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -47,13 +53,23 @@ def load_release_manifest():
 
 
 def _running_code_identity():
-    """Deterministic identity of the source tree that is actually running."""
+    """Determistic identity of the source tree that is actually running."""
     try:
         from gateway.runtime.deployment_identity import startup_build_identity
         _commit, digest = startup_build_identity()
         return digest
     except Exception:
         return ""
+
+
+def _verified_release_artifacts():
+    """The deployed-artifact verification of this release root."""
+    try:
+        from gateway.runtime.deployment_identity import verified_release_artifacts
+        return verified_release_artifacts(REPO)
+    except Exception:
+        return {"state": "failed", "verified": False, "problems": [
+            "the deployed artifacts could not be verified"]}
 
 
 def publish_release_identity():
@@ -73,6 +89,10 @@ def publish_release_identity():
     identity is withheld and the mismatch is reported. Withholding is the
     fail-closed direction: the receipt then reports "unknown" and the
     cutover gate fails loudly instead of passing on a false identity.
+
+    The DEPLOYED ARTIFACTS are verified as well: the code digest covers
+    the Python sources only, so a release whose dashboard assets or
+    sidecar executable were altered must not publish an identity either.
     """
     manifest = load_release_manifest()
     if not manifest:
@@ -96,6 +116,14 @@ def publish_release_identity():
     else:
         print("release identity: UNVERIFIED (manifest records no code "
               "identity); withholding the manifest identity", flush=True)
+        return {}
+
+    artifacts = _verified_release_artifacts()
+    if artifacts.get("state") != "verified":
+        problems = "; ".join(artifacts.get("problems") or
+                             ["the deployed artifacts are unverified"])
+        print("release identity: UNVERIFIED (%s); withholding the manifest "
+              "identity" % problems[:400], flush=True)
         return {}
 
     if commit and not os.environ.get("LOCUS_BUILD_COMMIT"):
@@ -152,8 +180,17 @@ PROVIDERS = (
     "freetheai=openai_compatible,"
     "meta=meta_model_api"
 )
+#: The BOOTSTRAP provider ceilings the launcher applies when the operator
+#: configured none. These are a SAFETY BOUND, not a calibrated throughput
+#: claim: no provider is qualified for concurrency until a measurement
+#: exists, so an unqualified provider never receives more than the
+#: route-level model ceiling and cannot monopolise admission while it is
+#: unproven. A measured limit replaces one of these through
+#: ``LOCUS_PROVIDER_LIMITS``; the launcher never overwrites an operator's
+#: own value.
 DEFAULT_PROVIDER_LIMITS = (
-    "freeinference=96,freeinference_staging=96,meta_model_api=96,openrouter=64,openrouter_jev=64"
+    "freeinference=32,freeinference_staging=32,meta_model_api=32,"
+    "openrouter=32,openrouter_jev=32"
 )
 
 
@@ -295,9 +332,18 @@ def configure_provider_limit_defaults():
 
     Preserve both canonical and legacy explicit values. The total gateway
     ceiling remains the final aggregate bound.
+
+    The bundled values are a bootstrap SAFETY BOUND, not a calibrated
+    throughput claim, so the operator is told: a provider ceiling that no
+    measurement qualified is a bound, not evidence of what the provider
+    sustains. Measured limits replace them through
+    ``LOCUS_PROVIDER_LIMITS``.
     """
     if _gateway_env("PROVIDER_LIMITS") is None:
         os.environ["LOCUS_PROVIDER_LIMITS"] = DEFAULT_PROVIDER_LIMITS
+        print("provider limits: bootstrap safety bounds (%s); these are not "
+              "calibrated throughput -- set LOCUS_PROVIDER_LIMITS from "
+              "measured limits" % DEFAULT_PROVIDER_LIMITS, flush=True)
 
 
 def configure_route_defaults():
@@ -344,13 +390,68 @@ def configure_retry_safety_default():
         os.environ["LOCUS_LIFECYCLE_V2"] = "1"
 
 
-def state_directory():
-    path = os.path.join(os.path.expanduser("~"), ".local", "state", "locus")
+def _validate_state_path(path, *, trusted_root=os.path.sep):
+    """Reject symlink, foreign-owner and writable-parent traversal."""
+    path = os.path.abspath(os.fspath(path))
+    root = Path(trusted_root).resolve()
+    try:
+        relative = Path(path).relative_to(root)
+    except ValueError:
+        raise RuntimeError("LOCUS_STATE_DIR escapes its trusted parent") from None
+    if not relative.parts:
+        raise RuntimeError("LOCUS_STATE_DIR cannot be the trusted parent")
+    current = root
+    uid = os.geteuid()
+    for index, part in enumerate(relative.parts):
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise RuntimeError("LOCUS_STATE_DIR contains an unsafe path component")
+        is_final = index == len(relative.parts) - 1
+        if is_final:
+            if info.st_uid != uid:
+                raise RuntimeError(
+                    "LOCUS_STATE_DIR must be a directory owned by the service user")
+            continue
+        if info.st_uid not in (0, uid):
+            raise RuntimeError("LOCUS_STATE_DIR has an untrusted parent owner")
+        writable = info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        sticky_root = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+        if writable and not sticky_root:
+            raise RuntimeError("LOCUS_STATE_DIR has a writable parent component")
+
+
+def state_directory(*, create=True):
+    from gateway.state_paths import launcher_state_dir, state_dir_is_configured
+
+    try:
+        configured = state_dir_is_configured()
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from None
+    if configured:
+        path = launcher_state_dir()
+        _validate_state_path(path)
+        # Systemd StateDirectory provisions the final directory. Do not
+        # synthesize a missing parent chain from the launcher: its ownership
+        # and permissions belong to the service manager's unit contract.
+        if not path.parent.is_dir():
+            raise RuntimeError(
+                "LOCUS_STATE_DIR parent is unavailable; provision it with the service unit")
+        if not create:
+            return str(path)
+        path.mkdir(mode=0o700, exist_ok=True)
+        _validate_state_path(path)
+        os.chmod(path, 0o700, follow_symlinks=False)
+        return str(path)
+
+    path = str(launcher_state_dir())
     if os.path.isdir(path):
         return path
-    legacy = os.path.join(os.path.expanduser("~"), ".fi-gateway")
-    if os.path.isdir(legacy):
-        return legacy
+    if not create:
+        return path
     os.makedirs(path, mode=0o700, exist_ok=True)
     os.chmod(path, 0o700)
     return path
@@ -376,6 +477,99 @@ def load_or_create_status_secret(state):
     return secret
 
 
+def _option_value(args, name):
+    """Return the value of ``--name VALUE`` / ``--name=VALUE`` in argv."""
+    for index, arg in enumerate(args):
+        if arg == name:
+            if index + 1 < len(args):
+                return args[index + 1]
+            return None
+        if arg.startswith(name + "="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def _with_option(args, name, value):
+    """Return argv with ``name`` set to ``value``, replacing any present form."""
+    forwarded = list(args)
+    for index, arg in enumerate(forwarded):
+        if arg == name:
+            if index + 1 < len(forwarded):
+                forwarded[index + 1] = value
+            else:
+                forwarded[index] = f"{name}={value}"
+            return forwarded
+        if arg.startswith(name + "="):
+            forwarded[index] = f"{name}={value}"
+            return forwarded
+    forwarded.extend([name, value])
+    return forwarded
+
+
+def resolve_config_file(args):
+    """Resolve the TOML config source: CLI ``--config`` wins, then
+    ``LOCUS_CONFIG_FILE``, then none (env-only startup). The returned path
+    is absolute so it keeps pointing at the operator's file after the
+    launcher chdirs into the release directory."""
+    cli_config = _option_value(args, "--config")
+    if cli_config is not None:
+        return cli_config
+    env_config = (os.environ.get("LOCUS_CONFIG_FILE", "") or "").strip()
+    return env_config or None
+
+
+def validate_config_file(path):
+    """Fail fast when the resolved config file is unusable or invalid.
+
+    Run the canonical config parser and its schema checks before credentials
+    are loaded or local state is created. The CLI parses the file again when
+    it builds the serving generation; this preflight prevents a malformed
+    file from causing launcher side effects before that later rejection.
+    """
+    if not path:
+        return
+    if not os.path.isfile(path):
+        print(f"locus: configuration file does not exist: {path}",
+              file=sys.stderr, flush=True)
+        raise SystemExit(2)
+    try:
+        with open(path, "rb"):
+            pass
+    except OSError as error:
+        print(f"locus: configuration file is not readable: {path} "
+              f"({type(error).__name__})", file=sys.stderr, flush=True)
+        raise SystemExit(2)
+    try:
+        from gateway.config import build_config_from_file
+        from gateway.config_file import declared_model_specs
+        from gateway.config_validation import validate_gateway_config
+
+        # The launcher creates a local compatibility client credential after
+        # state setup when none was supplied. Model that future default while
+        # validating the file, without persisting a placeholder in this
+        # process environment or weakening the configured candidate checks.
+        generated_default = _gateway_env("CLIENT_CREDENTIALS") is None
+        previous_credential = os.environ.get("LOCUS_CLIENT_CREDENTIALS")
+        if generated_default:
+            os.environ["LOCUS_CLIENT_CREDENTIALS"] = "local:test-preflight"
+        try:
+            candidate = build_config_from_file(path)
+        finally:
+            if generated_default:
+                if previous_credential is None:
+                    os.environ.pop("LOCUS_CLIENT_CREDENTIALS", None)
+                else:
+                    os.environ["LOCUS_CLIENT_CREDENTIALS"] = previous_credential
+        validate_gateway_config(candidate)
+        declared_model_specs(candidate)
+    except (OSError, ValueError) as error:
+        # Config parser/validator messages contain field names and bounded
+        # values, never secret material. Keep the launch failure concise.
+        print(f"locus: invalid configuration file: {error}",
+              file=sys.stderr, flush=True)
+        raise SystemExit(2) from None
+
+
 def main():
     bootstrap_repo_import_path()
     port = None
@@ -383,6 +577,15 @@ def main():
     for index, arg in enumerate(args[:-1]):
         if arg == "--port":
             port = int(args[index + 1])
+    # Resolve and validate the config source before any key loading or
+    # listener startup, then forward the operator's arguments so gateway
+    # flags (notably --config) reach the real gateway parser.
+    config_file = resolve_config_file(args)
+    validate_config_file(config_file)
+    forwarded_args = list(args)
+    if config_file:
+        forwarded_args = _with_option(
+            forwarded_args, "--config", os.path.abspath(config_file))
     manifest = publish_release_identity()
     loaded = load_keys()
     configure_provider_limit_defaults()
@@ -423,8 +626,12 @@ def main():
         print("release source commit: %s" % manifest.get("source_commit", ""),
               flush=True)
     from gateway.runtime.entrypoint import main as gateway_main
+    # The gateway entrypoint main(argv) forwards to the operator CLI and
+    # the gateway parser, which owns --config (and every other flag).
+    # sys.argv is normalized so nothing downstream re-reads the raw
+    # launcher invocation; forwarded_args carries the operator's flags.
     sys.argv = ["locus"]
-    gateway_main()
+    gateway_main(forwarded_args)
 
 
 if __name__ == "__main__":

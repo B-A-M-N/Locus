@@ -55,9 +55,13 @@ from gateway.providers.stream_pump import (
 )
 from gateway.providers.attempt_result import AttemptResult
 from gateway.providers.legacy_bridge import (
+    NON_BILLABLE_METADATA_INTENTS,
     _close_response_stream,
     forward_via_adapter,
     intent_for,
+    is_non_billable_metadata_intent,
+    is_non_billable_metadata_request,
+    is_supported_catalog_path,
     output_cap_field_for_intent,
 )
 from gateway.providers.response import (
@@ -123,6 +127,10 @@ def execute_attempt(
     first_byte_timeout: Optional[float] = None,
     read_idle_timeout: Optional[float] = None,
     stream_read_size: Optional[int] = None,
+    transport_backend: str = "python",
+    vector_socket: str = "",
+    vector_expected_uid: Optional[int] = None,
+    transport_context: Any = None,
 ) -> AttemptResult:
     """Run one physical attempt through the adapter and normalize it.
 
@@ -190,7 +198,32 @@ def execute_attempt(
     if on_attempt_start is not None:
         on_attempt_start()
     try:
-        execution = adapter.send(provider_request, timeout=timeout)
+        _tb = str(transport_backend or "python").strip().lower()
+        if _tb == "vector":
+            if not vector_socket or transport_context is None:
+                raise PreDispatchValidationError(
+                    "vector transport backend requires explicit vector_socket and typed transport_context; "
+                    "refusing silent fallback to python"
+                )
+            execution = adapter.send(
+                provider_request,
+                timeout=timeout,
+                transport_backend="vector",
+                vector_socket=vector_socket,
+                vector_expected_uid=vector_expected_uid,
+                transport_context=transport_context,
+            )
+        elif _tb == "shadow" and transport_context is not None:
+            execution = adapter.send(
+                provider_request,
+                timeout=timeout,
+                transport_backend="shadow",
+                vector_socket=vector_socket,
+                vector_expected_uid=vector_expected_uid,
+                transport_context=transport_context,
+            )
+        else:
+            execution = adapter.send(provider_request, timeout=timeout)
     except urllib.error.URLError as exc:
         reason = getattr(exc, "reason", exc)
         diagnostic = getattr(exc, "_gw_transport_diagnostic", None)
@@ -321,6 +354,17 @@ def execute_attempt(
                     on_deadline()
                 except Exception:
                     pass
+            # Mark the abort ON THE RESPONSE before closing it. The
+            # shutdown below makes THIS process's own reads return a
+            # clean end of stream, so the relay cannot tell a
+            # gateway-side deadline abort from a provider truncation
+            # unless the abort is recorded here. The response is a frozen
+            # dataclass, so the mark goes through the dataclass escape
+            # hatch: it is per-attempt state, never shared.
+            try:
+                object.__setattr__(response, "deadline_aborted", True)
+            except Exception:
+                pass
             raw = getattr(response, "stream", None)
             try:
                 from gateway.transport import _transport_socket

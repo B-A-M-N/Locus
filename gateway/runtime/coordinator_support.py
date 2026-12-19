@@ -26,6 +26,29 @@ class LogicalOutcome:
     reason: str = ""
 
 
+def authority_release_outcome(final_gateway_outcome: Any,
+                                *, cancelled: bool = False) -> str:
+    """Map the classified gateway outcome to a capacity-release verdict.
+
+    The Go authority accepts exactly ``succeeded`` / ``failed`` /
+    ``uncertain`` / ``cancelled``. A classified gateway outcome wins
+    over the bare cancelled flag: a failed attempt released before a
+    retry must be labelled ``failed``, never ``succeeded``; an
+    uncertain execution must stay ``uncertain`` so the authority
+    never treats unresolved liability as success. Unclassified
+    requests keep the legacy derivation.
+    """
+    if final_gateway_outcome == "success":
+        return "succeeded"
+    if final_gateway_outcome == "client_disconnected":
+        return "cancelled"
+    if final_gateway_outcome == "uncertain_outcome":
+        return "uncertain"
+    if final_gateway_outcome:
+        return "failed"
+    return "cancelled" if cancelled else "succeeded"
+
+
 def physical_attempt_id(logical_request_id: str, attempt_number: int) -> str:
     """One constructor for physical-attempt identity.
 

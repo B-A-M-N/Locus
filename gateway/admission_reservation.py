@@ -151,6 +151,7 @@ class AdmissionReservationMixin:
                 client, provider, budget_model, account=account,
                 logical=getattr(entry, "_logical_ticket", None),
                 credential=getattr(entry, "_budget_credential", ""),
+                is_background=(priority >= 2),
             )
             shared_reservation = decision.reservation
             if shared_reservation is None:
@@ -175,15 +176,13 @@ class AdmissionReservationMixin:
         active_count_before = self._active_count
         prio_before = self._active_by_priority.get(priority)
         inflight_before = self._client_inflight.get(client)
-        # Snapshot the WHOLE _client_total dict: _record_client_total() evicts
-        # an LRU victim (folding it into the OTHER_CLIENT aggregate) once the
-        # dict reaches max_client_history, so restoring only the admitted
-        # client's keys would permanently lose the evicted victim's total.
-        # Restore snapshots wholesale, never decrement: a level this call did
-        # not touch must never be touched back.
-        client_total_before = dict(self._client_total)
+        # Checkpoint the statistics owner as a whole: recording may evict an
+        # LRU victim and fold it into OTHER_CLIENT, so a key-local rollback
+        # would permanently lose the evicted total.
+        client_total_before = self._client_totals.checkpoint()
         active_model_before = self._active_by_model.get(canonical)
         model_limit_before = self._model_limits.get(canonical)
+        model_floor_since_before = self._model_limit_at_floor_since.get(canonical)
         circuits_before = dict(self._circuits)
         lru_before = list(self._model_lru)
         total_requests_before = self._total_requests
@@ -202,12 +201,7 @@ class AdmissionReservationMixin:
                 self._client_inflight.pop(client, None)
             else:
                 self._client_inflight[client] = inflight_before
-            # Wholesale restore (clear+update preserves the defaultdict
-            # identity): _record_client_total() may have evicted an LRU
-            # victim and folded it into the OTHER_CLIENT aggregate, which a
-            # two-key restore would permanently lose.
-            self._client_total.clear()
-            self._client_total.update(client_total_before)
+            self._client_totals.restore(client_total_before)
             if active_model_before is None:
                 self._active_by_model.pop(canonical, None)
             else:
@@ -216,6 +210,10 @@ class AdmissionReservationMixin:
                 self._model_limits.pop(canonical, None)
             else:
                 self._model_limits[canonical] = model_limit_before
+            if model_floor_since_before is None:
+                self._model_limit_at_floor_since.pop(canonical, None)
+            else:
+                self._model_limit_at_floor_since[canonical] = model_floor_since_before
             # Restore the circuit table and LRU index to their pre-admit
             # shape in case route acquisition or _touch_model created/evicted
             # model state for an admission that never completes.
@@ -252,7 +250,17 @@ class AdmissionReservationMixin:
                 # No ticket to carry it (should not happen); release immediately
                 # so the shared slot never leaks.
                 self.shared_budget.release(shared_reservation)
-            route = self._route(model)
+            target_k = getattr(entry, "_budget_target_key", None) if entry is not None else None
+            target_ep = getattr(entry, "_budget_endpoint", None) if entry is not None else None
+            target_prov = getattr(entry, "_budget_provider", None) if entry is not None else None
+            target_acc = getattr(entry, "_budget_account", None) if entry is not None else None
+            route = self._route(
+                model,
+                target_key=target_k,
+                endpoint=target_ep,
+                provider=target_prov,
+                account=target_acc,
+            )
             probes_before = getattr(route, "half_open_probes", None)
             recovery_probe = route.begin_attempt(self._clock())
             if entry is not None:
@@ -308,3 +316,4 @@ class AdmissionReservationMixin:
             ):
                 entry._shared_reservation = None
             raise
+        self._record_queue_outcome(model, "admitted", entry)

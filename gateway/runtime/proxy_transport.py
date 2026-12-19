@@ -9,10 +9,13 @@ from typing import List, Optional, Tuple
 
 from gateway.providers import ProviderAdapter, ProviderUnavailableError
 from gateway.streaming import _resolve_route_adapter
+from gateway.security.http_framing import HttpFramingError, inspect_framing
 
 
 class ProxyTransportMixin:
-    def _collect_downstream_secrets(self, upstream_api_key: str) -> Tuple[str, ...]:
+    def _collect_downstream_secrets(
+        self, upstream_api_key: str, *, config=None
+    ) -> Tuple[str, ...]:
         """Collect the secret VALUES that must not cross the client boundary.
 
         See ``gateway.security.secrets`` for why value-based redaction is
@@ -37,20 +40,20 @@ class ProxyTransportMixin:
                 parts = value.split(" ", 1)
                 if len(parts) == 2 and parts[0] and parts[1]:
                     secrets.append(parts[1])
-        for credential in self.config.client_credentials:
+        config = config if config is not None else self.config
+        for credential in config.client_credentials:
             secrets.append(credential.secret)
-        secrets.append(self.config.status_api_key)
+        secrets.append(config.status_api_key)
         return tuple(secrets)
 
     def _route_adapter(self) -> Optional[ProviderAdapter]:
         """The provider adapter for THIS request's route environment.
 
-        Resolution order: the per-environment map
-        (``GatewayHandler.environment_adapters``, built once at startup from
-        FI_GW_ENVIRONMENT_PROVIDERS), then the global
-        FI_GW_PROVIDER_ADAPTER binding, then None. Never raises: a missing
-        route (test doubles, control-plane paths) falls through to the
-        global binding via the module-level ``_resolve_route_adapter``.
+        Production resolution uses the per-environment or global adapter
+        bound to the request's pinned RuntimeGeneration. Handler fields are
+        compatibility fallbacks only for direct legacy fixtures. Never
+        raises: a missing route falls through to the legacy global binding
+        via the module-level ``_resolve_route_adapter``.
         """
         return _resolve_route_adapter(self)
 
@@ -91,34 +94,29 @@ class ProxyTransportMixin:
             )
         return str(value)
 
-    def _read_body(self) -> Optional[bytes]:
-        transfer_encoding = self.headers.get("Transfer-Encoding", "").strip().lower()
-        if transfer_encoding:
+    def _read_body(self, *, config=None) -> Optional[bytes]:
+        # Request planning has already pinned the serving generation before
+        # body consumption. Use its limits directly in production; the
+        # handler-config fallback preserves direct-fixture compatibility.
+        config = config if config is not None else self.config
+        try:
+            framing = inspect_framing(self.headers)
+        except HttpFramingError as exc:
             self.close_connection = True
-            self.send_error(400, "chunked request bodies are not supported")
+            self.send_error(exc.status, exc.message)
             return None
-        raw_length = self.headers.get("Content-Length")
-        if raw_length is None:
+        if framing.content_length is None:
             self.close_connection = True
             self.send_error(411, "Content-Length required")
             return None
-        try:
-            length = int(raw_length)
-        except (TypeError, ValueError):
-            self.close_connection = True
-            self.send_error(400, "invalid Content-Length")
-            return None
-        if length < 0:
-            self.close_connection = True
-            self.send_error(400, "invalid Content-Length")
-            return None
-        if length > self.config.max_body_size:
+        length = framing.content_length
+        if length > config.max_body_size:
             self.close_connection = True
             self.send_error(413, "request body too large")
             return None
         body_parts = []
         remaining = length
-        deadline = time.monotonic() + self.config.request_body_timeout
+        deadline = time.monotonic() + config.request_body_timeout
         try:
             while remaining:
                 time_left = deadline - time.monotonic()
@@ -144,7 +142,7 @@ class ProxyTransportMixin:
             return None
         finally:
             try:
-                self.connection.settimeout(self.config.request_header_timeout)
+                self.connection.settimeout(config.request_header_timeout)
             except OSError:
                 pass
         body = b"".join(body_parts)

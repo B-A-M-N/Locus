@@ -41,7 +41,8 @@ def main() -> int:
         errors.append("project release metadata is incomplete")
     package_data = set(manifest.get("tool", {}).get("setuptools", {})
                        .get("package-data", {}).get("gateway", ()))
-    required_assets = {"dashboard.html", "dashboard.css", "dashboard.js"}
+    required_assets = {"dashboard.html", "dashboard.css", "dashboard.js",
+                        "dashboard_modules/*.js"}
     if not required_assets.issubset(package_data):
         errors.append("dashboard runtime assets are missing from package data")
     if errors:

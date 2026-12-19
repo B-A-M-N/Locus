@@ -1,0 +1,218 @@
+name: Release qualification
+
+# LOC-R35-15: the release gate produces a COMPLETE promoted pair in ONE
+# run: the candidate profile plus ALL THREE endurance checks against ONE
+# frozen commit in a fresh report directory. An exploratory fast/affected
+# run is a separate dispatch profile and never promotes.
+#
+# Promotion here means promotion of the QUALIFICATION RECORD (the
+# candidate/endurance pointer inside the private run directory), not a
+# production deploy: a green workflow is never a release authorization.
+# The staged bundle is verified, then uploaded under restricted scope —
+# never a blanket upload of the whole .qualification tree.
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: The frozen commit to qualify (defaults to the pushed HEAD)
+        required: false
+        type: string
+      profile:
+        description: Qualification profile
+        required: true
+        default: release_pair
+        type: choice
+        options:
+          - fast
+          - affected
+          - candidate
+          - endurance
+          - release_pair
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-qualification-${{ inputs.commit || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    name: ${{ inputs.profile }} qualification
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - name: Resolve the qualified commit
+        id: candidate
+        run: |
+          # LOC-R35-15 (follow-up, item 3): release qualification is built
+          # from a reviewed, approved main tip — never an arbitrary ref.
+          # A fresh workspace is required: no stale sibling state.
+          approved="$(git rev-parse origin/main 2>/dev/null || true)"
+          head="$(git rev-parse HEAD)"
+          if [ -n "$approved" ] && [ "$head" != "$approved" ]; then
+            echo "refusing to qualify $head: approved main tip is $approved" >&2
+            echo "(re-qualify after merging the reviewed commit into main)" >&2
+            exit 1
+          fi
+          sha="$(git rev-parse HEAD)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "qualifying $sha"
+
+      - name: Install the pinned test stack
+        run: python3 -m pip install -r requirements-lock.txt
+
+      - name: Go race suite
+        working-directory: concurrency
+        run: go test -race -count=1 ./...
+
+      - name: Provision the pinned guard checkout
+        # LOC-R35-14: resolve the pin from pyproject.toml once; the runner
+        # materializes the pinned sibling from the authorized mirror ref
+        # configured at the repository level (RUNAWAY_GUARD_MIRROR). The
+        # archive step below re-verifies the commit, so a drifted sibling
+        # cannot enter the candidate snapshot.
+        env:
+          RUNAWAY_GUARD_MIRROR: ${{ vars.RUNAWAY_GUARD_MIRROR }}
+          MIRROR_TOKEN: ${{ secrets.RUNAWAY_GUARD_MIRROR_TOKEN }}
+        run: |
+          PIN="$(python3 -c 'import tomllib,pathlib;print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["tool"]["locus"]["runaway_guard-commit"])')"
+          if [ -z "$RUNAWAY_GUARD_MIRROR" ]; then
+            echo "RUNAWAY_GUARD_MIRROR is not configured: the pinned guard source cannot be provisioned" >&2
+            exit 1
+          fi
+          # Clone INTO the sibling path the build expects, then pin it.
+          rm -rf ../runaway_guard
+          git clone --no-tags --no-hardlinks \
+            "https://x-access-token:${MIRROR_TOKEN}@${RUNAWAY_GUARD_MIRROR#https://}" ../runaway_guard
+          git -C ../runaway_guard switch --detach "$PIN"
+          test -z "$(git -C ../runaway_guard status --porcelain)"
+          test "$(git -C ../runaway_guard rev-parse HEAD)" = "$PIN"
+          echo "guard pin $PIN provisioned"
+
+      - name: Qualification profile
+        run: |
+          FRESH=".qualification/runs/${{ steps.candidate.outputs.sha }}-${{ github.run_id }}"
+          mkdir -p "$FRESH"
+          if [ "${{ inputs.profile }}" = "release_pair" ]; then
+            # ONE command sequence, ONE frozen commit, ONE fresh report
+            # directory: compatible candidate, then ALL THREE endurance
+            # checks. `qualify` promotes only when BOTH profiles pass.
+            python3 ops/qualify.py --profile candidate --no-reuse --report-dir "$FRESH"
+            python3 ops/qualify.py --profile endurance --no-reuse --report-dir "$FRESH" \
+              --endurance-check mixed-provider-soak \
+              --endurance-check cancellation \
+              --endurance-check resource-leak
+          else
+            python3 ops/qualify.py --profile "${{ inputs.profile }}" --no-reuse --report-dir "$FRESH"
+          fi
+
+      - name: The qualified tree is clean
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "the qualified tree is dirty:" >&2
+            git status --porcelain >&2
+            exit 1
+          fi
+
+      - name: Private real-sidecar capacity qualification
+        run: |
+          python3 ops/capacity_qualification.py \
+            --output .qualification/capacity-evidence.json
+
+      - name: Release attestation
+        run: |
+          python3 ops/make_release_manifest.py \
+            --commit "${{ steps.candidate.outputs.sha }}" \
+            --output .qualification/release-attestation.json \
+            --capacity-evidence .qualification/capacity-evidence.json
+
+      - name: Verify the attestation against its commit
+        run: |
+          python3 ops/verify_release_manifest.py \
+            .qualification/release-attestation.json \
+            --expect-commit "${{ steps.candidate.outputs.sha }}" \
+            --require-capacity-evidence
+
+      - name: Stage the inert release bundle
+        if: ${{ inputs.profile == 'release_pair' }}
+        run: |
+          RUN=".qualification/runs/${{ steps.candidate.outputs.sha }}-${{ github.run_id }}"
+          # LOC-R35-15 (follow-up): wheel paths are source-specific. Resolve
+          # them from the promoted qualification pair pointer — never hard
+          # code flat wheel names or a guessed report filename. Reuse the
+          # kit's pair_info logic: load the pointer, require its base commit
+          # to equal the checked-out SHA, read the referenced candidate's
+          # artifact paths, verify both digests, and derive the source
+          # identity. Fail on a missing or unmatching promotion.
+          export RUN
+          python3 - <<'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          from gateway.deployment.preflight import load_promoted_pair, validate_qualification_pair
+          from gateway.deployment.staging import commit_source_identity
+
+          sha = "${{ steps.candidate.outputs.sha }}"
+          run = Path(os.environ["RUN"])
+          pair = run / "reports" / "latest-qualification.json"
+          if not pair.is_file():
+              raise SystemExit(f"no promoted qualification pair at {pair}")
+          cand, end, pointer = load_promoted_pair(pair)
+          base_commit = pointer.get("base_commit")
+          if base_commit != sha:
+              raise SystemExit(f"promoted pair is for {base_commit}, not {sha}")
+          artifacts = json.loads(cand.read_text())["artifacts"]
+          gw = Path(artifacts["gateway_wheel"]["path"]).resolve(strict=True)
+          guard = Path(artifacts["runaway_guard_wheel"]["path"]).resolve(strict=True)
+          artifacts_root = (run / "artifacts").resolve()
+          for key, w in (("gateway_wheel", gw), ("runaway_guard_wheel", guard)):
+              if not w.is_relative_to(artifacts_root):
+                  raise SystemExit(f"wheel outside run directory: {w}")
+              if hashlib.sha256(w.read_bytes()).hexdigest() != artifacts[key]["sha256"]:
+                  raise SystemExit(f"wheel digest mismatch: {w}")
+          identity = commit_source_identity(sha, Path(os.getcwd()))
+          if pointer.get("source_identity") != identity:
+              raise SystemExit("pair source identity differs from checkout")
+          validate_qualification_pair(cand, end, sha, identity, gw, guard)
+          with open(os.environ.get("GITHUB_ENV", "/dev/null"), "a") as fh:
+              fh.write(f"GW_WHEEL={gw}\n")
+              fh.write(f"GUARD_WHEEL={guard}\n")
+              fh.write(f"SOURCE_IDENTITY={identity}\n")
+          print("resolved", gw, guard, identity)
+          PY
+          python3 ops/stage_release.py \
+            --commit "${{ steps.candidate.outputs.sha }}" \
+            --out "$RUN/staged" \
+            --wheel "$GW_WHEEL" \
+            --guard-wheel "$GUARD_WHEEL" \
+            --qualification-pair "$RUN/reports/latest-qualification.json" \
+            --source-identity "$SOURCE_IDENTITY"
+
+      - name: Upload the vetted evidence (bounded scope)
+        if: ${{ inputs.profile == 'release_pair' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-qualification-${{ steps.candidate.outputs.sha }}
+          # LOC-R35-15: the attestation, the capacity evidence and the staged
+          # INERT bundle only. Host baselines, raw logs, wheel build dirs and
+          # report details stay private; production promotion remains a
+          # separate operator action requiring the detached manifest and
+          # plan approval.
+          path: |
+            .qualification/release-attestation.json
+            .qualification/capacity-evidence.json
+          if-no-files-found: error

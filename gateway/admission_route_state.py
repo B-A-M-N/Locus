@@ -5,6 +5,7 @@ import hashlib
 import time
 from collections import deque
 from dataclasses import dataclass
+from typing import Any, Optional
 
 from gateway.config import GatewayConfig
 
@@ -41,6 +42,93 @@ class CircuitRetrySignal:
     not_before: float
     deadline_known: bool
     state: str
+
+
+@dataclass
+class CircuitProbeClaim:
+    """One request-owned claim on this circuit's half-open probe slot."""
+
+    claimed: bool = False
+    reason: str = ""
+    route: Any = None
+    is_probe: bool = False
+    released: bool = False
+
+
+def normalize_workload_class(
+    request_kind: Optional[str] = None,
+    stream_requested: bool = False,
+    priority: int = 1,
+) -> str:
+    """Normalize internal request kinds into consistent scheduling classes:
+    'interactive', 'standard', 'background', or 'batch_internal'.
+    """
+    kind = (request_kind or "").strip().lower()
+    if kind in {"batch_internal", "batch_maintenance", "job_poll"}:
+        return "batch_internal"
+    if kind in {"batch", "offline", "background", "classifier", "indexing", "embedding"}:
+        return "background"
+    if priority >= 2:
+        return "background"
+    if stream_requested or priority == 0 or kind in {"interactive", "foreground", "chat", "streaming"}:
+        return "interactive"
+    if kind in {"standard", "default", "primary"}:
+        return "standard"
+    return "standard"
+
+
+@dataclass(frozen=True)
+class CapacityObservation:
+    """Typed observation of a completed attempt for adaptive capacity control."""
+
+    target_key: str
+    workload_class: str
+    outcome: str
+    admission_concurrency: int = 1
+    dispatch_concurrency: Optional[int] = None
+    queue_wait_ms: Optional[float] = None
+    first_semantic_ms: Optional[float] = None
+    generation_ms: Optional[float] = None
+    upstream_service_ms: Optional[float] = None
+    output_tokens: Optional[int] = None
+    usage_provenance: str = "none"
+    observed_at: float = 0.0
+    provider: str = ""
+    account: str = ""
+    model: str = ""
+    environment: str = ""
+    endpoint: str = ""
+    concurrency_at_dispatch: Optional[int] = None
+    dispatch_start_time: Optional[float] = None
+    dispatch_end_time: Optional[float] = None
+    interval_provenance: str = "none"
+    concurrency_provenance: str = "none"
+
+    def __post_init__(self):
+        # Concurrency provenance: NEVER synthesize physical dispatch concurrency from admission grant!
+        eff_conc = (
+            self.concurrency_at_dispatch
+            if self.concurrency_at_dispatch is not None
+            else self.dispatch_concurrency
+        )
+        object.__setattr__(self, "concurrency_at_dispatch", eff_conc)
+        c_prov = "measured" if eff_conc is not None else "none"
+        object.__setattr__(self, "concurrency_provenance", c_prov)
+
+        # Interval provenance: distinguish directly measured timestamps from reconstructed duration offsets
+        if self.dispatch_start_time is not None and self.dispatch_end_time is not None:
+            object.__setattr__(self, "interval_provenance", "measured")
+            if (self.upstream_service_ms is None or self.upstream_service_ms <= 0) and self.dispatch_end_time > self.dispatch_start_time:
+                object.__setattr__(self, "upstream_service_ms", (self.dispatch_end_time - self.dispatch_start_time) * 1000.0)
+        elif self.observed_at > 0.0 and (self.upstream_service_ms or 0.0) > 0.0:
+            dur_sec = float(self.upstream_service_ms) / 1000.0
+            end = self.dispatch_end_time if self.dispatch_end_time is not None else self.observed_at
+            start = self.dispatch_start_time if self.dispatch_start_time is not None else max(0.0, end - dur_sec)
+            object.__setattr__(self, "dispatch_start_time", start)
+            object.__setattr__(self, "dispatch_end_time", end)
+            object.__setattr__(self, "interval_provenance", "reconstructed")
+        else:
+            object.__setattr__(self, "interval_provenance", "none")
 
 
 #: Maximum length and retained prefix for model-state keys.
@@ -155,6 +243,37 @@ class RouteCircuit:
             self.half_open_probes += 1
             return True
         return False
+
+    def claim_probe(self, now: float) -> CircuitProbeClaim:
+        """Claim this circuit's available probe slot under the caller lock."""
+        if not self.can_attempt(now):
+            return CircuitProbeClaim(
+                claimed=False, reason="provider_circuit_open", route=self)
+        return CircuitProbeClaim(
+            claimed=True, route=self,
+            is_probe=bool(self.begin_attempt(now)))
+
+    def owns_probe(self, claim: Any) -> bool:
+        """Whether an unreleased claim consumed this circuit's probe slot."""
+        try:
+            return bool(
+                claim is not None
+                and not getattr(claim, "released", False)
+                and getattr(claim, "is_probe", False)
+                and getattr(claim, "route", None) is self)
+        except Exception:
+            return False
+
+    def release_claim(self, claim: Any, now: float) -> bool:
+        """Release this circuit's claim once; the controller supplies its lock."""
+        if not self.owns_probe(claim):
+            return False
+        try:
+            claim.released = True
+        except Exception:
+            return False
+        self.release_probe(now)
+        return True
 
     def release_probe(self, now: float):
         """Release a half-open slot when its owning request reaches any outcome."""
@@ -272,3 +391,7 @@ class RateLimitState:
     not_before: float = 0.0
     scope_source: str = "unknown"
     reason: str = ""
+    provider: str = ""
+    account: str = ""
+    environment: str = ""
+    model: str = ""

@@ -22,6 +22,20 @@ AUTHORITATIVE_SYMBOLS = {
     "resolve_route": "gateway/config_routes.py",
     "resolve_upstream_credential": "gateway/credentials/credential_environment.py",
     "validate_credential_isolation": "gateway/credentials/credential_isolation.py",
+    "shutdown_runtime": "gateway/runtime/lifecycle_shutdown.py",
+    # The authority plane's split: each role and each state owner has
+    # exactly one defining module. The compatibility shim
+    # (go_capacity_authority.py) re-exports them and defines nothing.
+    "GoCapacityAuthority": "gateway/runtime/go_capacity_client.py",
+    "GoOperatorAuthority": "gateway/runtime/go_operator_client.py",
+    "AuthorityConnection": "gateway/runtime/go_capacity_transport.py",
+    "CapacityTransport": "gateway/runtime/go_capacity_transport.py",
+    "LiabilityStore": "gateway/runtime/go_liability_state.py",
+    "GoTicket": "gateway/runtime/go_capacity_types.py",
+    "shared_go_authority": "gateway/runtime/capacity_registry.py",
+    "shared_go_operator_authority": "gateway/runtime/capacity_registry.py",
+    "persist_operator_overrides": "gateway/runtime/capacity_overrides.py",
+    "load_operator_overrides": "gateway/runtime/capacity_overrides.py",
 }
 
 def _top_level_definitions(path: str) -> set[str]:

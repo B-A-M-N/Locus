@@ -13,6 +13,7 @@ identifier is a caller bug, not a grant.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Iterable, Tuple
 
 __all__ = [
@@ -26,11 +27,14 @@ __all__ = [
     "PERMISSION_MODEL_PREFIX",
     "PERMISSION_PROVIDER_PREFIX",
     "PERMISSION_TRAFFIC",
+    "EffectiveAccessDecision",
+    "EffectiveAccessPolicy",
     "PermissionSet",
     "allows_account_scope",
     "allows_model_scope",
     "allows_provider_scope",
     "authorize_scope",
+    "decide_effective_access",
     "is_known_permission",
     "parse_permission_tokens",
     "scope_family_present",
@@ -98,6 +102,114 @@ class PermissionSet(frozenset):
     def as_sorted_tuple(self) -> Tuple[str, ...]:
         """Deterministic ordering for logs, audit lines and error messages."""
         return tuple(sorted(self))
+
+
+@dataclass(frozen=True)
+class EffectiveAccessDecision:
+    """One auditable result for the effective destination access check."""
+
+    allowed: bool
+    provider: str
+    account: str
+    model: str
+    principal_allowed: bool
+    key_allowed: bool
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class EffectiveAccessPolicy:
+    """Request-pinned intersection of principal grants and an application key.
+
+    Empty principal grant families retain compatibility semantics for ordinary
+    credentials. Application keys are separately deny-by-default: their
+    current grants are revalidated at authentication and an absent scope family
+    never grants access. Empty key restrictions inherit the principal's grants;
+    non-empty key restrictions narrow them further.
+    """
+
+    principal_permissions: "PermissionSet"
+    key_providers: Tuple[str, ...] = ()
+    key_accounts: Tuple[str, ...] = ()
+    # Key-issued route environments are checked against the bound route
+    # environment as a distinct identity from the upstream account ID.
+    key_environments: Tuple[str, ...] = ()
+    key_models: Tuple[str, ...] = ()
+    application_key: bool = False
+    requested_models: Tuple[str, ...] = ()
+    # Route-environment aliases are accepted as provider names only when the
+    # pinned configuration binds that environment to the candidate provider.
+    provider_environment_aliases: Tuple[Tuple[str, str], ...] = ()
+
+
+def decide_effective_access(
+    permissions: Any,
+    *,
+    provider: str = "",
+    account: str = "",
+    environment: str = "",
+    model: str = "",
+    provider_aliases: Iterable[str] = (),
+    account_aliases: Iterable[str] = (),
+    model_aliases: Iterable[str] = (),
+    check_provider: bool = True,
+    check_account: bool = True,
+    check_environment: bool = True,
+    check_model: bool = True,
+) -> EffectiveAccessDecision:
+    """Intersect principal, key, and concrete destination policy once."""
+    policy = (permissions if isinstance(permissions, EffectiveAccessPolicy)
+              else EffectiveAccessPolicy(
+                  principal_permissions=permissions or PermissionSet()))
+    grants = policy.principal_permissions
+    bound_environment_aliases = tuple(
+        environment for environment, bound_provider
+        in policy.provider_environment_aliases
+        if provider and bound_provider == provider
+    )
+    providers = tuple(value for value in (
+        provider, *provider_aliases, *bound_environment_aliases) if value)
+    accounts = tuple(value for value in (account, *account_aliases) if value)
+    environments = (environment,) if environment else ()
+    models = tuple(value for value in (
+        model, *model_aliases, *policy.requested_models) if value)
+
+    def principal_family(prefix: str, candidates: Tuple[str, ...]) -> bool:
+        if not scope_family_present(grants, prefix):
+            return not policy.application_key
+        return any(grants.scoped(prefix, value) for value in candidates)
+
+    principal_allowed = (
+        (not check_provider or principal_family(
+            PERMISSION_PROVIDER_PREFIX, providers))
+        and (not check_account or principal_family(
+            PERMISSION_ACCOUNT_PREFIX, accounts))
+        and (not check_model or principal_family(
+            PERMISSION_MODEL_PREFIX, models))
+    )
+
+    def key_family(restriction: Tuple[str, ...], candidates: Tuple[str, ...]) -> bool:
+        return not restriction or any(candidate in restriction for candidate in candidates)
+
+    key_allowed = (
+        (not check_provider or key_family(policy.key_providers, providers))
+        and (not check_account or key_family(policy.key_accounts, accounts))
+        and (not check_environment or not policy.key_environments
+             or any(candidate in policy.key_environments
+                    for candidate in environments))
+        and (not check_model or key_family(policy.key_models, models))
+    )
+    allowed = principal_allowed and key_allowed
+    return EffectiveAccessDecision(
+        allowed=allowed,
+        provider=provider,
+        account=account,
+        model=model,
+        principal_allowed=principal_allowed,
+        key_allowed=key_allowed,
+        reason="" if allowed else (
+            "principal_grants" if not principal_allowed else "key_restrictions"),
+    )
 
 
 def parse_permission_tokens(raw: Any) -> PermissionSet:
@@ -206,6 +318,7 @@ def authorize_scope(
     *,
     provider: str = "",
     account: str = "",
+    environment: str = "",
     model: str = "",
     provider_aliases: Iterable[str] = (),
     account_aliases: Iterable[str] = (),
@@ -226,6 +339,18 @@ def authorize_scope(
     identity the principal was already granted; they never bypass a family
     that the principal restricted.
     """
+    if isinstance(permissions, EffectiveAccessPolicy):
+        return decide_effective_access(
+            permissions,
+            provider=provider,
+            account=account,
+            environment=environment,
+            model=model,
+            provider_aliases=provider_aliases,
+            account_aliases=account_aliases,
+            model_aliases=model_aliases,
+        ).allowed
+
     provider_candidates = [provider, *provider_aliases]
     account_candidates = [account, *account_aliases]
     model_candidates = [model, *model_aliases]

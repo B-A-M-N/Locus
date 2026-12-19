@@ -96,6 +96,9 @@ _FINGERPRINT_FIELD_NAMES: FrozenSet[str] = frozenset({
 
 _NONSECRET_CREDENTIAL_METADATA_FIELDS: FrozenSet[str] = frozenset({
     "upstream_credential_mode",
+    # Fixed-width random ID of a verifier-backed application-key version;
+    # this identifies a record but cannot authenticate a caller.
+    "client_key_id",
 })
 
 #: Telemetry field names that contain the substring ``token`` but carry
@@ -244,10 +247,9 @@ _WS_RE = re.compile(r"\s+")
 def sanitize_error_message(message: Any) -> str:
     """Reduce a raw provider error to a log-safe categorical value.
 
-    Allowlisted shapes become a stable category token. Anything else
-    keeps a URL-stripped, identifier-stripped, length-bounded snippet
-    (prefixed ``unclassified:``) so new failure modes stay visible
-    without retaining links, credential/record ids, or long text.
+    Allowlisted shapes become a stable category token. Anything else is
+    reduced to the fixed ``unclassified`` token; retaining even a bounded
+    diagnostic snippet could expose a short credential echoed upstream.
     """
     if not isinstance(message, str) or not message.strip():
         return ""
@@ -255,10 +257,7 @@ def sanitize_error_message(message: Any) -> str:
     for pattern, category in _ERROR_CATEGORIES:
         if re.search(pattern, lowered):
             return category
-    text = _URL_RE.sub("[url]", message)
-    text = _ID_RE.sub(r"\1-[id]", text)
-    text = _WS_RE.sub(" ", text).strip()
-    return ("unclassified:" + text[:200]) if text else "unclassified"
+    return "unclassified"
 
 
 def sanitize_log_record(record: Any) -> Any:

@@ -163,12 +163,23 @@ def resolve_credential_binding(
     provider_id: str,
     *,
     allow_passthrough: bool = False,
+    credential_id: str = "",
 ) -> CredentialBinding:
     """Resolve one request's upstream credential as an explicit binding.
 
     Managed mode (``manager`` set) opens an atomic
     :meth:`lease_for_target` — selection, in-flight pin and secret read
     under one lock — and returns ``mode="managed"`` with the live lease.
+
+    When ``credential_id`` is declared, it is forwarded to the manager as
+    an executable binding: only that logical credential is assignable for
+    this request. A declared reference that no longer resolves to an
+    ACTIVE record makes managed resolution fail closed; it never
+    substitutes another credential for the same provider/account, and it
+    never falls back to passthrough. A declared reference WITHOUT a
+    configured manager fails closed as well: the binding cannot be
+    enforced, so neither the environment key nor the caller's key may
+    stand in for it.
     The caller registers the lease with its resource scope immediately;
     its lifetime ends in scope cleanup, never in a retry or error branch.
 
@@ -189,6 +200,18 @@ def resolve_credential_binding(
         # authoritative, not advisory.
         allow_passthrough = False
     if manager is None:
+        if credential_id:
+            # A declared reference is an EXECUTABLE binding to a managed
+            # credential. Without a manager the reference cannot be
+            # enforced or resolved, so dispatch must not silently execute
+            # with a different credential source: no environment key and
+            # no passthrough may substitute for the declared lineage.
+            raise ManagedCredentialUnavailable(
+                f"environment {environment!r} declares credential reference "
+                f"{credential_id!r} but no credential manager is configured; "
+                f"the declared reference cannot be enforced and never "
+                f"falls back to another credential source"
+            )
         if not allow_passthrough:
             secret = resolve_upstream_credential(environment, provider_id)
             if not secret:
@@ -217,8 +240,36 @@ def resolve_credential_binding(
             )
         return CredentialBinding(mode="passthrough", lease=None, secret="",
                                  credential_health_identity="")
-    lease = manager.lease_for_target(provider, account)
+    if credential_id:
+        try:
+            lease = manager.lease_for_target(
+                provider, account, credential_id=credential_id)
+        except TypeError:
+            # A manager implementing only the ESTABLISHED two-argument
+            # lease_for_target predates executable credential references
+            # and cannot enforce the declared binding. It must not
+            # silently lease a different credential for the same
+            # provider/account: fail closed instead.
+            raise ManagedCredentialUnavailable(
+                "the credential manager does not support executable "
+                "credential references; the declared reference %r cannot "
+                "be enforced" % credential_id)
+    else:
+        lease = manager.lease_for_target(provider, account)
     if lease is None:
+        if credential_id:
+            # The declared reference has no assignable version. Legacy
+            # passthrough may be enabled for UNBOUND targets, but an
+            # explicitly declared credential is a mandatory executable
+            # binding: forwarding the caller's key (or any other secret)
+            # instead would substitute a different credential for the one
+            # the model declares. Fail closed.
+            raise ManagedCredentialUnavailable(
+                f"declared credential {credential_id!r} has no assignable "
+                f"version for ({provider}, {account}) in environment "
+                f"{environment!r}; a declared reference never falls back "
+                f"to passthrough"
+            )
         if not allow_passthrough:
             raise ManagedCredentialUnavailable(
                 f"no assignable credential for ({provider}, {account}) in "

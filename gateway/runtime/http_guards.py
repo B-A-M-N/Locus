@@ -53,11 +53,25 @@ def _gateway_shutdown_set(handler: Any) -> bool:
     retry/backoff waits observe it so parked waits abort promptly.
     Only a real ``threading.Event`` counts: mock/fake runtimes in
     tests (whose attributes auto-materialize) must never read as a
-    shutdown in progress. Never raises.
+    shutdown in progress. When a serving application is attached, its
+    runtime is authoritative; a missing signal must not fall back to a
+    stale handler mirror. Directly constructed legacy fixtures without an
+    attached application retain the handler fallback. Never raises.
     """
     try:
-        runtime = getattr(handler, "runtime", None)
-        signal = getattr(runtime, "shutdown_signal", None)
+        server = getattr(handler, "server", None)
+        # ``Mock`` fabricates arbitrary attributes on access. Looking in the
+        # server's instance dictionary distinguishes an actually attached
+        # application from those implicit test doubles while matching the
+        # production assignment in runtime.serve.
+        application = (vars(server).get("application")
+                       if server is not None else None)
+        if application is not None:
+            runtime = getattr(application, "runtime", None)
+            signal = getattr(runtime, "shutdown_signal", None)
+        else:
+            runtime = getattr(handler, "runtime", None)
+            signal = getattr(runtime, "shutdown_signal", None)
     except Exception:
         return False
     return (isinstance(signal, threading.Event)

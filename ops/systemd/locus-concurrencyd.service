@@ -1,0 +1,238 @@
+[Unit]
+Description=Locus Go concurrency authority (durable sidecar)
+Documentation=file:/usr/local/share/locus/ops/GO_CONCURRENCY_AUTHORITY.md
+# The gateway's Go-mode readiness depends on this sidecar being READY,
+# not merely alive: the daemon must have established its durable state
+# and be answering authenticated health queries.
+After=network-online.target
+Before=locus.service
+
+[Service]
+Type=simple
+# THE RELEASE LOCATION.
+#
+# The unit must NOT run out of a private user's home directory. A
+# home directory is typically mode 0750 and owned by one user, so a
+# service account that is not in that user's group cannot TRAVERSE
+# it: the unit would fail to reach its own code, and the deployment
+# would look configured while the sidecar never started.
+#
+# The release lives under /usr/local/share/locus, which is readable
+# and traversable by every service account. Install it with:
+#
+#   ops/install_locus_release.sh
+#
+# The ACTIVE release is a symlink to a content-addressed release
+# directory, so an install swaps the whole release atomically and the
+# previous release stays intact for rollback.
+WorkingDirectory=/usr/local/share/locus/current
+# The durable state directory holds the WAL, the initialization marker,
+# and the writer lock. It must be private (0700): the daemon refuses a
+# group/other-accessible durable state directory, and the exclusive
+# writer lock is what prevents a second daemon from opening the same
+# ledger for writing.
+#
+# 0700 is OWNER-only, so the unit's primary group does not expose the
+# durable state even though the socket group is the unit's primary
+# group.
+StateDirectory=locus-concurrency
+StateDirectoryMode=0700
+# The runtime directory holds the CONTROL SOCKET. Its mode and group
+# must match the socket's access policy: a gateway in the socket group
+# must be able to TRAVERSE the directory as well as reach the socket.
+#
+# 0750 with Group=locus-gateway gives the gateway's group search
+# permission on the directory and read/execute on the socket itself.
+# With 0750 and the socket's own group, the socket's group is the
+# gateway's group, so the traversal and the socket agree.
+#
+# This mode is REQUIRED, not merely tidy: a peer reaches the socket by
+# TRAVERSING this directory. A directory the socket's group cannot
+# traverse makes the socket's own 0660 group grant unreachable, and the
+# gateway could never connect. The daemon enforces the same rule on a
+# directory it creates itself, and REFUSES to start when an existing
+# directory is not traversable by the socket's group.
+RuntimeDirectory=locus-concurrency
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0007
+
+# SERVICE IDENTITIES.
+#
+# The daemon runs as its own dedicated service account -- NOT as root
+# and NOT as the gateway. The gateway connects to the control socket as
+# a DIFFERENT, non-root service identity.
+#
+#   locus-concurrencyd : owns the sidecar and the durable state
+#   locus-gateway      : the gateway (a worker identity)
+#   locus-operator     : the operator control plane (an operator identity)
+#
+# The three accounts must exist on the host before the unit is
+# installed. The gateway's socket access comes from the
+# locus-concurrencyd group membership below plus the socket's own
+# group; the ROLES come from the numeric peer authorization.
+#
+# Worker and operator authorization are SEPARATE and both explicit:
+# a worker may hold reservations and read state; only an operator may
+# mutate policy or reconcile. A worker without the operator role has no
+# policy-mutation or recovery-administrative authority.
+#
+# The daemon's peer authorization is NUMERIC, so the deployed service
+# accounts' real IDs must be supplied. Set them in a drop-in:
+#
+#   systemctl edit locus-concurrencyd
+#
+#   [Service]
+#   Environment=LOCUS_SOCKET_GID=<locus-gateway gid>
+#   Environment=LOCUS_WORKER_UIDS=<locus-gateway uid>
+#   Environment=LOCUS_OPERATOR_UIDS=<locus-operator uid>
+#
+# There is NO usable default: a socket GID of 0 disables group access
+# (the socket stays 0600 and a non-root gateway cannot reach it), and a
+# worker/operator UID of 0 names root, which would grant the operator
+# role to root by default.
+#
+# So the unit ships with the variables UNSET and fails closed: the
+# daemon refuses to start until the deployed identities are supplied.
+# A drop-in MUST set all three:
+#
+#   systemctl edit locus-concurrencyd
+#
+#   [Service]
+#   Environment=LOCUS_SOCKET_GID=<locus-gateway gid>
+#   Environment=LOCUS_WORKER_UIDS=<locus-gateway uid>
+#   Environment=LOCUS_OPERATOR_UIDS=<locus-operator uid>
+#
+# The socket group MUST be the unit's primary group (locus-gateway
+# below), because systemd creates the runtime directory with that group
+# and a peer must be able to traverse it to reach the socket.
+#
+# THE OPERATOR SOCKET.
+#
+# --operator-socket serves a SECOND socket that carries ONLY the
+# operator role's operations (policy installation, drain, reconcile).
+# The worker socket refuses them. That is what lets the gateway run
+# under a WORKER identity while still installing its capacity policy:
+# the serving process reaches the OPERATOR socket with the operator
+# identity, and never holds operator authority on the socket it uses
+# for admission.
+#
+# BOTH sockets live in the same runtime directory, so both share the
+# directory's group and mode: a peer that can traverse the directory
+# can reach either socket. The directory group is therefore the
+# ACCESS group, and it must contain BOTH the gateway account and the
+# operator account.
+#
+# The operator account is a member of the gateway's group (see
+# SupplementaryGroups below and the provisioning notes), so it can
+# traverse the runtime directory and connect to either socket. Group
+# membership grants REACHABILITY only: what a peer may DO is decided
+# by the numeric --worker-uids / --operator-uids authorization, which
+# keeps the worker and operator roles separate.
+Environment=LOCUS_SOCKET_GID=
+Environment=LOCUS_WORKER_UIDS=
+Environment=LOCUS_OPERATOR_UIDS=
+User=locus-concurrencyd
+# The PRIMARY group is the socket group. systemd creates the runtime
+# directory (which holds the control socket) with the unit's group, so
+# the directory group and the socket group MUST be the same group the
+# gateway belongs to -- otherwise the gateway can reach the socket
+# path but cannot TRAVERSE the directory that holds it.
+#
+# The daemon is therefore a member of the gateway's group, which is
+# also what lets it set the socket's group (a process may only set a
+# group it belongs to).
+#
+# This grants ACCESS, never authority: what a peer may DO is decided
+# by the numeric --worker-uids / --operator-uids peer authorization,
+# which keeps the worker and operator roles separate.
+Group=locus-gateway
+# The operator group is a supplementary membership so the operator
+# plane can be audited separately; it grants no authority by itself.
+#
+# ACCESS GROUPS.
+#
+# The daemon is a member of the gateway's group (its PRIMARY group
+# above), which is what makes the socket's group the gateway's group
+# and lets the daemon set it.
+#
+# The OPERATOR ACCOUNT must be a member of the gateway's group too, so
+# it can traverse the runtime directory and reach the operator socket.
+# The daemon's own SupplementaryGroups do NOT grant the operator
+# account that membership: they apply to the DAEMON process. The
+# operator account's membership is provisioned on the ACCOUNT (see the
+# provisioning notes below), and the daemon's membership in the
+# operator group keeps the operator plane auditable separately.
+#
+# PROVISIONING (required before the unit is installed):
+#
+#   ops/provision_concurrencyd_accounts.sh
+#
+# That script is idempotent and creates exactly the accounts and
+# groups below, including the operator account's membership in the
+# gateway's group:
+#
+#   groupadd --system locus-gateway
+#   groupadd --system locus-operator
+#   useradd --system --gid locus-concurrencyd --groups locus-gateway \
+#           --home-dir /nonexistent --shell /usr/sbin/nologin \
+#           locus-concurrencyd
+#   useradd --system --gid locus-gateway \
+#           --home-dir /nonexistent --shell /usr/sbin/nologin \
+#           locus-gateway
+#   useradd --system --gid locus-gateway --groups locus-operator \
+#           --home-dir /nonexistent --shell /usr/sbin/nologin \
+#           locus-operator
+#
+# The operator account's membership in locus-gateway is what lets it
+# TRAVERSE the runtime directory and reach the operator socket. It
+# grants no authority: the operator role comes from
+# --operator-uids, and the worker role from --worker-uids.
+SupplementaryGroups=locus-operator
+# --socket-group makes the control socket REACHABLE for the gateway's
+# service group (0660 owner:group). It grants ACCESS, never a role:
+# what each peer may DO is decided by --worker-uids / --operator-uids.
+ExecStart=/usr/local/bin/concurrencyd \
+  --durable \
+  --state-dir /var/lib/locus-concurrency \
+  --ledger-path /var/lib/locus-concurrency/wal \
+  --socket /run/locus-concurrency/concurrency.sock \
+  --operator-socket /run/locus-concurrency/operator.sock \
+  --socket-group ${LOCUS_SOCKET_GID} \
+  --worker-uids ${LOCUS_WORKER_UIDS} \
+  --operator-uids ${LOCUS_OPERATOR_UIDS} \
+  --gateway-capacity 64 \
+  --foreground-reserve 4 \
+  --provider-cap 32 \
+  --max-queue-depth 64 \
+  --per-client-queue 8
+Restart=on-failure
+RestartSec=2
+# A SIGKILL must not lose committed state: the WAL is fsync'd per
+# commit, so the next start replays it. The recovery gate then refuses
+# new grants until an authenticated worker reconciles the outstanding
+# liability.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+# ProtectHome=true (NOT read-only): the release is outside the home
+# directories, so hiding them entirely costs the unit nothing and
+# keeps the daemon away from any private user's files.
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The sidecar must not write outside its durable state directory.
+ReadWritePaths=/var/lib/locus-concurrency /run/locus-concurrency
+
+[Install]
+WantedBy=multi-user.target

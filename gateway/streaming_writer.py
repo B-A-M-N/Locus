@@ -32,12 +32,25 @@ class StreamResponseWriter:
 
     def _send_stream_response(self, status: int, headers: Dict[str, str], body_iter,
                               endpoint: str = "", expect_sse_terminal: bool = False,
-                              estimated_input_tokens: int = 0):
+                              estimated_input_tokens: int = 0,
+                              *, terminal_policy=None):
+        if terminal_policy is None:
+            classify_terminal = _classify_terminal
+        else:
+            terminal_detection, route_adapter = terminal_policy
+
+            def classify_terminal(handler, chunk, stream_endpoint):
+                return _classify_terminal(
+                    handler, chunk, stream_endpoint,
+                    adapter_terminal_detection=terminal_detection,
+                    route_adapter=route_adapter,
+                )
+
         session = StreamWriteSession(
             self, status=status, endpoint=endpoint,
             expect_sse_terminal=expect_sse_terminal,
             estimated_input_tokens=estimated_input_tokens,
-            classify_terminal=_classify_terminal,
+            classify_terminal=classify_terminal,
         )
         metrics = session.metrics
         usage_collector = session.usage_collector
@@ -204,7 +217,10 @@ class StreamResponseWriter:
         return metrics, stream_error, client_disconnected
 
 
-def _classify_terminal(handler, chunk: bytes, endpoint: str):
+def _classify_terminal(
+    handler, chunk: bytes, endpoint: str, *,
+    adapter_terminal_detection=None, route_adapter=None,
+):
     """Terminal DECISION for one raw SSE frame (legacy or adapter-owned).
 
     Module-level with defensive getattr so test doubles (and any legacy
@@ -215,10 +231,20 @@ def _classify_terminal(handler, chunk: bytes, endpoint: str):
     vocabulary decides; the raw chunk stays with the caller either way, so
     write_terminal's stub-suppression keeps seeing the exact bytes.
     """
-    if getattr(handler, "adapter_terminal_detection", False):
+    if adapter_terminal_detection is None:
+        generation = getattr(handler, "_request_generation", None)
+        terminal_detection = (
+            getattr(generation, "adapter_terminal_detection", False)
+            if generation is not None else
+            getattr(handler, "adapter_terminal_detection", False)
+        )
+    else:
+        terminal_detection = bool(adapter_terminal_detection)
+    if terminal_detection:
         # The ROUTE's adapter decides, not the process-wide binding: with a
         # per-environment map each environment's stream vocabulary is its own.
-        adapter = _resolve_route_adapter(handler)
+        adapter = (route_adapter if adapter_terminal_detection is not None
+                   else _resolve_route_adapter(handler))
         method = getattr(adapter, "terminal_result", None) if adapter else None
         if method is not None:
             try:
@@ -234,13 +260,20 @@ def _resolve_route_adapter(handler):
     Module-level so ``_classify_terminal`` (which receives the handler as
     an argument) and ``GatewayHandler._route_adapter`` resolve the SAME
     chain: the request route's own adapter from the per-environment map
-    (``GatewayHandler.environment_adapters``, built once at startup), then
-    the global LOCUS_PROVIDER_ADAPTER binding, then None. Defensive
+    pinned generation's route-specific adapter, then that generation's
+    global adapter; legacy handler fields are used only without a pinned
+    generation. Defensive
     getattr throughout (test doubles may carry none of these attributes);
     never raises.
     """
     route = getattr(handler, "route", None)
     environment = getattr(route, "environment", None)
+    generation = getattr(handler, "_request_generation", None)
+    if generation is not None:
+        try:
+            return generation.route_adapter(environment or "")
+        except Exception:
+            return None
     adapters = getattr(handler, "environment_adapters", None) or {}
     if environment:
         try:
