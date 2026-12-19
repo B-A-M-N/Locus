@@ -32,12 +32,17 @@ def _upgrade_plan(release_id: str = "locus-398451bd0965") -> dict:
         "operation": "application_upgrade",
         "release_id": release_id,
         "previous_release_id": "locus-0983df3964da",
-        "rollback_release": {"release_id": "locus-0983df3964da"},
+        "rollback_release": {
+            "release_id": "locus-0983df3964da",
+            "artifact_digest": "d" * 64,
+            "execution_environment_digest": "e" * 64,
+        },
         "rollback_qualification_receipt": {
             "passed": True,
             "state_preserving_verified": True,
             "rollback_release_operationally_qualified": True,
         },
+        "artifact_identity": "a" * 64,
     }
 
 
@@ -200,6 +205,16 @@ def _operational_receipt() -> dict:
         "candidate_release_id": "locus-398451bd0965",
         "rollback_release_id": "locus-0983df3964da",
         "rollback_artifact_digest": "d" * 64,
+        "candidate_artifact_digest": "a" * 64,
+        "rollback_execution_environment_digest": "e" * 64,
+        "isolation": {
+            "private_ports": True,
+            "private_sockets": True,
+            "private_state_dir": True,
+            "synthetic_credentials_only": True,
+            "production_authority_touched": False,
+            "production_ledger_touched": False,
+        },
         "artifact_compatibility_verified": True,
         "import_compatibility_verified": True,
         "ledger_open_compatibility_verified": True,
@@ -476,6 +491,16 @@ _MUTATIONS = {
     "wrong_type_import_compat": lambda r: r.__setitem__("import_compatibility_verified", "yes"),
     "artifact_compatibility_false": lambda r: r.__setitem__("artifact_compatibility_verified", False),
     "ledger_open_compat_null": lambda r: r.__setitem__("ledger_open_compatibility_verified", None),
+    "deleted_candidate_artifact_digest": lambda r: r.pop("candidate_artifact_digest"),
+    "deleted_isolation": lambda r: r.pop("isolation"),
+    "isolation_ledger_touched": lambda r: r["isolation"].__setitem__(
+        "production_ledger_touched", True),
+    "schema_string_two": lambda r: r.__setitem__("schema_version", "2"),
+    "schema_float_two_point_five": lambda r: r.__setitem__("schema_version", 2.5),
+    "missing_candidate_release_id": lambda r: r.pop("candidate_release_id"),
+    "missing_rollback_release_id": lambda r: r.pop("rollback_release_id"),
+    "candidate_artifact_digest_mismatch": lambda r: r.__setitem__(
+        "candidate_artifact_digest", "f" * 64),
 }
 
 
@@ -490,6 +515,7 @@ def test_loc_r35_005_05_receipt_contract_rejects_mutation(mutation):
             expected_candidate_release_id="locus-398451bd0965",
             expected_rollback_release_id="locus-0983df3964da",
             expected_rollback_artifact_digest="d" * 64,
+            expected_candidate_artifact_digest="a" * 64,
             require_operational=True,
         )
 
