@@ -642,3 +642,237 @@ def test_loc_r35_003_05_upgrade_plan_prior_route_failure_is_not_substituted():
     assert "refuse to substitute candidate routes" in src
     assert "previous_routes = routes" not in src, (
         "the silent fallback is exactly the bug: prior-route failure must fail the plan")
+
+
+# ---------------------------------------------------------------------------
+# Review findings 02 + 03: embedded settlement reader, rb_check2 validation,
+# ExitStack cleanup.
+# ---------------------------------------------------------------------------
+
+def _fixture_ledger(tmp_path, *, with_spend_entry: bool = True,
+                    with_decoy: bool = False, drop_column: str | None = None,
+                    omit_spend_table: bool = False):
+    """Build a scratch sqlite DB with the REAL SqliteSpendLedger schema."""
+    import sqlite3
+    from gateway.accounting.sqlite_ledger import SqliteSpendLedger
+
+    path = tmp_path / "ledger.sqlite3"
+    db = sqlite3.connect(path)
+    try:
+        if not omit_spend_table:
+            db.execute(SqliteSpendLedger._SCHEMA)
+        db.execute(SqliteSpendLedger._LIFECYCLE_SCHEMA)
+        if with_decoy:
+            # attempt_lifecycle decoy carrying a MATCHING logical_id: the old
+            # table-scan reader picked the FIRST table with model+logical_id
+            # columns, which is exactly this decoy.
+            db.execute(
+                "INSERT INTO attempt_lifecycle (attempt_id, state, updated_at, "
+                "provider, account, model, estimate_usd, price_version, "
+                "client_identity, logical_id, estimated_input_tokens, created_at) "
+                "VALUES ('decoy-attempt', 'RUNNING', 'now', 'rehearsal', 'test', "
+                "'post-cutover-rehearsal', '1.00', 'rehearsal-1', 'fixture', "
+                "'decoy-logical', 2, 'now')")
+        if with_spend_entry:
+            db.execute(SqliteSpendLedger._INSERT,
+                       ("attempt-A", "rehearsal", "test", "post-cutover-rehearsal",
+                        "route", "client", "fixture", "1", 1, 0, "1.00", 1,
+                        "rehearsal-1", "2026-12-19T00:00:00+00:00", None,
+                        "logical-A"))
+        if drop_column:
+            # Rebuild spend_entries without one required column (unknown schema).
+            cols = [r[1] for r in db.execute("PRAGMA table_info(spend_entries)")]
+            cols = [c for c in cols if c != drop_column]
+            db.execute("ALTER TABLE spend_entries RENAME TO spend_entries_old")
+            db.execute(
+                "CREATE TABLE spend_entries (" + ", ".join(f"{c} TEXT" for c in cols) + ")")
+            db.execute("DROP TABLE spend_entries_old")
+        db.commit()
+    finally:
+        db.close()
+    return path
+
+
+def _run_reader(path, python=None):
+    import subprocess
+    import sys
+    return subprocess.run(
+        [python or sys.executable, "-B", "-c", planner.SETTLE_READER_CODE, str(path)],
+        capture_output=True, text=True, timeout=20, check=False,
+    )
+
+
+def test_loc_r35_f02_01_reader_returns_spend_row_and_ignores_decoy(tmp_path):
+    """The reader must read spend_entries explicitly, never table-scan.
+
+    With an attempt_lifecycle decoy holding a matching model+logical_id, the
+    reader still returns the spend_entries row (old code returned the decoy).
+    """
+    path = _fixture_ledger(tmp_path, with_decoy=True)
+    proc = _run_reader(path)
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout.strip())
+    assert "error" not in data
+    rows = data["rows"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["logical_id"] == "logical-A"
+    assert row["model"] == "post-cutover-rehearsal"
+    assert row["provider"] == "rehearsal"
+    assert row["priced"] == 1 and row["wasted"] == 0
+    assert row["cost"] == "1.00"
+    assert data["amounts"] == ["1.00"]
+    # Full named-column dict, not a positional projection.
+    for col in planner._SETTLE_READER_REQUIRED_COLUMNS:
+        assert col in row
+
+
+def test_loc_r35_f02_02_reader_fails_closed_without_creating_the_file(tmp_path):
+    """Missing spend_entries table -> JSON error object, nonzero exit, and the
+    database file is never created/initialized by the reader."""
+    missing_path = tmp_path / "does-not-exist.sqlite3"
+    proc = _run_reader(missing_path)
+    assert proc.returncode != 0
+    payload = json.loads(proc.stdout.strip())
+    assert payload.get("error")
+    assert not missing_path.exists(), "reader must never create the ledger file"
+
+    no_dir = tmp_path / "no-spend"
+    no_dir.mkdir()
+    no_table = _fixture_ledger(no_dir, omit_spend_table=True, with_spend_entry=False)
+    proc2 = _run_reader(no_table)
+    assert proc2.returncode != 0
+    assert json.loads(proc2.stdout.strip()).get("error")
+
+
+def test_loc_r35_f02_03_reader_blocks_unknown_schema(tmp_path):
+    """A spend_entries table missing a required column is refused, not guessed."""
+    path = _fixture_ledger(tmp_path, drop_column="usage_detail")
+    proc = _run_reader(path)
+    assert proc.returncode != 0
+    payload = json.loads(proc.stdout.strip())
+    assert "usage_detail" in payload.get("error", "")
+    assert payload.get("rows") is None
+
+
+def test_loc_r35_f02_04_reader_is_read_only_no_ledger_import(tmp_path):
+    """The reader opens the DB with URI mode=ro and imports nothing that can
+    initialize or migrate the ledger."""
+    code = planner.SETTLE_READER_CODE
+    assert "mode=ro" in code and "uri=True" in code
+    assert "SqliteSpendLedger" not in code, (
+        "the reader must not import the ledger class: constructing it "
+        "initializes/migrates the database")
+    assert "sqlite_master" not in code, (
+        "the reader must select the documented schema explicitly, never scan")
+
+
+def test_loc_r35_f02_05_rb_check2_nonzero_exit_raises():
+    """A failed post-rollback reader must raise, never silently skip validation."""
+    import inspect
+    src = inspect.getsource(planner.run_operational_release_pair_rollback_rehearsal)
+    assert "if rb_check2.returncode == 0:" not in src, (
+        "nonzero rb_check2 exit silently skipped the validation block")
+    assert "if rb_check2.returncode != 0:" in src, (
+        "rb_check2 nonzero exit must raise")
+
+
+def test_loc_r35_f02_06_reader_helper_filters_by_logical_id():
+    """Extraction uses the row's logical_id field, not positional column zero."""
+    rows = planner._rehearsal_extract_settlement_rows(
+        {"rows": [
+            {"logical_id": "logical-A", "model": "post-cutover-rehearsal",
+             "cost": "1.00", "priced": 1, "wasted": 0},
+            {"logical_id": "other", "model": "post-cutover-rehearsal"},
+        ]}, logical_id="logical-A")
+    assert len(rows) == 1 and rows[0]["logical_id"] == "logical-A"
+    # Without a captured id, all rows pass through (used for the distinct-count check).
+    assert len(planner._rehearsal_extract_settlement_rows(
+        {"rows": rows + [{"logical_id": "x"}]})) == 2
+
+
+def test_loc_r35_f03_01_exitstack_registered_before_first_launch():
+    """Cleanup registration must precede the first child launch and there must
+    be no bare upstream shutdown outside the stack callback."""
+    import inspect
+    src = inspect.getsource(planner.run_operational_release_pair_rollback_rehearsal)
+    stack_pos = src.index("contextlib.ExitStack()")
+    first_launch = src.index("subprocess.Popen(")
+    assert stack_pos < first_launch, (
+        "ExitStack must exist before the first launch")
+    for proc in ("auth", "cand_gw", "dash", "rb_gw", "rb_dash"):
+        marker = f"_register_cleanup(_rehearsal_terminate_child, {proc})"
+        popen_pos = src.index(f"{proc} = subprocess.Popen(")
+        reg_pos = src.index(marker, popen_pos)
+        between = src[popen_pos:reg_pos]
+        assert "subprocess.Popen(" not in between[len(f"{proc} = subprocess.Popen("):], (
+            f"cleanup for {proc} is not registered immediately after creation")
+    assert "upstream_srv.shutdown()" not in src, (
+        "bare upstream_srv.shutdown() outside the stack callback masks the "
+        "real error with NameError when startup failed earlier")
+    assert "_register_cleanup(_rehearsal_shutdown_upstream, upstream_srv)" in src
+
+
+def test_loc_r35_f03_02_kill_paths_always_reap():
+    """Every forced-kill path ends with a wait() so no child is left unreaped.
+
+    Explicit kill sites in the rehearsal body must reap; the authority is
+    reaped exclusively through the registered terminator, which always waits.
+    """
+    import inspect
+    src = inspect.getsource(planner.run_operational_release_pair_rollback_rehearsal)
+    for proc in ("cand_gw", "dash", "rb_gw", "rb_dash"):
+        positions = [i for i in range(len(src))
+                     if src.startswith(f"{proc}.kill()", i)]
+        assert positions, f"no kill path for {proc}"
+        for pos in positions:
+            after = src[pos:pos + 200]
+            assert f"{proc}.wait(" in after, (
+                f"{proc}.kill() without a reaping wait()")
+    # The authority (and any other registered child) goes through the
+    # always-reaping terminator.
+    helper = inspect.getsource(planner._rehearsal_terminate_child)
+    assert "kill()" in helper
+    assert "wait(timeout=10)" in helper, "terminator must reap after kill"
+    assert "_register_cleanup(_rehearsal_terminate_child, auth)" in src
+
+
+def test_loc_r35_f03_03_sitecustomize_diagnostic_is_opt_in():
+    """The monkey-patch diagnostic must default off in acceptance mode."""
+    import inspect
+    src = inspect.getsource(planner.run_operational_release_pair_rollback_rehearsal)
+    assert 'os.environ.get("LOCUS_REHEARSAL_PUBLISH_DIAGNOSTICS") == "1"' in src
+    write_pos = src.index('sitecustomize.py").write_text')
+    guard_pos = src.rindex('os.environ.get("LOCUS_REHEARSAL_PUBLISH_DIAGNOSTICS")',
+                           0, write_pos)
+    between = src[guard_pos:write_pos]
+    assert between.lstrip().startswith('os.environ.get('
+        '"LOCUS_REHEARSAL_PUBLISH_DIAGNOSTICS") == "1":'), (
+        "diagnostic write must be guarded by the opt-in env var")
+
+
+def test_loc_r35_f03_04_terminate_child_always_reaps():
+    """The terminator sends SIGTERM, then kill, then ALWAYS waits."""
+    import subprocess
+    import sys
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
+    try:
+        planner._rehearsal_terminate_child(proc)
+        assert proc.poll() is not None, "terminator did not reap the child"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_loc_r35_f03_05_cleanup_failure_does_not_mask_original_error():
+    """Cleanup failures are collected and raised only when the body succeeded;
+    they must never replace the original rehearsal error."""
+    import inspect
+    src = inspect.getsource(planner.run_operational_release_pair_rollback_rehearsal)
+    assert "cleanup_errors: list[BaseException] = []" in src
+    assert "except BaseException as exc:" in src
+    assert "raise ValueError(\n            \"rehearsal cleanup failed: \"" in src
+    # The cleanup-failure raise sits AFTER the with-block (body errors win).
+    body_end = src.index("if cleanup_errors:")
+    assert "with stack, tempfile.TemporaryDirectory" in src[:body_end]
