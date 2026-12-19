@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import hmac
 import os
+import stat
 import threading
 import uuid
 from dataclasses import dataclass
@@ -222,6 +223,7 @@ class CredentialRecord:
     status: str
     created_at: float
     expires_at: Optional[float] = None
+    retention_until: Optional[float] = None
     fingerprint: str = ""
     parent_version: Optional[int] = None
     secret_ref: str = ""
@@ -241,6 +243,7 @@ class CredentialRecord:
             "status": self.status,
             "created_at": self.created_at,
             "expires_at": self.expires_at,
+            "retention_until": self.retention_until,
             "fingerprint": self.fingerprint,
             "parent_version": self.parent_version,
         }
@@ -348,6 +351,15 @@ class CredentialStore:
     def get_operation(self, operation_id: str) -> Dict[str, Any] | None:
         raise NotImplementedError
 
+    def list_operations(self) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+
+    def transition_operation(
+        self, operation_id: str, *, expected_status: str, status: str,
+        updated_at: float, detail: str,
+    ) -> Dict[str, Any] | None:
+        raise NotImplementedError
+
     def list_records(self) -> List[CredentialRecord]:
         raise NotImplementedError
 
@@ -390,6 +402,18 @@ class CompositeCredentialStore(CredentialStore):
     def get_operation(self, operation_id: str) -> Dict[str, Any] | None:
         return self.metadata.get_operation(operation_id)
 
+    def list_operations(self) -> List[Dict[str, Any]]:
+        return self.metadata.list_operations()
+
+    def transition_operation(
+        self, operation_id: str, *, expected_status: str, status: str,
+        updated_at: float, detail: str,
+    ) -> Dict[str, Any] | None:
+        return self.metadata.transition_operation(
+            operation_id, expected_status=expected_status, status=status,
+            updated_at=updated_at, detail=detail,
+        )
+
     def list_records(self) -> List[CredentialRecord]:
         return self.metadata.list_records()
 
@@ -420,6 +444,28 @@ class MemoryCredentialStore(CompositeCredentialStore):
         super().__init__(MemorySecretStore(), MemoryMetadataStore())
 
 
+def _require_recipient_owned_metadata(path: Path) -> None:
+    """Refuse a credential metadata database this user does not own.
+
+    The metadata file holds credential identities, versions and
+    fingerprints, so it must be a regular file owned by the user opening
+    it. A file owned by someone else is refused rather than trusted, and
+    an existing file is tightened to 0600.
+    """
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ValueError(
+            "credential metadata database is unavailable") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        raise ValueError(
+            "credential metadata database must be a recipient-owned "
+            "regular file")
+    os.chmod(path, 0o600)
+
+
 def open_credential_store(
     directory: str | os.PathLike[str],
     *,
@@ -433,6 +479,13 @@ def open_credential_store(
     `secret_backend="auto"` walks `DEFAULT_BACKEND_ORDER`; a specific name
     pins the backend (and fails loudly if unavailable). Returns the store
     and the backend name actually used (for status exports).
+
+    The metadata database is the credential store's own file, so this
+    function owns its ownership rule: an existing file must be a regular
+    file owned by the calling user, and it is tightened to 0600. The rule
+    lives here, at the point the file is opened, so every path that opens
+    the store gets it -- a caller cannot bypass it by constructing the
+    metadata store itself.
     """
     kwargs = dict(
         directory=directory,
@@ -444,5 +497,7 @@ def open_credential_store(
         backend_name, secrets = select_secret_backend(None, **kwargs)
     else:
         backend_name, secrets = select_secret_backend(secret_backend, **kwargs)
-    metadata = SqliteMetadataStore(Path(directory) / "credentials.sqlite3")
+    metadata_path = Path(directory) / "credentials.sqlite3"
+    _require_recipient_owned_metadata(metadata_path)
+    metadata = SqliteMetadataStore(metadata_path)
     return CompositeCredentialStore(secrets, metadata), backend_name

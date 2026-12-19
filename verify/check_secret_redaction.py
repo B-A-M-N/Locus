@@ -2,11 +2,12 @@
 """check_secret_redaction — upstream secrets never cross the client boundary.
 
 The mock upstream echoes the managed upstream key in a response header AND in
-the response body. Asserts:
+the response body. On provider errors, Locus preserves typed status evidence
+and the retry hint but drops provider headers and diagnostic text. Asserts:
 
-- the key VALUE is absent from client-visible headers and body; the echoing
-  header keeps its NAME and shape ("Bearer [redacted]"); a benign header
-  (x-request-id) still arrives; the status code is unchanged;
+- the key VALUE is absent from client-visible headers and body; provider
+  error headers and diagnostic text do not cross the client boundary; the
+  status code and safe retry hint are preserved;
 - a response containing NO secret reaches the client byte-identical;
 - the upstream received the REAL credential (redaction is downstream-only);
 - the JSONL request log contains neither secret;
@@ -153,15 +154,12 @@ def scenario():
                         f"the managed key, got {value!r}",
                     )
                 check(
-                    headers.get("x-upstream-authorization") == "Bearer [redacted]",
-                    f"the echoing header must keep its name and shape "
-                    f"'Bearer [redacted]', got "
-                    f"{headers.get('x-upstream-authorization')!r}",
+                    headers.get("x-upstream-authorization") is None,
+                    "provider error authorization headers must be withheld",
                 )
                 check(
-                    headers.get("x-request-id") == "upstream-echo-123",
-                    f"a benign header such as x-request-id must still arrive, got "
-                    f"{headers.get('x-request-id')!r}",
+                    headers.get("x-request-id") is None,
+                    "provider error diagnostics must be withheld",
                 )
                 check(
                     headers.get("retry-after") == "7",
@@ -174,9 +172,9 @@ def scenario():
                     f"{body[:200]!r}",
                 )
                 check(
-                    b"invalid api key: [redacted]" in body,
-                    f"the body must keep its message shape with the secret redacted, "
-                    f"got {body[:200]!r}",
+                    b"The upstream request failed." in body,
+                    f"the body must contain only the typed upstream error, got "
+                    f"{body[:200]!r}",
                 )
                 hits = upstream.hits.snapshot()
                 check(len(hits) == 1, f"expected exactly one upstream hit, got {len(hits)}")

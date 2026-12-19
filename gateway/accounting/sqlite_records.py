@@ -118,6 +118,10 @@ class SqliteRecordsMixin:
                 continue
             if query.exclude_wasted and e.wasted:
                 continue
+            if query.is_batch is not None:
+                is_entry_batch = bool(e.route_id == "batch" or (e.attempt_id and e.attempt_id.startswith("batch-")))
+                if query.is_batch != is_entry_batch:
+                    continue
             out.append(e)
         return out
 
@@ -154,6 +158,30 @@ class SqliteRecordsMixin:
         """Same as sum_spend (wasted attempts are included by default — a
         wasted retry still consumed provider allowance)."""
         return self.sum_spend(query, **period)
+
+
+    def sum_opencode_allowance(
+        self, query: Optional[SpendQuery] = None, *,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
+    ) -> Decimal:
+        """Sum reported OpenCode Go allowance separately from cash spend."""
+        total = Decimal("0")
+        for entry in self.entries(query):
+            if entry.provider != "opencode_go":
+                continue
+            amount = getattr(entry.observation, "opencode_allowance_usd", None)
+            if amount is None:
+                continue
+            stamp = entry.recorded_at
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if start is not None and stamp < start:
+                continue
+            if end is not None and stamp >= end:
+                continue
+            total += amount
+        return total
 
 
     def __len__(self) -> int:

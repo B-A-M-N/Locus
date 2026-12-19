@@ -53,32 +53,16 @@ class ControlBodyError(ValueError):
 
 
 def _has_content_length(headers: Any) -> bool:
-    """Case-insensitive Content-Length presence check (no body read)."""
-    if headers is None:
-        return False
-    get = getattr(headers, "get", None)
-    if callable(get):
-        for key in ("Content-Length", "content-length", "CONTENT-LENGTH"):
-            try:
-                if get(key) is not None:
-                    return True
-            except Exception:
-                continue
-        try:
-            items = headers.items()
-        except Exception:
-            return False
-        for k, _v in items:
-            try:
-                if isinstance(k, str) and k.lower() == "content-length":
-                    return True
-            except Exception:
-                continue
-        return False
+    """True when any Content-Length field is present (no body read)."""
+    from gateway.security.http_framing import header_values
+    return bool(header_values(headers, "Content-Length"))
+
+
+def _close_after_rejection(handler: Any) -> None:
     try:
-        return "Content-Length" in headers
+        handler.close_connection = True
     except Exception:
-        return False
+        pass
 
 
 def read_control_body(handler: Any, *, max_bytes: int = CONTROL_BODY_MAX_BYTES,
@@ -100,7 +84,14 @@ def read_control_body(handler: Any, *, max_bytes: int = CONTROL_BODY_MAX_BYTES,
       stalled/truncated upload -> 408/400 after the bounded deadline.
     """
     headers = getattr(handler, "headers", {}) or {}
-    if not _has_content_length(headers):
+    from gateway.security.http_framing import HttpFramingError, inspect_framing
+    try:
+        framing = inspect_framing(headers)
+    except HttpFramingError as exc:
+        # Any framing rejection leaves unread bytes: never reuse the socket.
+        _close_after_rejection(handler)
+        raise ControlBodyError(exc.status, "invalid_control_body", exc.message)
+    if framing.content_length is None:
         return b""
     from gateway.transport import (
         ControlBodyError as _TransportBodyError,
@@ -121,6 +112,7 @@ def read_control_body(handler: Any, *, max_bytes: int = CONTROL_BODY_MAX_BYTES,
         else:
             code = "invalid_control_body"
             status = 400
+        _close_after_rejection(handler)
         raise ControlBodyError(status, code, str(exc))
 
 

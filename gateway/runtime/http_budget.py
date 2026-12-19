@@ -3,9 +3,15 @@ from __future__ import annotations
 
 import datetime
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
-from gateway.accounting import BudgetExceededError
+from gateway.accounting import (
+    BudgetDecision,
+    BudgetExceededError,
+    BudgetPeriod,
+    BudgetScope,
+)
 from gateway.accounting.usage import UsageObservation
 from gateway.providers import TokenCount, UsageProvenance
 from gateway.runtime.coordinator_support import physical_attempt_id
@@ -156,9 +162,36 @@ def prepare_http_budget(
     request_id: str,
     resources: Any,
     default_max_output_tokens: Any,
+    is_metadata: bool = False,
 ) -> HTTPBudgetContext:
     """Price bounded output exposure and acquire its hold before dispatch."""
     service = getattr(generation, "accounting_service", None)
+    plan_is_metadata = bool(getattr(plan, "is_metadata", False))
+    if bool(is_metadata) != plan_is_metadata:
+        decision = BudgetDecision(
+            allowed=False,
+            scope=BudgetScope.GLOBAL,
+            period=BudgetPeriod.DAILY,
+            limit=Decimal("0"),
+            spend_so_far=Decimal("0"),
+            projected_spend=Decimal("0"),
+            reason="metadata classification mismatch between request binding and execution",
+            diagnostic_reason="metadata_classification_mismatch",
+        )
+        return HTTPBudgetContext(
+            service=service,
+            reservation=None,
+            budget_ownership=None,
+            denial=BudgetExceededError(decision),
+            estimated_cost=None,
+        )
+    if is_metadata:
+        return HTTPBudgetContext(
+            service=service,
+            reservation=None,
+            budget_ownership=None,
+            estimated_cost=None,
+        )
     reservation = None
     estimated_cost = None
     if service is not None:
@@ -171,9 +204,15 @@ def prepare_http_budget(
         if verbatim and cap_source == "default":
             # Raw passthrough cannot enforce an operator-only default.
             output_cap, cap_source = None, None
-        estimate = service.estimate_for(UsageObservation(
+        from gateway.credentials import route_account_identity
+        target_account = (
+            getattr(target, "account", "")
+            or (route_account_identity(env) if env else "")
+            or ""
+        )
+        obs = UsageObservation(
             provider=target_provider,
-            account=getattr(target, "account", "") or "",
+            account=target_account,
             model=model,
             route_id=env,
             client_identity=client,
@@ -191,13 +230,27 @@ def prepare_http_budget(
             output_tokens=(TokenCount(
                 value=output_cap, provenance=UsageProvenance.ESTIMATED)
                 if output_cap is not None else None),
-        ))
+        )
+        estimate = service.estimate_for(obs)
+        unpriced_reason = None
+        if estimate is None:
+            estimate_with_reason_fn = getattr(service, "estimate_with_reason", None)
+            if callable(estimate_with_reason_fn):
+                _, unpriced_reason = estimate_with_reason_fn(obs)
+            else:
+                from gateway.accounting.pricing import unpriceable_reason
+                prices = getattr(service, "_prices", None)
+                unpriced_reason = unpriceable_reason(obs, prices) if prices is not None else "unpriced_model"
         estimated_cost = estimate
         try:
             _checked, reservation = coordinator.check_budget(
                 plan, estimate,
+                provider=target_provider,
+                account=target_account,
+                model=model,
                 attempt_id=physical_attempt_id(request_id, 1),
-                estimated_input_tokens=est_tokens)
+                estimated_input_tokens=est_tokens,
+                unpriced_reason=unpriced_reason)
         except BudgetExceededError as exc:
             return HTTPBudgetContext(
                 service=service,

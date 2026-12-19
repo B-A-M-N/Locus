@@ -42,6 +42,7 @@ from typing import Dict, Iterator, Mapping, Optional, Tuple
 
 from urllib.parse import urlsplit as _urlsplit
 
+from gateway.providers.types import FEATURE_NATIVE_BATCH
 from gateway.providers.base import (
     AdapterCapabilitiesError,
     AuthScheme,
@@ -246,6 +247,7 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
         return dataclasses.replace(
             caps,
             provider=self.name,
+            features=frozenset(set(caps.features) | {FEATURE_NATIVE_BATCH}),
             context_window=self.config.context_window,
             stream_terminal_kinds=("data: [DONE]", *RESPONSES_TERMINAL_EVENTS),
             extras={
@@ -278,6 +280,7 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
         credential: ProviderCredential,
         body: bytes = b"",
         client_headers: Optional[Mapping[str, str]] = None,
+        session_id: str = "",
     ) -> Dict[str, str]:
         headers = super()._headers(
             target, credential, body=body, client_headers=client_headers
@@ -288,6 +291,13 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
         for name, value in self.outbound_extra_headers().items():
             if provider_extra_headers_allowed(name):
                 headers[name] = value
+        # Provider sticky routing: the gateway-computed, principal-bound
+        # session id (CanonicalRequest.extra["openrouter_session_id"]) is
+        # the ONLY x-session-id the gateway ever emits. Raw client headers
+        # are never forwarded (deny-by-default allowlist), and the derived
+        # value cannot be influenced by another principal's label.
+        if session_id:
+            headers["x-session-id"] = session_id
         return headers
 
     # -- free-only policy ------------------------------------------------------------
@@ -415,6 +425,7 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
             headers = self._headers(
                 target, credential, body=body,
                 client_headers=request.client_headers,
+                session_id=str((getattr(request, "extra", None) or {}).get("openrouter_session_id") or ""),
             )
             return ProviderRequest(
                 "POST", join_upstream_url(base, responses_path), headers, body
@@ -448,6 +459,7 @@ class OpenRouterAdapter(OpenAICompatibleAdapter):
         headers = self._headers(
             target, credential, body=body,
             client_headers=request.client_headers,
+            session_id=str((getattr(request, "extra", None) or {}).get("openrouter_session_id") or ""),
         )
         return ProviderRequest("POST", url, headers, body)
 

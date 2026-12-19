@@ -8,9 +8,6 @@ from typing import Any
 from gateway.runtime.coordinator import _attempt_category
 from gateway.runtime.http_wire_delivery import append_sse_truncation_marker
 
-_ERROR_BODY_RELAY_CAP = 65 * 536
-
-
 def _delivered_then_closed(*, state: Any, log_entry: Any, result: Any,
                            disconnect_kind: str,
                            response_is_sse: bool) -> bool:
@@ -69,11 +66,13 @@ class HTTPResponseContext:
     wants_stream: bool
     response_is_sse: Any
     downstream_may_emit_status: Any
-    error_body_relay_cap: int = _ERROR_BODY_RELAY_CAP
+    controller: Any = None
 
 
 def finalize_coordinator_response(context: HTTPResponseContext) -> bool:
     H = context.handler
+    controller = (context.controller if context.controller is not None
+                  else H._ctl())
     outcome = context.outcome
     route_model = context.route_model
     state = context.state
@@ -83,7 +82,6 @@ def finalize_coordinator_response(context: HTTPResponseContext) -> bool:
     wants_stream = context.wants_stream
     response_is_sse = context.response_is_sse
     downstream_may_emit_status = context.downstream_may_emit_status
-    _ERROR_BODY_RELAY_CAP = context.error_body_relay_cap
     result = outcome.result if outcome is not None else None
     status = int(getattr(result, "status", 0) or 0)
     category = _attempt_category(result) if result is not None else (
@@ -326,7 +324,9 @@ def finalize_coordinator_response(context: HTTPResponseContext) -> bool:
             elif _delivered_then_closed(
                     state=state, log_entry=log_entry, result=result,
                     disconnect_kind=disconnect_kind,
-                    response_is_sse=bool(response_is_sse)):
+                    response_is_sse=(bool(response_is_sse(result))
+                                     if callable(response_is_sse)
+                                     else bool(response_is_sse))):
                 # Orderly FIN after a clean, terminal-complete relay:
                 # transport delivery is complete (pre-FIN bytes are
                 # reliably delivered), so keep the success outcome and
@@ -346,13 +346,59 @@ def finalize_coordinator_response(context: HTTPResponseContext) -> bool:
         # Report the final physical attempt's monotonic service duration
         # and reported output-token count. Admission queue time is
         # excluded because the attempt clock starts at dispatch.
-        H._ctl().report_success(
+        first_event_ms = (
+            getattr(log_entry, "first_event_latency_ms", 0.0)
+            or state.get("first_event_latency_ms", 0.0)
+            or 0.0
+        )
+        ttft_seconds = (float(first_event_ms) / 1000.0) if float(first_event_ms) > 0.0 else None
+
+        from gateway.admission_route_state import normalize_workload_class
+
+        queue_wait = getattr(log_entry, "queue_wait_ms", None)
+        adm_conc = getattr(log_entry, "admission_concurrency", None)
+        disp_conc = getattr(log_entry, "dispatch_concurrency", None)
+        disp_start = getattr(log_entry, "dispatch_start_monotonic", None)
+        disp_end = getattr(log_entry, "dispatch_end_monotonic", None)
+        if disp_start is None:
+            disp_start = state.get("dispatch_start_monotonic") or state.get("attempt_started_monotonic")
+        if disp_end is None:
+            disp_end = state.get("dispatch_end_monotonic") or state.get("attempt_completed_monotonic")
+
+        w_class = normalize_workload_class(
+            request_kind=getattr(log_entry, "request_kind", ""),
+            stream_requested=bool(getattr(log_entry, "stream_requested", False)),
+            priority=int(getattr(log_entry, "request_priority", 1)),
+        )
+        provider = getattr(log_entry, "served_provider", "") or getattr(log_entry, "provider_id", "")
+        account = getattr(log_entry, "account", "")
+        environment = getattr(log_entry, "environment", "")
+        endpoint = getattr(log_entry, "endpoint", "") or getattr(log_entry, "endpoint_id", "") or getattr(log_entry, "path", "")
+        disp_target = (
+            getattr(log_entry, "_pinned_dispatch_target_key", "")
+            or getattr(log_entry, "dispatch_target_key", "")
+        )
+
+        controller.report_success(
             model=route_model,
             latency_seconds=(log_entry.upstream_service_ms / 1000.0),
             output_tokens=(
                 int(log_entry.actual_output_tokens)
                 if int(log_entry.actual_output_tokens or 0) > 0 else None
             ),
+            time_to_first_token_seconds=ttft_seconds,
+            concurrency_at_dispatch=disp_conc,
+            queue_wait_ms=queue_wait,
+            workload_class=w_class,
+            provider=provider,
+            account=account,
+            environment=environment,
+            endpoint=endpoint,
+            admission_concurrency=adm_conc,
+            dispatch_concurrency=disp_conc,
+            dispatch_start_time=disp_start,
+            dispatch_end_time=disp_end,
+            target_key=disp_target or None,
         )
         if state.get("streamed_raw"):
             # Incrementally relayed SSE has no length framing: delimit
@@ -495,8 +541,26 @@ def finalize_coordinator_response(context: HTTPResponseContext) -> bool:
     elif result is not None and result.body:
         wire = status if status > 0 else 502
         relay_body = bytes(result.body or b"")
-        if status == 429:
-            relay_body = relay_body[:_ERROR_BODY_RELAY_CAP]
+        if not 200 <= status < 300:
+            # Provider error bodies are untrusted diagnostics and may echo
+            # short managed credentials that value-based redaction cannot
+            # identify safely. Preserve only typed status/category evidence.
+            safe_category = category if category in {
+                "auth_failure", "rate_limited", "quota_exhausted",
+                "overload", "invalid_request", "upstream_outage",
+                "incomplete_response", "protocol_violation", "transport",
+                "upstream_5xx",
+            } else "upstream_error"
+            relay_body = json.dumps({
+                "error": {
+                    "type": "upstream_error",
+                    "code": safe_category,
+                    "message": "The upstream request failed.",
+                },
+                "error_code": "UPSTREAM_ERROR",
+                "upstream_status": status,
+                "upstream_failure_category": safe_category,
+            }).encode("utf-8")
         _relay_buffered(wire, relay_body)
     else:
         wire = status if status > 0 else 502

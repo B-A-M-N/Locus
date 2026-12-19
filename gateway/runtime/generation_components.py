@@ -124,7 +124,8 @@ def _compile_declared_provider_bindings(config: Any) -> Dict[str, Any]:
 
 
 def _validate_declared_spec_references(config: Any,
-                                       environments: Any) -> None:
+                                       environments: Any,
+                                       credential_manager: Any = None) -> None:
     """Fail closed on dangling model spec references.
 
     A declared model naming an account that is neither a declared
@@ -132,6 +133,13 @@ def _validate_declared_spec_references(config: Any,
     not a known environment, can never execute: the credential lookup
     and the route selection would both miss. Reject the candidate at
     generation construction instead of routing half-configured.
+
+    A declared ``credential_id`` is an executable binding: when a
+    credential manager is configured and the reference names NO known
+    lineage at all, dispatch could never honor it, so the candidate is
+    rejected here. A lineage that exists but is revoked/quarantined is
+    operational state, not a dangling reference: it still validates, and
+    dispatch and the catalog projection fail closed on it at runtime.
     """
     from gateway.config import declared_model_specs
 
@@ -142,6 +150,8 @@ def _validate_declared_spec_references(config: Any,
     }
     known_accounts = set(account_names) | set(environments or {})
     known_envs = set(environments or {})
+    get_record = getattr(credential_manager, "get_record", None) if (
+        credential_manager is not None) else None
     for spec in declared_model_specs(config):
         account = spec.get("account", "")
         if account and account not in known_accounts:
@@ -153,6 +163,15 @@ def _validate_declared_spec_references(config: Any,
             raise ValueError(
                 f"declared model {spec.get('model_id', '')!r} references "
                 f"unknown environment {environment!r}")
+        declared_credential = str(spec.get("credential_id", "") or "")
+        if declared_credential and callable(get_record):
+            try:
+                get_record(declared_credential)
+            except Exception:
+                raise ValueError(
+                    f"declared model {spec.get('model_id', '')!r} references "
+                    f"credential {declared_credential!r} that does not exist "
+                    f"in the credential manager")
 
 
 def _build_model_router(config: Any) -> Any:
@@ -197,4 +216,7 @@ def _build_model_router(config: Any) -> Any:
     policy_config = dict(getattr(config, "routing_policy", {}) or {})
     policy_config["health"] = target_healthy
     policy = RoutingPolicy.from_dict(policy_config)
-    return Router(registry, policy)
+    # Explicit routing mode rides the frozen generation config into the
+    # router; it is never inferred from whether the registry is populated.
+    direct_mode = getattr(config, "direct_model_mode", "strict") or "strict"
+    return Router(registry, policy, direct_model_mode=direct_mode)

@@ -1,0 +1,147 @@
+[Unit]
+Description=Locus operator broker (holds the operator identity)
+Documentation=file:/usr/local/share/locus/ops/GO_CONCURRENCY_AUTHORITY.md
+# The broker publishes capacity policy on behalf of the serving
+# gateway, so it needs the sidecar to be up and answering before it
+# can serve.
+After=locus-concurrencyd.service
+Requires=locus-concurrencyd.service
+
+[Service]
+Type=simple
+# THE RELEASE LOCATION.
+#
+# The unit must NOT run out of a private user's home directory. A
+# home directory is typically mode 0750 and owned by one user, so a
+# service account that is not in that user's group cannot TRAVERSE
+# it: the unit would fail to reach its own code and its broker
+# script, and the deployment would look configured while the broker
+# never started.
+#
+# The release lives under /usr/local/share/locus, which is readable
+# and traversable by every service account. Install it with:
+#
+#   ops/install_locus_release.sh
+#
+# The ACTIVE release is a symlink to a content-addressed release
+# directory, so an install swaps the whole release atomically and the
+# previous release stays intact for rollback.
+WorkingDirectory=/usr/local/share/locus/current
+# THE BROKER'S OWN RUNTIME DIRECTORY.
+#
+# The broker must NOT declare the SAME RuntimeDirectory as the
+# sidecar. systemd manages a runtime directory's ownership according
+# to the unit's OWN User= and Group=, and it RECURSIVELY CHOWNS the
+# directory and its contents. So two units that manage one directory
+# under different users fight over it: starting or restarting the
+# broker would change the ownership of the sidecar's socket directory
+# AND its socket files, which could make the sidecar's sockets
+# unreachable for the very peers they exist to serve.
+#
+# So each service owns its own directory. The sidecar keeps
+# /run/locus-concurrency (managed by locus-concurrencyd); the broker
+# gets /run/locus-operator-broker (managed by locus-operator).
+#
+# The broker still REACHES the sidecar's sockets: they live in the
+# sidecar's own directory, which the broker's group can traverse.
+RuntimeDirectory=locus-operator-broker
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0007
+
+# SERVICE IDENTITY.
+#
+# The broker is the OPERATOR identity. It is a DIFFERENT account from
+# the serving gateway (locus-gateway, the worker identity): the
+# sidecar authorizes the operator socket's peers by their numeric UID,
+# so the publication must come from a process running as this
+# account.
+#
+# The account must exist on the host before the unit is installed:
+#
+#   ops/provision_concurrencyd_accounts.sh
+#
+# The account is a member of the gateway's group so it can traverse
+# the runtime directory and reach the sidecar's operator socket. Group
+# membership grants REACHABILITY only; the operator ROLE comes from
+# the daemon's --operator-uids authorization.
+User=locus-operator
+Group=locus-gateway
+SupplementaryGroups=locus-operator
+
+# The sidecar's sockets. The broker publishes on the OPERATOR socket
+# and reads the authority back over the worker socket.
+Environment=LOCUS_CAPACITY_SOCKET=/run/locus-concurrency/concurrency.sock
+Environment=LOCUS_CAPACITY_OPERATOR_SOCKET=/run/locus-concurrency/operator.sock
+# The broker's own socket, which the serving gateway connects to. It
+# lives in the BROKER'S OWN runtime directory, never in the sidecar's.
+Environment=LOCUS_OPERATOR_BROKER_SOCKET=/run/locus-operator-broker/broker.sock
+# The ACCESS GROUP that may reach the broker's socket. It is the
+# same group the sidecar's sockets use, so one variable names the
+# access group for the whole authority plane.
+#
+# It ships EMPTY, and the broker resolves the named access group
+# (`locus-gateway`) itself. The unit deliberately does NOT hard-code
+# that name: a value the entrypoint cannot parse would make the
+# shipped configuration refuse to start, and two places naming the
+# same group is two places to disagree.
+#
+# A drop-in MAY override it with a numeric GID or a group name:
+#
+#   systemctl edit locus-operator-broker
+#
+#   [Service]
+#   Environment=LOCUS_OPERATOR_BROKER_GROUP=<numeric gid>
+#
+# The broker REFUSES to start when the group cannot be resolved: a
+# broker with an owner-only socket would be unreachable by the serving
+# gateway it exists to serve.
+Environment=LOCUS_OPERATOR_BROKER_GROUP=
+# THE PEER AUTHORIZATION POLICY.
+#
+# The broker's socket is group-accessible, so whoever is in that
+# group can CONNECT. This names the UIDs permitted to actually
+# INVOKE the broker's operator mutations: the serving gateway's
+# account, and nothing else.
+#
+# It is PEER authorization, not APPLICATION authorization. It
+# establishes WHO may ask; the application-level authorization stays
+# with the gateway's authenticated operator-control path. The two are
+# separate boundaries and neither substitutes for the other.
+#
+# The deployed numeric UID must be supplied, exactly as the sidecar's
+# --worker-uids / --operator-uids are. It is UNSET here and the
+# broker REFUSES to start with an unparseable policy, so a
+# misconfigured deployment fails closed rather than admitting every
+# peer that can reach the socket.
+Environment=LOCUS_OPERATOR_BROKER_ALLOWED_UIDS=
+ExecStart=/usr/bin/python3 /usr/local/share/locus/current/ops/run_operator_broker.py \
+  --socket /run/locus-operator-broker/broker.sock
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+NoNewPrivileges=true
+ProtectSystem=strict
+# ProtectHome=true (NOT read-only): the release is outside the home
+# directories, so hiding them entirely costs the unit nothing and
+# keeps the broker away from any private user's files.
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX
+# The broker writes only its OWN socket, into its OWN runtime
+# directory. It never writes into the sidecar's runtime directory:
+# the sidecar's directory is managed by the sidecar's unit.
+ReadWritePaths=/run/locus-operator-broker
+
+[Install]
+WantedBy=multi-user.target

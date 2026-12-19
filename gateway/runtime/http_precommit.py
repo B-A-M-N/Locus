@@ -37,6 +37,9 @@ class PrecommitContext:
     state: Any
     observe: Any
     grace_seconds: float = PRECOMMIT_HOLD_GRACE_S
+    config: Any = None
+    route_adapter: Any = None
+    route_adapter_pinned: bool = False
 
 
 class PrecommitController(PrecommitClassificationMixin):
@@ -108,8 +111,10 @@ class PrecommitController(PrecommitClassificationMixin):
                 from gateway.providers.tool_name_streaming import (
                     streaming_translator_for,
                 )
-                adapter = getattr(
-                    self.context.handler, "_route_adapter", lambda: None)()
+                from gateway.runtime.http_adapter_binding import (
+                    route_adapter_for_context,
+                )
+                adapter = route_adapter_for_context(self.context)
                 stream_translator = streaming_translator_for(adapter, state)
                 if stream_translator is not None:
                     out = stream_translator.feed(out)

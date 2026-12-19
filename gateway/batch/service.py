@@ -33,9 +33,18 @@ from gateway.batch.job import (
     BatchExecutionMode, BatchJobRecord, BatchJobState, BatchRequestResult,
     JobUsageSummary, RequestOutcome, UsageFigure, UsageProvenance,
 )
-from gateway.batch.store import BatchJobStore
+from gateway.batch.access_policy import BatchAccessPolicy
+from gateway.batch.policy import BatchSubmissionPolicy
+from gateway.batch.provider_capacity import (
+    ProviderCapacityAuthority, ProviderCapacityRegistry,
+)
+from gateway.batch.store import (
+    BatchJobStore, BatchStagingError, IdempotencyConflict, PayloadStagingTooLarge,
+    _validate_cap, _validate_ttl,
+)
 from gateway.security.authorization import (
-    allows_account_scope, allows_provider_scope,
+    allows_account_scope, allows_provider_scope, allows_model_scope,
+    scope_family_present, PERMISSION_MODEL_PREFIX,
 )
 from gateway.security.auth import AuthenticationFailed, AuthorizationDenied
 
@@ -53,6 +62,64 @@ _TERMINAL_JOB_STATES = frozenset({
 })
 
 
+@dataclass(frozen=True)
+class RetentionStageResult:
+    """Content-free outcome for one independent retention sweep."""
+
+    removed_count: int = 0
+    completed: bool = True
+    failure_code: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class RetentionResult:
+    """Immutable, content-free evidence for both retention sweeps."""
+
+    staged_payloads: RetentionStageResult
+    terminal_jobs: RetentionStageResult
+
+    @property
+    def removed_count(self) -> int:
+        return (self.staged_payloads.removed_count
+                + self.terminal_jobs.removed_count)
+
+    @property
+    def completed(self) -> bool:
+        return (self.staged_payloads.completed
+                and self.terminal_jobs.completed)
+
+    @property
+    def failure_code(self) -> Optional[str]:
+        if self.staged_payloads.failure_code and self.terminal_jobs.failure_code:
+            return "multiple_retention_sweeps_failed"
+        return (self.staged_payloads.failure_code
+                or self.terminal_jobs.failure_code)
+
+    def status_projection(self) -> Dict[str, Any]:
+        """Return bounded operator-safe evidence without exception contents."""
+        return {
+            "removed_count": self.removed_count,
+            "completed": self.completed,
+            "failure_code": self.failure_code,
+            "staged_payloads": {
+                "removed_count": self.staged_payloads.removed_count,
+                "completed": self.staged_payloads.completed,
+                "failure_code": self.staged_payloads.failure_code,
+            },
+            "terminal_jobs": {
+                "removed_count": self.terminal_jobs.removed_count,
+                "completed": self.terminal_jobs.completed,
+                "failure_code": self.terminal_jobs.failure_code,
+            },
+        }
+
+    @classmethod
+    def failed(cls, failure_code: str) -> "RetentionResult":
+        failure = RetentionStageResult(
+            removed_count=0, completed=False, failure_code=failure_code)
+        return cls(staged_payloads=failure, terminal_jobs=failure)
+
+
 class BatchNotNativeCapable(ValueError):
     """A job requested native delegation to a provider that does not declare it."""
 
@@ -67,6 +134,14 @@ class BatchJobAlreadyTerminal(RuntimeError):
     def __init__(self, state: BatchJobState) -> None:
         super().__init__(f"The batch job already reached {state.value}.")
         self.state = state
+
+
+class BatchJobAlreadyClaimed(RuntimeError):
+    """Another worker already claimed this job; it must not run twice."""
+
+
+class BatchJobNotRunnable(RuntimeError):
+    """The job is UNCERTAIN (or otherwise not PENDING) and must not be dispatched."""
 
 
 # Default per-request admission wait bound for gateway-managed execution.
@@ -87,6 +162,23 @@ class BatchSubmission:
     #: The submitter-chosen stable id (uuid4 by default). The durable store
     #: keys on (client, idempotency_key); job_id is the stable external id.
     job_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    client_key: Optional[Any] = None
+    # ---- executable capacity scope -------------------------------------
+    # The Go authority enforces SCOPED concurrency limits, so the
+    # background submission's permit must carry the COMPLETE executable
+    # identity: the resolved executable model, the canonical target, the
+    # endpoint, and the outbound credential-capacity scope (an opaque
+    # bucket/fingerprint -- NEVER secret material).
+    #
+    # These are resolved ONCE at submission validation and travel with
+    # the durable record, so the permit can never drift to a different
+    # provider, account, model, target, or credential scope.
+    model: str = ""
+    models: List[str] = field(default_factory=list)
+    target_id: str = ""
+    endpoint: str = ""
+    credential_scope: str = ""
+    runtime_generation: int = 0
 
 
 class BatchSubmissionService:
@@ -101,69 +193,141 @@ class BatchSubmissionService:
 
     def __init__(self, store: BatchJobStore,
                  admission_controller: Any = None,
-                 now: Optional[Callable[[], float]] = None) -> None:
+                 now: Optional[Callable[[], float]] = None,
+                 *,
+                 max_staged_payload_bytes: int = 16 * 1024 * 1024,
+                 staging_ttl_seconds: float = 24 * 60 * 60,
+                 provider_capacity: Any = None) -> None:
         self.store = store
         self.admission_controller = admission_controller
+        self.provider_capacity = provider_capacity or ProviderCapacityRegistry
         self._now = now or time.time
+        # Strict numeric validation: bool/str coercion is rejected, never
+        # silently manufactured into a cap/TTL (security-relevant config).
+        self.max_staged_payload_bytes = _validate_cap(max_staged_payload_bytes)
+        self.staging_ttl_seconds = _validate_ttl(staging_ttl_seconds)
+
+    def prune_expired(self, retention_seconds: float) -> RetentionResult:
+        """Remove what the retention policy no longer keeps.
+
+        The SERVICE owns the batch retention: it knows the staging TTL
+        and applies the terminal-job retention window. The HTTP layer
+        asks for the sweep and never decides what to delete, so there
+        is one owner of the retention rule.
+
+        Returns separate content-free outcomes so a failed sweep is
+        distinguishable from a successful no-op cleanup.
+        """
+        retention = float(retention_seconds or 0.0)
+        staged_payloads = RetentionStageResult()
+        try:
+            staged_payloads = RetentionStageResult(
+                removed_count=int(self.store.prune_staged_payloads() or 0))
+        except Exception:
+            # A staging sweep failure must not stop the terminal sweep:
+            # the two windows are independent.
+            staged_payloads = RetentionStageResult(
+                completed=False,
+                failure_code="staged_payload_prune_failed")
+        terminal_jobs = RetentionStageResult()
+        if retention > 0:
+            try:
+                terminal_jobs = RetentionStageResult(
+                    removed_count=int(
+                        self.store.prune_terminal(
+                            self._now() - retention) or 0))
+            except Exception:
+                terminal_jobs = RetentionStageResult(
+                    completed=False,
+                    failure_code="terminal_job_prune_failed")
+        return RetentionResult(
+            staged_payloads=staged_payloads, terminal_jobs=terminal_jobs)
+
+    # Legacy direct-fixture compatibility only. Production services receive
+    # their runtime-owned provider capacity owner in __init__; these
+    # classmethods preserve the historical class-based integration surface.
+    _provider_authorities = ProviderCapacityRegistry._provider_authorities
+
+    @classmethod
+    def set_provider_capacity(cls, provider, limit):
+        return ProviderCapacityRegistry.set_provider_capacity(provider, limit)
+
+    @classmethod
+    def get_provider_authority(cls, provider, default_limit=None):
+        return ProviderCapacityRegistry.get_provider_authority(
+            provider, default_limit=default_limit)
+
+    @classmethod
+    def _acquire_provider_slot(cls, provider, limit=None, timeout=60.0):
+        return ProviderCapacityRegistry._acquire_provider_slot(
+            provider, limit=limit, timeout=timeout)
+
+    @classmethod
+    def _release_provider_slot(cls, auth):
+        return ProviderCapacityRegistry._release_provider_slot(auth)
 
     # -- authorization (reuses the existing identity/scope system) ----------
 
-    def authorize_submission(
-        self, principal: Any, *, provider: str, account: str
-    ) -> None:
-        """Enforce provider/account scope using the shared request-path policy.
-
-        ``principal`` is the already-resolved ``gateway.security.Principal``
-        an HTTP endpoint (Increment 2-3) produces via the existing identity
-        layer. Fail closed: a missing principal, or a principal whose
-        provider/account grants exclude this destination, is refused exactly
-        as the live request path refuses an unauthorized caller.
-        """
-        if principal is None:
-            raise AuthenticationFailed(
-                "an authorized client identity is required to submit a batch job")
-        permissions = getattr(principal, "permissions", None)
-        if permissions is None:
-            raise AuthenticationFailed(
-                "batch submission requires a principal with resolved permissions")
-        if not allows_provider_scope(permissions, provider, account):
-            raise AuthorizationDenied(
-                f"provider '{provider}' is not permitted for batch submission "
-                f"by this client")
-        if not allows_account_scope(permissions, account):
-            raise AuthorizationDenied(
-                f"account '{account}' is not permitted for batch submission "
-                f"by this client")
+    # Authorization: ONE owner (gateway.batch.access_policy).
 
     @staticmethod
-    def resolve_execution_mode(requested: str, provider_caps: Any) -> BatchExecutionMode:
-        """Resolve a submission/operator-requested mode against provider caps.
+    def authorize_submission(principal, *, provider, account,
+                             client_key=None, models=None):
+        return BatchAccessPolicy.authorize_submission(
+            principal, provider=provider, account=account,
+            client_key=client_key, models=models)
 
-        ``requested`` is one of ``"provider_default"`` (let the provider's
-        declared capability decide), ``"native"`` (require a native
-        asynchronous batch API), or ``"gateway_managed"`` (run through the
-        gateway's existing inference path). Resolution never silently
-        weakens an explicit native request: it raises
-        :class:`BatchNotNativeCapable` when the provider does not declare
-        ``FEATURE_NATIVE_BATCH`` but the caller asked for native delegation.
+    @staticmethod
+    def authorize_job_access(principal, record, *, client_key=None):
+        return BatchAccessPolicy.authorize_job_access(
+            principal, record, client_key=client_key)
+
+    @staticmethod
+    def resolve_execution_mode(requested: str, provider_caps: Any, *,
+                                 provider: str = "",
+                                 native_providers: Any = ()) -> BatchExecutionMode:
+        """Resolve mode from capability AND operator enablement.
+
+        - ``gateway_managed``: always gateway-managed.
+        - ``native`` (explicit): NATIVE only if the provider declares
+          ``FEATURE_NATIVE_BATCH`` *and* is in the operator allowlist
+          ``native_providers``; otherwise :class:`BatchNotNativeCapable`
+          (fail-closed -- never silently weaken to gateway-managed).
+        - ``provider_default``: NATIVE only if declared *and* allowlisted;
+          otherwise GATEWAY_MANAGED. A declared-but-not-allowlisted
+          provider therefore never activates native traffic by default.
+        ``native_providers`` defaults to empty, so native is off unless an
+        operator explicitly allowlists a provider.
         """
         from gateway.batch.job import BatchExecutionMode as _Mode
         from gateway.providers.capabilities import native_batch_mode
         from gateway.providers.types import FEATURE_NATIVE_BATCH
         requested = str(requested or "").strip().lower()
+        allowlist = {str(p).strip().lower() for p in (native_providers or ()) if str(p).strip()}
+        provider_name = str(provider or "").strip().lower()
+        # Also honour caps.provider when the caller did not name the provider.
+        if not provider_name and provider_caps is not None:
+            provider_name = str(getattr(provider_caps, "provider", "") or "").strip().lower()
+        declared = bool(provider_caps is not None and provider_caps.has_feature(FEATURE_NATIVE_BATCH))
+        allowlisted = bool(provider_name and provider_name in allowlist)
         if requested == "native":
-            if provider_caps is None or not provider_caps.has_feature(
-                    FEATURE_NATIVE_BATCH):
+            if not declared:
                 raise BatchNotNativeCapable(
                     "native batch delegation requested but the provider does "
                     "not declare native batch support")
+            if not allowlisted:
+                raise BatchNotNativeCapable(
+                    "native batch delegation requested for provider "
+                    f"{provider_name!r} which is not in the operator native "
+                    "allowlist (batch_native_providers)")
             return _Mode.NATIVE
         if requested == "gateway_managed":
             return _Mode.GATEWAY_MANAGED
-        # provider_default (and any unknown spelling -> default resolution).
-        if provider_caps is None:
-            # An unregistered/unknown provider has no declared capability, so
-            # never claim native support: fall back to gateway-managed.
+        if requested != "provider_default":
+            raise ValueError(
+                f"unknown batch execution mode {requested!r}: valid modes are "
+                "'provider_default', 'native', 'gateway_managed'")
+        if not declared or not allowlisted:
             return _Mode.GATEWAY_MANAGED
         return _Mode(native_batch_mode(provider_caps))
 
@@ -174,6 +338,10 @@ class BatchSubmissionService:
         *,
         submission: BatchSubmission,
         principal: Any,
+        client_key: Optional[Any] = None,
+        policy: Optional["BatchSubmissionPolicy"] = None,
+        max_active_jobs: int = 0,
+        max_provider_active_jobs: int = 0,
     ) -> Tuple[BatchJobRecord, bool]:
         """Authorize, then persist a job exactly once. Returns ``(record, created)``.
 
@@ -182,13 +350,38 @@ class BatchSubmissionService:
         - :class:`AuthenticationFailed` when no authorized principal is given.
         - :class:`AuthorizationDenied` when provider/account scope excludes it.
 
-        ``created`` is True only for the FIRST submission of a given
-        ``(client, idempotency_key)``; only then may the caller take an
-        upstream action. A replay returns the stored record with
-        ``created`` False and must NOT contact the provider.
+        ``policy`` is the submission's OWN staging snapshot (see
+        :mod:`gateway.batch.policy`): the caps and TTL the submission's
+        pinned generation configured, frozen at the request. When given,
+        it is authoritative and the service's construction defaults are
+        not consulted -- a shared service never carries per-request
+        policy, so one generation's reload cannot re-stage another
+        generation's submission under different caps or retention. When
+        omitted (explicit non-runtime callers, existing tests), the
+        construction defaults apply exactly as before.
         """
+        key = client_key or getattr(submission, "client_key", None)
         self.authorize_submission(
-            principal, provider=submission.provider, account=submission.account)
+            principal, provider=submission.provider, account=submission.account,
+            client_key=key,
+            models=[str(r.get("model") or "") for r in submission.requests])
+        # Validate staging configuration BEFORE any durable write: a bad
+        # TTL must fail closed, never silently default. The values come
+        # from the SUBMISSION's policy snapshot when one was passed (the
+        # handler's path), never from mutable service-wide state.
+        cap = (policy.max_staged_payload_bytes if policy is not None
+               else self.max_staged_payload_bytes)
+        ttl = (policy.staging_ttl_seconds if policy is not None
+               else self.staging_ttl_seconds)
+        if policy is not None:
+            max_active_jobs = policy.max_active_jobs
+            max_provider_active_jobs = policy.max_provider_active_jobs
+        from gateway.batch.store import BatchStagingError as _BSE
+        try:
+            _validate_ttl(ttl)
+            _validate_cap(cap)
+        except ValueError as exc:
+            raise _BSE(str(exc)) from exc
         now = self._now()
         record = BatchJobRecord(
             job_id=submission.job_id,
@@ -199,13 +392,35 @@ class BatchSubmissionService:
             mode=submission.mode,
             state=BatchJobState.PENDING,
             idempotency_key=submission.idempotency_key,
+            # The executable capacity scope travels with the durable
+            # record: the Go permit is built from THESE values, so the
+            # scope cannot drift between submission and admission.
+            model=submission.model,
+            models=list(submission.models or []),
+            target_id=submission.target_id,
+            endpoint=submission.endpoint,
+            credential_scope=submission.credential_scope,
+            runtime_generation=submission.runtime_generation,
             requests=[self._request_descriptor(i, item)
                       for i, item in enumerate(submission.requests)],
             request_count=len(submission.requests),
             created_at=now,
             updated_at=now,
         )
-        return self.store.submit(record)
+        # Atomic submit+stage: job row and payload row commit together or
+        # not at all. Staging failures propagate as typed
+        # BatchStagingError (incl. PayloadStagingTooLarge) -- never
+        # swallowed, never returned as a successful job. Exact replays
+        # return (existing, False) without restaging; conflicting
+        # replays raise IdempotencyConflict (from the store).
+        return self.store.submit_with_staged_payload(
+            record,
+            [dict(r) for r in submission.requests],
+            max_total_bytes=cap,
+            ttl_seconds=ttl,
+            now=now,
+            max_active_jobs=max_active_jobs,
+            max_provider_active_jobs=max_provider_active_jobs)
 
     @staticmethod
     def _request_descriptor(index: int, item: Mapping[str, Any]) -> Dict[str, Any]:
@@ -225,265 +440,68 @@ class BatchSubmissionService:
 
     # -- gateway-managed execution via the EXISTING inference path ----------
 
-    def run_gateway_managed(
-        self,
-        job_id: str,
-        *,
-        requests: Sequence[Mapping[str, Any]],
-        adapter: Any = None,
-        target: Any = None,
-        credential: Any = None,
-        execution_resolver: Optional[Callable[[int, Mapping[str, Any]], Tuple[Any, Any, Any]]] = None,
-        request_builder: Optional[Callable[[int, Mapping[str, Any]], Any]] = None,
-        runner: Optional[Callable[..., Any]] = None,
-        admission_controller: Any = None,
-        queue_wait: float = DEFAULT_QUEUE_WAIT_SECONDS,
-        model_for_admission: Optional[str] = None,
-        priority: int = BATCH_ADMISSION_PRIORITY,
-        client: Optional[str] = None,
-    ) -> BatchJobRecord:
-        """Execute a gateway-managed job through the existing inference leaf.
+    # Gateway-managed execution: ONE owner (gateway.batch.managed_runner).
 
-        Each request acquires ONE bounded admission reservation at the
-        caller's ``priority`` (default background), runs ``execute_attempt``
-        through the provided adapter (``runner`` defaults to it), releases
-        the reservation exactly once, and persists a per-request result.
-        Admission is recorded under the real client identity (``client`` or
-        the job's owning client) and the resolved provider/account/model so
-        route-specific budgets and quota accounting see the true caller.
+    def _runner(self):
+        from gateway.batch.managed_runner import ManagedBatchRunner
+        return ManagedBatchRunner(self.store, self.admission_controller,
+                                  self._now,
+                                  provider_capacity=self.provider_capacity)
 
-        ``admission_controller`` overrides the service-wide one when given.
-        If no admission controller is configured, admission is skipped (an
-        insecure test-only path; production callers always supply one).
-        """
-        queue_wait = max(0.0, float(queue_wait))
-        priority = int(priority)
-        if not 0 <= priority <= 3:
-            raise ValueError("batch admission priority must be 0-3")
-        controller = admission_controller or self.admission_controller
-        if controller is None:
-            # Explicitly opt-in test hook: exercising the inference leaf
-            # without a controller is allowed only for caller-injected mocks
-            # that end-to-end loopback fetch bypass admission in tests.
-            pass
+    def run_gateway_managed(self, job_id, *, requests, adapter=None,
+                            target=None, credential=None,
+                            execution_resolver=None, request_builder=None,
+                            runner=None, admission_controller=None,
+                            queue_wait=DEFAULT_QUEUE_WAIT_SECONDS,
+                            model_for_admission=None,
+                            priority=BATCH_ADMISSION_PRIORITY, client=None,
+                            max_concurrency=1, provider="",
+                            max_background_inflight=None,
+                            capacity_mode="python", go_authority=None,
+                            environment="", runtime_generation=0,
+                            policy_generation=0):
+        return self._runner().run_gateway_managed(
+            job_id, requests=requests, adapter=adapter, target=target,
+            credential=credential, execution_resolver=execution_resolver,
+            request_builder=request_builder, runner=runner,
+            admission_controller=admission_controller,
+            queue_wait=queue_wait, model_for_admission=model_for_admission,
+            priority=priority, client=client,
+            max_concurrency=max_concurrency, provider=provider,
+            max_background_inflight=max_background_inflight,
+            capacity_mode=capacity_mode, go_authority=go_authority,
+            environment=environment, runtime_generation=runtime_generation,
+            policy_generation=policy_generation)
 
-        # A job that already reached a terminal state must not run again: the
-        # requests would be re-sent upstream and their usage recorded twice.
-        # The idempotency key makes a duplicate SUBMISSION collapse into the
-        # existing job, so the guard here is what stops a repeated execution
-        # of that job from re-billing.
-        current = self.store.get_job(job_id)
-        if current is None:
-            raise BatchJobNotFound(job_id)
-        if current.state in _TERMINAL_JOB_STATES:
-            raise BatchJobAlreadyTerminal(current.state)
+    def _run_one(self, *args, **kwargs):
+        return self._runner()._run_one(*args, **kwargs)
 
-        effective_client = client or (current.client if current is not None else "")
-        builder = request_builder or self._default_request_builder
-        execute = runner or self._default_runner
-
-        self._transition(job_id, BatchJobState.RUNNING)
-        results: List[BatchRequestResult] = []
-        try:
-            for index, item in enumerate(requests):
-                # Cancellation is reconciled at request boundaries: a job
-                # flagged while RUNNING stops before the next upstream
-                # dispatch and is marked CANCELLED only for the unexecuted
-                # remainder. Already-recorded results stand.
-                current_job = self.store.get_job(job_id)
-                if current_job is not None and current_job.cancel_requested:
-                    for remaining in range(index, len(requests)):
-                        results.append(BatchRequestResult(
-                            index=remaining, outcome=RequestOutcome.CANCELLED,
-                            error_kind="cancelled", evidence="cancelled_before_dispatch"))
-                        self.store.record_result(job_id, results[-1])
-                    usage = self._aggregate_usage(results)
-                    self.store.set_usage(job_id, usage)
-                    self._transition(job_id, BatchJobState.CANCELLED)
-                    return self.store.get_job(job_id)  # type: ignore[return-value]
-                if execution_resolver is not None:
-                    req_adapter, req_target, req_credential = execution_resolver(index, item)
-                else:
-                    req_adapter, req_target, req_credential = adapter, target, credential
-                result = self._run_one(
-                    controller, job_id, index, item, builder, execute,
-                    req_adapter, req_target, req_credential, queue_wait,
-                    model_for_admission, priority=priority,
-                    client=effective_client)
-                results.append(result)
-                self.store.record_result(job_id, result)
-            usage = self._aggregate_usage(results)
-            self.store.set_usage(job_id, usage)
-            self._transition(job_id, BatchJobState.COMPLETED)
-        except Exception:
-            # A hard failure mid-run leaves partial per-request results
-            # durable; mark the job failed (never completed) so restart
-            # reconciliation treats it as needing attention.
-            self._transition(job_id, BatchJobState.FAILED)
-            raise
-        return self.store.get_job(job_id)  # type: ignore[return-value]
-
-    def _run_one(self, controller: Any, job_id: str, index: int,
-                 item: Mapping[str, Any], builder: Callable,
-                 execute: Callable, adapter: Any, target: Any, credential: Any,
-                 queue_wait: float, model_for_admission: Optional[str],
-                 priority: int = BATCH_ADMISSION_PRIORITY,
-                 client: str = "") -> BatchRequestResult:
-        request = builder(index, item)
-        model = str(getattr(request, "model", "") or "") or (model_for_admission or "")
-        evidence = ""
-        status = 0
-        error_kind = error_code = ""
-        outcome = RequestOutcome.UNCERTAIN
-        upstream_id = ""
-        duration_ms: Optional[float] = None
-        input_tokens = output_tokens = None
-        inp_prov = out_prov = UsageProvenance.UNKNOWN
-
-        admission_entry = None
-        started = self._now()
-        try:
-            if controller is not None:
-                admission_entry = controller.request_admission(
-                    client or job_id, priority=priority, model=model,
-                    timeout=queue_wait,
-                    provider=str(getattr(target, "provider", "") or ""),
-                    account=str(getattr(target, "account", "") or ""),
-                    credential=str(getattr(target, "provider", "") or ""))
-                if admission_entry is not None:
-                    admitted = controller.wait_for_admission(
-                        admission_entry, timeout=queue_wait)
-                    if not admitted:
-                        outcome = RequestOutcome.FAILED
-                        error_kind = "admission_denied"
-                        error_code = "GATEWAY_AT_CAPACITY"
-                        evidence = "denied_before_dispatch"
-                        status = 503
-                        return BatchRequestResult(
-                            index=index, outcome=outcome, status=status,
-                            provider=str(getattr(target, "provider", "")),
-                            account=str(getattr(target, "account", "")),
-                            model=model, error_kind=error_kind,
-                            error_code=error_code, evidence=evidence,
-                            duration_ms=max(0.0, (self._now() - started) * 1000.0),
-                        )
-            else:
-                # Test-only no-admission hook; see run_gateway_managed note.
-                pass
-
-            result = execute(
-                adapter=adapter, target=target, request=request,
-                credential=credential)
-            status = int(getattr(result, "status", 0))
-            error = getattr(result, "error", None)
-            evidence = str(getattr(getattr(
-                result, "evidence", None), "value", ""))
-            terminal_incomplete = bool(getattr(result, "terminal_incomplete", False))
-            if error is None and not terminal_incomplete and 200 <= status < 300:
-                outcome = RequestOutcome.COMPLETED
-            elif terminal_incomplete:
-                outcome = RequestOutcome.UNCERTAIN
-            else:
-                outcome = RequestOutcome.FAILED
-                error_kind = str(getattr(getattr(error, "kind", None), "value", "") or "")
-                error_code = str(getattr(error, "provider_code", "") or "")
-            usage = getattr(result, "usage", None)
-            if usage is not None:
-                input_tokens = self._token_value(usage, "input_tokens")
-                output_tokens = self._token_value(usage, "output_tokens")
-                if input_tokens is not None:
-                    inp_prov = UsageProvenance.KNOWN
-                if output_tokens is not None:
-                    out_prov = UsageProvenance.KNOWN
-            duration_ms = max(0.0, (self._now() - started) * 1000.0)
-        finally:
-            if admission_entry is not None and controller is not None:
-                try:
-                    controller.release(client or job_id, priority, model,
-                                       ticket=admission_entry)
-                except Exception:
-                    # A failed release must not mask the request outcome, but
-                    # it must be observable. Surface it as uncertain so restart
-                    # reconciliation accounts for the possibly-leaked slot.
-                    outcome = RequestOutcome.UNCERTAIN
-                    error_kind = error_kind or "admission_release_failed"
-        return BatchRequestResult(
-            index=index, outcome=outcome, status=status,
-            provider=str(getattr(target, "provider", "")),
-            account=str(getattr(target, "account", "")),
-            model=model, upstream_id=upstream_id, error_kind=error_kind,
-            error_code=error_code, evidence=evidence, duration_ms=duration_ms,
-            usage=JobUsageSummary(
-                input_tokens=UsageFigure(input_tokens, inp_prov),
-                output_tokens=UsageFigure(output_tokens, out_prov),
-                cost_usd=UsageFigure.unknown()),
-        )
-
-    # -- helpers ------------------------------------------------------------
-
-    @staticmethod
-    def _default_request_builder(index: int, item: Mapping[str, Any]) -> Any:
-        from gateway.providers.types import CanonicalRequest
-        return CanonicalRequest(
-            endpoint=BATCH_ENDPOINT,
-            model=str(item.get("model") or ""),
-            stream=False,
-            payload=dict(item),
-            tools=(),
-        )
-
-    @staticmethod
-    def _default_runner(*, adapter, target, request, credential) -> Any:
-        from gateway.providers.execution import execute_attempt
-        return execute_attempt(
-            adapter=adapter, target=target, request=request,
-            credential=credential, timeout=60.0)
-
-    @staticmethod
-    def _token_value(usage: Any, attr: str) -> Optional[int]:
-        token = getattr(usage, attr, None)
-        if token is None:
-            return None
-        prov = getattr(token, "provenance", None)
-        if prov is not None and getattr(prov, "value", None) == "reported":
-            value = getattr(token, "value", None)
-            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                return value
-        return None
-
-    @staticmethod
-    def _aggregate_usage(results: Sequence[BatchRequestResult]) -> JobUsageSummary:
-        def aggregate(attr: str) -> Tuple[Optional[int], UsageProvenance]:
-            values = [
-                r.usage.__getattribute__(attr).value for r in results
-                if r.usage.__getattribute__(attr).provenance == UsageProvenance.KNOWN
-                and r.usage.__getattribute__(attr).value is not None]
-            all_known = all(
-                r.usage.__getattribute__(attr).provenance == UsageProvenance.KNOWN
-                and r.usage.__getattribute__(attr).value is not None
-                for r in results)
-            if all_known:
-                return sum(values), UsageProvenance.KNOWN
-            # A total that would silently omit unknown parts must not be
-            # presented as authoritative or as an estimate of the whole.
-            return None, UsageProvenance.UNKNOWN
-
-        input_tokens, inp_prov = aggregate("input_tokens")
-        output_tokens, out_prov = aggregate("output_tokens")
-        # No price engine is wired in Increment 1, so cost is never presented
-        # as billed/KNOWN. Future pricing reuse marks it KNOWN with a real price.
-        return JobUsageSummary(
-            input_tokens=UsageFigure(input_tokens, inp_prov),
-            output_tokens=UsageFigure(output_tokens, out_prov),
-            cost_usd=UsageFigure.unknown())
-
-    def _transition(self, job_id: str, state: BatchJobState) -> None:
+    def _transition(self, job_id, state):
         self.store.update_state(job_id, state)
 
-    # -- queries ------------------------------------------------------------
+    @staticmethod
+    def _aggregate_usage(results):
+        from gateway.batch.managed_runner import ManagedBatchRunner
+        return ManagedBatchRunner._aggregate_usage(results)
 
     def get_job(self, job_id: str) -> Optional[BatchJobRecord]:
         return self.store.get_job(job_id)
+
+    def get_authorized_job(self, job_id: str, principal: Any, *,
+                           client_key: Optional[Any] = None
+                           ) -> Optional[BatchJobRecord]:
+        """Load a job and revalidate its owner, scope, and key restrictions.
+
+        The caller owns response mapping so client endpoints can keep missing
+        and unauthorized jobs indistinguishable, while the canonical service
+        composes the durable lookup with the existing access policy.
+        """
+        record = self.store.get_job(job_id)
+        if record is None:
+            return None
+        self.authorize_job_access(
+            principal, record, client_key=client_key)
+        return record
 
     def list_jobs(self, *, client: Optional[str] = None, limit: int = 200
                   ) -> List[BatchJobRecord]:
@@ -492,21 +510,56 @@ class BatchSubmissionService:
     def active_job_count(self) -> int:
         """Number of jobs that are still in flight or awaiting reconciliation."""
         return self.store.count_jobs_in_states((
-            BatchJobState.PENDING, BatchJobState.QUEUED,
+            BatchJobState.PENDING, BatchJobState.SUBMITTING, BatchJobState.QUEUED,
             BatchJobState.RUNNING, BatchJobState.UNCERTAIN))
 
+    # -- durable-intent helpers (single store authority) ---------------------
+
+    def claim_job(self, job_id: str) -> Optional[BatchJobRecord]:
+        """CAS-claim a PENDING job for this worker, or None if already claimed."""
+        return self.store.claim_submission(job_id)
+
+    def reconcile_on_startup(
+        self, *, budget_guard: Any = None, accounting_service: Any = None
+    ) -> Dict[str, List[str]]:
+        """Apply restart reconciliation (see store.reconcile_interrupted)."""
+        return self.store.reconcile_interrupted(
+            budget_guard=budget_guard, accounting_service=accounting_service
+        )
+
+    def get_staged_payload(self, job_id: str, *, client: str) -> Optional[List[Any]]:
+        """Owner-only staged-payload retrieval; wrong owner returns None.
+
+        ``client=None`` (or empty) raises ValueError -- there is no
+        unauthenticated bypass; internal executor access uses the
+        store's authority-derived executor read, not this method.
+        """
+        if client is None or not str(client).strip():
+            raise ValueError("get_staged_payload requires a non-empty client")
+        record = self.store.get_job(job_id)
+        if record is None or record.client != str(client):
+            return None
+        return self.store.get_staged_payload(job_id, client=str(client))
+
+    def get_result_artifact(self, job_id: str, *, client: str) -> Any:
+        """Owner-only bounded result-artifact retrieval.
+
+        ``client=None`` raises ValueError (no bypass); wrong owner or
+        expired/missing artifact returns None.
+        """
+        if client is None or not str(client).strip():
+            raise ValueError("get_result_artifact requires a non-empty client")
+        return self.store.get_result_artifact(job_id, client=str(client))
+
     def cancel_job(self, job_id: str) -> Tuple[Optional[BatchJobRecord], str]:
-        """Cancel a job with explicit semantics per state.
+        """Cancel a job with explicit semantics per state/mode.
 
-        Returns ``(record, action)`` where ``action`` is one of:
-
-        - ``"cancelled"`` - a PENDING/QUEUED job was cancelled locally (no
-          visible output was ever possible).
-        - ``"cancellation_requested"`` - a RUNNING/UNCERTAIN job was flagged
-          for cancellation; the owning executor reconciles it, converting to
-          CANCELLED only when it proves nothing visible was delivered.
-        - ``"terminal"`` - the job was already in a terminal state.
-        - ``"not_found"`` - no such job.
+        - ``"cancelled"``: PENDING (any mode) or QUEUED gateway-managed --
+          local cancel, no upstream work was possible.
+        - ``"cancellation_requested"``: QUEUED native (upstream accepted),
+          SUBMITTING, RUNNING, or UNCERTAIN -- flag only; the owner
+          reconciles/polls and never silently drops upstream work.
+        - ``"terminal"`` / ``"not_found"``: as before.
         """
         record = self.store.get_job(job_id)
         if record is None:
@@ -514,14 +567,37 @@ class BatchSubmissionService:
         if record.state in (BatchJobState.COMPLETED, BatchJobState.FAILED,
                             BatchJobState.CANCELLED):
             return record, "terminal"
-        if record.state in (BatchJobState.PENDING, BatchJobState.QUEUED):
+        local = (
+            record.state == BatchJobState.PENDING
+            or (record.state == BatchJobState.QUEUED
+                and record.mode == BatchExecutionMode.GATEWAY_MANAGED))
+        if local:
             updated = self.store.cancel_pending(job_id)
-            return updated, "cancelled"
+            # cancel_pending itself enforces the same rule; if it refused,
+            # fall through to the flag path rather than claiming cancelled.
+            if updated is not None and updated.state == BatchJobState.CANCELLED:
+                return updated, "cancelled"
+            updated = self.store.set_cancel_requested(job_id, True)
+            return self._cancel_request_result(updated)
         updated = self.store.set_cancel_requested(job_id, True)
-        return updated, "cancellation_requested"
+        return self._cancel_request_result(updated)
 
+    @staticmethod
+    def _cancel_request_result(
+            record: Optional[BatchJobRecord]) -> Tuple[Optional[BatchJobRecord], str]:
+        if record is None:
+            return None, "not_found"
+        if record.state in (BatchJobState.COMPLETED, BatchJobState.FAILED,
+                            BatchJobState.CANCELLED):
+            return record, "terminal"
+        return record, "cancellation_requested"
+
+
+GatewayBatchService = BatchSubmissionService
 
 __all__ = [
-    "BATCH_ADMISSION_PRIORITY", "BatchNotNativeCapable", "BatchSubmission",
-    "BatchSubmissionService",
+    "BATCH_ADMISSION_PRIORITY", "BatchJobAlreadyClaimed", "BatchJobNotRunnable",
+    "BatchNotNativeCapable", "BatchStagingError", "BatchSubmission",
+    "BatchSubmissionService", "GatewayBatchService", "IdempotencyConflict",
+    "PayloadStagingTooLarge", "ProviderCapacityAuthority",
 ]

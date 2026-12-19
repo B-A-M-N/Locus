@@ -24,6 +24,8 @@ class StreamChunkContext:
     state: Any
     hold_grace_seconds: float
     window_bytes: int
+    route_adapter: Any = None
+    route_adapter_pinned: bool = False
 
 
 def record_first_upstream_byte(state: Any) -> None:
@@ -54,6 +56,8 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
     _send_downstream_headers = context.send_downstream_headers
     redactor = context.redactor
     state = context.state
+    from gateway.runtime.http_adapter_binding import route_adapter_for_context
+    adapter = route_adapter_for_context(context)
     PRECOMMIT_HOLD_GRACE_S = context.hold_grace_seconds
     PRECOMMIT_WINDOW_BYTES = context.window_bytes
     observed = time.monotonic()
@@ -86,7 +90,7 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
             try:
                 ev.feed_chunk(
                     chunk, endpoint=_gate_endpoint(),
-                    adapter=getattr(H, "_route_adapter", lambda: None)(),
+                    adapter=adapter,
                 )
             except Exception:
                 pass
@@ -380,7 +384,6 @@ def relay_stream_chunk(context: StreamChunkContext, chunk: bytes) -> Any:
             from gateway.providers.tool_name_streaming import (
                 streaming_translator_for,
             )
-            adapter = getattr(H, "_route_adapter", lambda: None)()
             stream_translator = streaming_translator_for(adapter, state)
             if stream_translator is not None:
                 out = stream_translator.feed(out)

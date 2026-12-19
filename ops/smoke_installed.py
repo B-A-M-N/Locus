@@ -45,6 +45,7 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -128,11 +129,33 @@ def check(name):
 
 @check("10-installed-console-launcher")
 def check_installed_console_launcher():
-    """Start and stop the installed console script on isolated resources."""
+    """Resolve installed commands through PATH, then exercise the gateway CLI."""
+    from gateway.runtime.deployment_identity import verified_release_manifest
+
     scripts_dir = sysconfig.get_path("scripts")
-    launcher = shutil.which("locus", path=scripts_dir)
-    if not launcher:
+    prefix = Path(sys.prefix).resolve()
+    release_root = prefix.parent if prefix.name == "venv" else prefix
+    release_id = str(verified_release_manifest(release_root).get("release_id") or "unknown")
+    launcher_path = shutil.which("locus", path=scripts_dir)
+    dashboard_path = shutil.which("locus-dashboard", path=scripts_dir)
+    if not launcher_path or not dashboard_path:
         raise AssertionError("installed locus console script is missing")
+
+    with tempfile.TemporaryDirectory(prefix="locus-cli-path-smoke-") as cwd:
+        path_env = {"PATH": scripts_dir + os.pathsep + os.defpath,
+                    "HOME": cwd, "LC_ALL": "C"}
+        resolved = subprocess.run(
+            ["/bin/sh", "-c", "command -v locus && command -v locus-dashboard && "
+             "locus --help && locus dashboard --help && locus-dashboard --help"],
+            cwd=cwd, env=path_env, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, timeout=15,
+        )
+        lines = resolved.stdout.splitlines()
+        if resolved.returncode != 0 or len(lines) < 2:
+            raise AssertionError("fresh PATH shell could not run installed Locus commands")
+        if (os.path.realpath(lines[0]) != os.path.realpath(launcher_path)
+                or os.path.realpath(lines[1]) != os.path.realpath(dashboard_path)):
+            raise AssertionError("fresh PATH shell resolved a different Locus release")
 
     probe = socket.socket()
     probe.bind(("127.0.0.1", 0))
@@ -142,19 +165,26 @@ def check_installed_console_launcher():
     with tempfile.TemporaryDirectory(prefix="locus-launcher-smoke-") as td:
         socket_path = os.path.join(td, "control.sock")
         log_path = os.path.join(td, "gateway.jsonl")
+        state_parent = os.path.join(td, "private-state")
+        os.mkdir(state_parent, 0o700)
+        state_path = os.path.join(state_parent, "locus")
+        isolated_home = os.path.join(td, "home-must-not-be-created")
         env = dict(os.environ)
         for name in tuple(env):
             if name.startswith(("LOCUS_", "FI_GW_", "FI_GATEWAY_")):
                 env.pop(name, None)
         env.update({
+            "HOME": isolated_home,
+            "LOCUS_STATE_DIR": state_path,
             "LOCUS_FUSE": "0",
             "LOCUS_LOG_ENABLED": "0",
             "LOCUS_START_PAUSED": "1",
             "LOCUS_STATUS_API_KEY": "installed-launcher-smoke-key",
             "LOCUS_CONTROL_SOCKET": socket_path,
+            "PATH": scripts_dir + os.pathsep + os.defpath,
         })
         process = subprocess.Popen(
-            [launcher, "start", "--port", str(port), "--bind", "127.0.0.1",
+            ["locus", "start", "--port", str(port), "--bind", "127.0.0.1",
              "--log-file", log_path],
             cwd=td, env=env, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -192,8 +222,20 @@ def check_installed_console_launcher():
                     or not admission.get("draining_routes")):
                 raise AssertionError("start-paused launcher accepted requests")
 
+            already_paused = subprocess.run(
+                ["locus", "pause"], cwd=td, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                text=True, timeout=8,
+            )
+            if already_paused.returncode != 0:
+                raise AssertionError(
+                    "installed CLI pause was not idempotent "
+                    "(exit %d): %s" % (
+                        already_paused.returncode,
+                        already_paused.stderr[-300:].strip()))
+
             resumed = subprocess.run(
-                [launcher, "resume"], cwd=td, env=env,
+                ["locus", "resume"], cwd=td, env=env,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=8,
             )
@@ -212,7 +254,7 @@ def check_installed_console_launcher():
                     % json.dumps(resumed_admission, sort_keys=True))
 
             status = subprocess.run(
-                [launcher, "status", "--json"], cwd=td, env=env,
+                ["locus", "status", "--json"], cwd=td, env=env,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 text=True, timeout=8,
             )
@@ -226,8 +268,112 @@ def check_installed_console_launcher():
             if receipt.get("pid") != process.pid:
                 raise AssertionError("installed launcher receipt PID did not match")
 
+            routes = payload.get("controllers") or {}
+            if not routes:
+                raise AssertionError("installed status did not report its isolated route")
+            route = sorted(routes)[0]
+            paused_route = subprocess.run(
+                ["locus", "route", "pause", route], cwd=td, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                timeout=8,
+            )
+            if paused_route.returncode != 0:
+                raise AssertionError("installed CLI route pause failed")
+            resumed_route = subprocess.run(
+                ["locus", "route", "resume", route], cwd=td, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                timeout=8,
+            )
+            if resumed_route.returncode != 0:
+                raise AssertionError("installed CLI route resume failed")
+
+            dashboard_probe = socket.socket()
+            dashboard_probe.bind(("127.0.0.1", 0))
+            dashboard_port = dashboard_probe.getsockname()[1]
+            dashboard_probe.close()
+            dashboard_env = dict(env)
+            dashboard_env["LOCUS_DASHBOARD_GATEWAY"] = (
+                "http://127.0.0.1:%d" % port)
+            dashboard_env["LOCUS_DASHBOARD_LOG_FILE"] = log_path
+            dashboard_process = subprocess.Popen(
+                ["locus-dashboard", "--bind", "127.0.0.1", "--port",
+                 str(dashboard_port)], cwd=td, env=dashboard_env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                dashboard_ready = False
+                for _ in range(50):
+                    if dashboard_process.poll() is not None:
+                        raise AssertionError("installed dashboard entry point exited")
+                    try:
+                        with urllib.request.urlopen(
+                                "http://127.0.0.1:%d/" % dashboard_port,
+                                timeout=0.3) as response:
+                            dashboard_ready = (
+                                response.status == 200
+                                and response.headers.get("X-Locus-Release-ID") == release_id
+                                and b"<title>Locus \xc2\xb7 Operations</title>"
+                                in response.read(1024 * 1024))
+                            break
+                    except Exception:
+                        time.sleep(0.1)
+                if not dashboard_ready:
+                    raise AssertionError("installed dashboard did not serve its UI")
+                opened = subprocess.run(
+                    ["locus", "dashboard", "--no-open", "--port",
+                     str(dashboard_port)], cwd=td, env=dashboard_env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    timeout=8,
+                )
+                if opened.returncode != 0 or opened.stdout.strip() != (
+                        "http://127.0.0.1:%d/" % dashboard_port):
+                    raise AssertionError("installed CLI did not verify the managed dashboard")
+            finally:
+                dashboard_process.terminate()
+                try:
+                    dashboard_process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    dashboard_process.kill()
+                    dashboard_process.wait(timeout=5)
+
+            unavailable = subprocess.run(
+                ["locus", "dashboard", "--no-open", "--port",
+                 str(dashboard_port)], cwd=td, env=dashboard_env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                timeout=8,
+            )
+            if unavailable.returncode == 0 or "unavailable" not in unavailable.stderr.lower():
+                raise AssertionError("installed CLI did not report an unavailable dashboard")
+
+            class _OtherDashboard(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b"<title>Other service</title>")
+
+                def log_message(self, *_args):
+                    return
+
+            other = ThreadingHTTPServer(("127.0.0.1", 0), _OtherDashboard)
+            other_thread = threading.Thread(target=other.serve_forever, daemon=True)
+            other_thread.start()
+            try:
+                rejected = subprocess.run(
+                    ["locus", "dashboard", "--no-open", "--port",
+                     str(other.server_address[1])], cwd=td, env=dashboard_env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    timeout=8,
+                )
+                if rejected.returncode == 0 or "dashboard" not in rejected.stderr.lower():
+                    raise AssertionError("installed CLI accepted an unrelated HTTP service")
+            finally:
+                other.shutdown()
+                other.server_close()
+                other_thread.join(timeout=5)
+
             stopped = subprocess.run(
-                [launcher, "stop", "--grace", "5"], cwd=td, env=env,
+                ["locus", "stop", "--grace", "5"], cwd=td, env=env,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=10,
             )
@@ -236,6 +382,9 @@ def check_installed_console_launcher():
             process.wait(timeout=10)
             if process.returncode != 0:
                 raise AssertionError("installed launcher did not exit cleanly")
+            if os.path.exists(isolated_home):
+                raise AssertionError(
+                    "installed gateway or dashboard created HOME-relative state")
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -244,8 +393,9 @@ def check_installed_console_launcher():
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
-    return ("installed console script served liveness, started paused, resumed "
-            "admission (readiness HTTP %s), reported its PID, and stopped cleanly"
+    return ("fresh PATH resolved installed commands; isolated status/pause/resume, "
+            "route controls, dashboard verification/error paths, startup pause, "
+            "readiness HTTP %s, PID receipt, and shutdown passed"
             % resumed_status)
 
 

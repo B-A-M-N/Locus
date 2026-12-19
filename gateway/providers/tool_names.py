@@ -2,8 +2,9 @@
 
 WHY THIS EXISTS: OpenAI-Responses namespace tool containers are flattened to
 dotted flat function tools (``muse`` + ``write_file`` -> ``muse.write_file``),
-but the OpenAI function-name grammar ^[a-zA-Z0-9_-]{1,64}$ excludes dots. A
-provider enforcing strict validation rejects dotted names with HTTP 400.
+but the provider function-name grammar ^[A-Za-z][A-Za-z0-9_-]{0,63}$ excludes
+dots and requires a leading letter. A provider enforcing strict validation
+rejects dotted or badly-led names with HTTP 400.
 
 This module provides bidirectional translation: canonical dotted names are
 rewritten to provider-legal aliases on the request path, and the aliases are
@@ -26,28 +27,38 @@ from __future__ import annotations
 import re
 from typing import Dict, Optional, Tuple
 
-# OpenAI function name grammar: ^[a-zA-Z0-9_-]{1,64}$
-_OPENAI_FUNCTION_NAME_PATTERN = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
+# FreeInference/OpenAI function name grammar: must start with a letter.
+_OPENAI_FUNCTION_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 
 
 def is_provider_legal_name(name: str) -> bool:
-    """Return whether `name` matches the OpenAI function-name grammar."""
+    """Return whether `name` matches the provider function-name grammar."""
+    if not isinstance(name, str):
+        return False
     return bool(_OPENAI_FUNCTION_NAME_PATTERN.match(name))
 
 
 def canonical_to_alias(canonical: str) -> str:
-    """Deterministic alias: replace dots with underscores.
-    
+    """Deterministic alias: rewrite to a provider-legal name.
+
     This is the SINGLE decision point for the alias scheme.
-    
+
     Examples:
         muse.write_file -> muse_write_file
         already_legal  -> already_legal (unchanged)
+        9tool -> t_9tool
+        _tool -> t__tool
     """
     if not canonical:
         return canonical
-    # Simple dot-to-underscore replacement preserves length and readability.
-    return canonical.replace('.', '_')
+    # Dot-to-underscore replacement preserves length and readability.
+    alias = canonical.replace('.', '_')
+    # Any remaining illegal character becomes an underscore.
+    alias = re.sub(r'[^A-Za-z0-9_-]', '_', alias)
+    # A leading digit, underscore, or hyphen is illegal: prefix deterministically.
+    if not alias or not alias[0].isalpha():
+        alias = "t_" + alias
+    return alias
 
 
 class ToolNameTranslator:
@@ -75,13 +86,18 @@ class ToolNameTranslator:
         """Register a canonical name and return its alias.
         
         Raises AdapterCapabilitiesError if:
+        - The canonical name is empty.
         - The canonical name would produce an alias that collides with
           another canonical name's alias.
         - The alias would exceed the length limit.
         - The alias is still not provider-legal after translation.
         """
         if not canonical:
-            return canonical
+            from gateway.providers.base import AdapterCapabilitiesError
+            raise AdapterCapabilitiesError(
+                "tool name is empty; refusing ambiguous request",
+                feature="tools",
+            )
         
         # Already registered: return cached alias
         if canonical in self._canonical_to_alias:
@@ -120,7 +136,7 @@ class ToolNameTranslator:
             from gateway.providers.base import AdapterCapabilitiesError
             raise AdapterCapabilitiesError(
                 f"tool name {canonical!r} translates to alias {alias!r} "
-                f"which is still not provider-legal (must match ^[a-zA-Z0-9_-]{{1,64}}$)",
+                f"which is still not provider-legal (must match ^[A-Za-z][A-Za-z0-9_-]{{0,63}}$)",
                 feature="tools",
             )
         

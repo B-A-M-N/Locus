@@ -21,11 +21,12 @@ UPSTREAM_STREAM_INTERRUPTED_EVENT = (
 DEFAULT_WIRE_EVENT_CAP_BYTES = 1024 * 1024
 
 
-def wire_event_cap_bytes(handler: Any) -> int:
+def wire_event_cap_bytes(handler: Any, config: Any = None) -> int:
     """Bound for the wire-level pending SSE frame, in bytes."""
     try:
-        configured = getattr(
-            getattr(handler, "config", None), "max_sse_event_size", None)
+        selected_config = (config if config is not None else
+                           getattr(handler, "config", None))
+        configured = getattr(selected_config, "max_sse_event_size", None)
         if configured is None or isinstance(configured, bool):
             return DEFAULT_WIRE_EVENT_CAP_BYTES
         cap = int(configured)
@@ -78,6 +79,11 @@ class HTTPWireContext:
     observe: Any
     downstream_may_emit_status: Any
     log_entry: Any
+    config: Any = None
+    controller: Any = None
+    terminal_policy: Any = None
+    route_adapter: Any = None
+    route_adapter_pinned: bool = False
 
 
 class HTTPWireWriter:
@@ -107,27 +113,39 @@ class HTTPWireWriter:
                 "transfer-encoding", "connection")
         }
         filtered.update(handler._gateway_response_headers(
-            context.route_model, state["attempt_no"]))
+            context.route_model, state["attempt_no"],
+            request_id=context.request_id,
+            controller=context.controller))
         redacted = redact_header_values(
             filtered, context.downstream_secrets)
         handler.send_response(status)
         for key, value in redacted.items():
             handler.send_header(key, str(value))
         handler.end_headers()
-        state["headers_sent"] = True
-        state["header_committed"] = True
         committed_at = time.monotonic()
-        started = float(state.get("attempt_started_monotonic", 0.0) or 0.0)
-        if started:
-            state["first_downstream_commit_latency_ms"] = max(
-                0.0, committed_at - started) * 1000
-        first_byte = state.get("first_upstream_byte_monotonic")
-        if first_byte is not None:
-            state["precommit_hold_ms"] = max(
-                0.0, committed_at - float(first_byte)) * 1000
+        record_commit = getattr(
+            state, "record_downstream_header_commit", None)
+        stream_view_id = (
+            "%s-s%d" % (context.request_id, state["attempt_no"])
+            if context.views is not None else None)
+        if callable(record_commit):
+            record_commit(committed_at, stream_view_id=stream_view_id)
+        else:
+            # Direct fixtures still pass a plain dict with the legacy shape.
+            state["headers_sent"] = True
+            state["header_committed"] = True
+            started = float(
+                state.get("attempt_started_monotonic", 0.0) or 0.0)
+            if started:
+                state["first_downstream_commit_latency_ms"] = max(
+                    0.0, committed_at - started) * 1000
+            first_byte = state.get("first_upstream_byte_monotonic")
+            if first_byte is not None:
+                state["precommit_hold_ms"] = max(
+                    0.0, committed_at - float(first_byte)) * 1000
         if context.views is not None:
-            state["stream_view_id"] = "%s-s%d" % (
-                context.request_id, state["attempt_no"])
+            if not callable(record_commit):
+                state["stream_view_id"] = stream_view_id
             context.observe(
                 context.views.record_stream_opened, state["stream_view_id"],
                 context.client, context.environment)
@@ -150,7 +168,8 @@ class HTTPWireWriter:
         bounded = callable(gettimeout) and callable(settimeout)
         if bounded:
             previous = gettimeout()
-            config = getattr(handler, "config", None)
+            config = (self.context.config if self.context.config is not None
+                      else getattr(handler, "config", None))
             timeout = max(0.01, float(getattr(
                 config, "downstream_write_timeout", 30.0) or 30.0))
             settimeout(timeout)
@@ -190,7 +209,7 @@ class HTTPWireWriter:
                 pending = bytearray(pending or b"")
                 state["sse_wire_pending"] = pending
             pending.extend(raw)
-            wire_cap = wire_event_cap_bytes(handler)
+            wire_cap = wire_event_cap_bytes(handler, context.config)
             try:
                 state["sse_wire_frame_cap_bytes"] = int(wire_cap)
             except Exception:
@@ -299,12 +318,31 @@ def relay_buffered_response(context: HTTPWireContext, status: int,
     """Send one redacted buffered response and update wire-commit state."""
     H = context.handler
     state = context.state
+    try:
+        upstream_status = int(state.get("headers_status", 0) or 0)
+    except (TypeError, ValueError):
+        upstream_status = 0
+    if not 200 <= upstream_status < 300:
+        # Provider error headers are untrusted diagnostics. Keep only a
+        # bounded numeric Retry-After; arbitrary header names can echo keys.
+        retry_after = ""
+        for name, value in (state.get("headers") or {}).items():
+            if str(name).strip().lower() != "retry-after":
+                continue
+            candidate = str(value).strip()
+            if candidate.isdigit() and len(candidate) <= 10:
+                retry_after = candidate
+            break
+        state["headers"] = {"Content-Type": "application/json"}
+        if retry_after:
+            state["headers"]["Retry-After"] = retry_after
     if not context.downstream_may_emit_status(state):
         H.close_connection = True
         return
     redacted = redact_bytes(raw, context.downstream_secrets)
     # Apply tool-name translation after secret redaction
-    adapter = getattr(H, "_route_adapter", lambda: None)()
+    from gateway.runtime.http_adapter_binding import route_adapter_for_context
+    adapter = route_adapter_for_context(context)
     if adapter is not None:
         get_translator = getattr(adapter, "current_tool_name_translator", None)
         translator = get_translator() if callable(get_translator) else None
@@ -318,11 +356,14 @@ def relay_buffered_response(context: HTTPWireContext, status: int,
             "transfer-encoding", "connection")
     }
     filtered.update(H._gateway_response_headers(
-        context.route_model, state["attempt_no"]))
+        context.route_model, state["attempt_no"],
+        request_id=context.request_id,
+        controller=context.controller))
     redacted_headers = redact_header_values(
         filtered, context.downstream_secrets)
     metrics, stream_error, client_gone = H._send_stream_response(
-        status, redacted_headers, _iter_bytes(redacted))
+        status, redacted_headers, _iter_bytes(redacted),
+        terminal_policy=context.terminal_policy)
     if stream_error is not None and not metrics.get("headers_committed"):
         raise stream_error
     if stream_error is not None:

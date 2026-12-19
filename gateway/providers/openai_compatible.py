@@ -176,6 +176,8 @@ class OpenAICompatibleAdapter(FramedStreamAdapter):
             # Managed secret wins over client credentials; absent a
             # managed secret the client credential rides along verbatim
             # (pass-through execution). Target extras win over client.
+            # Endpoint registry credential policy enforces that only
+            # registered inference endpoints may carry a provider credential.
             headers = resolve_outbound_credential_headers(
                 scheme=self.config.auth_scheme.value,
                 client_headers=client_headers,
@@ -184,6 +186,7 @@ class OpenAICompatibleAdapter(FramedStreamAdapter):
                 extra_headers=sanitize_client_headers(target.extra_headers),
                 adapter_name=self.name,
                 managed_route=getattr(credential, "managed_route", False),
+                endpoint_credential_policy=getattr(credential, "endpoint_credential_policy", None),
             )
         headers["Content-Type"] = "application/json"
         headers["Accept"] = "text/event-stream" if self.config.supports_streaming else "application/json"
@@ -248,7 +251,7 @@ class OpenAICompatibleAdapter(FramedStreamAdapter):
         if "insufficient_quota" in lowered or "quota" in lowered and "exceed" in lowered:
             return ProviderError(kind=ProviderErrorKind.QUOTA_EXHAUSTED,
                                  message=message, **common)
-        if status == 402 or "billing" in lowered:
+        if status == 402 or "billing" in lowered or "credit balance" in lowered or "spend limit" in lowered:
             return ProviderError(kind=ProviderErrorKind.QUOTA_EXHAUSTED,
                                  message=message, **common)
         if status == 429 or "rate limit" in lowered:
@@ -257,8 +260,20 @@ class OpenAICompatibleAdapter(FramedStreamAdapter):
         if status == 408 or "timeout" in lowered:
             return ProviderError(kind=ProviderErrorKind.UPSTREAM_OUTAGE,
                                  message=message, **common)
-        if status in (500, 502, 503, 504) or "overloaded" in lowered:
+        if (status in (500, 502, 503, 504) or status == 529
+                or "overloaded" in lowered):
+            # The OpenAI-compatible family treats any 5xx as provider-side
+            # saturation (Bifrost-parity "transient"): same retry
+            # treatment as an outage, one health signal. First-party
+            # adapters split 529/overloaded (OVERLOAD) from other 5xx
+            # (UPSTREAM_OUTAGE); both stay retryable transients.
             return ProviderError(kind=ProviderErrorKind.OVERLOAD,
+                                 message=message, **common)
+        if status == 403 and ("key limit" in lowered or "daily limit" in lowered):
+            # Provider-confirmed key/account spend exhaustion (OpenRouter
+            # documents "Key limit exceeded (daily limit)" as a 403):
+            # the KEY is spent, not the request malformed.
+            return ProviderError(kind=ProviderErrorKind.QUOTA_EXHAUSTED,
                                  message=message, **common)
         if status == 404 and "model" in lowered:
             return ProviderError(kind=ProviderErrorKind.INVALID_REQUEST,

@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from gateway.observability.redaction import scrub_structure, scrub_value
+from gateway.state_paths import locus_state_paths, state_dir_is_configured
 
 __all__ = [
     "CATEGORY_CONFIGURATION",
@@ -41,6 +42,7 @@ __all__ = [
     "CATEGORY_ACCESS_POLICY",
     "CATEGORY_GENERIC",
     "DEFAULT_AUDIT_PATH",
+    "default_audit_path",
     "OperationalAuditRecord",
     "OperationalAuditLog",
 ]
@@ -55,6 +57,13 @@ _DEFAULT_DIR = os.path.join(
     "audit",
 )
 DEFAULT_AUDIT_PATH = os.path.join(_DEFAULT_DIR, "operational-audit.jsonl")
+
+
+def default_audit_path() -> str:
+    """Use private service state when an explicit system state root is set."""
+    if state_dir_is_configured():
+        return str(locus_state_paths().state_dir / "operational-audit.jsonl")
+    return DEFAULT_AUDIT_PATH
 
 
 def _utc_now_iso() -> str:
@@ -115,7 +124,7 @@ class OperationalAuditLog:
     """Durable, concurrency-safe, sequence-numbered audit log."""
 
     def __init__(self, path: Optional[str] = None) -> None:
-        self._path = path or DEFAULT_AUDIT_PATH
+        self._path = path or default_audit_path()
         self._lock = threading.Lock()
         self._seq = 0
         parent = os.path.dirname(self._path)

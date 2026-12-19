@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Optional
 
 from gateway.runtime.publication import (
@@ -38,18 +38,38 @@ from gateway.runtime.context import (
     discard_candidate_handles,
     discard_generation,
 )
+from gateway.runtime.batch_runtime_owner import BatchRuntimeOwner
+from gateway.runtime.publication_plan import GenerationPublicationPlan
+from gateway.runtime.publication_errors import RuntimePublicationError
+from gateway.runtime.publication_results import PublicationEffectResult
+from gateway.runtime.generation_publication import (
+    GenerationPublicationCoordinator,
+)
+from gateway.runtime.composition_go import (
+    _go_authority_client,
+    _go_operator_authority_client,
+    _POLICY_ENGINE_DEFAULTS,
+    _scope_key,
+    build_capacity_policy_snapshot,
+    _go_policy_required,
+    _restored_reservation_ids,
+    claim_and_reconcile_recovered_reservations,
+    reconcile_go_target_overrides,
+    publish_go_policy_for_generation,
+)
+# NOTE: the client seams (``_serving_go_client`` and
+# ``_operator_broker_client``) are deliberately NOT re-exported here.
+# They live in ``composition_go`` -- the module that owns the
+# publication path -- and a second binding in this module would let a
+# replacement land on a name the call site never reads, which is how
+# the publication path silently fell back to the REAL shared client
+# and reported ``socket_down`` instead of the state under test.
 
 
-class RuntimePublicationError(RuntimeError):
-    """A generation is active, but one or more required effects failed."""
 
-    def __init__(self, generation: int, effects: tuple[str, ...]):
-        self.generation = int(generation)
-        self.effects = tuple(effects)
-        super().__init__(
-            "generation %d was installed but runtime publication effects "
-            "failed (%s); dispatch is blocked" % (
-                self.generation, ", ".join(self.effects)))
+# Engine-mirrored defaults for policy fields the GatewayConfig does not
+# carry. These match concurrency/engine.go withDefaults() so a snapshot
+# built from config validates without operator overrides.
 
 
 @dataclass
@@ -59,9 +79,60 @@ class Runtime:
     generation: RuntimeGeneration
     manager: Any = None
     audit_log: Any = None
+    # Process configuration provenance used to rebuild reload candidates.
+    # The CLI owns and pins this alongside the manager; it is not request or
+    # handler-class state.
+    startup_source: Any = None
+    # Process-owned optional request telemetry sink. The serve loop creates
+    # and closes it; handlers resolve it through the serving application.
+    request_log_sink: Any = None
     _lock: Any = field(default_factory=threading.Lock, repr=False)
     _publication_failure: tuple[str, ...] = field(
         default=(), init=False, repr=False)
+    _publication_effects: tuple[PublicationEffectResult, ...] = field(
+        default=(), init=False, repr=False)
+    # Last successful Go policy publication receipt (three distinct
+    # identifiers: runtime generation, policy revision/fingerprint,
+    # authority epoch). None means unverified: Python mode, never
+    # published, or the last publication failed with the dispatch
+    # barrier retained. C-5 readiness consumes this.
+    _go_policy_receipt: Any = field(default=None, init=False, repr=False)
+    # The capacity-authority client this runtime serves with, in Go
+    # mode. The composition creates it once and the runtime hands it to
+    # the paths that need it (readiness, the control plane, recovery),
+    # so no caller looks a client up in a global: the client is an
+    # injected dependency of the runtime, not a lookup.
+    go_capacity_client: Any = field(default=None, init=False, repr=False)
+    # The OPERATOR-role client: the authority's own mutations (policy
+    # installation, drain, recovery reconcile) are performed under the
+    # operator identity, so they use a different client than the
+    # admission path.
+    go_operator_client: Any = field(default=None, init=False, repr=False)
+    # Process-owned batch store/service and native polling lifecycle. The
+    # request handler is a consumer, not the lifecycle state owner.
+    batch_runtime_owner: Any = field(
+        default_factory=BatchRuntimeOwner, init=False, repr=False)
+    # Python-owned adaptive decisions projected into Go's physical target
+    # caps. This is runtime policy state, not a second planner; each entry is
+    # installed only after an operator-role CAS publication verifies.
+    _go_adaptive_target_caps: dict[str, int] = field(
+        default_factory=dict, init=False, repr=False)
+    # The WORKER half of a recovery transfer performed at startup: the
+    # claim id the OPERATOR must authorize so the retained reservations
+    # are rebound to this worker.
+    #
+    # The serving process performs the worker half only. The operator
+    # half (the approval) is issued by the operator identity through
+    # the operator control plane: the serving process must not acquire
+    # unrestricted operator authority to close its own recovery.
+    _go_recovery_claim: Any = field(default=None, init=False, repr=False)
+    # Active Go-authoritative operator target overrides, layered over
+    # the config-built snapshot on every sidecar publication (install
+    # and operator transactions alike). {target_id: {limit, expires_at,
+    # target_key, model, reason}}. Owned by the operator plane under
+    # the runtime publication lock; the install effect prunes expired
+    # entries, the sweeper removes them promptly at TTL.
+    _go_target_overrides: Any = field(default=None, init=False, repr=False)
 
     @property
     def config(self) -> Any:
@@ -72,11 +143,17 @@ class Runtime:
         """Required post-swap effects that failed for the active generation."""
         return self._publication_failure
 
+    @property
+    def publication_effects(self) -> tuple[PublicationEffectResult, ...]:
+        """Content-free outcomes for the active generation's effect plan."""
+        return self._publication_effects
+
     def assert_dispatch_ready(self) -> None:
         """Fail closed while required generation registries are uncertain."""
         if self._publication_failure:
             raise RuntimePublicationError(
-                self.generation.generation, self._publication_failure)
+                self.generation.generation, self._publication_failure,
+                outcomes=self._publication_effects)
 
     def prepare_generation(self, candidate: Any, source: str = "") -> RuntimeGeneration:
         """Validate candidate and build components without publishing."""
@@ -90,7 +167,8 @@ class Runtime:
         return prepared
 
     def install_generation(self, prepared: RuntimeGeneration,
-                           expected: int | None = None) -> RuntimeGeneration:
+                           expected: int | None = None,
+                           source_commit: Any = None) -> RuntimeGeneration:
         """Atomically publish a prepared generation.
 
         The ONLY publication API: the manager transaction and the runtime
@@ -109,42 +187,54 @@ class Runtime:
         generation) and drain naturally. A post-swap registry-effect failure
         raises :class:`RuntimePublicationError` and blocks new dispatch while
         preserving the manager/runtime generation already committed.
-        """
-        from dataclasses import replace as _replace
 
+        ``source_commit`` is an optional durable document owner callback. It
+        runs inside the manager's generation-CAS transaction, after candidate
+        validation and before the manager snapshot swap. A stale or invalid
+        generation therefore cannot commit a source document.
+        """
         from gateway.config import GenerationConflict
 
+        if source_commit is not None and self.manager is None:
+            raise RuntimeError(
+                "durable configuration updates require a ConfigManager")
+
         with self._lock:
+            previous_generation = self.generation
             if (expected is not None
-                    and expected != self.generation.generation):
+                    and expected != previous_generation.generation):
                 # Stale precondition: the unpublished candidate is
                 # disposed (its solely-owned handles roll back) and
                 # nothing is installed.
-                discard_generation(prepared, self.generation)
+                discard_generation(prepared, previous_generation)
                 raise GenerationConflict(
-                    expected, self.generation.generation)
+                    expected, previous_generation.generation)
             base = getattr(prepared, "base_generation", None)
-            if base is not None and base != self.generation.generation:
+            if base is not None and base != previous_generation.generation:
                 # Prepared against an older active generation (concurrent
                 # reload won the race): reject rather than publish stale
                 # derived bindings. Generations built without a recorded
                 # base (initial startup, tests) skip this check. The
                 # loser is disposed; the winner keeps everything.
-                discard_generation(prepared, self.generation)
-                raise GenerationConflict(base, self.generation.generation)
+                discard_generation(prepared, previous_generation)
+                raise GenerationConflict(base, previous_generation.generation)
             # Resolve imports and derive the exact route set before changing
             # either the manager or the active generation. These operations
             # are pure preparation; registry mutations remain post-swap.
             try:
-                effect_plan = self._prepare_generation_effects(prepared)
+                effect_plan = self._prepare_generation_effects(
+                    prepared, previous_generation)
             except Exception:
-                discard_generation(prepared, self.generation)
+                discard_generation(prepared, previous_generation)
                 raise
             previous_publication_failure = self._publication_failure
+            previous_publication_effects = self._publication_effects
             # Block request planning before the manager transaction starts:
             # requests do not acquire this install lock, and the manager
             # publishes its own snapshot before Runtime adopts that snapshot.
             self._publication_failure = ("publication_in_progress",)
+            self._publication_effects = (
+                PublicationEffectResult("generation_publication", "pending"),)
             if self.manager is not None:
                 # Supported manager transaction (owns its lock, counter,
                 # and validation): never assign manager internals directly.
@@ -153,24 +243,31 @@ class Runtime:
                         prepared.config,
                         source=prepared.source or "reload",
                         expected_generation=expected,
+                        before_publish=source_commit,
                     )
                     installed_config = self.manager.snapshot.config
                 except Exception:
                     manager_generation = getattr(
                         self.manager, "generation", self.generation.generation)
-                    if manager_generation != self.generation.generation:
+                    if manager_generation != previous_generation.generation:
                         # The manager advanced but Runtime could not adopt
                         # its snapshot. Keep dispatch blocked: rolling back
                         # only one side would create a mixed generation.
                         self._publication_failure = (
                             "manager_runtime_divergence",)
+                        self._publication_effects = (
+                            PublicationEffectResult(
+                                "manager_runtime_divergence", "failed",
+                                "generation_mismatch"),)
                         raise RuntimePublicationError(
                             manager_generation,
-                            self._publication_failure)
+                            self._publication_failure,
+                            outcomes=self._publication_effects)
                     self._publication_failure = previous_publication_failure
+                    self._publication_effects = previous_publication_effects
                     # Validation/conflict before manager publication: the
                     # candidate is rejected and its handles can be disposed.
-                    discard_generation(prepared, self.generation)
+                    discard_generation(prepared, previous_generation)
                     raise
                 # The manager seals its own stamped copy on install. Adopt
                 # that object (not the unstamped prepared copy) so the
@@ -180,11 +277,11 @@ class Runtime:
                 # prepared copy the components were built from (freeze is
                 # deterministic; only the installed generation stamp is
                 # added), so no binding observes a different policy.
-                published = _replace(
+                published = replace(
                     prepared, generation=installed_number,
                     config=installed_config)
             else:
-                published = _replace(
+                published = replace(
                     prepared,
                     generation=self.generation.generation + 1,
                 )
@@ -201,13 +298,20 @@ class Runtime:
                 raise
             except Exception as exc:
                 self._publication_failure = ("generation_publication",)
+                self._publication_effects = (
+                    PublicationEffectResult(
+                        "generation_publication", "failed", "effect_error"),)
                 raise RuntimePublicationError(
                     published.generation,
-                    self._publication_failure) from exc
+                    self._publication_failure,
+                    outcomes=self._publication_effects) from exc
             return published
 
     @staticmethod
-    def _prepare_generation_effects(prepared: RuntimeGeneration) -> dict:
+    def _prepare_generation_effects(
+        prepared: RuntimeGeneration,
+        previous: RuntimeGeneration | None = None,
+    ) -> GenerationPublicationPlan:
         """Resolve required effect owners and candidate route identities."""
         from gateway.credentials.health import activate_credential_health
         from gateway.credentials import route_state
@@ -225,72 +329,26 @@ class Runtime:
             known_routes.add(provider_primary)
         external_credentials = effective_env_credentials(
             getattr(prepared, "environments", {}) or {}, provider_primary)
-        return {
-            "activate_health": activate_credential_health,
-            "route_state": route_state,
-            "known_routes": frozenset(known_routes),
-            "external_credentials": external_credentials,
-        }
+        return GenerationPublicationPlan(
+            activate_health=activate_credential_health,
+            route_state=route_state,
+            known_routes=frozenset(known_routes),
+            external_credentials=external_credentials,
+            batch_provider_profiles=dict(
+                getattr(prepared.config, "batch_provider_profiles", {}) or {}),
+            previous_controllers=dict(
+                getattr(previous, "controllers", None) or {}),
+            go_policy_required=_go_policy_required(
+                getattr(prepared, "config", None)),
+        )
 
     def _publish_generation_effects(
-        self, published: RuntimeGeneration, effect_plan: dict,
+        self, published: RuntimeGeneration,
+        effect_plan: GenerationPublicationPlan,
     ) -> None:
-        """Apply required registry effects and latch failures fail-closed."""
-        failures = []
-        manager = getattr(published, "credential_manager", None)
-        if manager is not None:
-            install_external = getattr(
-                manager, "_set_external_identity_credentials", None)
-            try:
-                if not callable(install_external):
-                    raise RuntimeError("credential identity validator unavailable")
-                install_external(effect_plan["external_credentials"])
-            except Exception:
-                failures.append("credential_identity_policy_activation")
-        # The candidate passed validation (health snapshot included):
-        # now adopt its durable exclusions into the live registry.
-        # Post-publication by design -- a rejected candidate never
-        # reaches this point, so preparation cannot pollute live
-        # state. There is no validated prior state to roll back to after the
-        # swap, so effect failures keep the installed generation but are
-        # surfaced to the caller and retain the dispatch barrier.
-        try:
-            from gateway.credentials.health_types import LOAD_CORRUPT
-            _loaded, _error, category = effect_plan["activate_health"]()
-            if category == LOAD_CORRUPT:
-                failures.append("credential_health_activation")
-        except Exception as exc:
-            failures.append("credential_health_activation")
-            try:
-                from gateway.credentials.health import default_registry
-                default_registry().note_load_result(
-                    0, "activation failed: %s" % type(exc).__name__)
-            except Exception:
-                pass
-        # Publish the administrable route set for the installed
-        # generation: a reload that adds an environment makes it
-        # administrable (and dispatchable); a reload that removes one
-        # retires it so no stale binding stays executable. Disabled
-        # states carry forward for retained routes; see
-        # sync_known_environments for removal semantics.
-        try:
-            route_state = effect_plan["route_state"]
-            result = route_state.sync_known_environments(
-                effect_plan["known_routes"])
-            if (not isinstance(result, dict)
-                    or set(result.get("known", ()))
-                    != set(effect_plan["known_routes"])
-                    or set(route_state.known_environments())
-                    != set(effect_plan["known_routes"])):
-                failures.append("route_set_synchronization")
-        except Exception:
-            failures.append("route_set_synchronization")
-
-        self._publication_failure = tuple(failures)
-        if failures:
-            raise RuntimePublicationError(published.generation,
-                                          tuple(failures))
-
+        """Delegates to the ONE publication sequencer (F06)."""
+        GenerationPublicationCoordinator(self).publish_generation_effects(
+            published, effect_plan)
 
 #: Settings that CANNOT be hot-reloaded: they bind the listener socket or
 #: size the worker topology at startup. A reload changing any of these is
@@ -399,8 +457,6 @@ def _snapshot_for(prepared: RuntimeGeneration) -> Any:
     )
 
 
-
-
 def build_runtime(config: Any, source: str = "startup") -> Runtime:
     """Construct the initial runtime; fails loudly on invalid subsystems."""
     from gateway.config import ConfigManager
@@ -417,34 +473,6 @@ def build_runtime(config: Any, source: str = "startup") -> Runtime:
     generation = build_generation(
         config, generation_number=generation_number, source=source
     )
-    # Seed the managed credential writer's cross-source isolation policy
-    # before startup returns a runtime that can serve requests or accept
-    # recipient writes. Reload publishes this same snapshot under its normal
-    # dispatch barrier.
-    credential_manager = getattr(generation, "credential_manager", None)
-    if credential_manager is not None:
-        from gateway.credentials.resolution import effective_env_credentials
-        install_external = getattr(
-            credential_manager, "_set_external_identity_credentials", None)
-        if not callable(install_external):
-            raise RuntimeError(
-                "credential manager cannot enforce environment identity isolation")
-        install_external(effective_env_credentials(
-            generation.environments,
-            getattr(generation.config, "provider_id", "")))
-    # Startup adopts the validated durable exclusions into the live
-    # registry before the gateway accepts requests. A snapshot that
-    # became unreadable after candidate validation fails startup
-    # loudly rather than silently dropping required exclusions.
-    from gateway.credentials.health import (
-        LOAD_CORRUPT, activate_credential_health)
-    _activated, _activation_error, _activation_category = (
-        activate_credential_health())
-    if _activation_category == LOAD_CORRUPT:
-        raise RuntimeError(
-            "credential-health snapshot is unreadable at startup "
-            "(%s); refusing to serve without durable exclusions" % (
-                _activation_error,))
     audit_log = None
     if manager is not None:
         try:
@@ -453,15 +481,46 @@ def build_runtime(config: Any, source: str = "startup") -> Runtime:
             audit_log = OperationalAuditLog()
         except Exception:
             audit_log = None
-    return Runtime(generation=generation, manager=manager, audit_log=audit_log)
-
-
-
-
-
-
-
-
+    runtime = Runtime(generation=generation, manager=manager,
+                      audit_log=audit_log)
+    # Startup and reload use the same validated effect plan, sequencer,
+    # fail-closed latch, and operator-visible outcome projection.
+    runtime._publish_generation_effects(
+        generation, Runtime._prepare_generation_effects(generation))
+    # Startup recovery claims remain specific to the worker process. They
+    # follow successful policy publication and do not acquire operator
+    # authority to approve their own claim.
+    if _go_policy_required(generation.config):
+        # The sidecar may be in RECOVERY MODE after a restart: it
+        # holds outstanding liability and refuses new grants until an
+        # authenticated worker reconciles it.
+        #
+        # The recovering WORKER is this process, so it performs the
+        # WORKER half of the transfer (the claim) here. The OPERATOR
+        # half (the approval) must be issued by the operator identity
+        # through the operator control plane: the serving process must
+        # not acquire unrestricted operator authority to close its own
+        # recovery.
+        #
+        # A claim is only made when the sidecar actually reports a
+        # pending recovery: claiming unconditionally would create a
+        # recovery intent on every startup.
+        try:
+            _client = runtime.go_capacity_client
+            _detail = dict(getattr(_client.snapshot(), "detail", None) or {})
+            if _detail.get("recovery_pending"):
+                _retained = _detail.get("retained")
+                try:
+                    _retained = int(_retained or 0)
+                except (TypeError, ValueError):
+                    _retained = 0
+                if _retained > 0:
+                    runtime._go_recovery_claim = (
+                        claim_and_reconcile_recovered_reservations(
+                            _client, _restored_reservation_ids(_client)))
+        except Exception:
+            pass
+    return runtime
 
 
 def build_reload_candidate(previous_key: str, source: Any = None) -> Any:
@@ -478,8 +537,6 @@ def build_reload_candidate(previous_key: str, source: Any = None) -> Any:
     instead of silently switching the gateway to pure-environment
     policy.
     """
-    from dataclasses import replace
-
     from gateway.config import (
         ConfigFileError,
         ConfigValidationError,

@@ -58,7 +58,7 @@ def _raw_get(gateway, target):
                 "GET",
                 target,
                 {"X-Locus-Gateway-Credential": CLIENT_SECRET},
-                host_header="evil.invalid",
+                host_header=f"127.0.0.1:{gateway.port}",
             )
         )
         return read_request_body(sock, timeout=10.0)
@@ -69,14 +69,13 @@ def _raw_get(gateway, target):
 def scenario():
     with running_upstream() as upstream:
         with running_gateway(_config(upstream.url)) as gateway:
-            # 1. Body + Host header carrying hostile destinations.
+            # 1. Body carrying hostile destinations: served by configured upstream.
             status, _headers, resp_body = http_request(
                 gateway.url + "/v1/chat/completions",
                 method="POST",
                 body=HOSTILE_BODY,
                 headers={
                     "Content-Type": "application/json",
-                    "Host": "evil.invalid",
                     "X-Locus-Gateway-Credential": CLIENT_SECRET,
                 },
             )
@@ -98,8 +97,7 @@ def scenario():
                     hit["headers"].get("host") == "127.0.0.1:%d" % upstream.port,
                     f"the upstream request's Host must be the configured "
                     f"upstream {'127.0.0.1:%d' % upstream.port!r}, got "
-                    f"{hit['headers'].get('host')!r} (a client-supplied "
-                    f"Host: evil.invalid must be discarded)",
+                    f"{hit['headers'].get('host')!r}",
                 )
                 check(
                     b"http://evil.invalid/x" in hit["body"]
@@ -115,7 +113,27 @@ def scenario():
 
             hits_after_first = upstream.hit_count()
 
-            # 2. Absolute-form request target: rejected locally, never forwarded.
+            # 2. Hostile Host authority: rejected locally at ingress, never forwarded.
+            status_host, _headers, _resp_host = http_request(
+                gateway.url + "/v1/chat/completions",
+                method="POST",
+                body=HOSTILE_BODY,
+                headers={
+                    "Content-Type": "application/json",
+                    "Host": "evil.invalid",
+                    "X-Locus-Gateway-Credential": CLIENT_SECRET,
+                },
+            )
+            check(
+                status_host in (400, 421),
+                f"an unapproved Host header must be rejected at ingress, got {status_host}",
+            )
+            check(
+                upstream.hit_count() == hits_after_first,
+                "a rejected Host header must not contact any upstream",
+            )
+
+            # 3. Absolute-form request target: rejected locally, never forwarded.
             status, _headers, resp_body = _raw_get(gateway, "http://evil.invalid/x")
             check(
                 status == 400,

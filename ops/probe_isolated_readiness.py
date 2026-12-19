@@ -108,6 +108,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--keep", action="store_true")
+    parser.add_argument("--operational-views", action="store_true",
+                        help="qualify seeded operational health without provider probes")
     parser.add_argument("--python", default="",
                         help="gateway Python (defaults to the staged venv when set)")
     parser.add_argument("--release-root", default="",
@@ -152,7 +154,8 @@ def main() -> int:
         "LOCUS_LOG_FILE": os.path.join(state, "requests.jsonl"),
         "LOCUS_STATUS_API_KEY": "synthetic-status-key",
         # Keep the operator's production environment OUT of this process.
-        "LOCUS_OPERATIONAL_VIEWS": "",
+        "LOCUS_OPERATIONAL_VIEWS": "1" if args.operational_views else "",
+        "LOCUS_PROVIDER_PROBE_INTERVAL_SECONDS": "0",
     }
     env.update(SYNTHETIC_ENV)
     if args.release_root:
@@ -209,6 +212,16 @@ def main() -> int:
                             % (ready_status, json.dumps(ready)[:400]))
         else:
             print("PASS readiness status: 200", flush=True)
+
+        if args.operational_views:
+            if (ready.get("configured") is False or ready.get("ready") is not True
+                    or ready.get("status") != "healthy"):
+                failures.append("operational health is not configured and ready")
+            elif not ready.get("unverified_providers"):
+                failures.append("seeded providers must remain explicitly unverified")
+            else:
+                print("PASS operational health: ready; seeded providers unverified",
+                      flush=True)
 
         admission = ready.get("admission") or {}
         state_name = admission.get("state")

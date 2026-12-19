@@ -31,18 +31,32 @@ before it reaches the durable store.
 from __future__ import annotations
 
 import json
-import threading
 import time
-from collections import Counter
-from collections.abc import Mapping
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlsplit
 
-from gateway.batch.job import (
-    BatchExecutionMode, BatchJobState, BatchRequestResult, RequestOutcome,
-    UsageProvenance,
+from gateway.batch.job import BatchExecutionMode, BatchJobState, UsageProvenance
+from gateway.batch.job_projection import job_detail, job_summary
+from gateway.batch.runtime_policy import batch_runtime_policy
+from gateway.batch.native_executor_factory import (
+    build_native_executor,
+    serving_capacity_mode,
 )
-from gateway.batch.service import BatchNotNativeCapable, BatchSubmission
+from gateway.batch.cancellation_dispatch import dispatch_native_provider_cancel
+from gateway.batch.submission_flow import submit_validated_batch
+from gateway.batch.submission_envelope import (
+    BatchSubmissionEnvelopeError,
+    decode_batch_submission_body,
+)
+from gateway.batch.service import (
+    BatchNotNativeCapable, BatchSubmissionService, RetentionResult,
+)
+from gateway.batch.submission import validate_batch_submission
+from gateway.batch.dispatch import (
+    dispatch_gateway_managed_job, dispatch_native_job,
+)
+from gateway.batch.gateway_dispatch import dispatch_generation_bound_job
+from gateway.security.auth import AuthenticationFailed, AuthorizationDenied
 
 
 #: Ceiling on one batch-submission body. A job may legitimately carry many
@@ -52,9 +66,6 @@ _BATCH_SUBMIT_BODY_MAX = 16 * 1024 * 1024
 #: Maximum jobs returned by one list page (backstop under the dashboard's
 #: gateway-body cap). Cursor pagination pages beyond this.
 _BATCH_LIST_LIMIT = 100
-#: Terminal outcomes reported in a per-request results window.
-_DETAIL_RESULTS_CAP = 400
-
 _BATCH_ENFORCEMENT = {
     "batch_enabled": "local",
     "batch_execution_mode": "local",
@@ -65,6 +76,9 @@ _BATCH_ENFORCEMENT = {
     "batch_retention_seconds": "local",
     "batch_client_permissions": "local",
     "batch_provider_permissions": "local",
+    "batch_native_providers": "local",
+    "batch_max_total_payload_bytes": "local",
+    "batch_staging_retention_seconds": "local",
 }
 
 _NOT_FOUND_CODE = "batch_job_not_found"
@@ -73,77 +87,60 @@ _NOT_FOUND_CODE = "batch_job_not_found"
 class GatewayBatchMixin:
     """Batch endpoints. Mixed into ``GatewayHandler`` after the control mixin."""
 
-    #: Guards lazy construction of the shared job service. The service (and
-    #: its store) is created once per process/reload so concurrent submissions
-    #: share the store's write serialization; the instance attribute shadows
-    #: the class-level one below after first use.
-    _batch_service: Any = None
-    _batch_service_lock = threading.Lock()
+    # Directly constructed legacy fixtures have no Runtime to own lifecycle.
+    # Production stores the owner on Runtime.batch_runtime_owner.
+    _legacy_batch_runtime_owner: Any = None
 
     # -- service construction ----------------------------------------------
 
-    def _get_batch_service(self) -> Any:
-        """Return the process-wide batch service, building it once lazily.
+    def _batch_runtime(self) -> Any:
+        """Resolve process lifecycle from the serving application first."""
+        target_cls = self if isinstance(self, type) else type(self)
+        application = getattr(getattr(self, "server", None),
+                              "application", None)
+        if application is not None:
+            runtime = getattr(application, "runtime", None)
+            if runtime is None:
+                raise RuntimeError(
+                    "serving application has no initialized runtime")
+            return runtime
+        return (getattr(self, "runtime", None)
+                or getattr(target_cls, "runtime", None))
 
-        The store path is resolved from ``LOCUS_BATCH_JOB_STORE_PATH`` at
-        first use so tests can point it at a temp database. Construction is
-        guarded so concurrent requests do not create competing stores over
-        the same file (separate connections already serialize via WAL, but a
-        single service keeps the write serialization explicit).
-        """
-        service = getattr(self, "_batch_service", None)
+    def _get_batch_service(self) -> Any:
+        """Get the runtime-owned batch service, with fixture compatibility."""
         from gateway.batch.store import default_job_store_path
-        store_path = default_job_store_path()
-        if service is not None and getattr(
-                getattr(service, "store", None), "database_path", None) == store_path:
-            return service
-        with self._batch_service_lock:
-            service = getattr(self, "_batch_service", None)
-            if service is not None and getattr(
-                    getattr(service, "store", None), "database_path", None) == store_path:
-                return service
-            from gateway.batch.service import BatchSubmissionService
-            from gateway.batch.store import BatchJobStore
-            store = BatchJobStore(database_path=store_path)
-            service = BatchSubmissionService(store)
-            # Restart reconciliation: request payloads are transient (never
-            # persisted), so a PENDING/RUNNING job found at construction
-            # belongs to a previous process whose executor is gone. It can
-            # never be resumed safely -- mark it UNCERTAIN so it is never
-            # reported as executing and never replayed blindly.
-            try:
-                for stale in store.list_jobs(limit=1000):
-                    if stale.state in (BatchJobState.PENDING, BatchJobState.RUNNING):
-                        store.update_state(stale.job_id, BatchJobState.UNCERTAIN)
-            except Exception:
-                pass
-            self._batch_service = service
-            # NOTE: the assignment above creates an instance attribute on
-            # this one handler instance (BaseHTTPRequestHandler instances
-            # are per-request), so also pin it on the class: otherwise every
-            # request would reconstruct the service and its restart
-            # reconciliation would mark the previous request's PENDING job
-            # UNCERTAIN. Class-level pinning makes construction once per
-            # process, which is what the reconciliation assumes.
-            type(self)._batch_service = service
-            return service
+        target_cls = self if isinstance(self, type) else type(self)
+        runtime = GatewayBatchMixin._batch_runtime(self)
+        application = getattr(getattr(self, "server", None),
+                              "application", None)
+        if application is not None:
+            generation = getattr(self, "_request_generation", None)
+            if generation is None:
+                generation = getattr(runtime, "generation", None)
+        else:
+            generation = getattr(self, "generation", None)
+            if generation is None and runtime is not None:
+                generation = getattr(runtime, "generation", None)
+            if generation is None:
+                generation = getattr(target_cls, "generation", None)
+        config = (getattr(generation, "config", None) if generation is not None
+                  else getattr(self, "config", None)
+                  or getattr(target_cls, "config", None))
+        policy = batch_runtime_policy(config)
+        executor_factory = (getattr(self, "_native_executor_for", None)
+                            or getattr(target_cls, "_native_executor_for", None))
+        from gateway.runtime.batch_runtime_owner import runtime_owner
+        owner = runtime_owner(runtime, target_cls)
+        return owner.get_service(
+            store_path=default_job_store_path(), generation=generation,
+            policy=policy, executor_factory=executor_factory)
 
     def _batch_policy(self, config: Any = None) -> Dict[str, Any]:
         """Project the batch-relevant settings from the active generation."""
-        cfg = config if config is not None else getattr(self, "config", None)
-        def _get(name, default):
-            return getattr(cfg, name, default) if cfg is not None else default
-        return {
-            "enabled": bool(_get("batch_enabled", False)),
-            "mode": str(_get("batch_execution_mode", "provider_default")),
-            "max_job_size": int(_get("batch_max_job_size", 1000)),
-            "max_active_jobs": int(_get("batch_max_active_jobs", 4)),
-            "scheduling_priority": int(_get("batch_scheduling_priority", 2)),
-            "budget_usd": float(_get("batch_budget_usd", 0.0)),
-            "retention_seconds": float(_get("batch_retention_seconds", 0.0)),
-            "client_permissions": dict(_get("batch_client_permissions", {}) or {}),
-            "provider_permissions": dict(_get("batch_provider_permissions", {}) or {}),
-        }
+        target_cls = self if isinstance(self, type) else type(self)
+        cfg = config if config is not None else (getattr(self, "config", None) or getattr(target_cls, "config", None))
+        return batch_runtime_policy(cfg)
 
     # -- response helpers ---------------------------------------------------
 
@@ -168,7 +165,16 @@ class GatewayBatchMixin:
 
     # -- identity -----------------------------------------------------------
 
-    def _resolve_batch_principal(self) -> Any:
+    def _assert_upstream_dispatch_ready(self) -> None:
+        """Fail closed before initiating upstream work if runtime publication failed."""
+        rt = GatewayBatchMixin._batch_runtime(self)
+        if rt is not None and getattr(rt, "publication_failure", ()):
+            from gateway.runtime.composition import RuntimePublicationError
+            gen_num = getattr(getattr(rt, "generation", None), "generation", 0)
+            raise RuntimePublicationError(gen_num, tuple(rt.publication_failure))
+
+    def _resolve_batch_principal(self, *, method: str = "POST", nondisclose_404: bool = False,
+                                 allow_degraded: bool = False) -> Any:
         """Resolve the caller through the EXISTING identity/auth path.
 
         Reuses ``RequestCoordinator`` so a batch submission/read is
@@ -176,99 +182,45 @@ class GatewayBatchMixin:
         missing or invalid identity fails closed, and the plan carries the
         already-authorized principal and resolved environment.
         """
-        from gateway.runtime.coordinator import RequestCoordinator
-        coordinator = RequestCoordinator(self)
+        coordinator = self._new_request_coordinator()
         generation = coordinator.prepare_request()
-        resolved = coordinator.resolve_plan(generation)
+        resolved = coordinator.resolve_plan(generation, method=method, allow_degraded=allow_degraded)
         if isinstance(resolved, tuple):
             if resolved and resolved[0] == "route_error":
-                self._send_route_error()
+                if nondisclose_404:
+                    self._send_batch_error(404, _NOT_FOUND_CODE, "No such batch job.")
+                else:
+                    self._send_route_error()
                 return None
             _, status, code, message = resolved
+            if nondisclose_404 and status == 403:
+                self._send_batch_error(404, _NOT_FOUND_CODE, "No such batch job.")
+                return None
             self._send_client_error(status, code, message)
             return None
         return resolved
 
-    # -- serialization ------------------------------------------------------
-
-    @staticmethod
-    def _result_counts(results: Sequence[BatchRequestResult]) -> Dict[str, int]:
-        counts = Counter(r.outcome.value for r in results)
-        return {
-            "total": len(results),
-            "completed": counts.get(RequestOutcome.COMPLETED.value, 0),
-            "failed": counts.get(RequestOutcome.FAILED.value, 0),
-            "uncertain": counts.get(RequestOutcome.UNCERTAIN.value, 0),
-            "cancelled": counts.get(RequestOutcome.CANCELLED.value, 0),
-        }
-
-    @staticmethod
-    def _job_summary(record: Any) -> Dict[str, Any]:
-        return {
-            "job_id": record.job_id,
-            "client": record.client,
-            "provider": record.provider,
-            "account": record.account,
-            "environment": record.environment,
-            "mode": record.mode.value,
-            "state": record.state.value,
-            "cancel_requested": record.cancel_requested,
-            "request_count": record.request_count,
-            "results": GatewayBatchMixin._result_counts(record.results),
-            "usage": record.usage.to_dict(),
-            "created_at": record.created_at,
-            "updated_at": record.updated_at,
-        }
-
-    @staticmethod
-    def _job_detail(record: Any) -> Dict[str, Any]:
-        results = record.results
-        truncated = len(results) > _DETAIL_RESULTS_CAP
-        shown = [
-            {
-                "index": r.index,
-                "outcome": r.outcome.value,
-                "status": r.status,
-                "provider": r.provider,
-                "account": r.account,
-                "model": r.model,
-                "error_kind": r.error_kind,
-                "error_code": r.error_code,
-                "duration_ms": r.duration_ms,
-                "usage": r.usage.to_dict(),
-            }
-            for r in results[:_DETAIL_RESULTS_CAP]
-        ]
-        return {
-            "job_id": record.job_id,
-            "client": record.client,
-            "provider": record.provider,
-            "account": record.account,
-            "environment": record.environment,
-            "mode": record.mode.value,
-            "state": record.state.value,
-            "idempotency_key": record.idempotency_key,
-            "upstream_batch_id": record.upstream_batch_id,
-            "cancel_requested": record.cancel_requested,
-            "request_count": record.request_count,
-            "requests": [
-                {"index": item.get("index"), "model": item.get("model")}
-                for item in (record.requests or [])
-            ],
-            "results": shown,
-            "results_truncated": truncated,
-            "result_summary": GatewayBatchMixin._result_counts(record.results),
-            "usage": record.usage.to_dict(),
-            "created_at": record.created_at,
-            "updated_at": record.updated_at,
-        }
-
     # -- control endpoints (status credential) ------------------------------
 
-    def _prune_batch_terminal(self, service: Any, policy: Dict[str, Any]) -> None:
+    def _prune_batch_terminal(
+        self, service: Any, policy: Dict[str, Any],
+    ) -> RetentionResult:
+        # The SERVICE owns the retention rule; the HTTP layer only says
+        # how long the deployment keeps terminal jobs.
         retention = policy.get("retention_seconds", 0.0)
-        if retention > 0:
-            service.store.prune_terminal(time.time() - retention)
+        try:
+            result = service.prune_expired(retention)
+        except Exception:
+            return RetentionResult.failed("retention_sweep_failed")
+        return (result if isinstance(result, RetentionResult)
+                else RetentionResult.failed("retention_result_unavailable"))
+
+    @staticmethod
+    def _retention_status_field(result: RetentionResult) -> Dict[str, Any]:
+        """Expose only content-free failure evidence on operator reads."""
+        if result.completed:
+            return {}
+        return {"retention_cleanup": result.status_projection()}
 
     def _handle_batch_control_list(self) -> None:
         if not self._authorize_control_endpoint():
@@ -279,7 +231,7 @@ class GatewayBatchMixin:
         service = self._get_batch_service()
         config = self._active_config()
         policy = self._batch_policy(config)
-        self._prune_batch_terminal(service, policy)
+        retention_result = self._prune_batch_terminal(service, policy)
         try:
             limit, before = self._batch_list_params()
         except ValueError as exc:
@@ -293,12 +245,16 @@ class GatewayBatchMixin:
             "schema_version": 1,
             "enabled": policy["enabled"],
             "mode": policy["mode"],
-            "jobs": [self._job_summary(r) for r in page],
+            "native_providers": list(policy.get("native_providers", ())),
+            "foreground_headroom_enabled": bool(
+                policy.get("foreground_headroom_enabled", False)),
+            "jobs": [job_summary(r) for r in page],
             "count": len(page),
             "limit": limit,
             "has_more": has_more,
             "next_cursor": str(page[-1].created_at) if (has_more and page) else None,
         }
+        payload.update(self._retention_status_field(retention_result))
         self._send_batch_json(200, payload)
 
     def _handle_batch_control_detail(self, job_id: str) -> None:
@@ -308,14 +264,16 @@ class GatewayBatchMixin:
                 "A valid status credential is required.")
             return
         service = self._get_batch_service()
-        self._prune_batch_terminal(service, self._batch_policy(self._active_config()))
+        retention_result = self._prune_batch_terminal(
+            service, self._batch_policy(self._active_config()))
         record = service.store.get_job(job_id)
         if record is None:
             self._send_batch_error(404, _NOT_FOUND_CODE,
                                    "No such batch job.")
             return
-        self._send_batch_json(200, {
-            "schema_version": 1, "job": self._job_detail(record)})
+        payload = {"schema_version": 1, "job": job_detail(record)}
+        payload.update(self._retention_status_field(retention_result))
+        self._send_batch_json(200, payload)
 
     def _handle_batch_control_cancel(self, job_id: str) -> None:
         if not self._authorize_control_endpoint():
@@ -329,6 +287,30 @@ class GatewayBatchMixin:
             self._send_batch_error(404, _NOT_FOUND_CODE,
                                    "No such batch job.")
             return
+        if (action == "cancellation_requested"
+                and record.mode == BatchExecutionMode.NATIVE
+                and str(record.provider).lower() in ("anthropic", "openai")):
+            generation = None
+            principal = None
+            try:
+                generation = self._new_request_coordinator().prepare_request()
+                resolver = getattr(generation, "principal_resolver", None)
+                if resolver is not None:
+                    principal = resolver.resolve_cooperative("dashboard-operator")
+            except Exception:
+                pass
+            outcome = dispatch_native_provider_cancel(
+                record, principal=principal, generation=generation,
+                policy=self._batch_policy(
+                    getattr(generation, "config", None)),
+                executor_factory=self._native_executor_for,
+                get_job=service.store.get_job)
+            if outcome.error is not None:
+                self._send_batch_error(
+                    outcome.error.status, outcome.error.code,
+                    outcome.error.message)
+                return
+            record, action = outcome.record or record, outcome.action
         status = 200
         if action == "terminal":
             status = 409
@@ -354,7 +336,27 @@ class GatewayBatchMixin:
                 401, "gateway_authentication_required",
                 "A valid status credential is required.")
             return
-        config = self._active_config()
+        try:
+            self._assert_upstream_dispatch_ready()
+        except Exception as exc:
+            self._send_batch_error(
+                503, "runtime_publication_incomplete",
+                f"gateway runtime publication is incomplete; dispatch is temporarily unavailable ({exc})")
+            return
+        application = getattr(getattr(self, "server", None),
+                              "application", None)
+        try:
+            generation = self._new_request_coordinator().prepare_request()
+        except Exception as exc:
+            if application is not None:
+                self._send_batch_error(
+                    503, "runtime_generation_unavailable",
+                    f"serving runtime generation is unavailable ({exc})")
+                return
+            generation = None
+        config = (getattr(generation, "config", None)
+                  if generation is not None else None)
+        config = config or self._active_config()
         policy = self._batch_policy(config)
         if not policy["enabled"]:
             self._send_batch_error(
@@ -362,31 +364,22 @@ class GatewayBatchMixin:
                 "Batch inference is disabled on this gateway. An operator "
                 "must set LOCUS_BATCH_ENABLED=1 to enable it.")
             return
-        if policy.get("budget_usd", 0.0) > 0:
-            self._send_batch_error(
-                501, "batch_budget_unsupported",
-                "Batch budget enforcement is not implemented; a positive "
-                "budget must not be treated as enforced.")
-            return
         try:
             body = self._read_batch_body(required=True)
         except _BatchBodyError as exc:
             self._send_batch_error(exc.status, exc.code, str(exc))
             return
         try:
-            data = json.loads(body.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+            data = decode_batch_submission_body(body)
+        except BatchSubmissionEnvelopeError as exc:
             self._send_batch_error(
-                400, "invalid_batch_submission",
-                "Batch submission body must be valid JSON.")
-            return
-        if not isinstance(data, Mapping):
-            self._send_batch_error(
-                400, "invalid_batch_submission",
-                "Batch submission body must be a JSON object.")
+                400, "invalid_batch_submission", str(exc))
             return
         environment = data.get("environment")
-        configured = set(getattr(self, "environments", {}) or {})
+        if application is not None:
+            configured = set(getattr(generation, "environments", {}) or {})
+        else:
+            configured = set(getattr(self, "environments", {}) or {})
         configured.add(getattr(config, "provider_id", "") or "")
         if not isinstance(environment, str) or environment not in configured:
             self._send_batch_error(
@@ -406,18 +399,41 @@ class GatewayBatchMixin:
             return
         requested_mode = data.get("mode") or policy["mode"]
         try:
-            mode = self._resolve_submission_mode(requested_mode, provider)
+            mode = self._resolve_submission_mode(
+                requested_mode, provider, generation=generation,
+                policy=policy, environment=environment)
         except ValueError as exc:
             self._send_batch_error(
                 400, "batch_submission_mode_rejected", str(exc))
             return
+        client_key = getattr(self, "_resolved_client_key", None)
+        if client_key is not None:
+            if client_key.providers and provider not in client_key.providers:
+                self._send_batch_error(
+                    403, "batch_authorization_denied",
+                    f"provider '{provider}' is not permitted for this client key")
+                return
+            account = data.get("account")
+            if client_key.accounts and account not in client_key.accounts:
+                self._send_batch_error(
+                    403, "batch_authorization_denied",
+                    f"account '{account}' is not permitted for this client key")
+                return
+        _native_executor = None
         if mode == BatchExecutionMode.NATIVE:
-            self._send_batch_error(
-                501, "batch_native_unsupported",
-                "Native batch delegation is not available for this provider. "
-                "Submit with mode 'gateway_managed' instead.")
-            return
-        resolver = getattr(self, "principal_resolver", None)
+            _native_executor = self._native_executor_for(
+                provider=provider,
+                principal=None,  # resolved below for control submit
+                environment=environment, generation=generation, policy=policy)
+            if _native_executor is None:
+                self._send_batch_error(
+                    501, "batch_native_unsupported",
+                    "Native batch delegation is not available for this provider. "
+                    "Submit with mode 'gateway_managed' instead.")
+                return
+        resolver = getattr(generation, "principal_resolver", None)
+        if resolver is None and application is None:
+            resolver = getattr(self, "principal_resolver", None)
         if resolver is None or not hasattr(resolver, "resolve_cooperative"):
             self._send_batch_error(
                 503, "batch_principal_unavailable",
@@ -425,43 +441,19 @@ class GatewayBatchMixin:
             return
         principal = resolver.resolve_cooperative("dashboard-operator")
         try:
-            submission = self._validate_submission(
+            submission = validate_batch_submission(
                 data, principal=principal.name, environment=environment,
-                mode=mode)
+                mode=mode, generation=generation)
         except ValueError as exc:
             self._send_batch_error(400, "invalid_batch_submission", str(exc))
             return
-        service = self._get_batch_service()
-        if policy["max_active_jobs"] > 0:
-            active = service.active_job_count()
-            if active >= policy["max_active_jobs"]:
-                self._send_batch_error(
-                    429, "batch_capacity_exceeded",
-                    f"Too many active batch jobs ({active}/{policy['max_active_jobs']}).")
-                return
-        if policy["max_job_size"] > 0 and len(submission.requests) > policy["max_job_size"]:
-            self._send_batch_error(
-                400, "batch_too_large",
-                f"Batch job carries {len(submission.requests)} requests; "
-                f"the configured maximum is {policy['max_job_size']}.")
+        result = submit_validated_batch(
+            service=self._get_batch_service(), submission=submission,
+            principal=principal, client_key=client_key, policy=policy)
+        if not result.accepted:
+            self._send_batch_error(result.status, result.code, result.message)
             return
-        try:
-            record, created = service.submit_job(
-                submission=submission, principal=principal)
-        except Exception as exc:
-            from gateway.security.auth import (
-                AuthenticationFailed, AuthorizationDenied, PrincipalError,
-            )
-            if isinstance(exc, AuthenticationFailed):
-                self._send_batch_error(401, "invalid_batch_client", str(exc))
-                return
-            if isinstance(exc, AuthorizationDenied):
-                self._send_batch_error(403, "batch_authorization_denied", str(exc))
-                return
-            if isinstance(exc, PrincipalError):
-                self._send_batch_error(exc.status, exc.code, str(exc))
-                return
-            raise
+        record, created = result.record, result.created
         self._send_batch_json(
             201 if created else 200,
             {
@@ -473,34 +465,71 @@ class GatewayBatchMixin:
                 "idempotency_key": record.idempotency_key,
                 "created": created,
             })
-        if created and record.mode == BatchExecutionMode.GATEWAY_MANAGED:
+        self._dispatch_created_batch_job(
+            record=record, submission=submission, principal=principal,
+            environment=environment, native_executor=_native_executor,
+            generation=generation, created=created)
+
+    def _dispatch_created_batch_job(
+        self,
+        *,
+        record: Any,
+        submission: Any,
+        principal: Any,
+        environment: str,
+        generation: Any,
+        native_executor: Any = None,
+        created: bool = True,
+    ) -> None:
+        """Dispatch a newly created batch job (idempotent; no-op on replays)."""
+        if not created:
+            return
+        if record.mode == BatchExecutionMode.GATEWAY_MANAGED:
             self._dispatch_batch_job(
                 record.job_id, list(submission.requests),
                 principal=principal, environment=environment,
                 selected_provider=submission.provider,
-                selected_account=submission.account)
+                selected_account=submission.account,
+                generation=generation)
+        elif record.mode == BatchExecutionMode.NATIVE and native_executor is not None:
+            native_executor.principal = principal
+            _model = str(submission.requests[0].get("model") or "") \
+                if submission.requests else ""
+            self._dispatch_native_batch_job(
+                record.job_id, native_executor, model=_model)
 
     # -- client-facing endpoints (client identity) --------------------------
 
     def _handle_batch_submit(self) -> None:
-        plan = self._resolve_batch_principal()
+        try:
+            self._assert_upstream_dispatch_ready()
+        except Exception as exc:
+            self._send_batch_error(
+                503, "runtime_publication_incomplete",
+                f"gateway runtime publication is incomplete; dispatch is temporarily unavailable ({exc})")
+            return
+        plan = self._resolve_batch_principal(method="POST", allow_degraded=False)
         if plan is None:
             return
         principal = plan.principal
         environment = plan.route.environment
-        config = getattr(self, "config", None)
+        application = getattr(getattr(self, "server", None),
+                              "application", None)
+        config = getattr(plan.generation, "config", None)
+        if config is None and application is not None:
+            self._send_batch_error(
+                503, "runtime_generation_unavailable",
+                "serving runtime generation is unavailable")
+            return
+        if config is None:
+            # Direct legacy fixtures have no attached serving application.
+            config = getattr(self, "config", None)
         policy = self._batch_policy(config)
         if not policy["enabled"]:
             self._send_batch_error(
                 403, "batch_disabled",
                 "Batch inference is disabled on this gateway. An operator "
                 "must set LOCUS_BATCH_ENABLED=1 to enable it.")
-            return
-        if policy.get("budget_usd", 0.0) > 0:
-            self._send_batch_error(
-                501, "batch_budget_unsupported",
-                "Batch budget enforcement is not implemented; a positive "
-                "budget must not be treated as enforced.")
             return
         if policy["client_permissions"].get(principal.name) == "deny":
             self._send_batch_error(
@@ -513,16 +542,10 @@ class GatewayBatchMixin:
             self._send_batch_error(exc.status, exc.code, str(exc))
             return
         try:
-            data = json.loads(body.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+            data = decode_batch_submission_body(body)
+        except BatchSubmissionEnvelopeError as exc:
             self._send_batch_error(
-                400, "invalid_batch_submission",
-                "Batch submission body must be valid JSON.")
-            return
-        if not isinstance(data, Mapping):
-            self._send_batch_error(
-                400, "invalid_batch_submission",
-                "Batch submission body must be a JSON object.")
+                400, "invalid_batch_submission", str(exc))
             return
         requested_mode = data.get("mode")
         if requested_mode is not None and (
@@ -552,60 +575,54 @@ class GatewayBatchMixin:
         if requested_mode is None:
             requested_mode = policy["mode"]
         try:
-            mode = self._resolve_submission_mode(requested_mode, provider)
+            mode = self._resolve_submission_mode(
+                requested_mode, provider, generation=plan.generation,
+                policy=policy, environment=environment)
         except ValueError as exc:
             self._send_batch_error(
                 400, "batch_submission_mode_rejected", str(exc))
             return
+        client_key = getattr(self, "_resolved_client_key", None)
+        if client_key is not None:
+            if client_key.providers and provider not in client_key.providers:
+                self._send_batch_error(
+                    403, "batch_authorization_denied",
+                    f"provider '{provider}' is not permitted for this client key")
+                return
+            account = data.get("account")
+            if client_key.accounts and account not in client_key.accounts:
+                self._send_batch_error(
+                    403, "batch_authorization_denied",
+                    f"account '{account}' is not permitted for this client key")
+                return
+        _native_executor = None
         if mode == BatchExecutionMode.NATIVE:
-            # Native delegation is not implemented in this increment: a
-            # native job would persist as PENDING forever, falsely implying
-            # it is executing. Fail closed instead of accepting it.
-            self._send_batch_error(
-                501, "batch_native_unsupported",
-                "Native batch delegation is not available for this provider. "
-                "Submit with mode 'gateway_managed' instead.")
-            return
+            _native_executor = self._native_executor_for(
+                provider=provider, principal=principal,
+                environment=environment, generation=plan.generation,
+                policy=policy)
+            if _native_executor is None:
+                # Default-off: no capability/allowlist/authority -> fail
+                # closed instead of accepting a job that would never run.
+                self._send_batch_error(
+                    501, "batch_native_unsupported",
+                    "Native batch delegation is not available for this provider. "
+                    "Submit with mode 'gateway_managed' instead.")
+                return
         try:
-            submission = self._validate_submission(
+            submission = validate_batch_submission(
                 data, principal=principal.name, environment=environment,
-                mode=mode)
+                mode=mode, generation=plan.generation)
         except ValueError as exc:
             self._send_batch_error(400, "invalid_batch_submission", str(exc))
             return
-        service = self._get_batch_service()
-        if policy["max_active_jobs"] > 0:
-            active = service.active_job_count()
-            if active >= policy["max_active_jobs"]:
-                self._send_batch_error(
-                    429, "batch_capacity_exceeded",
-                    f"Too many active batch jobs "
-                    f"({active}/{policy['max_active_jobs']}).")
-                return
-        if policy["max_job_size"] > 0 and \
-                len(submission.requests) > policy["max_job_size"]:
-            self._send_batch_error(
-                400, "batch_too_large",
-                f"Batch job carries {len(submission.requests)} requests; "
-                f"the configured maximum is {policy['max_job_size']}.")
+        result = submit_validated_batch(
+            service=self._get_batch_service(), submission=submission,
+            principal=principal, client_key=client_key, policy=policy)
+        if not result.accepted:
+            self._send_batch_error(result.status, result.code, result.message)
             return
-        try:
-            record, created = service.submit_job(
-                submission=submission, principal=principal)
-        except Exception as exc:
-            from gateway.security.auth import (
-                AuthenticationFailed, AuthorizationDenied, PrincipalError,
-            )
-            if isinstance(exc, AuthenticationFailed):
-                self._send_batch_error(401, "invalid_batch_client", str(exc))
-                return
-            if isinstance(exc, AuthorizationDenied):
-                self._send_batch_error(403, "batch_authorization_denied", str(exc))
-                return
-            if isinstance(exc, PrincipalError):
-                self._send_batch_error(exc.status, exc.code, str(exc))
-                return
-            raise
+        record, created = result.record, result.created
         self._send_batch_json(
             201 if created else 200,
             {
@@ -617,12 +634,42 @@ class GatewayBatchMixin:
                 "idempotency_key": record.idempotency_key,
                 "created": created,
             })
-        if created and record.mode == BatchExecutionMode.GATEWAY_MANAGED:
-            self._dispatch_batch_job(
-                record.job_id, list(submission.requests),
-                principal=principal, environment=environment,
-                selected_provider=submission.provider,
-                selected_account=submission.account)
+        self._dispatch_created_batch_job(
+            record=record, submission=submission, principal=principal,
+            environment=environment, native_executor=_native_executor,
+            generation=plan.generation, created=created)
+
+
+    # -- native dispatch (default-off) ---------------------------------------
+
+    def _native_executor_for(self, *, provider: str, principal: Any,
+                             environment: str, generation: Any,
+                             policy: Dict[str, Any],
+                             batch_service: Any = None) -> Any:
+        """Compatibility adapter to the stateless native executor factory."""
+        return build_native_executor(
+            provider=provider,
+            principal=principal,
+            environment=environment,
+            generation=generation,
+            policy=policy,
+            get_service=self._get_batch_service,
+            batch_service=batch_service,
+            capacity_mode_resolver=serving_capacity_mode,
+            factory_override=getattr(
+                type(self), "_batch_native_executor_factory", None),
+        )
+
+    def _dispatch_native_batch_job(self, job_id: str, executor: Any, *,
+                                   model: str, endpoint: str = "chat") -> None:
+        """Delegate native background execution to the batch dispatcher."""
+        target_cls = self if isinstance(self, type) else type(self)
+        runtime = GatewayBatchMixin._batch_runtime(self)
+        from gateway.runtime.batch_runtime_owner import runtime_owner
+        owner = runtime_owner(runtime, target_cls)
+        dispatch_native_job(
+            job_id, executor, model=model, endpoint=endpoint,
+            supervisor=owner.supervisor)
 
     # -- execution dispatch -------------------------------------------------
 
@@ -633,179 +680,88 @@ class GatewayBatchMixin:
 
     def _dispatch_batch_job(self, job_id: str, requests: Any,
                             *, principal: Any, environment: str,
+                            generation: Any,
                             selected_provider: str = "",
                             selected_account: str = "") -> None:
-        """Start gateway-managed execution for a just-created job.
-
-        Payloads live only in this transient dispatch frame (never in the
-        durable store, telemetry, or logs). The daemon thread runs the
-        admission-controlled executor; the job transitions PENDING ->
-        RUNNING -> COMPLETED/FAILED/CANCELLED in the store, so a PENDING
-        job is never reported as executing until the executor actually
-        starts it.
-        """
+        """Adapt the HTTP handler context for the batch launch coordinator."""
         service = self._get_batch_service()
-        generation = getattr(self, "generation", None)
-        if generation is None:
-            try:
-                from gateway.runtime.coordinator import RequestCoordinator
-                generation = RequestCoordinator(self).prepare_request()
-            except Exception:
-                generation = None
-        admission_controller = getattr(self, "admission_controller", None)
-        resolver_override = getattr(self, "_batch_execution_resolver", None)
-        permissions = getattr(principal, "permissions", None)
-        policy = self._batch_policy(getattr(self, "config", None))
-        priority = int(policy.get("scheduling_priority", 2))
-        client = str(getattr(principal, "name", "") or "")
-
-        def _resolve(index: int, item: Mapping[str, Any]):
-            if resolver_override is not None:
-                return resolver_override(index, item)
-            return self._resolve_execution_context(
-                item, principal=principal, environment=environment,
-                generation=generation, permissions=permissions,
-                selected_provider=selected_provider,
-                selected_account=selected_account)
-
-        def _run() -> None:
-            try:
-                service.run_gateway_managed(
-                    job_id, requests=requests,
-                    execution_resolver=_resolve,
-                    admission_controller=admission_controller,
-                    priority=priority, client=client)
-            except Exception:
-                # run_gateway_managed already durably marked the job FAILED;
-                # never let the dispatch thread die silently without that
-                # transition, and never retry here (replay risk).
-                import sys as _sys
-                import traceback as _traceback
-                print(f"batch dispatch failed for job {job_id}: "
-                      f"{_traceback.format_exc(limit=3)}", file=_sys.stderr)
-                try:
-                    current = service.store.get_job(job_id)
-                    if current is not None and current.state not in (
-                            BatchJobState.COMPLETED, BatchJobState.FAILED,
-                            BatchJobState.CANCELLED):
-                        service.store.update_state(job_id, BatchJobState.FAILED)
-                except Exception:
-                    pass
-
-        thread = threading.Thread(
-            target=_run, name=f"batch-{job_id[:12]}", daemon=True)
-        thread.start()
-
-    def _resolve_execution_context(self, item: Mapping[str, Any], *, principal: Any,
-                                   environment: str, generation: Any,
-                                   permissions: Any,
-                                   selected_provider: str = "",
-                                   selected_account: str = ""):
-        """Resolve (adapter, target, credential) for one batch request.
-
-        Reuses the existing owners: model routing
-        (``resolve_executable_target``), adapter selection (generation
-        provider/environment adapters), and credential binding
-        (``resolve_credential_binding`` over the credential manager or the
-        environment key). Fail-closed: any resolution failure raises and
-        the executor records the request as failed without dispatch.
-
-        Strict binding: when the submission selected a provider/account,
-        the resolved target must match it exactly. A router decision that
-        would execute against a different provider/account fails closed
-        here rather than silently billing the wrong route.
-        """
-        from gateway.providers.types import ProviderCredential, ProviderTarget
-        from gateway.router.execution import resolve_executable_target
-        model = str(item.get("model") or "")
-        router = getattr(generation, "model_router", None) if generation else None
-        target = None
-        if router is not None:
-            decision = resolve_executable_target(
-                router=router, requested_model=model,
-                permissions=permissions, inbound_environment=environment)
-            target = decision.target
-        if target is None:
-            # No router bound (legacy/test generation): bind the submitted
-            # provider/account with the submitted model.
-            provider = str(selected_provider or getattr(self, "provider_id", "") or environment)
-            upstream = ""
-            environments = getattr(self, "environments", {}) or {}
-            upstream = environments.get(environment, "") or getattr(
-                getattr(self, "config", None), "upstream", "")
-            target = ProviderTarget(
-                base_url=upstream, provider=provider,
-                account=str(selected_account or getattr(principal, "name", "") or ""))
-        if selected_provider and str(getattr(target, "provider", "") or "") != selected_provider:
-            raise ValueError(
-                f"batch execution binding mismatch: resolved provider "
-                f"{getattr(target, 'provider', '')!r} differs from submitted "
-                f"provider {selected_provider!r}")
-        if selected_account:
-            target_account = str(getattr(target, "account", "") or "")
-            if target_account and target_account != selected_account:
-                raise ValueError(
-                    f"batch execution binding mismatch: resolved account "
-                    f"{target_account!r} differs from submitted account "
-                    f"{selected_account!r}")
-            if not target_account:
-                # Fill the submitted account so credential binding and
-                # accounting name the selected account exactly.
-                target = ProviderTarget(
-                    base_url=getattr(target, "base_url", ""),
-                    extra_headers=getattr(target, "extra_headers", {}),
-                    provider=getattr(target, "provider", ""),
-                    account=selected_account)
-        provider_adapters = getattr(generation, "provider_adapters", None) or {}
-        environment_adapters = getattr(generation, "environment_adapters", None) or {}
-        adapter = None
-        if target.provider in provider_adapters:
-            adapter = provider_adapters[target.provider]
-        elif environment in environment_adapters:
-            adapter = environment_adapters[environment]
-        if adapter is None:
-            adapter = getattr(generation, "provider_adapter", None) if generation else None
-        if adapter is None:
-            from gateway.providers import get as provider_get
-            adapter = provider_get(target.provider)
-        manager = getattr(generation, "credential_manager", None) if generation else None
-        from gateway.credentials.resolution import resolve_credential_binding
-        binding = resolve_credential_binding(
-            manager, target.provider, target.account or environment,
-            environment, target.provider, allow_passthrough=False)
-        credential = ProviderCredential(
-            secret=binding.secret, provider=target.provider,
-            account=target.account or "",
-            managed_route=bool(getattr(binding, "lease", None) is not None))
-        return adapter, target, credential
+        config = (getattr(generation, "config", None) if generation
+                  else getattr(self, "config", None))
+        policy = self._batch_policy(config)
+        dispatch_generation_bound_job(
+            job_id, requests, service=service, principal=principal,
+            environment=environment, generation=generation,
+            runtime=GatewayBatchMixin._batch_runtime(self), policy=policy,
+            selected_provider=selected_provider,
+            selected_account=selected_account,
+            legacy_admission_controller=getattr(
+                self, "admission_controller", None),
+            fallback_config=config,
+            fallback_environments=getattr(self, "environments", {}),
+            fallback_provider_id=getattr(self, "provider_id", ""),
+            execution_resolver_override=getattr(
+                self, "_batch_execution_resolver", None),
+            dispatch=dispatch_gateway_managed_job)
 
     def _handle_batch_get(self, job_id: str) -> None:
-        plan = self._resolve_batch_principal()
+        plan = self._resolve_batch_principal(method="GET", nondisclose_404=True, allow_degraded=True)
         if plan is None:
             return
         service = self._get_batch_service()
-        self._prune_batch_terminal(service, self._batch_policy())
-        record = service.store.get_job(job_id)
-        # Fail closed: another client's job is indistinguishable from a
-        # missing job -- never confirm existence.
-        if record is None or record.client != plan.principal.name:
+        retention_result = self._prune_batch_terminal(
+            service, self._batch_policy())
+        # Fail closed: another client's job or an unauthorized job is
+        # indistinguishable from a missing job -- never confirm existence.
+        client_key = getattr(self, "_resolved_client_key", None)
+        try:
+            record = service.get_authorized_job(
+                job_id, plan.principal, client_key=client_key)
+        except (AuthenticationFailed, AuthorizationDenied):
             self._send_batch_error(404, _NOT_FOUND_CODE,
                                    "No such batch job.")
             return
-        self._send_batch_json(200, {
-            "schema_version": 1, "job": self._job_detail(record)})
+        if record is None:
+            self._send_batch_error(404, _NOT_FOUND_CODE,
+                                   "No such batch job.")
+            return
+        payload = {"schema_version": 1, "job": job_detail(record)}
+        payload.update(self._retention_status_field(retention_result))
+        self._send_batch_json(200, payload)
 
     def _handle_batch_cancel(self, job_id: str) -> None:
-        plan = self._resolve_batch_principal()
+        plan = self._resolve_batch_principal(method="POST", nondisclose_404=True, allow_degraded=True)
         if plan is None:
             return
         service = self._get_batch_service()
-        record = service.store.get_job(job_id)
-        if record is None or record.client != plan.principal.name:
+        client_key = getattr(self, "_resolved_client_key", None)
+        try:
+            record = service.get_authorized_job(
+                job_id, plan.principal, client_key=client_key)
+        except (AuthenticationFailed, AuthorizationDenied):
+            self._send_batch_error(404, _NOT_FOUND_CODE,
+                                   "No such batch job.")
+            return
+        if record is None:
             self._send_batch_error(404, _NOT_FOUND_CODE,
                                    "No such batch job.")
             return
         record, action = service.cancel_job(job_id)
+        if (action == "cancellation_requested"
+                and record is not None
+                and record.mode == BatchExecutionMode.NATIVE
+                and str(record.provider).lower() in ("anthropic", "openai")):
+            outcome = dispatch_native_provider_cancel(
+                record, principal=plan.principal, generation=plan.generation,
+                policy=self._batch_policy(
+                    getattr(plan.generation, "config", None)),
+                executor_factory=self._native_executor_for,
+                get_job=service.store.get_job)
+            if outcome.error is not None:
+                self._send_batch_error(
+                    outcome.error.status, outcome.error.code,
+                    outcome.error.message)
+                return
+            record, action = outcome.record or record, outcome.action
         status = 200
         if action == "terminal":
             status = 409
@@ -865,75 +821,44 @@ class GatewayBatchMixin:
                 raise ValueError("'cursor' must be a number") from None
         return limit, before
 
-    def _validate_submission(
-        self, data: Mapping, *, principal: str, environment: str,
-        mode: BatchExecutionMode,
-    ) -> BatchSubmission:
-        """Validate a parsed submission envelope into a BatchSubmission."""
-        from uuid import uuid4
-        provider = data.get("provider")
-        account = data.get("account")
-        idempotency_key = data.get("idempotency_key", "")
-        requests = data.get("requests")
-        if not isinstance(provider, str) or not provider or len(provider) > 96:
-            raise ValueError("'provider' must be a non-empty string")
-        if not isinstance(account, str) or not account or len(account) > 96:
-            raise ValueError("'account' must be a non-empty string")
-        if idempotency_key is None:
-            idempotency_key = ""
-        if not isinstance(idempotency_key, str) or len(idempotency_key) > 200:
-            raise ValueError("'idempotency_key' must be a string <= 200 chars")
-        if not isinstance(requests, list) or not requests:
-            raise ValueError("'requests' must be a non-empty array")
-        if any(not isinstance(item, Mapping) for item in requests):
-            raise ValueError("every request must be a JSON object")
-        # Secure bounded payload handling: each request is bounded in size
-        # so one oversized item cannot exhaust memory during execution.
-        # Contents are transient (execution frame only) and are reduced to
-        # fingerprints before any durable write.
-        for item in requests:
-            try:
-                size = len(json.dumps(dict(item), separators=(",", ":")).encode("utf-8"))
-            except (TypeError, ValueError):
-                raise ValueError("every request must be JSON-serializable")
-            if size > 1_000_000:
-                raise ValueError("each request must be at most 1MB serialized")
-            model = item.get("model")
-            if model is not None and (not isinstance(model, str) or len(model) > 200):
-                raise ValueError("'model' must be a string <= 200 chars")
-        return BatchSubmission(
-            client=principal,
-            environment=environment,
-            provider=str(provider),
-            account=str(account),
-            idempotency_key=str(idempotency_key or ""),
-            mode=mode,
-            requests=[dict(item) for item in requests],
-            job_id=str(uuid4().hex),
-        )
-
-    def _resolve_submission_mode(self, requested: Any, provider: str) -> BatchExecutionMode:
+    def _resolve_submission_mode(
+            self, requested: Any, provider: str, *, generation: Any = None,
+            policy: Optional[Dict[str, Any]] = None,
+            environment: str = "") -> BatchExecutionMode:
         """Resolve the effective execution mode against provider capabilities.
 
         The submission's ``mode`` (or the operator default) is resolved by the
         service against the provider's declared capabilities; an explicit
         ``native`` request for a provider without native batch support fails
         closed with :class:`BatchNotNativeCapable`.
+
+        The capabilities are read from the adapter the SHARED SELECTOR binds
+        for the serving generation -- the adapter that would execute the
+        job -- so the resolved mode can never disagree with the executor.
         """
-        from gateway.batch.service import BatchSubmissionService
-        from gateway.providers import get as provider_get
+        from gateway.router.adapter_selection import select_adapter_for_target
         provider = str(provider or "")
+        provider_binding = provider.strip().lower()
+        # Production callers pass the generation they already pinned for
+        # this request. Keep the mirror lookup only for direct legacy fixtures.
+        selected_generation = (generation if generation is not None else
+                               getattr(self, "generation", None))
         caps = None
         try:
-            caps = provider_get(provider).capabilities()
+            adapter = select_adapter_for_target(
+                selected_generation, provider_binding, environment)
+            caps = adapter.capabilities() if adapter is not None else None
         except Exception:
-            # Unregistered/unknown provider: never claim a capability we
+            # Unbound/unknown provider: never claim a capability we
             # cannot verify. Mode resolution falls back to gateway-managed
             # unless an explicit native request is refused below.
             caps = None
         try:
+            if policy is None:
+                policy = self._batch_policy(getattr(self, "config", None))
             return BatchSubmissionService.resolve_execution_mode(
-                requested or "", caps)
+                requested or "", caps, provider=provider,
+                native_providers=policy.get("native_providers", ()))
         except BatchNotNativeCapable as exc:
             raise ValueError(f"native batch is not supported for {provider!r}: "
                              f"{exc}") from None
@@ -949,4 +874,10 @@ class _BatchBodyError(Exception):
         self.message = message
 
 
-__all__ = ["GatewayBatchMixin", "_BatchBodyError"]
+from gateway.runtime.batch_lifecycle import (
+    initialize_batch_runtime,
+    refresh_batch_supervisor,
+)
+
+
+__all__ = ["GatewayBatchMixin", "_BatchBodyError", "initialize_batch_runtime", "refresh_batch_supervisor"]

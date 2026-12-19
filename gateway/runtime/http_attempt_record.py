@@ -231,6 +231,10 @@ def record_delivery_attempt(
                 getattr(log_entry, "resolved_model", "") or "")),
             "served_model": bounded_log_field(str(
                 getattr(log_entry, "served_model", "") or "")),
+            "affinity_action": bounded_log_field(str(
+                getattr(log_entry, "affinity_action", "") or "")),
+            "affinity_detail": bounded_log_field(str(
+                getattr(log_entry, "affinity_detail", "") or "")),
             "served_provider": bounded_log_field(str(
                 getattr(log_entry, "served_provider", "") or "")),
             "served_endpoint_id": bounded_log_field(str(

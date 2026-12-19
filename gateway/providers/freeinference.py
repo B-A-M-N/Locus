@@ -302,6 +302,15 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
         )
         return {"User-Agent": configured}
 
+    def schema_incompatibility_reason(self, body: bytes) -> Optional[str]:
+        """The FI validator's own refusal reason for this body.
+
+        The adapter owns this knowledge: a caller asks the bound adapter
+        instead of naming a provider, so the check cannot drift onto an
+        adapter that never declared the constraint.
+        """
+        return schema_incompatibility_reason(body)
+
     # -- capabilities -------------------------------------------------------
 
     def capabilities(self) -> ProviderCapabilities:
@@ -424,12 +433,15 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
         # Managed secret wins over client credentials; absent a managed
         # secret the client credential rides along verbatim (pass-through).
         # Target extras win over client headers per the shared builder.
+        # Endpoint registry credential policy (from ProviderCredential) enforces
+        # that only registered inference endpoints may carry a provider credential.
         headers = resolve_outbound_credential_headers(
             scheme="bearer", client_headers=client_headers,
             credential_secret=credential.secret, body_length=body_length,
             extra_headers=sanitize_client_headers(target.extra_headers),
             adapter_name="freeinference",
             managed_route=getattr(credential, "managed_route", False),
+            endpoint_credential_policy=getattr(credential, "endpoint_credential_policy", None),
         )
         headers["Content-Type"] = "application/json"
         headers["Accept-Encoding"] = "identity"
@@ -486,13 +498,48 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
         if isinstance(tools, list):
             for tool in tools:
                 for _container, name in definition_name_slots(tool):
-                    if not name:
-                        continue
                     # Register every function name, including an
                     # already-legal typeless one: the identity mapping emits
                     # the same bytes but keeps collision detection honest
                     # when another tool aliases onto that spelling.
+                    # Empty names raise inside add_canonical (fail closed).
                     translator.add_canonical(name)
+        # Register every other function-name slot that will be aliased below
+        # so alias() never forwards an unvalidated dotted/empty/illegal name:
+        # tool_choice, conversation history, and Responses input items.
+        tool_choice_names: list = []
+        tool_choice = payload.get("tool_choice")
+        if isinstance(tool_choice, dict) and tool_choice.get("type") == "function":
+            func = tool_choice.get("function")
+            if isinstance(func, dict) and isinstance(func.get("name"), str):
+                tool_choice_names.append(func["name"])
+            if isinstance(tool_choice.get("name"), str):
+                tool_choice_names.append(tool_choice["name"])
+        history_names: list = []
+        messages = payload.get("messages")
+        if isinstance(messages, list):
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                if (isinstance(msg.get("name"), str)
+                        and msg.get("role") in ("tool", "function")):
+                    history_names.append(msg["name"])
+                tool_calls = msg.get("tool_calls")
+                if isinstance(tool_calls, list):
+                    for call in tool_calls:
+                        if (isinstance(call, dict)
+                                and isinstance(call.get("function"), dict)
+                                and isinstance(call["function"].get("name"), str)):
+                            history_names.append(call["function"]["name"])
+        input_items = payload.get("input")
+        if isinstance(input_items, list):
+            for item in input_items:
+                if (isinstance(item, dict)
+                        and item.get("type") in ("function_call", "custom_tool_call")
+                        and isinstance(item.get("name"), str)):
+                    history_names.append(item["name"])
+        for name in tool_choice_names + history_names:
+            translator.add_canonical(name)
         if not translator.has_translations():
             return payload, None
 
@@ -656,14 +703,34 @@ class FreeInferenceAdapter(FreeInferenceStreamingMixin, FramedStreamAdapter):
             return ProviderError(
                 kind=ProviderErrorKind.OVERLOAD, message=message, **common
             )
+        if (status != 401 and (status == 402 or "billing" in lowered or "credit balance" in lowered
+                or "spend limit" in lowered or "insufficient_quota" in lowered
+                or ("insufficient" in lowered and ("quota" in lowered or "credit" in lowered)))):
+            # Explicit account-spend signal wins over a generic 429: a
+            # spent account (OpenAI's insufficient_quota arrives as a
+            # 429) suppresses its credential instead of riding the
+            # rate-limit cooldown. An explicit 401 status still means
+            # credential rejection whatever the body says.
+            return ProviderError(kind=ProviderErrorKind.QUOTA_EXHAUSTED, message=message, **common)
         if status == 429 or "rate limit" in lowered:
             self.adaptive_signals.rate_limit_scope = scope or "unknown"
             return ProviderError(kind=ProviderErrorKind.RATE_LIMITED, message=message, **common)
+        if status == 403 and (
+                "key limit" in lowered or "daily limit" in lowered):
+            # Provider-confirmed key/account spend exhaustion (mirrors the
+            # OpenRouter refinement): the KEY is spent, not the request
+            # malformed. Typed quota exhaustion so credential suppression
+            # can block this credential instead of retrying it as a
+            # client error.
+            return ProviderError(kind=ProviderErrorKind.QUOTA_EXHAUSTED, message=message, **common)
         if status == 401 or "authentication" in lowered or "unauthorized" in lowered:
             return ProviderError(kind=ProviderErrorKind.AUTH_FAILURE, message=message, **common)
-        if "insufficient" in lowered and ("quota" in lowered or "credit" in lowered):
-            return ProviderError(kind=ProviderErrorKind.QUOTA_EXHAUSTED, message=message, **common)
-        if status in (500, 502, 503, 504) or "overloaded" in lowered:
+        if status == 529 or "overloaded" in lowered:
+            # Overload is its own kind (same retry treatment as an
+            # outage, distinct health signal): the provider is up but
+            # saturated. Every other 5xx stays UPSTREAM_OUTAGE.
+            return ProviderError(kind=ProviderErrorKind.OVERLOAD, message=message, **common)
+        if status in (500, 502, 503, 504):
             return ProviderError(kind=ProviderErrorKind.UPSTREAM_OUTAGE, message=message, **common)
         if 400 <= status < 500:
             return ProviderError(kind=ProviderErrorKind.INVALID_REQUEST, message=message, **common)
