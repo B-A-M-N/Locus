@@ -8,6 +8,7 @@ from gateway.security.headers import (
     ALLOWED_CLIENT_HEADERS, GATEWAY_HEADER_PREFIXES, HOP_BY_HOP_HEADERS,
 )
 from gateway.providers.types import AdapterCapabilitiesError
+from gateway.security.endpoint_policy import CredentialPolicy
 
 
 _COOKIE_HEADERS = frozenset({"cookie", "cookie2", "set-cookie"})
@@ -79,19 +80,29 @@ def resolve_outbound_credential_headers(
     extra_headers: Optional[Mapping[str, str]] = None,
     adapter_name: str = "adapter",
     managed_route: bool = False,
+    endpoint_credential_policy: Optional[CredentialPolicy] = None,
 ) -> Dict[str, str]:
-    """Shared managed-vs-passthrough credential rule (legacy parity).
+    """Shared managed-vs-passthrough credential rule with endpoint policy.
 
-    Managed secret present -> client credentials are stripped and the
-    managed secret is injected under the scheme header. No managed
-    secret -> the client credential (if any) is forwarded verbatim
-    (pass-through execution; the client credential IS the upstream
-    identity, as legacy ``_forward`` did with
-    ``allow_passthrough=True``). With neither, a secret-requiring
-    scheme refuses pre-dispatch (P0-02): an empty managed secret
-    never satisfies the requirement by itself. Adapters must never
-    invent a credential.
+    The endpoint policy's CredentialPolicy takes precedence:
+    - CredentialPolicy.NONE: never inject managed credential, always strip
+      client credentials, even if a managed secret exists.
+    - CredentialPolicy.PROVIDER: normal managed/passthrough logic applies.
+
+    This enforces that ONLY registered inference endpoints may carry a
+    provider credential upstream.
     """
+    # Endpoint policy's CredentialPolicy takes precedence over managed_route.
+    if endpoint_credential_policy is not None:
+        if not isinstance(endpoint_credential_policy, CredentialPolicy):
+            raise AdapterCapabilitiesError(
+                "%s: unknown endpoint credential policy" % adapter_name,
+                feature="authentication",
+            )
+        if endpoint_credential_policy == CredentialPolicy.NONE:
+            managed_route = True
+            credential_secret = ""  # never inject, even if present
+
     scheme_name = str(
         getattr(scheme, "value", scheme) or "").strip().lower()
     if (scheme_name and scheme_name != "none"
@@ -103,15 +114,18 @@ def resolve_outbound_credential_headers(
         # a client-supplied credential IS the upstream identity.
         # The failure carries no secret material.
         supplied = False
-        try:
-            for _name, _value in dict(client_headers or {}).items():
-                if (str(_name or "").strip().lower()
-                        in ("authorization", "x-api-key")
-                        and str(_value or "").strip()):
-                    supplied = True
-                    break
-        except Exception:
-            supplied = False
+        # Caller credentials cannot satisfy a provider-auth requirement on a
+        # managed route: the same boundary strips them before serialization.
+        if not managed_route:
+            try:
+                for _name, _value in dict(client_headers or {}).items():
+                    if (str(_name or "").strip().lower()
+                            in ("authorization", "x-api-key")
+                            and str(_value or "").strip()):
+                        supplied = True
+                        break
+            except Exception:
+                supplied = False
         if not supplied:
             raise AdapterCapabilitiesError(
                 "%s: auth scheme %r requires a credential but none "

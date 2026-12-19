@@ -174,7 +174,7 @@ def _disconnecting_client(gateway):
         sock.sendall(
             (
                 "POST /v1/chat/completions HTTP/1.1\r\n"
-                "Host: 127.0.0.1\r\n"
+                f"Host: 127.0.0.1:{gateway.port}\r\n"
                 "Content-Type: application/json\r\n"
                 "X-Locus-Gateway-Credential: %s\r\n"
                 "Content-Length: %d\r\n\r\n" % (CLIENT_SECRET, len(REQUEST_BODY))

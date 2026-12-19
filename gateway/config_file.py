@@ -1,6 +1,7 @@
 """TOML configuration schema, secret references, and candidate loading."""
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from typing import Any, Dict, List
@@ -72,6 +73,9 @@ def resolve_secret_reference(reference: str) -> str:
 #                  maps onto ``upstreams``; name must be unique)
 #   [[models]]     id = "...", provider = "..."      (provider must reference
 #                  a declared provider)
+#   [[account_capacity_limits]] provider = "...", account = "...",
+#                  max_concurrent_requests = N (operator concurrency ceiling
+#                  for that exact provider/account pair)
 #   [policies]     policy scalars keyed by GatewayConfig field name
 #   [secrets]      name = reference string (ref:/env:/file:); a literal here
 #                  is rejected before it can be stored or echoed
@@ -119,6 +123,40 @@ def _coerce_config_value(field_name: str, value: Any) -> Any:
         if not isinstance(value, str):
             raise ConfigFileError(f"config key {field_name!r} must be a string")
         return value
+    if field_name == "vector_transport_expected_uid":
+        # Optional[int]: None stays unset; bool is never an integer.
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigFileError(
+                f"config key {field_name!r} must be an integer or unset"
+            )
+        return value
+    if field_name == "adaptive_target_profiles":
+        if not isinstance(value, Mapping):
+            raise ConfigFileError(
+                f"config key {field_name!r} must be a table"
+            )
+        return dict(value)
+    if field_name == "latency_contraction_ratio_by_model":
+        if not isinstance(value, Mapping):
+            raise ConfigFileError(
+                f"config key {field_name!r} must be a table of model=ratio"
+            )
+        coerced: Dict[str, float] = {}
+        for model_name, ratio in value.items():
+            if not isinstance(model_name, str) or not model_name.strip():
+                raise ConfigFileError(
+                    f"config key {field_name!r} model names must be "
+                    "nonempty strings"
+                )
+            if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+                raise ConfigFileError(
+                    f"config key {field_name!r} ratio for {model_name!r} "
+                    "must be a number"
+                )
+            coerced[model_name] = float(ratio)
+        return coerced
     raise ConfigFileError(f"config key {field_name!r} has an unsupported type")
 
 
@@ -198,7 +236,8 @@ def build_config_from_file(path: str) -> GatewayConfig:
         )
 
     known_tables = {"gateway", "policies", "secrets", "providers",
-                    "accounts", "models", "routing"}
+                    "accounts", "models", "routing",
+                    "account_capacity_limits"}
     for key in document:
         if key not in known_tables:
             raise ConfigFileError(f"unknown configuration table {key!r}")
@@ -226,7 +265,8 @@ def build_config_from_file(path: str) -> GatewayConfig:
         raise ConfigFileError("[routing] must be a table")
     allowed_routing_keys = {
         "preferred_targets", "permitted_fallbacks", "required_features",
-        "context_tokens", "max_cost_budget",
+        "context_tokens", "max_cost_budget", "direct_model_mode",
+        "routing_mode",
     }
     unknown_routing_keys = set(routing_table) - allowed_routing_keys
     if unknown_routing_keys:
@@ -253,16 +293,32 @@ def build_config_from_file(path: str) -> GatewayConfig:
     max_cost = routing_table.get("max_cost_budget")
     if max_cost is not None and (
             isinstance(max_cost, bool) or not isinstance(max_cost, (int, float))
+            or isinstance(max_cost, float) and not math.isfinite(max_cost)
             or max_cost < 0):
-        raise ConfigFileError("[routing].max_cost_budget must be nonnegative")
+        raise ConfigFileError(
+            "[routing].max_cost_budget must be a finite nonnegative number")
+    direct_mode = routing_table.get("direct_model_mode", "strict")
+    if not isinstance(direct_mode, str) or direct_mode not in {
+            "strict", "provider_passthrough"}:
+        raise ConfigFileError(
+            "[routing].direct_model_mode must be 'strict' or "
+            "'provider_passthrough'")
+    routing_mode = routing_table.get("routing_mode", "provider_routes")
+    if not isinstance(routing_mode, str) or routing_mode not in {
+            "provider_routes", "unified"}:
+        raise ConfigFileError(
+            "[routing].routing_mode must be 'provider_routes' or 'unified'")
 
     providers = document.get("providers", [])
     accounts = document.get("accounts", [])
     models = document.get("models", [])
+    account_capacity_limits = document.get("account_capacity_limits", [])
     if not isinstance(providers, list) or not isinstance(accounts, list) \
-            or not isinstance(models, list):
+            or not isinstance(models, list) \
+            or not isinstance(account_capacity_limits, list):
         raise ConfigFileError(
-            "[[providers]], [[accounts]] and [[models]] must be arrays of tables"
+            "[[providers]], [[accounts]], [[models]], and "
+            "[[account_capacity_limits]] must be arrays of tables"
         )
 
     provider_names: set = set()
@@ -335,6 +391,29 @@ def build_config_from_file(path: str) -> GatewayConfig:
                     f"{provider!r}"
                 )
 
+    capacity_scopes: set = set()
+    for record in account_capacity_limits:
+        if (not isinstance(record, dict)
+                or set(record) != {
+                    "provider", "account", "max_concurrent_requests"}):
+            raise ConfigFileError(
+                "[[account_capacity_limits]] entries need exactly provider, "
+                "account, and max_concurrent_requests")
+        provider, account = record["provider"], record["account"]
+        limit = record["max_concurrent_requests"]
+        if (not isinstance(provider, str) or not provider.strip()
+                or not isinstance(account, str) or not account.strip()
+                or isinstance(limit, bool) or not isinstance(limit, int)
+                or limit <= 0):
+            raise ConfigFileError(
+                "account capacity limits require nonempty provider/account "
+                "and a positive integer max_concurrent_requests")
+        identity = (provider, account)
+        if identity in capacity_scopes:
+            raise ConfigFileError(
+                "duplicate provider/account capacity limit")
+        capacity_scopes.add(identity)
+
     for model_id in routing_table.get("preferred_targets", ()):
         if model_id not in model_ids:
             raise ConfigFileError(
@@ -358,15 +437,27 @@ def build_config_from_file(path: str) -> GatewayConfig:
 
     # --- File is the base, environment overrides it ---
     candidate = GatewayConfig.from_env()
+    if "account_capacity_limits" in document:
+        candidate.account_capacity_limits = tuple(
+            dict(record) for record in account_capacity_limits)
     # Keep the validated declarations as data: provider/model catalog
     # compilation belongs to the composition root (per generation), not
     # to the file parser -- but the parser must not drop them either.
     candidate.declared_providers = tuple(dict(p) for p in providers)
     candidate.declared_accounts = tuple(dict(a) for a in accounts)
     candidate.declared_models = tuple(dict(m) for m in models)
-    candidate.routing_policy = dict(routing_table)
+    candidate.routing_policy = {
+        key: value for key, value in routing_table.items()
+        if key not in {"direct_model_mode", "routing_mode"}
+    }
     for key, value in file_overrides.items():
         setattr(candidate, key, value)
+    # Explicit routing mode is a validated generation input, not router
+    # policy data: it is never inferred from registry population.
+    # [routing] is the canonical location and wins over a stray
+    # [gateway]/[policies] spelling of the same key.
+    candidate.direct_model_mode = direct_mode
+    candidate.routing_mode = routing_mode
     # File-declared accounts win over same-name env routes, matching the
     # file-overrides-environment precedence rule.
     candidate.upstreams.update(routes)

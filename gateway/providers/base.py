@@ -228,6 +228,16 @@ class ProviderAdapter(ProviderSendMixin, ABC):
         """
         return {}
 
+    def schema_incompatibility_reason(self, body: bytes) -> Optional[str]:
+        """Why this provider cannot represent the body, or ``None``.
+
+        Provider-specific request-shape knowledge belongs to the adapter:
+        a caller that must pre-empt an incompatible body asks the BOUND
+        adapter -- the one dispatch would use -- and translates its
+        refusal. A provider with no such constraint returns ``None``.
+        """
+        return None
+
     def cancel(self, execution: Execution) -> None:
         """Abort an in-flight execution."""
         execution.cancel()

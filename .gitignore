@@ -56,3 +56,19 @@ venv/
 # Coverage artifacts beyond the summary file.
 .coverage.*
 coverage.xml
+
+# Go build caches and locally built Go executables. Build outputs belong in
+# build/bin/ rather than tracked inside concurrency/.
+.gocache-unit-test/
+.gocache-work/
+concurrency/concurrencyd
+
+# Local-only developer/agent tooling directories (do not blanket-ignore
+# hidden directories so .github/ and .env.example remain tracked).
+.agents/
+.aws/
+.claude/
+.codex/
+.crush/
+.freebuff/
+.muse/

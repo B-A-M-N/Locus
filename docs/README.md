@@ -1,53 +1,42 @@
-# Documentation index
+# Locus Documentation Index
 
-Current documentation, grouped by purpose. The README configuration table
-is the canonical reference for `LOCUS_*` settings and defaults; documents
-below link to it rather than copying it.
+Canonical documentation for Locus is organized by document class so current
+specifications and operator runbooks stay distinct from historical audits and
+superseded plans.
 
-## Start here
+## Current Architecture (`docs/architecture/`)
+- [ARCHITECTURE.md](architecture/ARCHITECTURE.md) — System architecture and boundaries
+- [runtime-ownership.md](architecture/runtime-ownership.md) — Runtime state ownership map
+- [admission-backpressure.md](architecture/admission-backpressure.md) — Hierarchical admission and backpressure
+- [credential-cache-affinity.md](architecture/credential-cache-affinity.md) — Credential selection and cache affinity
+- [integration-interface.md](architecture/integration-interface.md) — External integration contract
+- [LIMITATIONS.md](architecture/LIMITATIONS.md) — Explicit operational limitations
 
-- [Getting started](GETTING_STARTED.md) — clean-checkout setup, first run, first status check
-- [Architecture](ARCHITECTURE.md) — components, ownership boundaries, and request flow
-- [Configuration](CONFIGURATION.md) — where settings live, precedence, and how to verify a value
-- [Usage](USAGE.md) — operator CLI, API dialects, dashboard, and worked examples
-- [Development](DEVELOPMENT.md) — local workflow, impact groups, debugging
-- [Testing](TESTING.md) — suites, qualification profiles, and evidence classes
-- [Limitations](LIMITATIONS.md) — known constraints and unsupported scenarios
-- [Troubleshooting](TROUBLESHOOTING.md) — common failures and remedies
+## Operator Runbooks (`docs/operator/`)
+- [GETTING_STARTED.md](operator/GETTING_STARTED.md) — Quick start
+- [CONFIGURATION.md](operator/CONFIGURATION.md) — Configuration reference
+- [USAGE.md](operator/USAGE.md) — Day-to-day CLI and gateway usage
+- [UPGRADE.md](operator/UPGRADE.md) — Current system-service deployment and upgrade workflow
+- [TROUBLESHOOTING.md](operator/TROUBLESHOOTING.md) — Diagnostics and recovery
 
-## Current reference (in docs/)
+## Development & Qualification (`docs/development/`)
+- [DEVELOPMENT.md](development/DEVELOPMENT.md) — Development setup and conventions
+- [TESTING.md](development/TESTING.md) — Test suites, impact groups, and qualification profiles
+- [adversarial-closure-gate.md](development/adversarial-closure-gate.md) — Adversarial closure discipline
 
-- [Runtime ownership](runtime-ownership.md) — which module owns each runtime concern
-- [Integration interface](integration-interface.md) — client-facing HTTP surface
-- [Admission backpressure](admission-backpressure.md) — queueing and backpressure behavior
-- [Locus naming](locus-naming.md) — naming conventions (Locus vs. legacy FI names)
+## Design Decisions (`docs/decisions/`)
+- [locus-naming.md](decisions/locus-naming.md) — Canonical naming and compatibility aliases
 
-## Qualification and historical evidence
+## Historical Audits (`docs/audits/`)
+Point-in-time audit reports and findings preserved unmodified for traceability:
+- `AUDIT_2026-11-02.md`, `CHAOS_ASSESSMENT.md`, `CORRECTNESS_REMEDIATION_REPORT.md`,
+  `FINAL_CORRECTNESS_AUDIT.md`, `META-PRECOMMIT-504-2026-10-31.md`,
+  `SYSTEMIC_EFFICACY_AUDIT_2026-11-02.md`, `SYSTEMS-AUDIT-2026-10-30.md`,
+  `WP-F-FINDINGS.md`
 
-These record what was measured or decided at a point in time. They are
-preserved as evidence, not maintained as current documentation:
-
-- [Production convergence report](production-convergence-report.md) — release status and activation boundary
-- [Stabilization qualification](stabilization-qualification.md)
-- [Real-provider qualification plan](real-provider-qualification-plan.md)
-- [Adversarial closure gate](adversarial-closure-gate.md)
-- [WP-C config identity qualification](wp_c_config_identity_qualification.md)
-- [Ideal README (design intent)](IDEAL_README.md) — aspirational design text, not a claim about the current implementation
-
-Historical material also lives outside `docs/` and is intentionally not
-moved (qualification and acceptance tooling references it by path):
-
-- Repository-root ledgers and audits (`TASK-LEDGER.md`, `conv-LEDGER.md`,
-  `OBJECTIVE-CLAUSE-INDEX.md`, `DECOMPOSITION-PROGRESS.md`,
-  `FINAL_CORRECTNESS_AUDIT.md`, `SYSTEMIC_EFFICACY_AUDIT_2026-11-02.md`,
-  `AUDIT_2026-11-02.md`, `WP-F-FINDINGS.md`, `handoff.md`, `MEMORY.md`)
-- `audit/` — dated audit reports
-- `release-candidates/` — staged release candidates with their qualification records and wheels
-- `ARCHIVE/` — the archived monolithic gateway, retained for reference only
-- `benchmarks/results/` — recorded synthetic benchmark output
-
-## Contracts
-
-- `../AGENTS.md` — product-wide engineering rules (binding)
-- `../gateway/AGENTS.md` — request-path, lifecycle, and evidence boundaries (binding within `gateway/`)
-- `../gateway/security/AGENTS.md` and `../gateway/router/AGENTS.md` — subtree contracts
+## Archive (`docs/archive/`)
+Historical ledgers, handoffs, clause index, migration maps, and point-in-time qualification snapshots:
+- `DECOMPOSITION-PROGRESS.md`, `IDEAL_README.md`, `MEMORY.md`,
+  `OBJECTIVE-CLAUSE-INDEX.md`, `TASK-LEDGER.md`, `conv-LEDGER.md`, `handoff.md`,
+  `loc-r22-test-migration-map.json`, `loc-r22-doc-migration-map.json`,
+  and historical qualification reports.

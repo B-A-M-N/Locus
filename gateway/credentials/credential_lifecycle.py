@@ -12,6 +12,68 @@ class StaleCredentialCandidate(ValueError):
 
 
 class CredentialLifecycleMixin:
+    def reconcile_provider_revocation(
+        self, operation_id: str, outcome: str, *, actor: str = "operator",
+    ) -> dict:
+        """Record an authenticated operator's external revocation check.
+
+        This changes metadata only. It never retries or calls the provider.
+        Only an interrupted provider call can be reconciled. A live call is
+        `revoking` and cannot expose an operator action; a concurrent
+        reconciliation can win only once through the durable compare-and-set.
+        """
+        if not isinstance(operation_id, str) or not operation_id.strip():
+            raise ValueError("operation_id must be a non-empty string")
+        if len(operation_id) > 512:
+            raise ValueError("operation_id exceeds its size limit")
+        if outcome not in {"verified", "failed"}:
+            raise ValueError("outcome must be verified or failed")
+        with self._lock:
+            operation = self._store.get_operation(operation_id)
+            if (operation is None
+                    or operation.get("kind") != "rotation_revocation"):
+                raise CredentialNotFound(
+                    "provider revocation operation was not found")
+            if operation.get("status") != "reconciliation_required":
+                raise ValueError(
+                    "provider revocation operation is not awaiting reconciliation")
+            detail = (
+                "operator confirmed provider-side revocation after external "
+                "verification"
+                if outcome == "verified" else
+                "operator confirmed provider-side revocation did not occur "
+                "after external verification"
+            )
+            updated = self._store.transition_operation(
+                operation_id, expected_status="reconciliation_required", status=outcome,
+                updated_at=self._now(), detail=detail,
+            )
+            if updated is None:
+                raise ValueError(
+                    "provider revocation operation changed; refresh status")
+            self._audit.append(
+                ts=self._now(), action="revocation_reconciled",
+                credential_id=operation.get("credential_id", ""),
+                version=operation.get("version"),
+                provider=operation.get("provider", ""),
+                account=operation.get("account", ""),
+                actor=actor or "operator",
+                detail=f"operator reconciled provider revocation as {outcome}",
+            )
+            return {
+                "operation_id": operation_id,
+                "status": outcome,
+                "provider": operation.get("provider", ""),
+                "account": operation.get("account", ""),
+                "credential_id": operation.get("credential_id", ""),
+                "version": operation.get("version"),
+                "related_credential_id": operation.get(
+                    "related_credential_id", ""),
+                "related_version": operation.get("related_version"),
+                "actor": actor or "operator",
+                "updated_at": updated["updated_at"],
+            }
+
     def stage_candidate(
         self,
         provider: str,
@@ -20,6 +82,7 @@ class CredentialLifecycleMixin:
         *,
         lineage_id: str | None = None,
         actor: str = "",
+        expires_at: float | None = None,
     ) -> CredentialRecord:
         """Store a replacement secret as a NEW version, initially INACTIVE.
 
@@ -67,6 +130,7 @@ class CredentialLifecycleMixin:
                 version=version,
                 status=STATUS_INACTIVE,
                 created_at=now,
+                expires_at=expires_at,
                 fingerprint=wrapped.fingerprint(),
                 parent_version=parent_version,
                 secret_ref=new_secret_ref(),
@@ -101,7 +165,8 @@ class CredentialLifecycleMixin:
 
 
     def activate(
-        self, credential_id: str, version: int, *, actor: str = ""
+        self, credential_id: str, version: int, *, actor: str = "",
+        retired_secret_retention_seconds: int = 0,
     ) -> Tuple[CredentialRecord, Optional[CredentialRecord]]:
         """Atomic promote; returns (promoted, demoted-or-None).
 
@@ -144,18 +209,20 @@ class CredentialLifecycleMixin:
                 audit_action=ACTION_PROMOTED,
             )
             if retired is not None:
-                self._apply_status_locked(
+                retired = self._apply_status_locked(
                     retired, STATUS_INACTIVE,
                     detail=f"superseded by version {version} of the same "
                            "credential; in-flight requests may finish",
                     actor=actor or "unspecified",
                     audit_action=ACTION_DISABLED,
+                    retention_seconds=retired_secret_retention_seconds,
                 )
             return promoted, retired
 
 
     def _activate_rotation_candidate(
-        self, credential_id: str, version: int, *, actor: str = ""
+        self, credential_id: str, version: int, *, actor: str = "",
+        retired_secret_retention_seconds: int = 0,
     ) -> Tuple[CredentialRecord, Optional[CredentialRecord], bool]:
         """Promote once and distinguish a concurrent idempotent replay.
 
@@ -175,7 +242,9 @@ class CredentialLifecycleMixin:
             if candidate.status == STATUS_ACTIVE:
                 return candidate, None, False
             promoted, retired = self.activate(
-                credential_id, version, actor=actor)
+                credential_id, version, actor=actor,
+                retired_secret_retention_seconds=(
+                    retired_secret_retention_seconds))
             return promoted, retired, True
 
 
@@ -338,6 +407,9 @@ class CredentialLifecycleMixin:
                     continue
                 if record.status == STATUS_ACTIVE:
                     continue
+                if (record.retention_until is not None
+                        and now < record.retention_until):
+                    continue
                 if self._inflight.get((credential_id, record.version), 0) > 0:
                     continue
                 self._store.delete_secret(record.secret_ref)
@@ -363,9 +435,18 @@ class CredentialLifecycleMixin:
         *,
         actor: str = "",
         require_provider_validation: bool = False,
+        validation_timeout_s: float | None = None,
+        drain_timeout_s: float | None = None,
+        require_provider_revocation: bool = False,
+        max_age_seconds: int | None = None,
+        retired_secret_retention_seconds: int = 0,
     ) -> "RotationOutcome":
         """Rotate the credential for (provider, account) via the rotation
         transaction in `gateway.credentials.rotation`.
+
+        Provider validation is bounded to ten seconds by default and can be
+        lowered or raised up to sixty seconds for a specific operation. A
+        timeout leaves the staged candidate inactive.
 
         NOTE: there is deliberately no rate-limit-driven entry point to
         rotation; rotation happens only because an operator or a validity
@@ -373,9 +454,19 @@ class CredentialLifecycleMixin:
         """
         from gateway.credentials.rotation import RotationTransaction
 
+        options = {}
+        if validation_timeout_s is not None:
+            options["validation_timeout_s"] = validation_timeout_s
+        if drain_timeout_s is not None:
+            options["drain_timeout_s"] = drain_timeout_s
+        options["require_provider_revocation"] = require_provider_revocation
+        options["max_age_seconds"] = max_age_seconds
+        options["retired_secret_retention_seconds"] = (
+            retired_secret_retention_seconds)
         return RotationTransaction(
             self, provider, account, new_secret, actor=actor,
             require_provider_validation=require_provider_validation,
+            **options,
         ).run()
 
 

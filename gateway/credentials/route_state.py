@@ -4,7 +4,8 @@ Tracks operator-issued route disable/enable decisions for the life of
 the process. A disabled route fails BEFORE credential resolution AND
 at the final dispatch boundary before a physical upstream attempt --
 :func:`gateway.credentials.resolution.assert_route_enabled` consults
-this registry alongside the static ``FI_GW_<ENV>_ENABLED`` flag, and
+this registry alongside the canonical-first ``LOCUS_<ENV>_ENABLED`` flag
+(with the ``FI_GW_<ENV>_ENABLED`` compatibility alias), and
 the coordinator re-checks it immediately before dispatch, so a
 disable issued after credential acquisition still denies new
 dispatches. No fallback or passthrough path may bypass either check.
@@ -30,8 +31,8 @@ disable without bumping the per-route generation -- are ordered.
 State is deliberately in-process only: a restart returns to the
 deployment's configured policy (environment flags), so a stale
 advisory disable can never silently persist past a controlled
-restart. The durable control is the ``FI_GW_<ENV>_ENABLED``
-environment flag; this registry is the immediate (no-restart)
+restart. The durable control is the canonical ``LOCUS_<ENV>_ENABLED``
+environment flag (with FI-prefixed aliases); this registry is the immediate (no-restart)
 control. Neither channel carries secrets -- only environment names,
 reasons, versions, and wall-clock timestamps.
 
@@ -69,6 +70,17 @@ class UnknownRouteError(ValueError):
 
 def _normalize(environment: str) -> str:
     return str(environment or "").strip()
+
+
+def _static_route_disabled(environment: str) -> bool:
+    from gateway.credentials.resolution import route_enabled_flag
+    from gateway.environment import gateway_env
+
+    legacy_name = route_enabled_flag(environment)
+    canonical_name = legacy_name.replace("FI_GW_", "LOCUS_", 1)
+    value = gateway_env(canonical_name, "") or ""
+    return value.strip().lower() in (
+        "0", "false", "no", "off", "disabled")
 
 
 def register_known_environments(names) -> FrozenSet[str]:
@@ -214,18 +226,12 @@ def enable_route(environment: str) -> dict:
     ``effective_enabled`` so callers never infer enablement from one
     channel alone.
     """
-    import os as _os
-
     env = _normalize(environment)
     if not env:
         raise ValueError("environment is required")
-    from gateway.credentials.resolution import route_enabled_flag
     static_disabled = False
     try:
-        flag = route_enabled_flag(env)
-        static_disabled = bool(
-            flag and _os.environ.get(flag, "").strip().lower() in (
-                "0", "false", "no", "off", "disabled"))
+        static_disabled = _static_route_disabled(env)
     except Exception:
         static_disabled = False
     global _transitions
@@ -277,7 +283,6 @@ def route_disabled(environment: str) -> Tuple[bool, str, int]:
 
 def route_status(environment: str) -> dict:
     """Read-only combined startup and runtime enablement for operator views."""
-    import os as _os
     env = _normalize(environment)
     if not env:
         return {"environment": "", "runtime_disabled": False,
@@ -285,10 +290,7 @@ def route_status(environment: str) -> dict:
                 "reason": "empty route identity"}
     runtime_disabled, reason, version = route_disabled(env)
     try:
-        from gateway.credentials.resolution import route_enabled_flag
-        flag = route_enabled_flag(env)
-        static_disabled = bool(flag and _os.environ.get(flag, "").strip().lower()
-                               in ("0", "false", "no", "off", "disabled"))
+        static_disabled = _static_route_disabled(env)
     except Exception:
         static_disabled = False
     return {
@@ -374,5 +376,14 @@ def disabled_snapshot() -> Dict[str, Dict[str, object]]:
                 }
                 for env, record in _disabled.items()
             }
+    except Exception:
+        return {}
+
+
+def versions_snapshot() -> Dict[str, int]:
+    """Current per-route policy versions for authenticated readback."""
+    try:
+        with _lock:
+            return {env: int(_versions.get(env, 0) or 0) for env in _known}
     except Exception:
         return {}

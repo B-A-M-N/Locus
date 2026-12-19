@@ -40,20 +40,26 @@ for name in groups:
     if not tests and not commands:
         print("=== %s: no commands declared" % name)
         continue
-    for command in commands:
-        proc = subprocess.run(command, shell=True, cwd=str(ROOT),
-                              capture_output=True, text=True, timeout=900)
-        if proc.returncode != 0:
-            failed.append("%s:%s" % (name, command))
-            print("=== %s: FAIL rc=%d %s" % (name, proc.returncode, command))
-            print((proc.stdout or "")[-1500:])
-            print((proc.stderr or "")[-800:])
-        else:
-            summary = ""
-            for line in (proc.stdout or "").splitlines():
-                if "passed" in line or "failed" in line:
-                    summary = line.strip()
-            print("=== %s: PASS %s" % (name, summary or command))
+    # All commands in one group share the wheels and smoke environment.
+    with tempfile.TemporaryDirectory(prefix="locus-build-") as build_dir:
+        cmd_env = dict(os.environ)
+        cmd_env.setdefault("LOCUS_BUILD_DIR", build_dir)
+        cmd_env.setdefault("RUNAWAY_GUARD_SOURCE", str(ROOT.parent / "runaway_guard"))
+        for command in commands:
+            proc = subprocess.run(command, shell=True, cwd=str(ROOT),
+                                  capture_output=True, text=True, timeout=900,
+                                  env=cmd_env)
+            if proc.returncode != 0:
+                failed.append("%s:%s" % (name, command))
+                print("=== %s: FAIL rc=%d %s" % (name, proc.returncode, command))
+                print((proc.stdout or "")[-1500:])
+                print((proc.stderr or "")[-800:])
+            else:
+                summary = ""
+                for line in (proc.stdout or "").splitlines():
+                    if "passed" in line or "failed" in line:
+                        summary = line.strip()
+                print("=== %s: PASS %s" % (name, summary or command))
     if tests:
         cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"] + tests
         env = dict(os.environ)
@@ -62,11 +68,24 @@ for name in groups:
         # under such a directory, which fails those tests for an
         # environment reason rather than a product defect. Use a private
         # temp root so the ancestor chain is trusted by construction.
-        trusted = tempfile.mkdtemp(prefix="locus-trusted-tmp-", dir="/tmp")
-        os.chmod(trusted, 0o700)
-        env["TMPDIR"] = trusted
-        proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
-                              text=True, timeout=1800, env=env)
+        # Mode 0711 (not 0700): unlistable and unwritable by others, but
+        # traversable, so distinct-uid probe subprocesses can reach the
+        # per-test directories created for them.
+        # The basetemp is SHORT on purpose: AF_UNIX socket paths must fit
+        # in 108 bytes and pytest nests
+        # basetemp/pytest-of-<user>/pytest-<n>/<test_name><n>/ under it,
+        # so a default basetemp pushes the deepest test sockets past the
+        # limit (LOC-R35-14 follow-up: observed on hosted runners).
+        trusted = tempfile.mkdtemp(prefix="lt-")
+        try:
+            os.chmod(trusted, 0o711)
+            env["TMPDIR"] = trusted
+            cmd = cmd + ["--basetemp=" + trusted + "/pt"]
+            proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
+                                  text=True, timeout=1800, env=env)
+        finally:
+            import shutil
+            shutil.rmtree(trusted, ignore_errors=True)
         summary = ""
         for line in (proc.stdout or "").splitlines():
             if "passed" in line or "failed" in line or "error" in line.lower():
@@ -75,8 +94,14 @@ for name in groups:
             failed.append(name)
             print("=== %s: FAIL rc=%d %s" % (name, proc.returncode, summary))
             for line in (proc.stdout or "").splitlines():
-                if line.startswith("FAILED") or line.startswith("ERROR"):
-                    print("   %s" % line)
+                # FAILED/ERROR summary lines plus the short-assert detail
+                # lines pytest emits directly beneath them, so a failing
+                # subprocess test shows its own diagnostic (e.g. the
+                # launcher's stderr tail) without a verbose rerun.
+                if (line.startswith("FAILED") or line.startswith("ERROR")
+                        or line.lstrip().startswith(("E   ", "E  ", "E "))
+                        or line.startswith(">")):
+                    print("   %s" % line[:400])
         else:
             print("=== %s: PASS %s" % (name, summary))
 

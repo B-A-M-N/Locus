@@ -69,6 +69,11 @@ class _AccountedUpstreamReader:
 
     _READ_SIZE = 64 * 1024
 
+    #: One would-block wait polls for readiness at this quantum. A
+    #: blocking read waits just the same; the quantum exists so the wait
+    #: is a poll rather than an uninterruptible syscall.
+    _WOULD_BLOCK_POLL_S = 0.25
+
     def __init__(self, raw, initial=b"", keepalive=None):
         self._raw = raw
         self._buf = bytearray(initial)
@@ -102,7 +107,40 @@ class _AccountedUpstreamReader:
             del self._buf[:take]
             return out
         data = self._raw.read(n)
+        if data is None:
+            # A non-blocking WOULD-BLOCK is not an end of stream. A
+            # blocking read reads back empty only at a real EOF, so
+            # mapping None to b"" ends a LIVE stream mid-flight: the
+            # pump then classifies a clean end, the attempt settles as
+            # an uncertain upstream outcome, the lease is released, and
+            # the close-with-unread-data resets the provider's
+            # connection under it. Wait for readiness and read again.
+            data = self._read_after_would_block(n)
         return data if data else b""
+
+    def _read_after_would_block(self, n):
+        """Wait until the source is readable or at EOF, then read once."""
+        import select as _select
+        import time as _time
+
+        sock = getattr(self._raw, "_sock", None)
+        while True:
+            if sock is not None:
+                try:
+                    readable, _, _ = _select.select(
+                        [sock], [], [], self._WOULD_BLOCK_POLL_S)
+                except (OSError, ValueError):
+                    return b""
+                if not readable:
+                    continue
+            else:
+                # No selectable socket behind this raw handle: wait, then
+                # read again, so a would-block still cannot pass as EOF.
+                _time.sleep(self._WOULD_BLOCK_POLL_S)
+            data = self._raw.read(n)
+            if data is None:
+                continue
+            return data
 
     def readline(self, limit=-1):
         self._check_open()
@@ -295,6 +333,19 @@ def _install_accounted_upstream_reader(response):
             sock.settimeout(previous_timeout)
         except OSError:
             pass
+    # The window must NOT leave the socket non-blocking. A would-block on
+    # a non-blocking socket reads back empty (SocketIO.read returns None,
+    # a BufferedReader.read1 returns b"") and the relay classifies that as
+    # a clean end of stream -- so a live stream ends mid-flight and the
+    # attempt settles as an uncertain upstream outcome while the provider
+    # is still writing. If the restore did not take effect, leave the
+    # response untouched: the reader is an optimization, never a trade of
+    # streaming correctness for buffered-byte visibility.
+    try:
+        if sock.gettimeout() != previous_timeout:
+            return response
+    except OSError:
+        return response
     try:
         response.fp = _AccountedUpstreamReader(raw, initial, keepalive=fp)
     except Exception:

@@ -109,6 +109,42 @@ def start_test_server(server, name):
 
 
 # ---------------------------------------------------------------------------
+# Reading a log that is still being written
+# ---------------------------------------------------------------------------
+
+
+def complete_jsonl_lines(data: bytes):
+    """Return the COMPLETE lines of a JSONL payload read as bytes.
+
+    A record is a line that carries its terminator. The bytes after the
+    last terminator are a row that is still being written, so they are
+    not a record yet and are dropped.
+
+    The gateway appends one JSON row per line while it serves, so a
+    reader that catches a half-written row is racing the writer, not
+    finding a defect. A malformed COMPLETE row is still a defect: the
+    caller parses those and must see the failure.
+    """
+    return [raw for raw in data.split(b"\n")[:-1] if raw.strip()]
+
+
+def read_jsonl_records(path):
+    """Return the COMPLETE JSON records of a JSONL file.
+
+    The file may still be appended to: the gateway writes one JSON
+    record per line while it serves, and a reader can catch a line that
+    is only half written. Only a line that carries its terminator is a
+    record, so the trailing partial line is skipped; a malformed
+    COMPLETE line still raises, because that is a logging defect and
+    not a race.
+    """
+    with open(path, "rb") as stream:
+        data = stream.read()
+    return [json.loads(raw.decode("utf-8"))
+            for raw in complete_jsonl_lines(data)]
+
+
+# ---------------------------------------------------------------------------
 # Assertion recording
 # ---------------------------------------------------------------------------
 
@@ -350,7 +386,7 @@ class GatewayHarness:
 
     def start(self):
         from fi_gateway import AdmissionController, RouteContext
-        from test_route_credentials import isolate_test_route_credentials
+        from tests.contract.security.test_route_credentials import isolate_test_route_credentials
 
         # Normal acceptance scenarios use synthetic gateway-owned route keys.
         # Explicit caller-key compatibility scenarios may opt in through the
@@ -404,11 +440,10 @@ class GatewayHarness:
             return stream.read()
 
     def log_entries(self):
-        return [
-            json.loads(line)
-            for line in self.log_text().splitlines()
-            if line.strip()
-        ]
+        # The gateway is still serving, so the log can end in a row that
+        # is only half written: read the COMPLETE records only.
+        self._log_file.flush()
+        return read_jsonl_records(self.log_path)
 
     def wait_for_log_entries(self, count=1, timeout=10.0, where=None, settle=0.25):
         """Wait until the completed-request log settles at the wanted count.

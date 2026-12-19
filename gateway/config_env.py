@@ -1,6 +1,8 @@
 """Environment-backed GatewayConfig construction."""
 from __future__ import annotations
 
+import json
+
 from gateway.environment import gateway_env
 
 
@@ -31,12 +33,55 @@ def _parse_allow_deny(raw: str) -> dict:
     return result
 
 
+def _parse_csv_list(raw: str) -> tuple:
+    return tuple(
+        token.strip() for token in (raw or "").split(",") if token.strip())
+
+
+def _parse_account_capacity_limits(raw: str) -> tuple:
+    """Parse explicit composite account concurrency caps from JSON."""
+    try:
+        records = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        raise ValueError("LOCUS_ACCOUNT_CAPACITY_LIMITS must be a JSON array") from None
+    if not isinstance(records, list):
+        raise ValueError("LOCUS_ACCOUNT_CAPACITY_LIMITS must be a JSON array")
+    result = []
+    seen = set()
+    allowed = {"provider", "account", "max_concurrent_requests"}
+    for record in records:
+        if not isinstance(record, dict) or set(record) != allowed:
+            raise ValueError(
+                "account capacity limits need provider, account, and "
+                "max_concurrent_requests")
+        provider, account = record["provider"], record["account"]
+        limit = record["max_concurrent_requests"]
+        if (not isinstance(provider, str) or not provider.strip()
+                or not isinstance(account, str) or not account.strip()
+                or isinstance(limit, bool) or not isinstance(limit, int)
+                or limit <= 0):
+            raise ValueError(
+                "account capacity limits require nonempty scope and a "
+                "positive integer concurrency limit")
+        identity = (provider, account)
+        if identity in seen:
+            raise ValueError("duplicate provider/account capacity limit")
+        seen.add(identity)
+        result.append({
+            "provider": provider,
+            "account": account,
+            "max_concurrent_requests": limit,
+        })
+    return tuple(result)
+
+
 def gateway_config_from_env(config_type, max_queue_wait_seconds: float):
     """Build a config snapshot from the normalized LOCUS_* environment."""
     from gateway.environment import normalize_gateway_environment
     from gateway.config_clients import (
         parse_client_credentials, parse_client_permissions,
-        parse_client_quotas, parse_provider_limits,
+        parse_client_quotas, parse_latency_ratio_per_model,
+        parse_provider_limits, parse_provider_batch_profiles,
     )
     from gateway.config_routes import parse_environment_providers, parse_upstream_spec
     from gateway.security.source_attribution import parse_trusted_proxy_cidrs
@@ -76,6 +121,18 @@ def gateway_config_from_env(config_type, max_queue_wait_seconds: float):
         client_identity_mode=gateway_env(
             "LOCUS_CLIENT_IDENTITY_MODE", "cooperative"
         ),
+        client_key_mode=gateway_env(
+            "LOCUS_CLIENT_KEY_MODE", "hybrid").strip().lower(),
+        deployment_profile=gateway_env(
+            "LOCUS_DEPLOYMENT_PROFILE", "local").strip().lower(),
+        external_ingress_url=gateway_env(
+            "LOCUS_EXTERNAL_INGRESS_URL", "").strip(),
+        external_ingress_authentication=gateway_env(
+            "LOCUS_EXTERNAL_INGRESS_AUTHENTICATION", "").strip(),
+        external_ingress_public_routes=tuple(
+            item.strip() for item in gateway_env(
+                "LOCUS_EXTERNAL_INGRESS_PUBLIC_ROUTES", "").split(",")
+            if item.strip()),
         security_profile=gateway_env(
             "LOCUS_SECURITY_PROFILE", "compatibility").strip().lower(),
         allow_unverified_credential_rotation=(
@@ -84,6 +141,11 @@ def gateway_config_from_env(config_type, max_queue_wait_seconds: float):
             gateway_env("LOCUS_CLIENT_CREDENTIALS", "")
         ),
         client_key_store_path=gateway_env("LOCUS_CLIENT_KEY_STORE", "").strip(),
+        client_key_max_age_seconds=(
+            int(gateway_env("LOCUS_CLIENT_KEY_MAX_AGE_SECONDS"))
+            if gateway_env("LOCUS_CLIENT_KEY_MAX_AGE_SECONDS", "") else None),
+        client_key_renew_before_seconds=int(
+            gateway_env("LOCUS_CLIENT_KEY_RENEW_BEFORE_SECONDS", "0") or "0"),
         production_environments=tuple(
             item.strip() for item in gateway_env(
                 "LOCUS_PRODUCTION_ENVIRONMENTS", "").split(",")
@@ -99,6 +161,8 @@ def gateway_config_from_env(config_type, max_queue_wait_seconds: float):
         client_quotas=parse_client_quotas(
             gateway_env("LOCUS_CLIENT_QUOTAS", "")
         ),
+        account_capacity_limits=_parse_account_capacity_limits(
+            gateway_env("LOCUS_ACCOUNT_CAPACITY_LIMITS", "")),
         provider_limits=parse_provider_limits(
             gateway_env("LOCUS_PROVIDER_LIMITS", "")
         ),
@@ -113,11 +177,17 @@ def gateway_config_from_env(config_type, max_queue_wait_seconds: float):
         cooldown_jitter=float(gateway_env("LOCUS_COOLDOWN_JITTER", "0.1")),
         rate_limit_streak_reset_seconds=float(
             gateway_env("LOCUS_429_STREAK_RESET", "300")),
+        adaptive_capacity_mode=(gateway_env("LOCUS_ADAPTIVE_CAPACITY_MODE", "shadow") or "shadow").strip().lower(),
+        capacity_authority_mode=(gateway_env("LOCUS_CAPACITY_MODE", "python") or "python").strip().lower(),
+        max_concurrent_background=(int(gateway_env("LOCUS_MAX_CONCURRENT_BACKGROUND")) if gateway_env("LOCUS_MAX_CONCURRENT_BACKGROUND", "") else None),
+        foreground_reserve=(int(gateway_env("LOCUS_FOREGROUND_RESERVE")) if gateway_env("LOCUS_FOREGROUND_RESERVE", "") else None),
         latency_baseline_window=int(gateway_env("LOCUS_LATENCY_WINDOW", "32")),
         latency_baseline_min_samples=int(
             gateway_env("LOCUS_LATENCY_MIN_SAMPLES", "8")),
         latency_contraction_ratio=float(
             gateway_env("LOCUS_LATENCY_RATIO", "2.0")),
+        latency_contraction_ratio_by_model=parse_latency_ratio_per_model(
+            gateway_env("LOCUS_LATENCY_RATIO_PER_MODEL", "")),
         latency_contraction_hold_seconds=float(
             gateway_env("LOCUS_LATENCY_HOLD", "10")),
         environment_degradation_min_models=int(
@@ -166,6 +236,26 @@ def gateway_config_from_env(config_type, max_queue_wait_seconds: float):
             gateway_env("LOCUS_BATCH_CLIENT_PERMISSIONS", "")),
         batch_provider_permissions=_parse_allow_deny(
             gateway_env("LOCUS_BATCH_PROVIDER_PERMISSIONS", "")),
+        batch_native_providers=_parse_csv_list(
+            gateway_env("LOCUS_BATCH_NATIVE_PROVIDERS", "")),
+        batch_max_total_payload_bytes=int(
+            gateway_env("LOCUS_BATCH_MAX_TOTAL_PAYLOAD_BYTES", str(16 * 1024 * 1024))),
+        batch_staging_retention_seconds=float(
+            gateway_env("LOCUS_BATCH_STAGING_RETENTION_SECONDS", "86400")),
+        batch_foreground_headroom_enabled=gateway_env(
+            "LOCUS_BATCH_FOREGROUND_HEADROOM_ENABLED", "0") == "1",
+        batch_foreground_headroom_reserve=int(
+            gateway_env("LOCUS_BATCH_FOREGROUND_HEADROOM_RESERVE", "1")),
+        batch_provider_profiles=parse_provider_batch_profiles(
+            gateway_env("LOCUS_BATCH_PROVIDER_PROFILES", "")),
+        batch_supervisor_max_concurrent_polls=int(
+            gateway_env("LOCUS_BATCH_SUPERVISOR_MAX_CONCURRENT_POLLS", "10")),
+        batch_supervisor_base_backoff_seconds=float(
+            gateway_env("LOCUS_BATCH_SUPERVISOR_BASE_BACKOFF_SECONDS", "1.0")),
+        batch_supervisor_max_backoff_seconds=float(
+            gateway_env("LOCUS_BATCH_SUPERVISOR_MAX_BACKOFF_SECONDS", "60.0")),
+        batch_supervisor_scan_interval_seconds=float(
+            gateway_env("LOCUS_BATCH_SUPERVISOR_SCAN_INTERVAL_SECONDS", "5.0")),
         request_header_timeout=float(gateway_env("LOCUS_REQUEST_HEADER_TIMEOUT", "15")),
         request_body_timeout=float(gateway_env("LOCUS_REQUEST_BODY_TIMEOUT", "120")),
         downstream_write_timeout=float(gateway_env("LOCUS_DOWNSTREAM_WRITE_TIMEOUT", "30")),
@@ -203,4 +293,8 @@ def gateway_config_from_env(config_type, max_queue_wait_seconds: float):
         allow_insecure_upstream_auth=(
             gateway_env("LOCUS_ALLOW_INSECURE_UPSTREAM_AUTH", "0") == "1"
         ),
+        direct_model_mode=(gateway_env(
+            "LOCUS_DIRECT_MODEL_MODE", "strict") or "strict").strip().lower(),
+        routing_mode=(gateway_env(
+            "LOCUS_ROUTING_MODE", "provider_routes") or "provider_routes").strip().lower(),
     )

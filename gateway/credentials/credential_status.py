@@ -51,6 +51,25 @@ class CredentialStatusMixin:
                             ),
                         }
                     )
+            operations = [
+                {
+                    "operation_id": operation.get("operation_id", ""),
+                    "kind": operation.get("kind", ""),
+                    "status": operation.get("status", ""),
+                    "provider": operation.get("provider", ""),
+                    "account": operation.get("account", ""),
+                    "credential_id": operation.get("credential_id", ""),
+                    "version": operation.get("version"),
+                    "related_credential_id": operation.get(
+                        "related_credential_id", ""),
+                    "related_version": operation.get("related_version"),
+                    "actor": operation.get("actor", ""),
+                    "created_at": operation.get("created_at", 0.0),
+                    "updated_at": operation.get("updated_at", 0.0),
+                }
+                for operation in self._store.list_operations()
+                if operation.get("kind") == "rotation_revocation"
+            ]
             return {
                 "generated_at": now,
                 "store": self._store.describe(),
@@ -61,6 +80,7 @@ class CredentialStatusMixin:
                 },
                 "providers": providers,
                 "credentials": rows,
+                "operations": operations,
             }
 
 
@@ -77,10 +97,16 @@ class CredentialStatusMixin:
         detail: str,
         actor: str,
         audit_action: str,
+        retention_seconds: int = 0,
     ) -> CredentialRecord:
         """Transition one record's status (manager lock MUST be held),
         write it through durably and audit the transition."""
-        updated = replace(record, status=status)
+        retention_until = record.retention_until
+        if (record.status == STATUS_ACTIVE and status != STATUS_ACTIVE
+                and retention_seconds):
+            retention_until = self._now() + retention_seconds
+        updated = replace(record, status=status,
+                          retention_until=retention_until)
         self._store.put_record(updated)
         self._records[record.credential_id][record.version] = updated
         self._audit.append(

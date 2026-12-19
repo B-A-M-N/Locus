@@ -61,13 +61,18 @@ def credential_identity_for(environment: str, provider_id: str) -> str:
 
 
 def route_enabled_flag(environment: str) -> str:
-    """Name of the operator kill-switch for one environment identity.
+    """Legacy spelling of the operator flag for one environment identity.
 
-    ``FI_GW_<NAME>_ENABLED`` set to ``0``/``false``/``no``/``off``/
-    ``disabled`` administratively disables the route: resolution raises
+    The canonical ``LOCUS_<NAME>_ENABLED`` (or its ``FI_GW_*`` /
+    ``FI_GATEWAY_*`` compatibility alias) set to ``0``/``false``/``no``/
+    ``off``/``disabled`` administratively disables the route: resolution raises
     :class:`ManagedCredentialUnavailable` before any upstream dispatch,
     with no upstream contact and no credential substitution. Any other
     value (including unset) leaves the route enabled.
+
+    The returned ``FI_GW_*`` name is an identity helper; direct environment
+    reads must use ``gateway_env()`` with its derived ``LOCUS_*`` spelling so
+    canonical-first precedence and both legacy prefixes are preserved.
     """
     name = (environment or "").upper().replace("-", "_")
     return "FI_GW_%s_ENABLED" % name if name else ""
@@ -76,8 +81,8 @@ def route_enabled_flag(environment: str) -> str:
 def assert_route_enabled(environment: str) -> None:
     """Raise :class:`ManagedCredentialUnavailable` if the route is off.
 
-    Two independent channels, either one sufficient: the static
-    ``FI_GW_<ENV>_ENABLED`` deployment flag, and the runtime
+    Two independent channels, either one sufficient: the canonical-first
+    ``LOCUS_<ENV>_ENABLED`` deployment flag (with FI aliases), and the runtime
     operator registry (immediate disable/enable with no restart).
     Checked at the top of every resolution path, before credential
     selection, fallback, or passthrough -- a disabled route has no

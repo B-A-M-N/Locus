@@ -26,6 +26,7 @@ class CoordinatorAccountingMixin:
         model: str = "",
         attempt_id: str = "",
         estimated_input_tokens: int | None = None,
+        unpriced_reason: str | None = None,
     ) -> Any:
         """Reserve estimated spend for the plan before dispatch.
 
@@ -35,13 +36,29 @@ class CoordinatorAccountingMixin:
         never invents its own quota policy.
         """
         service = self._accounting_service(plan)
-        if service is None:
+        if service is None or getattr(plan, "is_metadata", False):
             return ("skipped", None)
         # Spend MUST follow the executable target: the provider/account
         # charged are the provider/account that will actually execute.
         # Explicit arguments win; then the bound target; then the legacy
         # route-derived fields (pre-routing plans only).
         target = getattr(plan, "target", None)
+        env = route_id or getattr(getattr(plan, "route", None), "environment", "")
+        from gateway.credentials import route_account_identity
+        effective_account = (
+            account
+            if account is not None
+            else (
+                (getattr(target, "account", "") or None)
+                or (route_account_identity(env) if env else None)
+            )
+        )
+        effective_model = (
+            model
+            or getattr(plan, "target_model", "")
+            or getattr(plan, "upstream_model_id", "")
+            or getattr(plan, "route_model", "")
+        )
         reservation = service.preflight(
             client_identity=(
                 client_identity
@@ -56,17 +73,13 @@ class CoordinatorAccountingMixin:
                 or getattr(plan, "target_provider", None)
                 or getattr(plan, "route_provider", None)
             ),
-            account=(
-                account
-                if account is not None
-                else (getattr(target, "account", "") or None)
-            ),
-            route_id=route_id
-            or getattr(getattr(plan, "route", None), "environment", ""),
-            model=model,
+            account=effective_account,
+            route_id=env,
+            model=effective_model,
             estimate=estimate,
             attempt_id=attempt_id,
             estimated_input_tokens=estimated_input_tokens,
+            unpriced_reason=unpriced_reason,
         )
         return ("reserved", reservation)
 
@@ -79,6 +92,8 @@ class CoordinatorAccountingMixin:
         configured. Estimates keep their provenance on the observation;
         nothing is mislabeled as provider-reported here.
         """
+        if getattr(plan, "is_metadata", False):
+            return None
         service = self._accounting_service(plan)
         if service is None:
             return None
@@ -102,6 +117,8 @@ class CoordinatorAccountingMixin:
         no accounting service (or a ledger without lifecycle
         tracking).
         """
+        if getattr(plan, "is_metadata", False):
+            return
         service = self._accounting_service(plan)
         if service is None:
             return
@@ -109,6 +126,8 @@ class CoordinatorAccountingMixin:
         if not callable(note):
             return
         target = getattr(plan, "target", None)
+        env = getattr(getattr(plan, "route", None), "environment", "")
+        from gateway.credentials import route_account_identity
         reservation_amount = getattr(reservation, "amount", None)
         price_version = getattr(service, "price_version", "") or ""
         note(
@@ -116,14 +135,19 @@ class CoordinatorAccountingMixin:
             provider=(
                 getattr(reservation, "provider", None)
                 or (getattr(target, "provider", "") or None)
+                or getattr(plan, "target_provider", None)
+                or getattr(plan, "route_provider", None)
             ),
             account=(
                 getattr(reservation, "account", None)
                 or (getattr(target, "account", "") or None)
+                or (route_account_identity(env) if env else None)
             ),
             model=(
-                getattr(plan, "target_model", "")
+                getattr(reservation, "model", "")
+                or getattr(plan, "target_model", "")
                 or getattr(plan, "upstream_model_id", "")
+                or getattr(plan, "route_model", "")
             ),
             estimate=reservation_amount,
             price_version=price_version or None,
@@ -169,6 +193,8 @@ class CoordinatorAccountingMixin:
         """
         evidence = getattr(result, "evidence", None)
         evidence_name = getattr(evidence, "name", evidence)
+        if getattr(plan, "is_metadata", False):
+            return None
         if evidence_name in ("NOT_SENT", "NOT_EXECUTED"):
             service = self._accounting_service(plan)
             settle_attempt = getattr(service, "settle_attempt", None)
@@ -178,8 +204,22 @@ class CoordinatorAccountingMixin:
         from gateway.accounting.usage import observation_from_attempt
 
         target = getattr(plan, "target", None)
+        env = getattr(getattr(plan, "route", None), "environment", "")
+        from gateway.credentials import route_account_identity
+        effective_provider = (
+            getattr(target, "provider", "")
+            or getattr(plan, "target_provider", "")
+            or getattr(plan, "route_provider", "")
+            or ""
+        )
+        effective_account = (
+            (getattr(target, "account", "") or "")
+            or (route_account_identity(env) if env else "")
+            or ""
+        )
         observation = observation_from_attempt(
             result,
+            provider=effective_provider,
             client_identity=(
                 client_identity
                 if client_identity is not None
@@ -187,12 +227,13 @@ class CoordinatorAccountingMixin:
                 or getattr(getattr(plan, "principal", None), "name", None)
                 or ""
             ),
-            account=(getattr(target, "account", "") or ""),
+            account=effective_account,
             model=(
                 getattr(plan, "target_model", "")
                 or getattr(plan, "upstream_model_id", "")
+                or getattr(plan, "route_model", "")
             ),
-            route_id=getattr(getattr(plan, "route", None), "environment", ""),
+            route_id=env,
             credential_id=credential_id,
             credential_version=credential_version,
             attempt=attempt,
@@ -293,10 +334,35 @@ class CoordinatorAccountingMixin:
             # further physical attempt may dispatch on unreconciled
             # money. The loop reports uncertainty, never non-execution.
             return "unreconciled"
+        retry_model = (
+            getattr(current, "model", "")
+            or getattr(plan, "target_model", "")
+            or getattr(plan, "upstream_model_id", "")
+            or getattr(plan, "route_model", "")
+        )
+        target = getattr(plan, "target", None)
+        env = getattr(getattr(plan, "route", None), "environment", "")
+        from gateway.credentials import route_account_identity
+        retry_provider = (
+            getattr(current, "provider", "")
+            or getattr(target, "provider", "")
+            or getattr(plan, "target_provider", "")
+            or getattr(plan, "route_provider", "")
+            or ""
+        )
+        retry_account = (
+            getattr(current, "account", "")
+            or getattr(target, "account", "")
+            or (route_account_identity(env) if env else "")
+            or ""
+        )
         try:
             _status, fresh = self.check_budget(
                 plan,
                 amount,
+                provider=retry_provider or None,
+                account=retry_account or None,
+                model=retry_model,
                 attempt_id=physical_attempt_id(
                     plan.logical_request_id, attempt_number + 1
                 ),

@@ -68,8 +68,15 @@ SNAPSHOT_EXCLUDES = {".git", ".qualification", "ARCHIVE", "build", "dist", ".pyt
 # Keep the exception narrow: both the exact test and its explicit environment
 # diagnostic must match. A different skip in the same module remains blocking.
 OPTIONAL_SKIP_REQUIREMENTS = {
-    "test_gateway_credentials_recipient.py::test_actual_seqpass_go_adapter_round_trips_through_gateway_recipient":
+    "tests/contract/security/test_gateway_credentials_recipient.py::test_actual_seqpass_go_adapter_round_trips_through_gateway_recipient":
         ("seqpass_repo", "seqpass integration"),
+    # An attestation is detached from the tree it names, so this loop
+    # needs the repository of the tree the suite runs in. The frozen
+    # source snapshot the candidate/endurance profiles run in has none,
+    # and there the OUTER release flow performs exactly this loop
+    # against the real repository.
+    "tests/contract/operator/test_go_capacity_inspector_e2e.py::test_the_real_report_is_attested_and_verified_as_release_evidence":
+        ("git repository", "frozen source snapshot"),
 }
 ENDURANCE_PENDING_GATE = (
     "five-minute admission/transport/streaming endurance soak has not run; "
@@ -149,12 +156,18 @@ def _trusted_temp_root() -> str:
     reason rather than a product defect. Give the suite a private temp
     root so a trusted chain is always available.
 
-    The root is created with mode 0700 under /tmp, which is sticky and
-    root-owned, so every ancestor satisfies the receiver's trust rule.
+    The root is created with mode 0711 under /tmp, which is sticky and
+    root-owned, so every ancestor satisfies the receiver's trust rule
+    (no group- or world-WRITABLE ancestor). Mode 0711 rather than 0700
+    keeps the root unlistable and unwritable by others while still
+    allowing probe subprocesses that run under DIFFERENT uids (the
+    distinct-identity broker-identity tests) to traverse to the
+    per-test directories those tests create for them. A 0700 root made
+    every distinct-uid probe fail with Permission denied.
     """
     import tempfile
     base = tempfile.mkdtemp(prefix="locus-trusted-tmp-", dir="/tmp")
-    os.chmod(base, 0o700)
+    os.chmod(base, 0o711)
     return base
 
 
@@ -211,6 +224,11 @@ def _source_digest(root: pathlib.Path, files: Iterable[str]) -> str:
 
 def _freeze_snapshot(source: pathlib.Path, files: list[str], identity: str) -> pathlib.Path:
     parent = pathlib.Path(tempfile.mkdtemp(prefix="locus-candidate-"))
+    # Distinct-uid probe subprocesses (broker-identity tests) must be able
+    # to traverse to and read the frozen source; 0711 keeps the parent
+    # unlistable and unwritable by others while allowing traversal. The
+    # socket parent-trust rule only forbids group/world WRITABLE ancestors.
+    os.chmod(parent, 0o711)
     snapshot = parent / "source"
     snapshot.mkdir()
     for rel in files:
@@ -334,8 +352,9 @@ def _mixed_provider_soak_command(benchmark: str,
 
 def _suite_identity(root: pathlib.Path, files: list[str]) -> str:
     selected = [path for path in files
-                if path.startswith("test_") or path in {
-                    "conftest.py", "pyproject.toml", "requirements-lock.txt"}]
+                if path.startswith(("test_", "tests/")) or path in {
+                    "conftest.py", "tests/conftest.py", "pyproject.toml",
+                    "requirements-lock.txt"}]
     return _source_digest(root, selected)
 
 
@@ -387,7 +406,13 @@ def _freeze_runaway_guard(root: pathlib.Path, destination: pathlib.Path) -> dict
     the candidate test environment.
     """
     version, commit = _runaway_guard_pin(root)
-    source = root.parent / "runaway_guard"
+    # LOC-R35-14: the sibling layout is the default; a hosted runner or a
+    # mirrored checkout can point RUNAWAY_GUARD_SOURCE at an authorized
+    # copy of the SAME reviewed source (the pinned commit is still enforced
+    # by the archive below).
+    import os as _os
+    source = pathlib.Path(_os.environ.get(
+        "RUNAWAY_GUARD_SOURCE", str(root.parent / "runaway_guard")))
     if not source.is_dir():
         raise RuntimeError("pinned runaway_guard checkout is unavailable")
     archived = subprocess.run(
@@ -658,7 +683,7 @@ def _collect_tests(root: pathlib.Path, env: dict,
     nodeids = []
     for line in result["output"].splitlines():
         line = line.strip()
-        if "::" in line and line.startswith("test_"):
+        if "::" in line and (line.startswith("test_") or line.startswith("tests/")):
             nodeids.append(line)
     if not nodeids:
         raise RuntimeError("pytest collection produced no test node IDs")
@@ -1392,10 +1417,10 @@ def main(argv=None) -> int:
 
     if args.profile in {"fast", "affected"}:
         if args.profile == "fast":
-            selected = ["test_gateway_environment.py", "test_security_config.py",
-                        "test_security_principal.py", "test_locus_stub_runaway.py",
-                        "test_locus_stub_integration.py",
-                        "test_qualification_workflow.py"]
+            selected = ["tests/unit/config/test_gateway_environment.py", "tests/contract/security/test_security_config.py",
+                        "tests/contract/security/test_security_principal.py", "tests/integration/gateway/test_locus_stub_runaway.py",
+                        "tests/integration/gateway/test_locus_stub_integration.py",
+                        "tests/acceptance/packaging/test_qualification_workflow.py"]
             groups = ["fast"]
             need_full = False
         else:
@@ -1592,14 +1617,14 @@ def main(argv=None) -> int:
         if "cancellation" in args.endurance_check:
             result = reporter.gate("cancellation-regressions", lambda: _pytest_gate(
                 run_root, reporter, env, report_dir,
-                tests=["test_gateway_completion_disconnect.py",
-                       "test_gateway_runtime_shutdown.py"], jobs=1))
+                tests=["tests/integration/gateway/test_gateway_completion_disconnect.py",
+                       "tests/integration/gateway/test_gateway_runtime_shutdown.py"], jobs=1))
             failed |= not result
         if "resource-leak" in args.endurance_check:
             result = reporter.gate("resource-leak-regressions", lambda: _pytest_gate(
                 run_root, reporter, env, report_dir,
-                tests=["test_gateway_runtime_shutdown.py",
-                       "test_gateway_runtime_serve.py"], jobs=1))
+                tests=["tests/integration/gateway/test_gateway_runtime_shutdown.py",
+                       "tests/integration/gateway/test_gateway_runtime_serve.py"], jobs=1))
             failed |= not result
 
     missing_gates = []

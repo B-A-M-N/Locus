@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from decimal import Decimal
 from enum import Enum
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
+
+from gateway.security.endpoint_policy import CredentialPolicy
 
 
 class TranslationMode(str, Enum):
@@ -271,6 +274,10 @@ class ProviderCredential:
     #: credential upstream; the dispatch layer fails closed first and
     #: the header builder strips as defense in depth.
     managed_route: bool = False
+    #: Endpoint registry credential policy, normalized once as an enum.
+    #: When NONE, no managed credential is injected and client
+    #: credentials are always stripped, even if a managed secret exists.
+    endpoint_credential_policy: Optional[CredentialPolicy] = None
 
 
 @dataclass(frozen=True)
@@ -279,6 +286,108 @@ class TokenCount:
 
     value: int
     provenance: UsageProvenance
+
+
+@dataclass(frozen=True)
+class ProviderCacheCapabilities:
+    """Three-state cache capability contract for one provider/account/model (LOC-R29-A01).
+
+    Uses ``True`` (verified supported), ``False`` (explicitly unsupported), or
+    ``None`` (unknown). Never infers support from generic API compatibility.
+    """
+
+    automatic_prefix_cache: Optional[bool] = None
+    explicit_cache_markers: Optional[bool] = None
+    session_affinity: Optional[bool] = None
+    selectable_backend: Optional[bool] = None
+    cache_read_reporting: Optional[bool] = None
+    cache_write_reporting: Optional[bool] = None
+    cache_ttl_seconds: Optional[int] = None
+    native_cache_refresh: Optional[bool] = None
+    synthetic_refresh_permitted: bool = False
+    cache_scope_kind: str = "account_model"
+    evidence_source: str = "unknown"
+
+
+def provider_cache_capabilities_for(
+    provider: str,
+    *,
+    auth_mode: str = "api_key",
+) -> ProviderCacheCapabilities:
+    """Return conservative provider-specific cache capability declarations."""
+    p = str(provider or "").strip().lower()
+    mode = str(auth_mode or "api_key").strip().lower()
+    if p in {"anthropic", "claude"}:
+        if mode in {"oauth", "subscription"}:
+            return ProviderCacheCapabilities(
+                automatic_prefix_cache=None,
+                explicit_cache_markers=True,
+                session_affinity=None,
+                selectable_backend=False,
+                cache_read_reporting=True,
+                cache_write_reporting=True,
+                cache_ttl_seconds=300,
+                native_cache_refresh=False,
+                synthetic_refresh_permitted=False,
+                cache_scope_kind="account_model",
+                evidence_source="provider_contract_oauth_restricted",
+            )
+        return ProviderCacheCapabilities(
+            automatic_prefix_cache=False,
+            explicit_cache_markers=True,
+            session_affinity=None,
+            selectable_backend=False,
+            cache_read_reporting=True,
+            cache_write_reporting=True,
+            cache_ttl_seconds=300,
+            native_cache_refresh=False,
+            synthetic_refresh_permitted=False,
+            cache_scope_kind="account_model",
+            evidence_source="provider_contract",
+        )
+    if p in {"openrouter", "deepseek"}:
+        return ProviderCacheCapabilities(
+            automatic_prefix_cache=True,
+            explicit_cache_markers=(p == "openrouter"),
+            session_affinity=(p == "openrouter"),
+            selectable_backend=(p == "openrouter"),
+            cache_read_reporting=True,
+            cache_write_reporting=None,
+            cache_ttl_seconds=600,
+            native_cache_refresh=False,
+            synthetic_refresh_permitted=False,
+            cache_scope_kind="endpoint" if p == "openrouter" else "account_model",
+            evidence_source="provider_contract",
+        )
+    if p == "freeinference":
+        return ProviderCacheCapabilities(
+            automatic_prefix_cache=None,
+            explicit_cache_markers=False,
+            session_affinity=None,
+            selectable_backend=False,
+            cache_read_reporting=True,
+            cache_write_reporting=None,
+            cache_ttl_seconds=None,
+            native_cache_refresh=False,
+            synthetic_refresh_permitted=False,
+            cache_scope_kind="account_model",
+            evidence_source="passive_observation_only",
+        )
+    if p == "openai":
+        return ProviderCacheCapabilities(
+            automatic_prefix_cache=True,
+            explicit_cache_markers=False,
+            session_affinity=None,
+            selectable_backend=False,
+            cache_read_reporting=True,
+            cache_write_reporting=False,
+            cache_ttl_seconds=300,
+            native_cache_refresh=False,
+            synthetic_refresh_permitted=False,
+            cache_scope_kind="account_model",
+            evidence_source="provider_contract",
+        )
+    return ProviderCacheCapabilities()
 
 
 @dataclass(frozen=True)
@@ -392,6 +501,14 @@ class ProviderUsage:
     # new telemetry uses the semantically explicit cache-read field.
     cache_read_tokens: Optional[TokenCount] = None
     cache_telemetry: CacheTelemetry = field(default_factory=CacheTelemetry)
+    # OpenCode Console billing facts remain distinct from Locus's own price
+    # table cost. These typed allowlisted fields are safe to persist; `raw`
+    # remains diagnostic-only and is never copied into durable accounting.
+    opencode_cost_usd: Optional[Decimal] = None
+    opencode_list_cost_usd: Optional[Decimal] = None
+    opencode_billing_source: str = ""
+    opencode_cost_estimated: Optional[bool] = None
+    opencode_allowance_usd: Optional[Decimal] = None
 
 
 @dataclass(frozen=True)

@@ -5,12 +5,11 @@ from gateway.lifecycle_types import (
     TerminalAlreadyRecorded, TransitionRecord, _TERMINAL_STATES,
 )
 from gateway.lifecycle_request import LogicalRequest
-from gateway.lifecycle_coordinator import LifecycleCoordinator
 from gateway.lifecycle_retry import retry_delay, retryable_failure
 
 __all__ = [
     "ExecutionOutcome", "IllegalTransition", "LEGAL_TRANSITIONS",
-    "LifecycleCoordinator", "LifecycleError", "LogicalRequest",
+    "LifecycleError", "LogicalRequest",
     "PhysicalAttempt", "ReplayBlocked", "RequestState", "RetryDecision",
     "SelectionPinned", "TerminalAlreadyRecorded", "TransitionRecord",
     "_TERMINAL_STATES", "retry_delay", "retryable_failure",

@@ -115,12 +115,24 @@ def invoke_attempt(
     max_stream_bytes: Any,
     adapter_terminal_detection: bool,
     adapter_name: str,
+    transport_backend: str = "python",
+    vector_socket: str | None = None,
+    vector_expected_uid: int | None = None,
+    transport_context: Any = None,
 ) -> AttemptResult:
     """Translate the provider boundary into explicit execution evidence."""
     from gateway.providers.base import (
         AdapterCapabilitiesError,
         PreDispatchValidationError,
     )
+
+    extra_kwargs: dict[str, Any] = {}
+    _tb = str(transport_backend or "python").strip().lower()
+    if _tb in {"vector", "shadow"}:
+        extra_kwargs["transport_backend"] = _tb
+        extra_kwargs["vector_socket"] = vector_socket
+        extra_kwargs["vector_expected_uid"] = vector_expected_uid
+        extra_kwargs["transport_context"] = transport_context
 
     try:
         return run_attempt(
@@ -134,6 +146,7 @@ def invoke_attempt(
             max_body_bytes=max_body_bytes,
             max_stream_bytes=max_stream_bytes,
             adapter_terminal_detection=adapter_terminal_detection,
+            **extra_kwargs,
         )
     except (AdapterCapabilitiesError, PreDispatchValidationError) as exc:
         kind = (

@@ -36,54 +36,10 @@ def build_controllers_for_config(config: Any) -> Dict[str, AdmissionController]:
 
 
 def shared_admission_policy_config(config: Any) -> Any:
-    """Keep the shared client ceiling at least as high as scoped ceilings.
+    """Return the canonical compiler's effective config for Python admission."""
+    from gateway.physical_capacity_policy import compile_physical_capacity_policy
 
-    Environment controllers continue enforcing their local limits. The shared
-    budget is an additional cross-environment ceiling, so taking only the base
-    config here silently clamps a scoped override (for example Meta 16) to the
-    base value (4). The gateway-wide cap remains the base global limit.
-    """
-    per_client_limit = int(config.max_concurrent_per_client)
-    for name in resolve_environments(config):
-        scoped = environment_overrides(name, config)
-        per_client_limit = max(
-            per_client_limit,
-            int(scoped.get("max_concurrent_per_client", per_client_limit)),
-        )
-    provider_limits = dict(config.provider_limits or {})
-    environments = resolve_environments(config)
-    provider_by_environment = {
-        name: (config.environment_providers.get(name, config.provider_id) or name)
-        for name in environments
-    }
-    providers = set(provider_by_environment.values())
-    if len(providers) > 1:
-        # Hold at least one gateway slot per other configured provider when a
-        # provider is saturated. The global budget remains the hard ceiling;
-        # explicit tighter provider limits continue to win.
-        global_limit = max(1, int(config.max_concurrent_global))
-        fair_provider_limit = max(1, global_limit - (len(providers) - 1))
-        for provider in providers:
-            aliases = [
-                environment for environment, resolved in
-                provider_by_environment.items() if resolved == provider
-            ]
-            explicit = [
-                int(provider_limits[name])
-                for name in (provider, *aliases)
-                if name in provider_limits and int(provider_limits[name]) > 0
-            ]
-            provider_limits[provider] = min(
-                [fair_provider_limit, *explicit]) if explicit else fair_provider_limit
-
-    if (per_client_limit == config.max_concurrent_per_client
-            and provider_limits == dict(config.provider_limits or {})):
-        return config
-    return replace(
-        config,
-        max_concurrent_per_client=per_client_limit,
-        provider_limits=provider_limits,
-    )
+    return compile_physical_capacity_policy(config).config
 
 
 EFFECTIVE_CONFIG_MANIFEST_VERSION = 1
@@ -152,6 +108,7 @@ def effective_config_manifest(config: Any,
             "bind": getattr(config, "bind", None),
         },
         "routes": {
+            "routing_mode": getattr(config, "routing_mode", "provider_routes"),
             "provider_id": getattr(config, "provider_id", None),
             "upstream": getattr(config, "upstream", None),
             "upstreams": dict(getattr(config, "upstreams", {})),
@@ -187,6 +144,8 @@ def effective_config_manifest(config: Any,
             "provider_limits": dict(getattr(config, "provider_limits", {})),
             "client_quotas": _scrub_declared(
                 dict(getattr(config, "client_quotas", {}))),
+            "credential_rotation_policies": _scrub_declared(
+                dict(getattr(config, "credential_rotation_policies", {}))),
             "installed_scopes": admission_policy_snapshot(controllers),
         },
         "identity_security": {
@@ -240,6 +199,9 @@ def effective_config_manifest(config: Any,
                 config, "latency_baseline_min_samples", None),
             "latency_contraction_ratio": getattr(
                 config, "latency_contraction_ratio", None),
+            "latency_contraction_ratio_by_model": dict(
+                getattr(config, "latency_contraction_ratio_by_model", {})
+                or {}),
             "latency_contraction_hold_seconds": getattr(
                 config, "latency_contraction_hold_seconds", None),
             "environment_degradation_min_models": getattr(
@@ -306,6 +268,9 @@ def admission_policy_snapshot(controllers: Dict[str, AdmissionController]) -> di
             key: value for key, value in raw_provider_limits.items()
             if key.casefold() in {provider.casefold(), name.casefold()}
         }
+        from gateway.physical_capacity_policy import account_capacity_limit
+        configured_account_limit = account_capacity_limit(
+            config, provider, account)
         result[name] = {
             "provider_identity": provider,
             "account_identity": account,
@@ -317,16 +282,14 @@ def admission_policy_snapshot(controllers: Dict[str, AdmissionController]) -> di
             "model_ceiling": controller.config.model_max_concurrent,
             "configured_provider_limits": applicable_provider_limits,
             "effective_provider_limit": (
-                budget.effective_provider_limit(provider)
+                budget.provider_capacity(provider)["effective_limit"]
                 if budget is not None else None),
             "provider_limit_enforced": bool(
                 budget is not None
                 and budget.effective_provider_limit(provider) > 0),
-            "configured_account_limit": int(
-                (getattr(config, "client_quotas", {}) or {})
-                .get(account, {}).get("max_concurrent_requests", 0) or 0),
+            "configured_account_limit": configured_account_limit,
             "effective_account_limit": (
-                budget.effective_account_limit(account)
+                budget.effective_account_limit(account, provider)
                 if budget is not None else None),
             "client_quotas": _scrub_declared(
                 getattr(config, "client_quotas", {}) or {}),

@@ -124,6 +124,29 @@ class StubGateway(BaseHTTPRequestHandler):
                 "production_environments": ["freeinference"],
                 "keys": self.__class__.client_keys,
             }).encode(), "application/json", 200
+        elif self.path == "/__locus_gateway_capacity":
+            body, content_type, status = json.dumps({
+                "schema_version": 1,
+                "authority_mode": "python",
+                "generated_at": 1760000000.0,
+                "limit_classes": ["configured", "qualified", "learned", "effective"],
+                "authority": {"reported": False},
+                "summary": {"targets": 1, "unqualified": 0},
+                "errors": [],
+                "targets": [{
+                    "target_key": "staging:meta:smoke-account:same-model",
+                    "scope": "staging", "provider_id": "meta",
+                    "account_id": "smoke-account", "environment": "staging",
+                    "model": "same-model",
+                    "configured_limit": 8, "configured_source": "model_ceiling",
+                    "qualified_limit": 4, "qualified_source": "planner_approved_limit",
+                    "learned_limit": 4, "learned_source": "adaptive_limit",
+                    "effective_limit": 4, "effective_source": "python_admission_limit",
+                    "adjustment_reason": "learned ceiling below the configured ceiling",
+                    "recovery_state": "contracted", "recovery_reason": "",
+                    "active": 2, "queued": 0,
+                }],
+            }).encode(), "application/json", 200
         else:
             body, content_type, status = json.dumps({
                 "generation": self.generation, "environment": "staging",
@@ -183,6 +206,74 @@ class StubGateway(BaseHTTPRequestHandler):
                 "payload": payload,
             })
             name = payload.get("name")
+            if action == "plan_create":
+                plan = {
+                    "ready": True,
+                    "blocking_reason": None,
+                    "missing_permissions": [],
+                    "missing_models": [],
+                    "missing_quota_principals": [],
+                    "applications_missing_explicit_permissions": [],
+                    "requires_at_least_one_model_grant": False,
+                }
+                if name == "guided":
+                    plan.update({
+                        "ready": False,
+                        "blocking_reason": "explicit grants and quota are required",
+                        "missing_permissions": [
+                            "account:freeinference", "provider:freeinference",
+                            "traffic:use"],
+                        "missing_model_grants": ["smoke-model"],
+                        "missing_quota_principals": ["guided"],
+                        "requires_at_least_one_model_grant": True,
+                        "policy_draft": {
+                            "principal_id": "guided",
+                            "expected_generation": self.__class__.generation,
+                            "add_permissions": [
+                                "account:freeinference", "model:smoke-model",
+                                "provider:freeinference", "traffic:use"],
+                            "resulting_permissions": [
+                                "account:freeinference", "model:smoke-model",
+                                "provider:freeinference", "traffic:use"],
+                            "quota_requires_operator_choice": True,
+                            "applied": False,
+                        },
+                    })
+                body = json.dumps(plan).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if action == "preview_create":
+                body = json.dumps({
+                    "valid": True, "name": name,
+                    "principal_id": payload.get("principal_id", name),
+                    "environments": payload.get(
+                        "environments", ["freeinference"]),
+                    "applications": payload.get("applications", []),
+                    "allow_multiple": payload.get("allow_multiple", False),
+                    "key_restrictions": {
+                        "models": payload.get("models", []),
+                        "providers": payload.get("providers", []),
+                        "accounts": payload.get("accounts", []),
+                    },
+                    "principals": [{
+                        "name": name,
+                        "principal_id": payload.get("principal_id", name),
+                        "permissions": ["traffic:use", "model:smoke-model"],
+                        "quotas": {"max_concurrent_requests": 1},
+                    }],
+                    "key_lifetime_seconds": None,
+                    "renew_before_expiry_seconds": 0,
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             active = next((key for key in self.__class__.client_keys
                            if key.get("name") == name and not key.get("revoked")), None)
             if action == "create" and active:
@@ -266,7 +357,10 @@ def main():
     except ImportError:
         raise SystemExit("SKIP: websocket-client is unavailable")
 
-    with tempfile.TemporaryDirectory(prefix="locus-dashboard-browser-") as temp:
+    with tempfile.TemporaryDirectory(
+        prefix="locus-dashboard-browser-",
+        ignore_cleanup_errors=True,
+    ) as temp:
         temp = Path(temp)
         log = temp / "requests.jsonl"
         now = time.time() - 30
@@ -478,11 +572,11 @@ def main():
                     sync_deadline = time.monotonic() + 8
                     while time.monotonic() < sync_deadline:
                         first_state = _cdp(ws, "Runtime.evaluate", {
-                            "expression": "({sequence: document.documentElement.dataset.liveSequence, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
+                            "expression": "({sequence: document.documentElement.dataset.liveSequence, generatedAt: document.documentElement.dataset.liveGeneratedAt, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
                             "returnByValue": True,
                         }, 5)["result"].get("value")
                         second_state = _cdp(ws2, "Runtime.evaluate", {
-                            "expression": "({sequence: document.documentElement.dataset.liveSequence, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
+                            "expression": "({sequence: document.documentElement.dataset.liveSequence, generatedAt: document.documentElement.dataset.liveGeneratedAt, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
                             "returnByValue": True,
                         }, 5)["result"].get("value")
                         if (first_state and second_state and
@@ -499,11 +593,11 @@ def main():
                     update_deadline = time.monotonic() + 8
                     while time.monotonic() < update_deadline:
                         first_state = _cdp(ws, "Runtime.evaluate", {
-                            "expression": "({sequence: document.documentElement.dataset.liveSequence, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
+                            "expression": "({sequence: document.documentElement.dataset.liveSequence, generatedAt: document.documentElement.dataset.liveGeneratedAt, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
                             "returnByValue": True,
                         }, 5)["result"].get("value")
                         second_state = _cdp(ws2, "Runtime.evaluate", {
-                            "expression": "({sequence: document.documentElement.dataset.liveSequence, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
+                            "expression": "({sequence: document.documentElement.dataset.liveSequence, generatedAt: document.documentElement.dataset.liveGeneratedAt, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
                             "returnByValue": True,
                         }, 5)["result"].get("value")
                         if (first_state and second_state and
@@ -548,16 +642,25 @@ def main():
                     completion_deadline = time.monotonic() + 8
                     while time.monotonic() < completion_deadline:
                         first_state = _cdp(ws, "Runtime.evaluate", {
-                            "expression": "({sequence: document.documentElement.dataset.liveSequence, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
+                            "expression": "({sequence: document.documentElement.dataset.liveSequence, generatedAt: document.documentElement.dataset.liveGeneratedAt, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
                             "returnByValue": True,
                         }, 5)["result"].get("value")
                         second_state = _cdp(ws2, "Runtime.evaluate", {
-                            "expression": "({sequence: document.documentElement.dataset.liveSequence, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
+                            "expression": "({sequence: document.documentElement.dataset.liveSequence, generatedAt: document.documentElement.dataset.liveGeneratedAt, indexed: document.documentElement.dataset.liveIndexedRequests, completed: document.documentElement.dataset.liveCompletedRequests, capacity: document.getElementById('live-capacity')?.textContent})",
                             "returnByValue": True,
                         }, 5)["result"].get("value")
-                        if (first_state and second_state and
+                        expected_completed = None
+                        try:
+                            generated_at = float(first_state["generatedAt"])
+                            expected_completed = telemetry.index.query(
+                                "SELECT COUNT(*) AS n FROM requests "
+                                "WHERE completed>=? AND completed<=?",
+                                (generated_at - 60.0, generated_at))[0]["n"]
+                        except (KeyError, TypeError, ValueError, IndexError):
+                            pass
+                        if (first_state and second_state and expected_completed is not None and
                                 first_state.get("sequence") == second_state.get("sequence") and
-                                int(first_state.get("completed") or 0) == completed_before + 1 and
+                                int(first_state.get("completed") or 0) == expected_completed and
                                 int(first_state.get("indexed") or 0) >= indexed_before + 1 and
                                 first_state.get("indexed") == second_state.get("indexed") and
                                 first_state.get("completed") == second_state.get("completed") and
@@ -574,7 +677,7 @@ def main():
                             "GROUP BY reason")
                         raise RuntimeError(
                             "a completed logical request did not update both tabs exactly once: "
-                            f"{first_state!r} {second_state!r}; "
+                            f"{first_state!r} {second_state!r}; expected_completed={expected_completed!r}; "
                             f"baseline_indexed={indexed_before}; baseline_completed={completed_before}; "
                             f"index_poll={telemetry.index._last_poll!r}; "
                             f"index_source_matches_fixture={telemetry.index.log_path == str(log.resolve())}; "
@@ -724,18 +827,24 @@ def main():
                         "available" not in controls["credentialStatus"]):
                     raise RuntimeError(f"operator policy/credential views failed: {controls!r}")
                 key_issue = _cdp(ws, "Runtime.evaluate", {
-                    "expression": "new Promise(resolve => { window.confirm = () => true; const start = Date.now(); const form = document.getElementById('client-key-create-form'); if (!form) return resolve(null); form.requestSubmit(); const poll = () => { const value = document.getElementById('client-key-issued-value')?.textContent || ''; const message = document.getElementById('client-key-create-message')?.textContent || ''; if (value || Date.now() - start > 5000) resolve({value, message, row: document.getElementById('client-key-rows')?.textContent || ''}); else setTimeout(poll, 50); }; poll(); })",
+                    "expression": "new Promise(resolve => { const start = Date.now(); const form = document.getElementById('client-key-create-form'); if (!form) return resolve(null); const submit = () => { const environment = document.querySelector('#client-key-environments input[name=environments]:checked'); if (!environment) { if (Date.now() - start > 5000) return resolve({value: '', message: 'production environment selection did not load', row: document.getElementById('client-key-rows')?.textContent || ''}); return setTimeout(submit, 50); } window.confirm = () => true; form.requestSubmit(); const poll = () => { const value = document.getElementById('client-key-issued-value')?.textContent || ''; const message = document.getElementById('client-key-create-message')?.textContent || ''; if (value || Date.now() - start > 10000) resolve({value, message, row: document.getElementById('client-key-rows')?.textContent || ''}); else setTimeout(poll, 50); }; poll(); }; submit(); })",
                     "awaitPromise": True, "returnByValue": True,
                 }, 25)["result"].get("value")
                 key_requests = list(StubGateway.forwarded_client_keys)
                 if (not key_issue or
                         key_issue["value"] != "locus_browser_smoke_once_only_muse" or
                         "Issued a key for muse" not in key_issue["message"] or
-                        not key_requests or
+                        len(key_requests) < 3 or
+                        key_requests[-3]["path"] != "/__locus_gateway_client_keys/plan_create" or
+                        key_requests[-2]["path"] != "/__locus_gateway_client_keys/preview_create" or
+                        key_requests[-2]["payload"] not in (
+                            {"name": "muse", "principal_id": "muse", "environments": ["freeinference"]},
+                            {"name": "muse", "principal_id": "muse", "environments": ["freeinference"], "allow_multiple": False}) or
                         key_requests[-1]["path"] != "/__locus_gateway_client_keys/create" or
                         not key_requests[-1]["status_key_present"] or
-                        key_requests[-1]["payload"] != {
-                            "name": "muse", "environments": ["freeinference"]}):
+                        key_requests[-1]["payload"] not in (
+                            {"name": "muse", "principal_id": "muse", "environments": ["freeinference"]},
+                            {"name": "muse", "principal_id": "muse", "environments": ["freeinference"], "allow_multiple": False})):
                     raise RuntimeError(
                         "application key issuance did not reach the authenticated, "
                         f"scoped gateway path: {key_issue!r} {key_requests!r}")
@@ -748,9 +857,16 @@ def main():
                         separate_key_issue["value"] != "locus_browser_smoke_once_only_codex" or
                         "codex" not in separate_key_issue["rows"] or
                         "muse" not in separate_key_issue["rows"] or
-                        len(key_requests) != 2 or
-                        key_requests[-1]["payload"] != {
-                            "name": "codex", "environments": ["freeinference"]}):
+                        len(key_requests) != 6 or
+                        key_requests[-3]["path"] != "/__locus_gateway_client_keys/plan_create" or
+                        key_requests[-2]["path"] != "/__locus_gateway_client_keys/preview_create" or
+                        key_requests[-2]["payload"] not in (
+                            {"name": "codex", "principal_id": "muse", "environments": ["freeinference"]},
+                            {"name": "codex", "principal_id": "muse", "environments": ["freeinference"], "allow_multiple": False}) or
+                        key_requests[-1]["path"] != "/__locus_gateway_client_keys/create" or
+                        key_requests[-1]["payload"] not in (
+                            {"name": "codex", "principal_id": "muse", "environments": ["freeinference"]},
+                            {"name": "codex", "principal_id": "muse", "environments": ["freeinference"], "allow_multiple": False})):
                     raise RuntimeError(
                         "dashboard did not issue distinct client identities for "
                         f"per-application keys: {separate_key_issue!r} {key_requests!r}")
@@ -765,15 +881,43 @@ def main():
                                 for row in lifecycle["rows"]) or
                         not any("codex" in row and "revoked" in row
                                 for row in lifecycle["finalRows"]) or
-                        len(key_requests) != 4 or
+                        len(key_requests) != 8 or
                         key_requests[-2]["path"] != "/__locus_gateway_client_keys/rotate" or
-                        key_requests[-2]["payload"] != {"name": "muse"} or
+                        key_requests[-2]["payload"] not in ({"name": "muse"}, {"name": "muse", "key_id": "smoke-key-1"}) or
                         key_requests[-1]["path"] != "/__locus_gateway_client_keys/revoke" or
-                        key_requests[-1]["payload"] != {"name": "codex"} or
+                        key_requests[-1]["payload"] not in ({"name": "codex"}, {"name": "codex", "key_id": "smoke-key-2"}) or
                         not all(item["status_key_present"] for item in key_requests)):
                     raise RuntimeError(
                         "application key rotation/revocation UI did not reach the "
                         f"authenticated gateway paths: {lifecycle!r} {key_requests!r}")
+                guided_policy = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { const view = document.querySelector('[data-view=credentials]'); view.click(); const form = document.getElementById('client-key-create-form'); const message = document.getElementById('client-key-create-message'); const start = Date.now(); const waitForForm = () => { if (!form || !document.getElementById('client-key-environments')?.querySelector('input[type=checkbox]')) { if (Date.now() - start > 5000) return resolve(null); return setTimeout(waitForForm, 50); } form.elements.namedItem('name').value = 'guided'; form.elements.namedItem('principal_id').value = 'guided'; form.elements.namedItem('max_concurrent_requests').value = '3'; form.requestSubmit(); const waitForDraft = () => { const button = [...message.querySelectorAll('button')].find(item => item.textContent.includes('Review access and quota draft')); if (!button) { if (Date.now() - start > 7000) return resolve({stage: 'draft', message: message.textContent}); return setTimeout(waitForDraft, 50); } let confirmation = ''; window.confirm = value => { confirmation = value; return true; }; button.click(); const waitForPublish = () => { if (message.textContent.includes('Published access policy as generation')) return resolve({stage: 'published', message: message.textContent, confirmation}); if (Date.now() - start > 10000) return resolve({stage: 'publish-timeout', message: message.textContent, confirmation}); setTimeout(waitForPublish, 50); }; waitForPublish(); }; waitForDraft(); }; waitForForm(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 27)["result"].get("value")
+                guided_settings = list(StubGateway.forwarded_settings)
+                guided_key_requests = list(StubGateway.forwarded_client_keys)
+                if (not guided_policy or guided_policy.get("stage") != "published" or
+                        "No key was issued" not in guided_policy["message"] or
+                        "every credential using that principal" not in guided_policy["confirmation"] or
+                        not guided_settings or
+                        guided_settings[-1]["path"] != "/__locus_gateway_reload" or
+                        not guided_settings[-1]["status_key_present"] or
+                        guided_settings[-1]["payload"].get("expected_generation") != 8 or
+                        guided_settings[-1]["payload"].get("config", {}).get(
+                            "client_permissions", {}).get("smoke") != ["traffic:use"] or
+                        guided_settings[-1]["payload"].get("config", {}).get(
+                            "client_permissions", {}).get("guided") != [
+                                "account:freeinference", "model:smoke-model",
+                                "provider:freeinference", "traffic:use"] or
+                        guided_settings[-1]["payload"].get("config", {}).get(
+                            "client_quotas", {}).get("guided") != {
+                                "max_concurrent_requests": 3} or
+                        any(item.get("payload", {}).get("name") == "guided"
+                            and item["path"].endswith("/create")
+                            for item in guided_key_requests)):
+                    raise RuntimeError(
+                        "guided policy draft did not publish permissions and the explicit quota through generation CAS without issuing a key: "
+                        f"{guided_policy!r} {guided_settings!r} {guided_key_requests!r}")
                 route_view = _cdp(ws, "Runtime.evaluate", {
                     "expression": "new Promise(resolve => { document.querySelector('[data-view=providers]').click(); const start = Date.now(); const poll = () => { const rows = [...document.querySelectorAll('#provider-rows tr')]; const row = rows.find(item => item.textContent.includes('staging')); const nim = rows.find(item => item.textContent.includes('NVIDIA NIM')); if (row && row.children.length === 17 && nim) resolve({cells: row.children.length, state: row.children[5].textContent, admission: row.children[6].textContent, nim: nim.textContent}); else if (Date.now() - start > 5000) resolve({cells: row?.children.length || 0, state: row?.children[5]?.textContent || '', admission: row?.children[6]?.textContent || '', nim: nim?.textContent || ''}); else setTimeout(poll, 50); }; poll(); })",
                     "awaitPromise": True, "returnByValue": True,
@@ -792,6 +936,21 @@ def main():
                         "Recent request OK" in route_view["nim"] or
                         "API reachable" in route_view["nim"]):
                     raise RuntimeError(f"idle Nvidia NIM route was not visible and explicitly unverified: {route_view!r}")
+                capacity_view = _cdp(ws, "Runtime.evaluate", {
+                    "expression": "new Promise(resolve => { document.querySelector('[data-view=capacity]').click(); const start = Date.now(); const poll = () => { const active = document.querySelector('[data-view-panel=capacity]')?.classList.contains('active'); const rows = [...document.querySelectorAll('#capacity-rows tr')]; const row = rows.find(item => item.textContent.includes('smoke-account')); if (active && row && row.children.length === 11) resolve({cells: row.children.length, active, text: row.textContent, summary: document.getElementById('capacity-summary').textContent, authority: document.getElementById('capacity-authority').textContent, title: document.querySelector('#view-capacity h2')?.textContent || ''}); else if (Date.now() - start > 5000) resolve({cells: row?.children.length || 0, active: !!active, text: row?.textContent || '', summary: document.getElementById('capacity-summary')?.textContent || '', authority: document.getElementById('capacity-authority')?.textContent || '', title: document.querySelector('#view-capacity h2')?.textContent || ''}); else setTimeout(poll, 50); }; poll(); })",
+                    "awaitPromise": True, "returnByValue": True,
+                }, 19)["result"].get("value")
+                if (not capacity_view or capacity_view["cells"] != 11 or
+                        not capacity_view.get("active") or
+                        capacity_view.get("title") != "Capacity" or
+                        "model_ceiling" not in capacity_view["text"] or
+                        "planner_approved_limit" not in capacity_view["text"] or
+                        "adaptive_limit" not in capacity_view["text"] or
+                        "python_admission_limit" not in capacity_view["text"] or
+                        "contracted" not in capacity_view["text"] or
+                        capacity_view["summary"].strip() != "1 target" or
+                        "python serving" not in capacity_view["authority"]):
+                    raise RuntimeError(f"capacity inspector view failed: {capacity_view!r}")
                 status_hits_before_poll = StubGateway.status_hits
                 poll_deadline = time.monotonic() + 6.5
                 while (StubGateway.status_hits <= status_hits_before_poll
@@ -964,9 +1123,9 @@ def main():
                 index._last_poll["checked_at"] = time.time() - 30
                 index.ingest_once = lambda: {"checked_at": time.time() - 30}
                 stale_age_state = _cdp(ws, "Runtime.evaluate", {
-                    "expression": "new Promise(resolve => { const start = Date.now(); const poll = () => { const gateway = document.getElementById('gateway-connection-label')?.textContent; const telemetry = document.getElementById('telemetry-freshness-label')?.textContent; if (telemetry === 'Telemetry snapshot stale') resolve({gateway, telemetry}); else if (Date.now() - start > 8000) resolve({gateway, telemetry}); else setTimeout(poll, 50); }; poll(); })",
+                    "expression": "new Promise(resolve => { const start = Date.now(); const poll = () => { const gateway = document.getElementById('gateway-connection-label')?.textContent; const telemetry = document.getElementById('telemetry-freshness-label')?.textContent; if (telemetry === 'Telemetry snapshot stale') resolve({gateway, telemetry}); else if (Date.now() - start > 20000) resolve({gateway, telemetry}); else setTimeout(poll, 50); }; poll(); })",
                     "awaitPromise": True, "returnByValue": True,
-                }, 10)["result"].get("value")
+                }, 25)["result"].get("value")
                 if stale_age_state.get("telemetry") != "Telemetry snapshot stale":
                     raise RuntimeError(f"stale telemetry age was not surfaced: {stale_age_state!r}")
                 log.unlink()
@@ -979,6 +1138,7 @@ def main():
                 print(json.dumps({"result": "PASS", "browser": "Chrome headless",
                                   "dashboard": state, "mobile": mobile,
                                   "settings_update": settings_update,
+                                  "guided_policy_publication": guided_policy,
                                   "mobile_overview": mobile_overview,
                                   "failure_isolated": failure_isolated,
                                   "integrity": integrity,

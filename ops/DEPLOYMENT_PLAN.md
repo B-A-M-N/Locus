@@ -106,16 +106,20 @@ endpoint still gated (401/403) without the status credential.
    receipt's `deployed_commit` and `release_id` MUST match the staged
    `release_manifest.json`; a receipt reporting `unknown` for either means
    the release was staged incorrectly and the gate has failed.
-4. Require health 200, liveness healthy, and readiness 200 with actual named
-   dispatchable routes and available admission snapshots. Check authenticated
-   status for expected limits and route state. Run only request-free status
-   probes until this gate passes.
-5. Require `python3 ops/probe_production_state.py` to report `verdict=HEALTHY`
-   (exit 0). The probe is read-only: it GETs only liveness and readiness and
-   compares the running release identity against the current source. Any
-   other verdict fails the gate — `STALE_RELEASE` in particular means the
-   running release is not the qualified candidate.
-6. Resume admissions. Observe content-free route evidence and terminal
+4. With admissions paused, verify liveness, the authenticated receipt against
+   the manifest, complete runtime publication, expected named routes and limits,
+   and confirmed admission drain. Run only request-free status probes. Serving
+   readiness is not expected while admissions are paused.
+5. Resume admissions only after the paused-start gate passes. Require the
+   production-state probe to report `verdict=HEALTHY` (exit 0)
+   in strict mode, with `--status-key-file` and
+   `--expected-manifest <release>/release_manifest.json`. Strict mode requires
+   authenticated release identity matching the approved manifest. The probe
+   is read-only and sends no inference traffic. Any other verdict fails the
+   gate. The compatibility mode without `--strict` is for observation only;
+   it cannot qualify a deployment identity. If the post-resume gate fails,
+   immediately pause admissions and follow the restoration procedure.
+6. Observe content-free route evidence and terminal
    outcomes for the first operator-approved bounded workload. Confirm no
    unexpected route, credential, or readiness failures before closing the
    window.
@@ -125,7 +129,8 @@ endpoint still gated (401/403) without the status credential.
 - One service PID owns the listener and reports the qualified release identity.
 - Health and liveness are healthy; readiness is 200 and lists expected
   dispatchable routes by name.
-- The production-state probe reports `HEALTHY`.
+- The strict production-state probe reports `HEALTHY` with identity matching
+  the staged manifest and readiness `ready == true`.
 - Effective sanitized runtime configuration matches the reviewed identity,
   routing, credential/account isolation, and capacity profile.
 - Admission drains cleanly; control-socket pause/resume works; request evidence

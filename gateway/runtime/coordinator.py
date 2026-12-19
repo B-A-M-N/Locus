@@ -32,7 +32,6 @@ class RequestCoordinator(
         "admission_controllers",
         "admission_controller",
         "principal_resolver",
-        "credential_manager",
         "model_router",
         "provider_adapter",
         "environment_adapters",
@@ -46,5 +45,13 @@ class RequestCoordinator(
     )
 
 
-    def __init__(self, handler: Any):
+    def __init__(self, handler: Any, *, application: Any = None):
+        if (application is not None
+                and getattr(application, "runtime", None) is None):
+            raise RuntimeError(
+                "serving gateway application has no initialized runtime")
         self.handler = handler
+        # Production HTTP callers pass the immutable application reference
+        # from their server. Directly constructed fixture coordinators may
+        # omit it and use the legacy adoption path during migration.
+        self.application = application

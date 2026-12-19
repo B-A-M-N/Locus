@@ -43,9 +43,12 @@ class SharedAdmissionLifecycleMixin:
                      for table, key in dimensions if key]
             gateway_active = self._gateway_active
             logical_active = self._logical_active
+            background_active = getattr(self, "_background_active", 0)
             anomalies = self.accounting_anomalies
             try:
                 self._gateway_active = max(0, self._gateway_active - 1)
+                if getattr(reservation, "is_background", False):
+                    self._background_active = max(0, getattr(self, "_background_active", 0) - 1)
                 for table, key, _, _ in prior:
                     count = table.get(key, 0)
                     if count > 1:
@@ -58,14 +61,32 @@ class SharedAdmissionLifecycleMixin:
                         self.accounting_anomalies += 1
                 self._logical_active = max(0, self._logical_active - 1)
             except Exception:
-                for table, key, existed, value in prior:
-                    if existed:
-                        table[key] = value
-                    else:
-                        table.pop(key, None)
-                self._gateway_active = gateway_active
-                self._logical_active = logical_active
-                self.accounting_anomalies = anomalies
+                # The rollback must not itself fail. An exception here
+                # would leave the hierarchy PARTIALLY released -- the
+                # gateway-wide slot freed while the dimension counters
+                # stay held -- which both leaks capacity and
+                # under-counts the gateway-wide ceiling, so the next
+                # request is admitted past the configured limit. Each
+                # restore is guarded on its own, and the scalar restore
+                # always runs.
+                failed_restores = 0
+                try:
+                    for table, key, existed, value in prior:
+                        try:
+                            if existed:
+                                table[key] = value
+                            else:
+                                table.pop(key, None)
+                        except Exception:
+                            failed_restores += 1
+                finally:
+                    self._gateway_active = gateway_active
+                    self._logical_active = logical_active
+                    self._background_active = background_active
+                    # A restore that could not be applied is an
+                    # accounting divergence: report it rather than
+                    # letting it pass silently.
+                    self.accounting_anomalies = anomalies + failed_restores
                 raise
             # This is the commit marker consumed by the controller when
             # handling a post-commit notification exception.
@@ -157,12 +178,30 @@ class SharedAdmissionLifecycleMixin:
     def snapshot(self) -> Dict[str, Any]:
         """Diagnostic snapshot; the gateway-wide figure here is authoritative."""
         with self._lock:
+            configured_provider_names = set(self.config.provider_limits or {})
+            configured_provider_names.update(self._active_by_provider)
+            provider_capacity = {}
+            for name in configured_provider_names:
+                key = self._provider_key(name)
+                configured = self._provider_limit_locked(key)
+                effective = min(
+                    max(1, int(self.config.max_concurrent_global)),
+                    configured if configured > 0 else max(1, int(self.config.max_concurrent_global)),
+                )
+                active = int(self._active_by_provider.get(key, 0) or 0)
+                provider_capacity[str(name)] = {
+                    "configured_limit": configured or None,
+                    "effective_limit": effective,
+                    "active": active,
+                    "remaining": max(0, effective - active),
+                }
             return {
                 "gateway_wide": {
                     "active": self._gateway_active,
                     "limit": self.config.max_concurrent_global,
                 },
                 "active_by_provider": dict(self._active_by_provider),
+                "provider_capacity": provider_capacity,
                 "active_by_client": dict(self._active_by_client),
                 "active_by_account": dict(self._active_by_account),
                 "active_by_model": dict(self._active_by_model),
@@ -215,7 +254,7 @@ class SharedAdmissionLifecycleMixin:
                     "max_tracked_accounts": MAX_BUDGET_TRACKED_ACCOUNTS,
                     "max_tracked_models": MAX_BUDGET_TRACKED_MODELS,
                     "max_client_key_length": MAX_BUDGET_CLIENT_KEY_LENGTH,
-                    "provider_limits_effective": dict(
+                    "provider_limits_configured": dict(
                         self.config.provider_limits or {}),
                     "client_quotas": dict(
                         self.config.client_quotas or {}),
@@ -229,14 +268,3 @@ class SharedAdmissionLifecycleMixin:
         """Current gateway-wide concurrent reservations (lock-protected read)."""
         with self._lock:
             return self._gateway_active
-
-    @property
-    def physical_attempts_total(self) -> int:
-        with self._lock:
-            return self._physical_attempts_total
-
-    @property
-    def logical_requests_total(self) -> int:
-        with self._lock:
-            return self._logical_requests_total
-

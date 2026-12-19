@@ -21,17 +21,197 @@ runbook is its executable form.
 | Live PID | verify with `systemctl --user show fi-gateway.service -p MainPID` immediately before acting; the value changes when the host reboots or the unit restarts |
 | Active release | capture live: `systemctl --user show fi-gateway.service -p ExecStart,ExecMainPID` plus the authenticated startup receipt (release path/ID, source commit, code identity, PID, exact route inventory, sanitized config). Historical releases named in this document are not authoritative. |
 | Active release state | record live liveness/readiness, admission state, and runtime publication; reject the cutover on any mismatch with the checkpoint route inventory |
-| Candidate | `/home/bamn/.local/share/locus/releases/locus-rc-664880990b8a` (`locus-rc-664880990b8a`, source `f30ac82…`) |
-| Rollback target (known-good) | `/home/bamn/.local/share/locus/releases/locus-rc-58265f1d7deb` — the currently healthy release; isolated readiness PASS at preflight. Never roll back to `e41b70da…` (historically defective, readiness 503, no release manifest). |
+| Candidate | Derive from the current qualification report and newly staged release manifest. |
+| Rollback target | Derive from the authenticated live deployment receipt and active unit `ExecStart`; qualify its manifest and isolated readiness before recording it. |
 | Dashboard unit | `locus-dashboard.service`, `127.0.0.1:18800`, ExecStart must name the same candidate release venv as the gateway after cutover |
 | Candidate source | the commit recorded in the qualification report for the candidate you are activating |
 | Candidate release directory | the path you pass to `ops/stage_release.py --out` |
 | Operator credential sources | systemd `LoadCredential=` files; unchanged by this runbook |
 
-The rollback target is the currently healthy release (`locus-rc-58265f1d7deb`),
-which passed isolated readiness at preflight and is readiness-qualified. The
-historically defective `e41b70da…` release (readiness 503, no release
-manifest) is NOT a restoration target and must never be selected automatically.
+Do not select a rollback release by a historical name or path. The release
+currently running is only a rollback candidate after its authenticated
+receipt, unit command, manifest, and isolated readiness have been checked.
+If any identity is missing or disagrees, stop before changing either unit.
+
+## 0a. Go-authoritative sidecar (only when `LOCUS_CAPACITY_MODE=go`)
+
+Go-authoritative serving adds a durable sidecar (`concurrencyd`) that
+owns the physical concurrency ceiling. The sidecar is NOT optional
+infrastructure: without it the gateway's Go-mode readiness is 503.
+
+| Item | Value |
+|---|---|
+| Sidecar unit | `locus-concurrencyd.service` (system unit) |
+| Broker unit | `locus-operator-broker.service` (system unit) |
+| Release location | `/usr/local/share/locus/current` — a versioned release, NOT a private user's home directory |
+| Broker runtime directory | `/run/locus-operator-broker` — owned by the broker, never shared with the sidecar |
+| Durable state directory | `/var/lib/locus-concurrency` (mode 0700) — holds the WAL, the initialization marker, and the writer lock |
+| Socket | `/run/locus-concurrency/concurrency.sock` |
+| Operator socket | `/run/locus-concurrency/operator.sock` |
+| Broker socket | `/run/locus-operator-broker/broker.sock` (mode 0660, access group) |
+| Gateway operator identity mode | `LOCUS_OPERATOR_IDENTITY_MODE=split_identity` |
+| Startup mode | `--durable --state-dir ... --ledger-path ...` |
+
+The release location is NOT optional. The sidecar and the broker run
+under their own service accounts, and a service account cannot TRAVERSE
+a private user's home directory (typically 0750, owned by that user).
+A unit that runs out of one fails to reach its own code, so the
+deployment looks configured while nothing is running. Install the
+release first:
+
+```
+ops/install_locus_release.sh --unit
+```
+
+The installer stages a complete release, verifies it against a manifest
+of its own digests (including the sidecar binary), publishes it under a
+content-addressed release id, and activates it through an atomic
+symlink swap. The active release is never modified in place, and every
+previous release is preserved for rollback.
+
+The sidecar binary is part of the release, always: it is built from the
+source tree or supplied with `--binary`, and its digest is part of the
+release id. There is no source-only activation mode, so a release can
+never be activated without its executable. The release id is the
+STAGED BUNDLE's digest, so it covers the actual binary bytes: two
+builds of identical source that produce different executables are two
+different releases.
+
+Migrating from a LEGACY fixed-binary installation (a real executable
+at `/usr/local/bin/concurrencyd` and no `current` release yet) is a
+distinct case: the legacy executable is captured and preserved, the
+new release is activated first, and the link is installed last, so an
+interruption never leaves a dangling link.
+
+The broker's peer authorization is stated explicitly in
+`LOCUS_OPERATOR_BROKER_ALLOWED_UIDS`. The broker's socket is
+group-accessible, so the allow-list is what states WHO may invoke the
+broker's operator mutations; the shipped entrypoint refuses to start
+without it.
+
+The gateway itself must also declare `LOCUS_OPERATOR_IDENTITY_MODE=split_identity`
+in its effective environment. Without that setting, the gateway refuses to
+assume single-identity direct publication even if no socket paths are
+visible. Verify the effective gateway environment through its unit or
+environment file before activation; `locus doctor` reports the resolved mode.
+
+The broker's ACCESS GROUP is `LOCUS_OPERATOR_BROKER_GROUP`. It ships
+EMPTY in the unit, and the entrypoint resolves the named access group
+(`locus-gateway`) itself. The unit deliberately does not hard-code the
+name: a value the entrypoint cannot parse would make the shipped
+configuration refuse to start, and two places naming the same group is
+two places to disagree.
+
+A drop-in MAY override it with a numeric GID or a group NAME:
+
+```
+systemctl edit locus-operator-broker
+```
+
+```
+[Service]
+Environment=LOCUS_OPERATOR_BROKER_GROUP=<numeric gid or group name>
+```
+
+Either form resolves through the host's group database. A group that
+does not exist on the host is FATAL: the broker refuses to start rather
+than binding a socket under an access policy it could not resolve.
+
+### The four required identity settings
+
+The authority plane's identities are NUMERIC and are NOT discoverable from
+the shipped units, so they must be supplied per host. Four settings are
+required, and a deployment that omits any one of them fails closed:
+
+| Setting | Unit | Value | Consequence when unset |
+|---|---|---|---|
+| `LOCUS_SOCKET_GID` | `locus-concurrencyd.service` | the `locus-gateway` gid | the socket stays owner-only and the gateway cannot reach it |
+| `LOCUS_WORKER_UIDS` | `locus-concurrencyd.service` | the `locus-gateway` uid | no worker identity is authorized |
+| `LOCUS_OPERATOR_UIDS` | `locus-concurrencyd.service` | the `locus-operator` uid | no operator identity is authorized |
+| `LOCUS_OPERATOR_BROKER_ALLOWED_UIDS` | `locus-operator-broker.service` | the `locus-gateway` uid | the broker refuses to start |
+
+The broker's setting is the FOURTH: it states which peers may invoke the
+broker's operator mutations, and it is required because the broker's socket
+is group-accessible. Without it, "can connect" would silently mean "may
+drain the sidecar and replace the capacity policy".
+
+Supply them through a drop-in on each unit, keeping the shipped units
+unchanged:
+
+```
+systemctl edit locus-concurrencyd
+```
+
+```
+[Service]
+Environment=LOCUS_SOCKET_GID=<locus-gateway gid>
+Environment=LOCUS_WORKER_UIDS=<locus-gateway uid>
+Environment=LOCUS_OPERATOR_UIDS=<locus-operator uid>
+```
+
+```
+systemctl edit locus-operator-broker
+```
+
+```
+[Service]
+Environment=LOCUS_OPERATOR_BROKER_ALLOWED_UIDS=<locus-gateway uid>
+```
+
+Read the deployed ids from the provisioned accounts rather than assuming
+them:
+
+```
+id -u locus-gateway
+id -g locus-gateway
+id -u locus-operator
+```
+
+The broker's startup also REQUIRES its cross-process startup lock: an
+unavailable lock -- a lock file that cannot be opened, or a bounded-wait
+acquisition timeout -- refuses the startup before the broker's socket is
+bound. That lock is what serializes two cooperating brokers onto one socket
+path, so a broker that cannot take it must not start.
+
+The access group is configured once for the whole authority plane:
+`LOCUS_OPERATOR_BROKER_GROUP` names the group that may REACH the
+broker's socket (the same group the sidecar's sockets use), and the
+broker refuses to start when it cannot resolve one.
+
+Each service manages its OWN runtime directory. `/run/locus-concurrency`
+belongs to `locus-concurrencyd`, and `/run/locus-operator-broker`
+belongs to `locus-operator`. systemd recursively chowns a runtime
+directory to its unit's `User=`/`Group=`, so two units managing one
+directory under different users would fight over its ownership and
+could leave the sidecar's sockets unreachable. The broker still
+reaches the sidecar's sockets: they live in the sidecar's directory,
+which the broker's group can traverse.
+
+The durable startup contract (fail-closed, enforced by the daemon):
+
+| Scenario | Required behavior |
+|---|---|
+| First installation | Initialize durable state intentionally (the daemon writes and fsyncs the initialization marker) |
+| Normal restart | Replay the existing WAL; outstanding reservations are retained and the recovery gate blocks new grants until an authenticated worker reconciles |
+| SIGKILL during active work | Retain outstanding reservations (the WAL is fsync'd per commit) |
+| Expected ledger missing | Refuse production startup — the daemon must not mint a fresh authority over lost history |
+| Expected ledger empty | Refuse production startup, for the same reason |
+| Corrupt committed ledger | Refuse startup (the existing hard failure on corruption is preserved) |
+| Second daemon on the same ledger | Refuse — the exclusive writer lock is held for the first process's lifetime |
+| Unprivileged state directory | Refuse — the state directory must be private (0700) and owned by the daemon's UID |
+| Symlinked state or ledger path | Refuse — a substituted path could redirect durable state |
+| Sidecar unavailable | Gateway Go-mode readiness 503 (`go_authority_unavailable`) |
+
+Startup establishes that the sidecar is listening AND that its recovered
+policy/state is valid. A running process is NOT readiness: the gateway
+verifies the sidecar's installed policy revision/fingerprint, its
+recovery gate, and its drain state.
+
+Worker and operator identities are SEPARATE and both explicit
+(`--worker-uids`, `--operator-uids`): a worker may hold reservations and
+read state; only an operator may mutate policy or reconcile. A worker
+without the operator role has no policy-mutation or recovery
+administrative authority.
 
 ## 1. Pre-cutover verification (no live traffic, safe to run)
 
@@ -81,9 +261,60 @@ Record the staged identity for the cutover comparison:
 cat /home/bamn/.local/share/locus/releases/<release-id>/release_manifest.json
 ```
 
+Staging runs both venv entry points with `--help`, confirms that `gateway`
+imports from the candidate venv, and records `console_scripts_verified` in the
+manifest. A source-only `--skip-venv` stage is not eligible for global CLI
+promotion.
+
+After gateway and dashboard cutover, collect fresh authenticated gateway
+status, dashboard response identity, and both active unit `ExecStart` values.
+Only then promote the global `locus` link. Supply a sanitized evidence JSON:
+
+```json
+{
+  "gateway": {"release_id": "<candidate-id>", "readiness_status": 200,
+               "publication_complete": true},
+  "dashboard": {"release_id": "<candidate-id>"},
+  "units": {"gateway_exec_start": "<candidate release command>",
+            "dashboard_exec_start": "<candidate release command>"}
+}
+```
+
+The gateway release ID must come from authenticated status and the dashboard
+ID from the live dashboard response headers. Do not construct evidence from
+the manifest alone. Promotion writes a private transaction record and uses an
+atomic symlink replacement; if promotion fails it restores the previous link.
+
+```
+python3 ops/deployment_recovery.py promote-cli-link \
+  --release-root /home/bamn/.local/share/locus/releases/<release-id> \
+  --evidence /path/to/fresh-release-evidence.json \
+  --link /home/bamn/.local/bin/locus \
+  --transaction /home/bamn/.local/state/locus/cli-promotion.json
+```
+
+To roll back the CLI link, the transaction command restores the exact old link
+only if the global link still points at the promoted candidate:
+
+```
+python3 ops/deployment_recovery.py restore-cli-link \
+  --transaction /home/bamn/.local/state/locus/cli-promotion.json
+```
+
+After promotion, run `locus status` and confirm the CLI, gateway, and dashboard
+release IDs agree. Status warns when any identity is unknown or skewed.
+
 ## 2. Pre-cutover backup
 
-Record the current state so restoration is exact:
+Record the authenticated gateway receipt and the exact active unit commands
+before choosing the rollback root. The receipt's `release_id`, `deployed_commit`,
+`code_identity`, and PID must agree with the active gateway `ExecStart` root.
+The dashboard `ExecStart` root and its response identity must agree as well.
+Only after that comparison, set `ROLLBACK_RELEASE` to the verified root and
+derive it from the observations; do not copy values from a previous runbook
+execution.
+
+Back up the live unit configuration and save fresh authenticated evidence:
 
 ```
 systemctl --user status fi-gateway.service --no-pager
@@ -93,17 +324,33 @@ cp -a /home/bamn/.config/systemd/user/fi-gateway.service.d \
       /home/bamn/.config/systemd/user/fi-gateway.service.d.backup
 cp -a /home/bamn/.config/systemd/user/locus-dashboard.service \
       /home/bamn/.config/systemd/user/locus-dashboard.service.backup
-cp -a /home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8/deployment_receipt.json \
-      /home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8/deployment_receipt.json.backup
+mkdir -p ~/.local/state/locus/deployment-evidence
+<active-release-venv>/bin/locus status --json \
+  > ~/.local/state/locus/deployment-evidence/pre-cutover-status.json
+systemctl --user show fi-gateway.service -p ExecStart,ExecMainPID \
+  > ~/.local/state/locus/deployment-evidence/pre-cutover-gateway-unit.txt
+systemctl --user show locus-dashboard.service -p ExecStart,ExecMainPID \
+  > ~/.local/state/locus/deployment-evidence/pre-cutover-dashboard-unit.txt
 ```
 
 Do NOT delete or modify the rollback release directory. Do not copy
 credential values into the backup; record paths, ownership and mode only.
 
-Confirm the rollback is intact and startable before changing the unit target:
+Confirm the recorded rollback candidate is intact and startable before changing
+the unit target:
 
 ```
-ls -la /home/bamn/.local/share/locus/releases/e41b70da298f7098768b413f24343fe386ec65e8/venv/bin/python
+test -x "$ROLLBACK_RELEASE/venv/bin/python"
+test -x "$ROLLBACK_RELEASE/venv/bin/locus"
+test -x "$ROLLBACK_RELEASE/venv/bin/locus-dashboard"
+test -f "$ROLLBACK_RELEASE/release_manifest.json"
+python3 - "$ROLLBACK_RELEASE/release_manifest.json" <<'PY'
+import json, pathlib, sys
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert manifest.get("release_id")
+assert manifest.get("console_scripts_verified") is True
+assert {"locus", "locus-dashboard"}.issubset(set(manifest.get("console_scripts", [])))
+PY
 ```
 
 ## 3. Drain
@@ -290,19 +537,93 @@ The paused-start check passes only when all of these hold:
 
 Do not resume or send an inference request until this check passes.
 
-## 6. Resume and serving readiness
+When it passes, record the verified paused start in the transaction with the
+candidate's ACTUAL PID and runtime generation (identical route list as
+before):
+
+```
+python3 ops/deployment_recovery.py checkpoint \
+  --path ~/.local/state/locus/deployment-transaction.json \
+  --stage paused_verified --previous-pid <pid> \
+  --previous-executable <absolute-python-path> \
+  --previous-release-id <release-id> \
+  --candidate-release-id <candidate-release-id> \
+  --candidate-pid <candidate-pid> --runtime-generation <generation> \
+  --expected-route <route-from-authenticated-status> \
+  --expected-route <route-from-authenticated-status>
+```
+
+## 5a. Authorize activation
+
+Resume only after the candidate is confirmed against its APPROVED release
+manifest. The `activation_authorized` checkpoint fails closed unless the
+manifest's `release_id` matches the candidate; it records the approval state
+and manifest path in the transaction:
+
+```
+python3 ops/deployment_recovery.py checkpoint \
+  --path ~/.local/state/locus/deployment-transaction.json \
+  --stage activation_authorized \
+  --approved-manifest <release-root>/release_manifest.json \
+  --previous-pid <pid> --previous-executable <absolute-python-path> \
+  --previous-release-id <release-id> \
+  --candidate-release-id <candidate-release-id> \
+  --expected-route <route-from-authenticated-status> ...
+```
+
+Stages never move backwards, and the transaction cannot record `complete`
+until serving has been verified against fresh live evidence. If activation
+is interrupted, the transaction records a persistent `recovery_action` and
+drives the readiness probe's `deployment_activation_pending` attribution
+(durable alerts land in `~/.local/state/locus/readiness-alerts.jsonl` once
+the pending activation exceeds its window); recover with `recover-previous`
+or complete the activation deliberately — never silently abandon it.
+
+## 6. Resume and serving verification
 
 ```
 /home/bamn/.local/share/locus/releases/<release-id>/venv/bin/locus resume
+python3 ops/deployment_recovery.py verify-activation \
+  --transaction ~/.local/state/locus/deployment-transaction.json --apply
 python3 ops/probe_production_state.py --status-key-file <protected-status-key-file>
 ```
 
+`verify-activation --apply` reads fresh systemd and authenticated-control
+evidence and advances the transaction to `serving_verified` ONLY when the
+exact candidate process is running, every expected route accepts admission,
+and global admission is open. It never resumes traffic itself; a blocked
+verification keeps traffic paused and records the recovery action. After
+serving is verified, close the transaction:
+
+```
+python3 ops/deployment_recovery.py checkpoint \
+  --path ~/.local/state/locus/deployment-transaction.json \
+  --stage complete \
+  --previous-pid <pid> --previous-executable <absolute-python-path> \
+  --previous-release-id <release-id> \
+  --candidate-release-id <candidate-release-id> \
+  --candidate-pid <candidate-pid> --runtime-generation <generation> \
+  --expected-route <route-from-authenticated-status> ...
+```
+
 The read-only production probe sends no inference traffic and reports
-`HEALTHY` only when liveness, readiness, admission, publication, and available
-release identity agree. Read the status key from a protected file so its value
-does not enter shell history or process arguments. After resume, readiness
-must return HTTP 200 with `admission.state == "ready"`, no unavailable routes,
-and environment names. If the probe is not `HEALTHY`, pause and follow rollback.
+`HEALTHY` only when liveness, readiness, admission, and publication agree
+(and any available release identity matches the source). Read the status key from a protected file so its value
+does not enter shell history or process arguments. For deployment qualification,
+also require an authenticated receipt matching the staged release manifest:
+
+```
+python3 ops/probe_production_state.py --strict \
+  --status-key-file <protected-status-key-file> \
+  --expected-manifest <release-root>/release_manifest.json
+```
+
+Strict mode requires a nonempty release ID, commit, and code identity matching
+that manifest. Readiness must be HTTP 200 with `ready == true`,
+`admission.state == "ready"`, no unavailable routes, and environment names.
+If the strict probe is not `HEALTHY`, pause and follow rollback. Compatibility
+mode without `--strict` remains available for observation but is not a
+deployment qualification result.
 
 Only after serving readiness passes, observe content-free route evidence and terminal outcomes for the first
 operator-approved bounded workload. Confirm no startup, route-publication,
@@ -319,7 +640,7 @@ previous release after the gateway cutover.
    gateway URL, bind address, and port unchanged:
 
 ```
-ExecStart=/home/bamn/.local/share/locus/releases/locus-rc-664880990b8a/venv/bin/locus-dashboard --gateway http://127.0.0.1:18769 --bind 127.0.0.1 --port 18800
+ExecStart=<candidate-release-root>/venv/bin/locus-dashboard --gateway http://127.0.0.1:18769 --bind 127.0.0.1 --port 18800
 ```
 
 2. Reload and restart the dashboard unit, then verify all of the following
@@ -370,9 +691,10 @@ If any gate in step 5 or 6 fails, or the bounded observation in step 6 shows a
 new failure:
 
 The rollback target is the known-good healthy release
-`locus-rc-58265f1d7deb` (isolated readiness PASS at preflight). It supports
+the previously verified `$ROLLBACK_RELEASE` (isolated readiness PASS at
+preflight). It supports
 `LOCUS_START_PAUSED` and the current control-path CLI. Never roll back to
-the historically defective `e41b70da…` release.
+any release whose identity or isolated readiness is unverified.
 
 ```
 rm -f /home/bamn/.config/systemd/user/fi-gateway.service.d/30-candidate.conf
@@ -385,7 +707,7 @@ cp -a /home/bamn/.config/systemd/user/locus-dashboard.service.backup \
 systemctl --user daemon-reload
 systemctl --user restart fi-gateway.service
 systemctl --user restart locus-dashboard.service
-/home/bamn/.local/share/locus/releases/locus-rc-58265f1d7deb/venv/bin/locus pause
+"$ROLLBACK_RELEASE/venv/bin/locus" pause
 ```
 
 Verify the restored state:
@@ -424,9 +746,9 @@ reactivating traffic.
 
 ## Periodic readiness observation
 
-After confirming the status secret is at
-`/home/bamn/.fi-gateway/status_secret`, the operator can install the provided
-read-only user timer:
+The launcher stores the status secret at
+`/home/bamn/.local/state/locus/status_secret`. The operator can install the
+provided read-only user timer:
 
 ```
 install -m 0644 ops/systemd/locus-readiness-probe.service ~/.config/systemd/user/

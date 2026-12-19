@@ -1,12 +1,14 @@
 """Finalize streamed upstream responses with bounded incremental pumping."""
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Iterable, Optional, Tuple
 
 from gateway.providers.attempt_result import AttemptResult
 from gateway.providers.base import (
     ProviderError, ProviderErrorKind, ProviderResponse, ProviderTarget,
     ProviderUsage, StreamEvent, StreamEventKind, StreamFrameTooLarge,
+    UsageProvenance,
 )
 from gateway.providers.response_io import MAX_RETAINED_STREAM_BYTES
 from gateway.providers.stream_pump import (
@@ -124,6 +126,62 @@ class _IncrementalLegacyVerdict:
             self._dead = True
 
 
+def _merge_stream_usage(previous: Optional[ProviderUsage],
+                        current: ProviderUsage) -> ProviderUsage:
+    """Accumulate partial usage events without losing reported evidence.
+
+    Some protocols publish input counts early and output/billing at the
+    terminal usage event. Later reported values win; an estimated or absent
+    field cannot erase an earlier reported value.
+    """
+    if previous is None:
+        return current
+
+    def token(name: str):
+        latest = getattr(current, name, None)
+        earlier = getattr(previous, name, None)
+        if (latest is not None
+                and latest.provenance is UsageProvenance.REPORTED):
+            return latest
+        if (earlier is not None
+                and earlier.provenance is UsageProvenance.REPORTED):
+            return earlier
+        return latest if latest is not None else earlier
+
+    latest_cache = current.cache_telemetry
+    earlier_cache = previous.cache_telemetry
+    cache = (latest_cache if latest_cache.observation_state != "UNKNOWN"
+             or earlier_cache.observation_state == "UNKNOWN"
+             else earlier_cache)
+    return replace(
+        current,
+        input_tokens=token("input_tokens"),
+        output_tokens=token("output_tokens"),
+        cached_input_tokens=token("cached_input_tokens"),
+        cache_read_tokens=token("cache_read_tokens"),
+        cache_write_tokens=token("cache_write_tokens"),
+        cache_telemetry=cache,
+        model=current.model or previous.model,
+        opencode_cost_usd=(current.opencode_cost_usd
+                           if current.opencode_cost_usd is not None
+                           else previous.opencode_cost_usd),
+        opencode_list_cost_usd=(
+            current.opencode_list_cost_usd
+            if current.opencode_list_cost_usd is not None
+            else previous.opencode_list_cost_usd),
+        opencode_billing_source=(current.opencode_billing_source
+                                 or previous.opencode_billing_source),
+        opencode_cost_estimated=(
+            current.opencode_cost_estimated
+            if current.opencode_cost_estimated is not None
+            else previous.opencode_cost_estimated),
+        opencode_allowance_usd=(
+            current.opencode_allowance_usd
+            if current.opencode_allowance_usd is not None
+            else previous.opencode_allowance_usd),
+    )
+
+
 def _legacy_stream_verdict(chunks: Iterable[bytes], endpoint_path: str,
                            max_event_size: int) -> Tuple[bool, bool]:
     """Legacy terminal verdict over collected stream bytes.
@@ -153,6 +211,26 @@ def _legacy_stream_verdict(chunks: Iterable[bytes], endpoint_path: str,
     return completed, failed
 
 
+def _last_event_label(events: Any) -> str:
+    """A content-free label of the LAST interpreted event.
+
+    The classification above runs only when no terminal marker was seen,
+    so the last event's KIND, its incomplete flag and its terminal kind
+    say whether the interpreter stopped on its own end-of-stream verdict
+    or was stopped some other way. Identifiers only, never content.
+    """
+    if not events:
+        return "none"
+    last = events[-1]
+    detail = str(getattr(last, "detail", "") or "")[:60]
+    return "%s/incomplete=%s/kind=%s%s" % (
+        getattr(last.kind, "name", "?"),
+        bool(getattr(last, "incomplete", False)),
+        str(getattr(last, "terminal_kind", "") or "") or "-",
+        ("/" + detail) if detail else "",
+    )
+
+
 def _finish_stream(adapter: Any, target: ProviderTarget,
                    provider_request: ProviderRequest,
                    response: ProviderResponse, execution: Any,
@@ -180,6 +258,11 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
     # only fires when the adapter itself already recognized the end
     # marker.
     raw = response.stream
+    # WHICH reader instance answers the pump's reads: the raw handle's
+    # own type, and the type actually installed as its file object. When
+    # a live stream ends as a clean end, this says whether the falsy
+    # read came from the accounted reader (whose would-block handling is
+    # fixed) or from the stdlib reader underneath it.
     # Pending-visible buffering (P0-02): http.client parses headers
     # through an 8 KiB BufferedReader that opportunistically over-reads
     # body bytes into user space, where a select()-gated pump cannot see
@@ -196,6 +279,13 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
         transport_socket = _transport_socket(raw)
     except Exception:
         transport_socket = None
+    # WHICH reader instance answers the pump's reads: the raw handle's
+    # own type, and the type actually installed as its file object. This
+    # is read AFTER the install, so it names the reader that will really
+    # serve the pump -- the accounted reader (whose would-block handling
+    # is fixed) or the stdlib reader underneath it.
+    read_label = "%s/fp=%s" % (
+        type(raw).__name__, type(getattr(raw, "fp", None)).__name__)
     previous_socket_timeout = None
     first_byte_deadline_armed = False
     first_byte_notified = False
@@ -429,8 +519,8 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
     usage: Optional[ProviderUsage] = None
     error: Optional[ProviderError] = None
     for event in events:
-        if event.usage is not None and usage is None:
-            usage = event.usage
+        if event.usage is not None:
+            usage = _merge_stream_usage(usage, event.usage)
         if event.error is not None and error is None:
             error = event.error
     if events and events[-1].kind.name == "TERMINAL":
@@ -484,7 +574,24 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
                 status=response.status,
             )
     elif terminal_incomplete and error is None:
-        if not expect_terminal:
+        if getattr(response, "deadline_aborted", False):
+            # The GATEWAY ended this stream: the end-to-end request
+            # deadline expired mid-relay and the deadline timer shut the
+            # upstream socket down. A shutdown(SHUT_RD) makes THIS
+            # process's own reads return a clean end of stream, so
+            # without this mark the attempt would classify the gateway's
+            # own abort as a provider truncation -- and a slow (not
+            # broken) provider would be reported as one that ended its
+            # stream without a terminal marker. The attempt still
+            # settles UNCERTAIN: the provider may have executed.
+            error = ProviderError(
+                kind=ProviderErrorKind.UPSTREAM_OUTAGE,
+                message=("the gateway aborted the stream at its "
+                         "end-to-end request deadline (pump=%s, read=%s)"
+                         % (pump_outcome, read_label)),
+                status=response.status,
+            )
+        elif not expect_terminal:
             # Non-streaming body over unknown length: EOF is the
             # terminal signal. A clean pump to EOF is complete even
             # though no SSE terminal marker exists (there is no SSE
@@ -518,13 +625,19 @@ def _finish_stream(adapter: Any, target: ProviderTarget,
             else:
                 error = ProviderError(
                     kind=ProviderErrorKind.PROTOCOL_VIOLATION,
-                    message="stream ended without the provider terminal marker",
+                    message=("stream ended without the provider terminal "
+                             "marker (pump=%s, read=%s, last_event=%s)"
+                             % (pump_outcome, read_label,
+                                _last_event_label(events))),
                     status=response.status,
                 )
         else:
             error = ProviderError(
                 kind=ProviderErrorKind.PROTOCOL_VIOLATION,
-                message="stream ended without the provider terminal marker",
+                message=("stream ended without the provider terminal "
+                         "marker (pump=%s, read=%s, last_event=%s)"
+                         % (pump_outcome, read_label,
+                            _last_event_label(events))),
                 status=response.status,
             )
     # Headers were accepted from the upstream, so the attempt reached the
