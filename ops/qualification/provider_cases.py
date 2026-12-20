@@ -1227,8 +1227,13 @@ def _run_concurrency_case(
     threads = [threading.Thread(target=_worker, args=(i,)) for i in range(probe_count)]
     for t in threads:
         t.start()
+    # One monotonic deadline (finding 08): every worker waits against the
+    # SAME absolute deadline, never a fresh 15s join per thread that could
+    # add up to probe_count x 15s of unobserved waiting.
+    join_deadline = time.monotonic() + 15.0
     for t in threads:
-        t.join(timeout=15.0)
+        remaining = max(0.0, join_deadline - time.monotonic())
+        t.join(timeout=remaining)
 
     if errors:
         for res in reservations:
@@ -1238,6 +1243,7 @@ def _run_concurrency_case(
     observations: list[QualificationObservation] = []
     local_rejections = 0
     succeeded = 0
+    uncertain_count = 0
     for idx, (res, resp) in enumerate(zip(reservations, responses)):
         if resp is None:
             budget.retain_uncertain(res)
@@ -1251,6 +1257,7 @@ def _run_concurrency_case(
         in_tok, out_tok, usage_present = _extract_tokens_with_presence(body, resp.stream_events)
         if resp.uncertain or resp.status_code == 0 or (resp.status_code == 200 and not usage_present):
             budget.retain_uncertain(res)
+            uncertain_count += 1
         else:
             budget.settle(res, actual_input_tokens=in_tok, actual_output_tokens=out_tok)
         if resp.status_code == 200:
@@ -1295,7 +1302,79 @@ def _run_concurrency_case(
                 "local_rejections": local_rejections,
             },
         )
-    ceiling_respected = int(max_observed) <= concurrency_ceiling and (succeeded > 0 or local_rejections > 0)
+    # Missing responses (deadline hit) are UNKNOWN outcomes, never successes:
+    # each is retained as uncertain and suppresses the verified verdict.
+    missing = sum(1 for resp in responses if resp is None)
+    if missing:
+        for res in reservations:
+            budget.retain_uncertain(res)
+        return CapabilityResult(
+            capability="concurrency",
+            status=CapabilityQualification.BLOCKED,
+            observations=tuple(observations),
+            reason=(
+                f"{missing} of {probe_count} concurrency probes produced no "
+                "response before the shared deadline; outcomes are unknown, "
+                "not successes"
+            ),
+            evidence={
+                "ceiling": concurrency_ceiling,
+                "max_observed_active": max_observed,
+                "succeeded": succeeded,
+                "local_rejections": local_rejections,
+                "missing_responses": missing,
+            },
+        )
+    # Retained uncertainty (finding 08): a case whose responses are flagged
+    # uncertain can NEVER return verified. The uncertainty was accepted
+    # above (retain_uncertain); the verdict must reflect it.
+    if uncertain_count:
+        return CapabilityResult(
+            capability="concurrency",
+            status=CapabilityQualification.BLOCKED,
+            observations=tuple(observations),
+            reason=(
+                f"{uncertain_count} of {probe_count} concurrency outcomes "
+                "are uncertain; ambiguity cannot count toward a verified "
+                "ceiling result"
+            ),
+            evidence={
+                "ceiling": concurrency_ceiling,
+                "max_observed_active": max_observed,
+                "succeeded": succeeded,
+                "local_rejections": local_rejections,
+                "uncertain_outcomes": uncertain_count,
+            },
+        )
+    # Overlap evidence (finding 08): a serialized harness completes every
+    # probe at a peak occupancy of 1 — no pressure was ever offered against
+    # the ceiling, so the case cannot verify it. Verification requires the
+    # observed simultaneous occupancy to actually EXCEED 1 (at least two
+    # probes genuinely in flight) AND the ceiling to hold.
+    offered_pressure = int(max_observed) > 1
+    ceiling_respected = (
+        int(max_observed) <= concurrency_ceiling
+        and (succeeded > 0 or local_rejections > 0)
+        and offered_pressure
+    )
+    if not offered_pressure:
+        return CapabilityResult(
+            capability="concurrency",
+            status=CapabilityQualification.BLOCKED,
+            observations=tuple(observations),
+            reason=(
+                f"no overlap evidence: peak simultaneous occupancy was "
+                f"{max_observed}; a serialized dispatch never exercised the "
+                f"ceiling ({concurrency_ceiling}) and cannot verify it"
+            ),
+            evidence={
+                "ceiling": concurrency_ceiling,
+                "max_observed_active": max_observed,
+                "succeeded": succeeded,
+                "local_rejections": local_rejections,
+                "offered_pressure": offered_pressure,
+            },
+        )
     return CapabilityResult(
         capability="concurrency",
         status=CapabilityQualification.VERIFIED if ceiling_respected else CapabilityQualification.FAILED,

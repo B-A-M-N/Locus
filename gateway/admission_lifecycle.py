@@ -518,6 +518,15 @@ class AdmissionLifecycleMixin:
                 "provider_id": self._provider_id,
                 "endpoint_id": self._endpoint_id,
                 "environment": self.route.environment,
+                # The controller's bound account identity in the top-level
+                # status projection: the bounded environment view allowlists
+                # "account", and a controller constructed with an account
+                # must expose it (review finding: a real AdmissionController
+                # constructed with an account produced no top-level account).
+                # ``_account_id`` is the RESOLVED identity: the constructor
+                # account, falling back to the route environment — never
+                # silently empty.
+                "account": self._account_id,
                 "availability_state": (
                     "OPEN" if self._any_circuit("OPEN") else
                     "HALF_OPEN" if self._any_circuit("HALF_OPEN") else "CLOSED"

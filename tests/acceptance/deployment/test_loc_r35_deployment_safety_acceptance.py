@@ -229,6 +229,10 @@ def _operational_receipt() -> dict:
         "post_rollback_dashboard_ready": True,
         "post_rollback_serving_observed": True,
         "operational_rollback_verified": True,
+        # The real rehearsal producer stamps every receipt with the
+        # rehearsal time (LOC-R35-005); the fixture must carry it so the
+        # executor age/skew validation runs against a faithful receipt.
+        "rehearsed_unix": int(__import__("time").time()),
     }
 
 
@@ -850,7 +854,18 @@ def test_loc_r35_f03_02_kill_paths_always_reap():
     for proc in ("cand_gw", "dash", "rb_gw", "rb_dash"):
         positions = [i for i in range(len(src))
                      if src.startswith(f"{proc}.kill()", i)]
-        assert positions, f"no kill path for {proc}"
+        if not positions:
+            # The final drain path terminates the restored pair through a
+            # shared loop over (child, grace, label) tuples: every kill is
+            # immediately followed by a reaping wait, and a wait timeout is
+            # recorded as a cleanup failure instead of being skipped.
+            assert f"({proc}," in src, f"no kill path for {proc}"
+            drain_start = src.index("for child, grace, label in")
+            drain = src[drain_start:src.index("if cleanup_errors:")]
+            assert ".kill()" in drain and ".wait(" in drain, (
+                f"{proc} termination loop does not reap after kill")
+            assert "cleanup_errors.append" in drain, (
+                "drain loop must record wait timeouts as cleanup failures")
         for pos in positions:
             after = src[pos:pos + 200]
             assert f"{proc}.wait(" in after, (
@@ -900,5 +915,13 @@ def test_loc_r35_f03_05_cleanup_failure_does_not_mask_original_error():
     assert "except BaseException as exc:" in src
     assert "raise ValueError(\n            \"rehearsal cleanup failed: \"" in src
     # The cleanup-failure raise sits AFTER the with-block (body errors win).
+    # The scratch TemporaryDirectory is entered FIRST (registered first, so
+    # it unwinds LAST): children are stopped while the ledger, sockets and
+    # logs still exist, and the scratch state survives until shutdown
+    # completes (finding 03).
     body_end = src.index("if cleanup_errors:")
-    assert "with stack, tempfile.TemporaryDirectory" in src[:body_end]
+    assert "with tempfile.TemporaryDirectory(" in src[:body_end], (
+        "scratch TemporaryDirectory must be the OUTER context (unwinds last)")
+    assert src.index("with tempfile.TemporaryDirectory(") < src.index(
+        ") as tmp, stack:"), (
+        "ExitStack must unwind BEFORE the scratch directory is deleted")
