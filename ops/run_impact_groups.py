@@ -53,7 +53,8 @@ for name in groups:
         guard_source = cmd_env["RUNAWAY_GUARD_SOURCE"]
         guard_available = os.path.isdir(os.path.join(guard_source, "runaway_guard"))
         for command in commands:
-            guard_wheel_needed = "runaway_guard-0.1.0-py3-none-any.whl" in command
+            guard_wheel_needed = ("runaway_guard-0.1.0-py3-none-any.whl" in command
+                                  or "smoke_installed" in command)
             if not guard_available and ("RUNAWAY_GUARD_SOURCE" in command
                                         or guard_wheel_needed):
                 print("=== %s: SKIP (runaway_guard sibling not provisioned on "
