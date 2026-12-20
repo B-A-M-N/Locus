@@ -63,6 +63,7 @@ def empty_frame(input_tokens=500_000):
 
 class TestGuardIsLoaded:
     def test_guard_enabled(self):
+        _guard_required()
         if not fi.GUARD_ENABLED:
             # Credential isolation: on PR runs the guard mirror is private
             # and provisioning is trusted-job-only, so the sibling may be
@@ -81,6 +82,7 @@ class TestGuardIsLoaded:
         assert fi._GuardBridge.__module__.startswith("runaway_guard")
 
     def test_core_symbols_exposed(self):
+        _guard_required()
         if not fi.GUARD_ENABLED:
             pytest.skip("runaway_guard sibling not provisioned on this run")
         for name in ("_GuardConfig", "_NoProgressBudget", "_RetryPolicy", "_Effect"):
@@ -256,6 +258,7 @@ class TestDelegation:
             "gateway must not reimplement the fuse; use the shared guard")
 
     def test_text_extraction_delegates_when_available(self):
+        _guard_required()
         if not fi.GUARD_ENABLED:
             pytest.skip("shared guard unavailable")
         payload = {"type": "response.completed", "response": {"output": [
