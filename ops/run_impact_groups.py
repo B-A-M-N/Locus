@@ -52,6 +52,11 @@ for name in groups:
         # post-merge run where the sibling always exists.
         guard_source = cmd_env["RUNAWAY_GUARD_SOURCE"]
         guard_available = os.path.isdir(os.path.join(guard_source, "runaway_guard"))
+        if (name == "packaging" and not guard_available
+                and cmd_env.get("LOCUS_PUBLIC_CHECKS") != "1"):
+            print("=== packaging: FAIL missing guard in a complete build")
+            failed.append(name)
+            continue
         for command in commands:
             guard_wheel_needed = ("runaway_guard-0.1.0-py3-none-any.whl" in command
                                   or "smoke_installed" in command)
@@ -70,6 +75,8 @@ for name in groups:
                 print((proc.stdout or "")[-1500:])
                 print((proc.stderr or "")[-800:])
             else:
+                if name == "packaging" and "smoke_installed" in command:
+                    print("INSTALLED_SMOKE_OK")
                 summary = ""
                 for line in (proc.stdout or "").splitlines():
                     if "passed" in line or "failed" in line:
