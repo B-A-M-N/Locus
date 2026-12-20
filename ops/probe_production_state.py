@@ -97,6 +97,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -665,6 +666,57 @@ def observe(base_url: str, timeout: float, status_key: str, repo: str,
     obs["verdict"] = verdict
     obs["exit_code"] = VERDICT_EXIT[obs["verdict"]]
     return obs
+
+
+# --- Installed-monitor support -------------------------------------------------
+# The systemd monitor (ops/systemd/locus-readiness-monitor.service) must run
+# the INSTALLED probe for the active release, never the mutable checkout.
+# These constants mirror ops/locus_deploy_executor.py's trusted locations.
+MONITOR_APPLICATIONS_ROOT = "/usr/local/share/locus/applications"
+MONITOR_DESCRIPTOR_PATH = "/usr/local/share/locus/active-release.json"
+MONITOR_PYTHON = "/usr/bin/python3"
+MONITOR_NO_RELEASE_EXIT = 3
+_RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def resolve_monitor_command(
+    descriptor_path: str = MONITOR_DESCRIPTOR_PATH,
+    applications_root: str = MONITOR_APPLICATIONS_ROOT,
+    python: str = MONITOR_PYTHON,
+) -> tuple[list[str] | None, str]:
+    """Resolve the probe argv for the ACTIVE installed release.
+
+    Returns ``(argv, "")`` or ``(None, reason)``. Fails closed (caller
+    exits 3, "monitor-no-release") when the descriptor is missing or
+    unreadable, and never resolves to a release outside the applications
+    root (a symlinked application_root escaping it is rejected).
+    """
+    try:
+        with open(descriptor_path, "rb") as handle:
+            data = json.loads(handle.read().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None, "monitor-no-release"
+    if not isinstance(data, dict) or data.get("schema_version") != 1:
+        return None, "monitor-no-release"
+    release_id = str(data.get("release_id") or "").strip()
+    if not _RELEASE_ID_RE.fullmatch(release_id) or release_id in {".", ".."}:
+        return None, "monitor-no-release"
+    app_root = str(data.get("application_root") or "").strip()
+    if not app_root:
+        return None, "monitor-no-release"
+    if not os.path.isabs(app_root):
+        return None, "monitor-no-release"
+    resolved = os.path.realpath(app_root)
+    real_root = os.path.realpath(applications_root)
+    if (resolved == real_root
+            or os.path.commonpath([resolved, real_root]) != real_root):
+        return None, "monitor-no-release"
+    probe_path = os.path.join(resolved, "ops", "probe_production_state.py")
+    manifest_path = os.path.join(resolved, "release_manifest.json")
+    if not (os.path.isfile(probe_path) and os.path.isfile(manifest_path)):
+        return None, "monitor-no-release"
+    return [python, probe_path, "--strict", "--expected-manifest",
+            manifest_path, "--repo", resolved], ""
 
 
 def main() -> int:

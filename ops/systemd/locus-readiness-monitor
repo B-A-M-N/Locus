@@ -1,0 +1,72 @@
+#!/bin/sh
+# Installed-monitor launcher for the Locus readiness probe.
+#
+# Resolves the ACTIVE installed release from the root-controlled descriptor
+# (/usr/local/share/locus/active-release.json) and execs that release's own
+# probe_production_state.py in strict mode with that release's
+# release_manifest.json as the approved-manifest authority.
+#
+# Fail-closed contract:
+#   * missing / unreadable / malformed / unsafe descriptor -> exit 3
+#     with "monitor-no-release" on stderr;
+#   * application_root is resolved with realpath and must stay inside
+#     /usr/local/share/locus/applications (a symlink escaping the root
+#     is rejected, never followed);
+#   * the release's probe and manifest must both exist, else exit 3.
+#
+# Provider-readiness boundary: strict readiness requires configured provider
+# views. Until providers are configured and qualified the monitor reports
+# DEGRADED_READINESS (exit 1); that is the intended fail-closed behavior,
+# not a bug. See docs/operator/CONFIGURATION.md ("Readiness monitor").
+
+set -u
+
+DESCRIPTOR=${LOCUS_ACTIVE_RELEASE_DESCRIPTOR:-/usr/local/share/locus/active-release.json}
+APPLICATIONS_ROOT=${LOCUS_APPLICATIONS_ROOT:-/usr/local/share/locus/applications}
+PYTHON=/usr/bin/python3
+
+fail_no_release() {
+    echo "locus-readiness-monitor: monitor-no-release" >&2
+    exit 3
+}
+
+[ -r "$DESCRIPTOR" ] || fail_no_release
+
+RELEASE_ID=$(python3 - "$DESCRIPTOR" "$APPLICATIONS_ROOT" "$PYTHON" <<'PYEOF'
+import json, os, re, sys
+
+descriptor_path, applications_root, python = sys.argv[1:4]
+release_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+try:
+    with open(descriptor_path, "rb") as handle:
+        data = json.loads(handle.read().decode("utf-8"))
+except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    sys.exit(3)
+if not isinstance(data, dict) or data.get("schema_version") != 1:
+    sys.exit(3)
+release_id = str(data.get("release_id") or "").strip()
+if not release_re.fullmatch(release_id) or release_id in {".", ".."}:
+    sys.exit(3)
+app_root = str(data.get("application_root") or "").strip()
+if not app_root or not os.path.isabs(app_root):
+    sys.exit(3)
+resolved = os.path.realpath(app_root)
+real_root = os.path.realpath(applications_root)
+if (resolved == real_root
+        or os.path.commonpath([resolved, real_root]) != real_root):
+    sys.exit(3)
+probe = os.path.join(resolved, "ops", "probe_production_state.py")
+manifest = os.path.join(resolved, "release_manifest.json")
+if not (os.path.isfile(probe) and os.path.isfile(manifest)):
+    sys.exit(3)
+print("%s\n%s\n%s" % (probe, manifest, python))
+PYEOF
+) || fail_no_release
+
+PROBE=$(printf '%s\n' "$RELEASE_ID" | sed -n '1p')
+MANIFEST=$(printf '%s\n' "$RELEASE_ID" | sed -n '2p')
+PYBIN=$(printf '%s\n' "$RELEASE_ID" | sed -n '3p')
+
+[ -n "$PROBE" ] && [ -n "$MANIFEST" ] && [ -n "$PYBIN" ] || fail_no_release
+
+exec "$PYBIN" "$PROBE" --strict --expected-manifest "$MANIFEST" --status-key-file /home/bamn/.local/state/locus/status_secret --json "$@"
