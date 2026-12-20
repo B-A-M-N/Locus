@@ -45,7 +45,22 @@ for name in groups:
         cmd_env = dict(os.environ)
         cmd_env.setdefault("LOCUS_BUILD_DIR", build_dir)
         cmd_env.setdefault("RUNAWAY_GUARD_SOURCE", str(ROOT.parent / "runaway_guard"))
+        # Credential isolation (LOC-R35-13): on PR runs the trusted
+        # provision-guard job does not execute, so the private mirror
+        # sibling may be absent. A group command that builds from the
+        # guard source cannot run there; it is enforced on the trusted
+        # post-merge run where the sibling always exists.
+        guard_source = cmd_env["RUNAWAY_GUARD_SOURCE"]
+        guard_available = os.path.isdir(os.path.join(guard_source, "runaway_guard"))
         for command in commands:
+            guard_wheel_needed = ("runaway_guard-0.1.0-py3-none-any.whl" in command
+                                  or "smoke_installed" in command)
+            if not guard_available and ("RUNAWAY_GUARD_SOURCE" in command
+                                        or guard_wheel_needed):
+                print("=== %s: SKIP (runaway_guard sibling not provisioned on "
+                      "this run; enforced on the trusted post-merge run) %s"
+                      % (name, command[:120]))
+                continue
             proc = subprocess.run(command, shell=True, cwd=str(ROOT),
                                   capture_output=True, text=True, timeout=900,
                                   env=cmd_env)

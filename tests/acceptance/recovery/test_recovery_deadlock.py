@@ -411,7 +411,12 @@ class TestHealthyStreamIsNeverWithheld:
             os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")),
             "runaway_guard")
         if not os.path.isdir(guard_dir):
-            self.skipTest(
+            # Credential isolation: on PR runs the trusted provision-guard
+            # job does not execute and the private mirror sibling is
+            # absent; this assertion is enforced on the trusted post-merge
+            # run where the sibling always exists.
+            import pytest
+            pytest.skip(
                 "the pinned runaway_guard sibling checkout is not present; "
                 "the guard-parity comparison needs its source")
         sys.path.insert(0, guard_dir)
