@@ -245,15 +245,37 @@ def build_feature_status(
                 )
             ),
         ),
+        # The parent's enforcement verdict is computed ONCE above:
+        # adaptive_capacity is operational only in enforce mode WITH
+        # generation-bound controller evidence. Child profiles inherit
+        # that verdict and add their own current target evidence — a
+        # shadow profile can be configured and observing, but must NEVER
+        # report active enforcement (review finding: configured cache-aware
+        # profiles under adaptive_mode="shadow" reported operational).
         "cache_aware_adaptive_profiles": _entry(
             implemented=True,
             implementation="complete",
-            runtime_wired=True,
+            runtime_wired=bool(
+                adaptive_mode == "enforce" and adaptive_evidence["enforced"]
+            ),
             enabled=bool(adaptive_enabled and adaptive_profiles),
-            operational=bool(adaptive_enabled and adaptive_profiles),
+            observing=bool(adaptive_profiles) and adaptive_mode != "enforce",
+            operational=bool(
+                adaptive_enabled
+                and adaptive_profiles
+                and adaptive_mode == "enforce"
+                and adaptive_evidence["enforced"]
+            ),
             synthetic_qualification=_syn_state("adaptive_capacity"),
             live_qualification=_live_state("adaptive_capacity"),
-            detail=f"registered_profiles={len(adaptive_profiles)}",
+            detail=(
+                f"registered_profiles={len(adaptive_profiles)}"
+                + (
+                    ", parent_enforcement_verified"
+                    if adaptive_mode == "enforce" and adaptive_evidence["enforced"]
+                    else f", parent_mode={adaptive_mode} without enforce evidence"
+                )
+            ),
         ),
         "native_batch": _entry(
             implemented=True,

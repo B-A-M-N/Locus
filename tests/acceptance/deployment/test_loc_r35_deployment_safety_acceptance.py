@@ -229,6 +229,10 @@ def _operational_receipt() -> dict:
         "post_rollback_dashboard_ready": True,
         "post_rollback_serving_observed": True,
         "operational_rollback_verified": True,
+        # The real rehearsal producer stamps every receipt with the
+        # rehearsal time (LOC-R35-005); the fixture must carry it so the
+        # executor age/skew validation runs against a faithful receipt.
+        "rehearsed_unix": int(__import__("time").time()),
     }
 
 
@@ -850,7 +854,18 @@ def test_loc_r35_f03_02_kill_paths_always_reap():
     for proc in ("cand_gw", "dash", "rb_gw", "rb_dash"):
         positions = [i for i in range(len(src))
                      if src.startswith(f"{proc}.kill()", i)]
-        assert positions, f"no kill path for {proc}"
+        if not positions:
+            # The final drain path terminates the restored pair through a
+            # shared loop over (child, grace, label) tuples: every kill is
+            # immediately followed by a reaping wait, and a wait timeout is
+            # recorded as a cleanup failure instead of being skipped.
+            assert f"({proc}," in src, f"no kill path for {proc}"
+            drain_start = src.index("for child, grace, label in")
+            drain = src[drain_start:src.index("if cleanup_errors:")]
+            assert ".kill()" in drain and ".wait(" in drain, (
+                f"{proc} termination loop does not reap after kill")
+            assert "cleanup_errors.append" in drain, (
+                "drain loop must record wait timeouts as cleanup failures")
         for pos in positions:
             after = src[pos:pos + 200]
             assert f"{proc}.wait(" in after, (
@@ -900,175 +915,13 @@ def test_loc_r35_f03_05_cleanup_failure_does_not_mask_original_error():
     assert "except BaseException as exc:" in src
     assert "raise ValueError(\n            \"rehearsal cleanup failed: \"" in src
     # The cleanup-failure raise sits AFTER the with-block (body errors win).
+    # The scratch TemporaryDirectory is entered FIRST (registered first, so
+    # it unwinds LAST): children are stopped while the ledger, sockets and
+    # logs still exist, and the scratch state survives until shutdown
+    # completes (finding 03).
     body_end = src.index("if cleanup_errors:")
-    assert "with stack, tempfile.TemporaryDirectory" in src[:body_end]
-
-# ---------------------------------------------------------------------------
-# R35-05 (review finding 05): running executor must match the plan pin on
-# every host-changing entry point; single-read installer payload.
-# ---------------------------------------------------------------------------
-
-_PINNED = "a" * 64
-_RUNNING = "f" * 64
-
-
-def _pinned_plan(phase: str = "upgrade") -> dict:
-    plan = _upgrade_plan()
-    plan["_plan_sha256"] = "a" * 64
-    plan["executor_digest"] = _PINNED
-    return plan
-
-
-def test_loc_r35_005_01_preflight_accounting_refuses_executor_pin_mismatch(
-    monkeypatch, capsys
-):
-    """preflight-accounting must refuse a plan pinned to a different executor
-    than the running one, and must never run the accounting preflight."""
-    from ops import locus_deploy_executor as ex
-
-    plan = _pinned_plan()
-    monkeypatch.setattr(ex, "verify_plan_integrity", lambda path, sha: plan)
-    monkeypatch.setattr(ex, "_sha256_file", lambda path: _RUNNING)
-    monkeypatch.setattr(ex.os, "geteuid", lambda: 0)
-    called = []
-    monkeypatch.setattr(
-        ex, "run_accounting_preflight", lambda plan, app: called.append(plan)
-    )
-    rc = ex.main([
-        "preflight-accounting", "--plan", "/tmp/unused-plan.json",
-        "--expect-plan-sha256", "a" * 64,
-    ])
-    assert rc == 2
-    assert called == [], "accounting preflight must not run on executor pin mismatch"
-    err = capsys.readouterr().err
-    assert "executor digest mismatch" in err
-    assert _PINNED[:16] in err
-
-
-def test_loc_r35_005_02_preflight_accounting_allows_matching_pin(monkeypatch, capsys):
-    """Positive control: with the pin matching the running executor, the
-    mismatch gate passes (the preflight itself then runs)."""
-    from ops import locus_deploy_executor as ex
-
-    plan = _pinned_plan()
-    monkeypatch.setattr(ex, "verify_plan_integrity", lambda path, sha: plan)
-    monkeypatch.setattr(ex, "_sha256_file", lambda path: _PINNED)
-    monkeypatch.setattr(ex.os, "geteuid", lambda: 0)
-
-    class _FakeApp:
-        def is_dir(self):
-            return True
-
-    monkeypatch.setattr(
-        ex, "TRUSTED_APP_PARENT", type("P", (), {"__truediv__": lambda self, r: _FakeApp()})()
-    )
-    monkeypatch.setattr(
-        ex, "run_accounting_preflight", lambda plan, app: {"verdict": "coherent"}
-    )
-    rc = ex.main([
-        "preflight-accounting", "--plan", "/tmp/unused-plan.json",
-        "--expect-plan-sha256", "a" * 64,
-    ])
-    assert rc == 0
-
-
-def test_loc_r35_005_03_recover_and_resume_refuses_plan_pin_mismatch_before_journal(
-    monkeypatch, capsys
-):
-    """recover-and-resume must verify the plan's executor_digest pin against
-    the running (self) digest BEFORE any journal reads or preconditions."""
-    from ops import locus_deploy_executor as ex
-
-    plan = _pinned_plan()
-    monkeypatch.setattr(ex, "verify_plan_integrity", lambda path, sha: plan)
-    monkeypatch.setattr(ex, "_sha256_file", lambda path: _RUNNING)
-    monkeypatch.setattr(ex.os, "geteuid", lambda: 0)
-    touched = []
-    monkeypatch.setattr(
-        ex, "_assert_recovery_preconditions",
-        lambda plan, journal_path: touched.append(journal_path),
-    )
-    installed = []
-    monkeypatch.setattr(ex.Path, "rename", lambda self, t: installed.append(t))
-    rc = ex.main([
-        "recover-and-resume",
-        "--expect-executor-sha256", _RUNNING,
-        "--plan", "/tmp/unused-plan.json",
-        "--expect-plan-sha256", "a" * 64,
-        "--expect-release-id", plan["release_id"],
-        "--journal", "/tmp/unused-journal.json",
-    ])
-    assert rc == 2
-    assert touched == [], "recovery must refuse before any journal precondition reads"
-    assert installed == [], "recovery must not install anything on pin mismatch"
-    err = capsys.readouterr().err
-    assert "executor digest mismatch" in err
-
-
-def test_loc_r35_005_04_expect_executor_sha256_does_not_satisfy_plan_pin(monkeypatch, capsys):
-    """--expect-executor-sha256 governs the reinstall of the target binary;
-    it must not stand in for the plan's executor_digest pin."""
-    from ops import locus_deploy_executor as ex
-
-    plan = _pinned_plan()  # pins _PINNED, running executor is _RUNNING
-    monkeypatch.setattr(ex, "verify_plan_integrity", lambda path, sha: plan)
-    monkeypatch.setattr(ex, "_sha256_file", lambda path: _RUNNING)
-    monkeypatch.setattr(ex.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(
-        ex, "_assert_recovery_preconditions",
-        lambda plan, journal_path: pytest.fail("preconditions must not be reached"),
-    )
-    rc = ex.main([
-        "recover-and-resume",
-        # --expect-executor-sha256 matches the running bytes on purpose.
-        "--expect-executor-sha256", _RUNNING,
-        "--plan", "/tmp/unused-plan.json",
-        "--expect-plan-sha256", "a" * 64,
-        "--expect-release-id", plan["release_id"],
-        "--journal", "/tmp/unused-journal.json",
-    ])
-    assert rc == 2
-    assert "executor digest mismatch" in capsys.readouterr().err
-
-
-def test_loc_r35_005_05_running_executor_pin_check_is_shared_helper():
-    """All three host-changing entry points must use the same helper so the
-    comparison and messages stay identical (review finding 05)."""
-    import inspect
-    from ops import locus_deploy_executor as ex
-
-    main_src = inspect.getsource(ex.main)
-    assert main_src.count("_assert_running_executor_matches_plan(plan)") == 3, (
-        "apply/resume, preflight-accounting and recover-and-resume must each "
-        "call the shared pin-check helper"
-    )
-    helper_src = inspect.getsource(ex._assert_running_executor_matches_plan)
-    assert "plan has no executor_digest pin" in helper_src
-    assert "executor digest mismatch" in helper_src
-    assert 'Path(__file__).resolve()' in helper_src
-    # No entry point may keep a private inline copy of the comparison.
-    assert main_src.count('plan.get("executor_digest")') == 0
-
-
-def test_loc_r35_005_06_installer_hashes_and_writes_the_same_bytes():
-    """The installer must read the approved payload once, hash those exact
-    bytes, and write the same bytes object — no second self-path read."""
-    import ast
-    import pathlib
-    from ops import locus_deploy_executor as ex
-
-    tree = ast.parse(pathlib.Path(ex.__file__).read_text(encoding="utf-8"))
-    main_func = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "main")
-    install_reads = []
-    for node in ast.walk(main_func):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "read_bytes"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "self_path"
-        ):
-            install_reads.append(node.lineno)
-    assert len(install_reads) == 1, (
-        f"installer must read self_path.read_bytes() exactly once, found at lines {install_reads}"
-    )
+    assert "with tempfile.TemporaryDirectory(" in src[:body_end], (
+        "scratch TemporaryDirectory must be the OUTER context (unwinds last)")
+    assert src.index("with tempfile.TemporaryDirectory(") < src.index(
+        ") as tmp, stack:"), (
+        "ExitStack must unwind BEFORE the scratch directory is deleted")

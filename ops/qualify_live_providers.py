@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 from decimal import Decimal, InvalidOperation
 import json
+import math
 from pathlib import Path
 import sys
 import time
@@ -27,6 +28,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from gateway.accounting.pricing import lookup_exact
+from gateway.accounting.pricing_loader import load_price_table
+from gateway.config import GATEWAY_STATUS_HEADER
 from ops.deploy_locus import discover_serving_configured_routes
 from ops.qualification.provider_budget import load_qualification_price_catalog
 from ops.qualification.provider_cases import (
@@ -54,16 +58,39 @@ DEFAULT_MAX_BUDGET_USD = 0.50
 DEFAULT_DEADLINE_SECONDS = 60.0
 
 
-def _load_price_catalog(prices_path: Path | None) -> dict[str, Any]:
+def _resolve_route_pricing_target(route: str) -> tuple[str, str]:
+    """Resolve the exact (provider, model) a route serves, for pricing.
+
+    A route is ``provider/model`` when the operator spells it that way;
+    otherwise the provider is unknown from the route string alone and the
+    matrix reports the route as unpriced rather than guessing. Never infer
+    the provider from the last model seen (finding 11).
+    """
+    raw = str(route).strip()
+    if "/" in raw:
+        provider, _, model = raw.partition("/")
+        provider, model = provider.strip(), model.strip()
+        if provider and model:
+            return provider, model
+    return "", ""
+
+
+def _load_price_catalog(prices_path: Path | None) -> Any:
+    """Load the catalog via the canonical validated loader (finding 11).
+
+    A raw ``json.loads`` would hand ``lookup_exact`` an unvalidated dict:
+    any nonempty object would look like a catalog. The canonical loader
+    rejects malformed files loudly, and a missing/invalid file here yields
+    ``None`` — a matrix without pricing evidence, never a fake table.
+    """
     if prices_path is None:
-        return {}
+        return None
     try:
         if prices_path.is_symlink() or not prices_path.is_file():
-            return {}
-        data = json.loads(prices_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+            return None
+        return load_price_table(prices_path)
     except (OSError, ValueError):
-        return {}
+        return None
 
 
 def build_provider_qualification_matrix(
@@ -81,6 +108,12 @@ def build_provider_qualification_matrix(
         raise ValueError("max_requests must be between 1 and 100")
     if max_tokens < 64 or max_tokens > 100_000:
         raise ValueError("max_tokens must be between 64 and 100000")
+    # Shared finite-numeric validation (finding 11): NaN or an infinite
+    # budget is not a bound, so the matrix refuses it exactly like the
+    # lower-level budget guard does.
+    if isinstance(max_budget_usd, bool) or not isinstance(max_budget_usd, (int, float)) \
+            or not math.isfinite(float(max_budget_usd)):
+        raise ValueError("max_budget_usd must be a finite number")
     if max_budget_usd <= 0 or max_budget_usd > 25.0:
         raise ValueError("max_budget_usd must be > 0 and <= 25.0")
 
@@ -91,12 +124,25 @@ def build_provider_qualification_matrix(
     price_catalog = _load_price_catalog(prices_path)
     cases: list[dict[str, Any]] = []
     for route in clean_routes:
+        # Pricing evidence (finding 11): a loaded catalog alone proves
+        # nothing. A route is pricing-available only when the catalog
+        # resolves an exact (provider, model) price for THAT route's
+        # target; an unrelated nonempty JSON object must never mark a
+        # route priced. The route's provider and model come from the
+        # serving route record, not from the catalog itself.
+        provider, model = _resolve_route_pricing_target(route)
+        priced = False
+        if provider and model and price_catalog is not None:
+            result = lookup_exact(price_catalog, provider, model)
+            priced = bool(getattr(result, "priced", False))
         cases.append({
             "route": route,
             "checks": list(QUALIFICATION_DIMENSIONS),
             "planned_requests": 2,
             "planned_max_tokens_per_request": min(128, max_tokens // max(1, len(clean_routes) * 2)),
-            "pricing_available": bool(price_catalog),
+            "pricing_available": priced,
+            "pricing_provider": provider,
+            "pricing_model": model,
             "status": "LIVE_PROVIDER_QUALIFICATION_PENDING",
         })
 
@@ -156,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=("synthetic", "live"), default="synthetic")
     parser.add_argument("--provider", default=None, help="target provider for execution")
     parser.add_argument("--environment", default=None, help="target route environment for execution")
-    parser.add_argument("--account", default="default", help="target provider account for execution")
+    parser.add_argument("--account", default=None, help="target provider account for execution (unset: resolved from --config or matched target, never preselected)")
     parser.add_argument("--model", default=None, help="target model for execution")
     parser.add_argument("--capabilities", default=None, help="comma-separated capabilities to run (default: all)")
     parser.add_argument("--authorize-live-traffic", action="store_true", help="explicitly authorize live provider traffic")
@@ -237,27 +283,84 @@ def main(argv: list[str] | None = None) -> int:
         else ALL_CAPABILITIES
     )
 
-    provider = args.provider
-    environment = args.environment
-    account = args.account
-    model = args.model
+    # Selector resolution (finding 10): supplied selectors are constraints,
+    # not defaults to fill from the first discovered entry. Every discovered
+    # target must satisfy ALL supplied selectors exactly; zero or multiple
+    # matches both fail — the CLI never picks "the first one" for the
+    # operator.
+    provider = args.provider or None
+    environment = args.environment or None
+    account = args.account or None
+    model = args.model or None
     declared_caps: Mapping[str, bool] | None = None
 
-    if args.config and (not provider or not model):
+    if args.config:
         discovered = discover_qualification_targets(config_path=Path(args.config))
-        if discovered:
-            first = discovered[0]
-            provider = provider or first.provider
-            environment = environment or first.environment
-            account = account or first.account
-            model = model or first.model
-            declared_caps = first.declared_capabilities
+        # An explicitly supplied configuration that yields NO targets is a
+        # configuration error, not an empty selection: falling through
+        # would let synthetic defaults or an unset environment silently
+        # bypass the selector contract (review round 2, item 5).
+        if not discovered:
+            print(
+                f"qualify_live_providers error: config {args.config!r} "
+                "yielded no qualification targets; refusing to run with "
+                "defaulted selectors",
+                file=sys.stderr,
+            )
+            return 2
+
+        def _matches(t: Any) -> bool:
+            return (
+                (provider is None or t.provider == provider)
+                and (environment is None or t.environment == environment)
+                and (account is None or t.account == account)
+                and (model is None or t.model == model)
+            )
+
+        selected = [t for t in discovered if _matches(t)]
+        if len(selected) == 1:
+            match = selected[0]
+            provider = match.provider
+            environment = match.environment
+            account = match.account
+            model = match.model
+            declared_caps = match.declared_capabilities
+        elif len(selected) > 1:
+            print(
+                "qualify_live_providers error: selectors match multiple "
+                f"configured targets ({len(selected)}); refine --provider, "
+                "--environment, --account or --model to exactly one. "
+                "Targets: "
+                + "; ".join(
+                    f"{t.provider}/{t.environment}/{t.account}/{t.model}"
+                    for t in selected[:5]
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        elif discovered:
+            print(
+                "qualify_live_providers error: no configured target matches "
+                "the supplied selectors. Discovered targets: "
+                + "; ".join(
+                    f"{t.provider}/{t.environment}/{t.account}/{t.model}"
+                    for t in discovered[:5]
+                ),
+                file=sys.stderr,
+            )
+            return 2
 
     if not provider or not model:
         if args.mode == "synthetic":
             provider = provider or "synthetic-openai"
             environment = environment or "synthetic"
             model = model or "synthetic-chat-v1"
+            # The synthetic harness stamps its identity from these same
+            # defaults; an unset account there is NOT_APPLICABLE and can
+            # never satisfy the OBSERVED_MATCH isolation check. The
+            # synthetic default account applies only when no explicit
+            # selector matched a real target above (finding 10).
+            account = account or "default"
         else:
             print(
                 "qualify_live_providers error: --provider and --model (or --config with registered models) "
@@ -266,7 +369,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
-    environment = environment or provider
+    # An environment the operator did not name is NOT silently rewritten to
+    # the provider name: it stays unset and the spec must resolve it from
+    # the matched target's own environment (finding 10).
+    environment = environment or (provider if provider else None)
     try:
         spec = ProviderQualificationSpec(
             release_id=args.release_id,
@@ -318,7 +424,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             stoken = sp.read_text(encoding="utf-8").strip()
             if stoken:
-                status_headers["X-Locus-Status-Secret"] = stoken
+                # The canonical status header (gateway.config
+                # GATEWAY_STATUS_HEADER). The authorizer accepts the legacy
+                # alias, but the producer must emit the canonical name so a
+                # dropped alias cannot silently strand the credential.
+                status_headers[GATEWAY_STATUS_HEADER] = stoken
         transport = HTTPProbeTransport(
             gateway_url=args.gateway_url,
             auth_headers=auth_headers,

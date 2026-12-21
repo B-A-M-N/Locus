@@ -28,6 +28,15 @@ upgrade procedures.
    - `python3 ops/stage_release.py --commit <sha> --out .qualification/staged/<short> --wheel <gw-whl> --guard-wheel <guard-whl> --qualification-pair <run>/reports/latest-qualification.json --source-identity <src-id> --python /usr/bin/python3.12`
 3. **Rehearse release-pair rollback against the active release (unprivileged):**
    - `python3 ops/deploy_locus.py rehearse-rollback --operational --candidate .qualification/staged/<short> --rollback /usr/local/share/locus/applications/<active-release-id> --output .qualification/rollback-rehearsal-<short>.json`
+   - The rehearsal receipt is stamped with `rehearsed_unix` and remains valid
+     as operational evidence for **30 days** (with a 10-minute clock-skew
+     allowance). A receipt that is missing its timestamp, future-dated, or
+     older than 30 days is REJECTED by the executor before any privileged
+     effect — rerun the rehearsal when the evidence goes stale. The receipt
+     must demonstrate zero production contact (private ports, sockets, state
+     directory, synthetic credentials) and an observed authority-protocol
+     exchange; a compatibility-only receipt qualifies the artifact as a
+     rollback TARGET but never satisfies the operational gate.
 4. **Generate and inspect Phase 1 (qualification) and Phase 2 (upgrade) plans (unprivileged):**
    - `python3 ops/deploy_locus.py plan --phase qualification --staged .qualification/staged/<short> --output .qualification/plan-phase1-qualify-<short>.json`
    - `python3 ops/deploy_locus.py plan --phase upgrade --staged .qualification/staged/<short> --rollback-rehearsal .qualification/rollback-rehearsal-<short>.json --expected-policy-fingerprint <live-policy-fingerprint> --output .qualification/plan-phase2-upgrade-<short>.json`
@@ -35,7 +44,12 @@ upgrade procedures.
 5. **Apply with the root-owned executor (privileged, operator-authorized):**
    - Verify the approved executor SHA-256 before planning and again before each phase. If installation is needed, use the trusted package with `install-executor --expect-executor-sha256 <approved-executor-sha256>`. Confirm the installed digest. Never run a developer checkout as root.
    - `/usr/local/sbin/locus-deploy apply --plan <phase1-plan> --expect-plan-sha256 <sha1>`
-   - Inspect the Phase 1 receipt. Confirm the candidate is installed and the serving release is unchanged. Stop and reapprove changed plans.
+   - Inspect the Phase 1 receipt. Confirm the candidate is installed and the SERVING release identity is unchanged. Stop and reapprove changed plans.
+   - **Accounting preflight runs on the EXACT Phase 2 plan**, after Phase 1
+     verification and BEFORE the Phase 2 apply. The executor verifies the
+     running-versus-plan executor pin and the rollback qualification gate
+     BEFORE reading the candidate or issuing preflight evidence; a pin or
+     gate mismatch produces NO receipt.
    - `/usr/local/sbin/locus-deploy preflight-accounting --plan <phase2-plan> --expect-plan-sha256 <sha2>`
    - Require a coherent result and separate Phase 2 authorization before cutover.
    - `/usr/local/sbin/locus-deploy apply --plan <phase2-plan> --expect-plan-sha256 <sha2>`

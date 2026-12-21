@@ -50,9 +50,84 @@ def _rehearsal_amount_matches(raw: Any, expected: Decimal) -> bool:
         return False
 
 
+_REHEARSAL_EXPECTED_INPUT_TOKENS = 2
+_REHEARSAL_EXPECTED_OUTPUT_TOKENS = 2
+
+
+def _validate_rehearsal_settlement_row(
+    row: Mapping[str, Any],
+    expected_amount: Decimal,
+    label: str,
+) -> None:
+    """One settlement validator for BOTH rehearsal rows (finding 02).
+
+    Applies identical strict checks to the candidate and the post-rollback
+    settlement: distinct nonempty attempt id, expected provider, account,
+    model, exact price version, priced=true, wasted=false, expected
+    input/output usage and exact decimal cost. The restored row is never
+    held to weaker checks than the candidate.
+    """
+    if not str(row.get("attempt_id") or "").strip():
+        raise ValueError(f"{label} settlement has an empty attempt id: {row}")
+    if row.get("provider") != "rehearsal":
+        raise ValueError(
+            f"{label} settlement provider mismatch: {row.get('provider')!r}"
+        )
+    # The rehearsal gateway serves the environment named after its provider
+    # (LOCUS_PROVIDER_ID=rehearsal; the environment IS the account family),
+    # so the ledger account must be exactly "rehearsal".
+    if row.get("account") != "rehearsal":
+        raise ValueError(
+            f"{label} settlement account mismatch: {row.get('account')!r}"
+        )
+    if row.get("model") != "post-cutover-rehearsal":
+        raise ValueError(
+            f"{label} settlement model mismatch: {row.get('model')!r}"
+        )
+    if row.get("price_version") != "rehearsal-1":
+        raise ValueError(
+            f"{label} settlement price_version mismatch: {row.get('price_version')!r}"
+        )
+    if int(row.get("priced") or 0) != 1:
+        raise ValueError(f"{label} settlement is not priced: {row}")
+    if int(row.get("wasted") or 0) != 0:
+        raise ValueError(f"{label} settlement is wasted: {row}")
+    if row.get("cost") is None or not _rehearsal_amount_matches(
+        row["cost"], expected_amount
+    ):
+        raise ValueError(
+            f"{label} settlement amount not verified: cost={row.get('cost')}"
+        )
+    # Expected usage: (2 input + 2 output) tokens at 0.25/token = 1.0.
+    detail = row.get("usage_detail")
+    if not isinstance(detail, str) or not detail.strip():
+        raise ValueError(
+            f"{label} settlement carries no usage detail; token usage "
+            f"cannot be verified: {row}"
+        )
+    try:
+        tokens = decode_usage_detail(detail)
+    except ValueError as exc:
+        raise ValueError(
+            f"{label} settlement usage detail is unreadable: {exc}: {row}"
+        ) from exc
+    input_tc = tokens.get("input_tokens")
+    output_tc = tokens.get("output_tokens")
+    for name, tc, expected in (
+        ("input_tokens", input_tc, _REHEARSAL_EXPECTED_INPUT_TOKENS),
+        ("output_tokens", output_tc, _REHEARSAL_EXPECTED_OUTPUT_TOKENS),
+    ):
+        if tc is None or int(tc.value) != expected:
+            raise ValueError(
+                f"{label} settlement {name} mismatch: "
+                f"expected {expected}, got {getattr(tc, 'value', None)}"
+            )
+
+
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from gateway.accounting.usage import decode_usage_detail
 from gateway.control.active_release import (
     CLI_PROTOCOL_VERSION,
     SUPPORTED_CLI_PROTOCOL_VERSIONS,
@@ -951,14 +1026,51 @@ def validate_rollback_rehearsal_receipt(
     # complete receipt evidence, never from the summary boolean alone. Every
     # operational predicate, the compatibility booleans, accounting continuity
     # and the operational scope marker must be explicitly True.
+    # The derived verdict is STRICT and independent of require_operational:
+    # the caller's flag only chooses whether an ineligible result is returned
+    # as inspection evidence or raises. The verdict itself must reflect the
+    # complete receipt evidence, including the isolation record (zero
+    # production contact) and the OBSERVED protocol verification — a
+    # receipt whose observation fields contradict its operational summary
+    # never qualifies (LOC-R35-005).
     gate_booleans = compatibility_booleans + operational_booleans + (
         "accounting_continuity_verified",
         "operational_rollback_verified",
+        "authority_protocol_verified",
     )
-    out["_satisfies_operational_gate"] = bool(
+    strict_ok = (
         schema_version >= 2
         and rehearsal.get("rehearsal_scope") == "operational"
         and all(rehearsal.get(k) is True for k in gate_booleans)
+    )
+    isolation = rehearsal.get("isolation")
+    isolation_ok = isinstance(isolation, Mapping) and all(
+        isolation.get(flag) is True
+        for flag in ("private_ports", "private_sockets", "private_state_dir",
+                     "synthetic_credentials_only")
+    ) and all(
+        isolation.get(flag) is False
+        for flag in ("production_authority_touched", "production_ledger_touched")
+    )
+    # Planner/executor PARITY (review round 2, item 5): the rehearsal age
+    # bound the executor enforces applies to the planner's derived verdict
+    # too. The same 30-day validity window and 10-minute clock-skew
+    # allowance are defined once here and re-checked by the executor; a
+    # receipt whose timestamp is missing, future-dated, or stale fails the
+    # operational gate in BOTH components before any privileged effect.
+    REHEARSAL_MAX_AGE_S = 30 * 24 * 3600
+    REHEARSAL_CLOCK_SKEW_S = 600
+    rehearsed = rehearsal.get("rehearsed_unix")
+    if isinstance(rehearsed, bool) or not isinstance(rehearsed, int):
+        timestamp_ok = False
+    else:
+        now_unix = int(time.time())
+        timestamp_ok = (
+            rehearsed <= now_unix + REHEARSAL_CLOCK_SKEW_S
+            and now_unix - rehearsed <= REHEARSAL_MAX_AGE_S
+        )
+    out["_satisfies_operational_gate"] = bool(
+        strict_ok and isolation_ok and timestamp_ok
     )
     return out
 
@@ -1887,7 +1999,14 @@ def run_operational_release_pair_rollback_rehearsal(
                 cleanup_errors.append(exc)
         stack.callback(_safe)
 
-    with stack, tempfile.TemporaryDirectory(prefix="locus-op-rollback-rehearsal-") as tmp:
+    # Contexts unwind in REVERSE registration order. The scratch
+    # TemporaryDirectory must be registered FIRST (so it unwinds LAST):
+    # children are stopped while the ledger, sockets and logs they are
+    # writing still exist, and the scratch state survives until shutdown
+    # completes (finding 03).
+    with tempfile.TemporaryDirectory(
+        prefix="locus-op-rollback-rehearsal-"
+    ) as tmp, stack:
         root = Path(tmp)
         os.chmod(root, 0o700)
         state_dir = root / "authority-state"
@@ -1981,13 +2100,16 @@ def run_operational_release_pair_rollback_rehearsal(
         upstream_port = _rehearsal_free_port()
         upstream_srv = ThreadingHTTPServer(("127.0.0.1", upstream_port),
                                            _RehearsalUpstreamHandler)
-        # Registered AFTER successful creation: shutdown only a started
-        # server (finding 03). The stack unwinds children first (later
-        # callbacks run first), then this server, then the authority.
-        _register_cleanup(_rehearsal_shutdown_upstream, upstream_srv)
+        # The LISTENING SOCKET is closed on creation, before the server can
+        # even be started: a failure between socket bind and thread start
+        # must never leak the bound port (finding 03).
+        _register_cleanup(upstream_srv.server_close)
         upstream_thread = threading.Thread(
             target=upstream_srv.serve_forever, daemon=True)
         upstream_thread.start()
+        # Shutdown is registered only AFTER a successful thread start:
+        # never call shutdown() on a server whose loop was never entered.
+        _register_cleanup(_rehearsal_shutdown_upstream, upstream_srv)
 
         # Fixed test price catalog: the rehearsal model has one known
         # price so settlement proves a PRICED request, not an unpriced
@@ -2180,36 +2302,11 @@ def run_operational_release_pair_rollback_rehearsal(
         # One priced settled ledger entry with the exact expected amount:
         # (2 input + 2 output) tokens x 0.25 = 1.0.
         expected_amount = Decimal("1.0")
-        settle_code = (
-        "import json, sqlite3, sys\n"
-        "path = sys.argv[1]\n"
-        "REQUIRED = ('logical_id', 'attempt_id', 'provider', 'account', 'model',\n"
-        "            'price_version', 'priced', 'wasted', 'cost', 'usage_detail')\n"
-        "def fail(msg):\n"
-        "    print(json.dumps({'error': msg}))\n"
-        "    sys.exit(2)\n"
-        "try:\n"
-        "    c = sqlite3.connect('file:' + path + '?mode=ro', uri=True)\n"
-        "except sqlite3.Error as exc:\n"
-        "    fail('cannot open ledger read-only: %s' % exc)\n"
-        "try:\n"
-        "    cols = [r[1] for r in c.execute('PRAGMA table_info(spend_entries)')]\n"
-        "    if not cols:\n"
-        "        fail('spend_entries table missing')\n"
-        "    missing = [col for col in REQUIRED if col not in cols]\n"
-        "    if missing:\n"
-        "        fail('spend_entries missing required columns: %s' % ','.join(missing))\n"
-        "    names = ','.join(REQUIRED)\n"
-        "    rows = [dict(zip(REQUIRED, r)) for r in c.execute(\n"
-        "        'SELECT ' + names + ' FROM spend_entries')]\n"
-        "    amounts = [r['cost'] for r in rows\n"
-        "               if r['priced'] == 1 and r['wasted'] == 0]\n"
-        "    print(json.dumps({'rows': rows, 'amounts': amounts}))\n"
-        "finally:\n"
-        "    c.close()\n"
-        )
+        # One reader (finding 02): the candidate-side check uses the
+        # canonical SETTLE_READER_CODE constant — the identical read-only
+        # query the rollback side runs — never a drifting inline copy.
         cand_check = subprocess.run(
-            [str(cand_python), "-c", settle_code, str(ledger_path)],
+            [str(cand_python), "-c", SETTLE_READER_CODE, str(ledger_path)],
             capture_output=True, text=True, timeout=60, env=gateway_env(candidate_dir),
             check=False,
         )
@@ -2345,42 +2442,34 @@ def run_operational_release_pair_rollback_rehearsal(
         post_rollback_dashboard_ready_observed = rb_dash_ready
 
         # 8. The previous release's ledger reads the post-cutover record.
-        rb_check_script = root / "ledger_continuity_check.py"
-        rb_check_script.write_text(
-            "import json, sqlite3, sys\n"
-            "path = sys.argv[1]\n"
-            "sys.path.insert(0, sys.argv[2])\n"
-            "from gateway.accounting.sqlite_ledger import SqliteSpendLedger\n"
-            "l = SqliteSpendLedger(path)\n"
-            "l.close()\n"
-            "c = sqlite3.connect(path)\n"
-            "found = None\n"
-            "for (t,) in c.execute(\n"
-            "        \"SELECT name FROM sqlite_master WHERE type='table'\").fetchall():\n"
-            "    cols = [r[1] for r in c.execute('PRAGMA table_info(' + t + ')')]\n"
-            "    if 'model' in cols:\n"
-            "        found = t\n"
-            "        break\n"
-            "rows = []\n"
-            "if found:\n"
-            "    rows = [r[0] for r in c.execute('SELECT model FROM ' + found)]\n"
-            "c.close()\n"
-            "print(json.dumps({'table': found, 'models': rows}))\n",
-            encoding="utf-8",
-        )
-        rb_check = subprocess.run(
-            [str(rb_python), str(rb_check_script), str(ledger_path), str(rollback_dir)],
+        # One reader (finding 02): the restored release's Python runs the
+        # SAME canonical read-only SETTLE_READER_CODE against the preserved
+        # ledger — never a separate script that opens a WRITABLE ledger
+        # connection and table-scans for any table containing a model
+        # column. The candidate's exact original row must still be present,
+        # byte-identical, through a read-only connection before restored
+        # traffic.
+        rb_check2_pre = subprocess.run(
+            [str(rb_python), "-c", SETTLE_READER_CODE, str(ledger_path)],
             capture_output=True, text=True, timeout=60,
             env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
             check=False,
         )
-        if rb_check.returncode != 0:
+        if rb_check2_pre.returncode != 0:
             raise ValueError(
-                f"previous release could not read preserved forward state: "
-                f"{rb_check.stderr.strip()[-300:]}"
+                "previous release could not read preserved forward state "
+                f"read-only: {(rb_check2_pre.stderr or rb_check2_pre.stdout).strip()[-300:]}"
             )
-        rb_obs = json.loads(rb_check.stdout.strip() or "{}")
-        accounting_continuity = "post-cutover-rehearsal" in (rb_obs.get("models") or [])
+        rb_obs_pre = json.loads(rb_check2_pre.stdout.strip() or "{}")
+        if rb_obs_pre.get("error"):
+            raise ValueError(
+                "previous release settlement reader rejected the preserved "
+                f"ledger schema: {rb_obs_pre['error']}"
+            )
+        accounting_continuity = any(
+            r.get("model") == "post-cutover-rehearsal"
+            for r in (rb_obs_pre.get("rows") or [])
+        )
         if not accounting_continuity:
             raise ValueError("post-cutover accounting record not preserved across rollback")
 
@@ -2431,7 +2520,7 @@ def run_operational_release_pair_rollback_rehearsal(
         # A nonzero reader exit must RAISE, never silently skip validation
         # (finding 02).
         rb_check2 = subprocess.run(
-            [str(rb_python), "-c", settle_code, str(ledger_path)],
+            [str(rb_python), "-c", SETTLE_READER_CODE, str(ledger_path)],
             capture_output=True, text=True, timeout=60,
             env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
             check=False,
@@ -2470,26 +2559,46 @@ def run_operational_release_pair_rollback_rehearsal(
                 f"preserved ledger, found {len(all_rows)}: {rb_ledger2.get('rows')}"
             )
         rb_row = rb_rows[0]
-        if rb_row.get("cost") is None:
-            raise ValueError(f"settled entry has a null cost: {rb_row}")
-        if not _rehearsal_amount_matches(rb_row["cost"], expected_amount):
+        # One settlement validator (finding 02): BOTH rows must pass the
+        # identical strict checks — distinct nonempty attempt ids, expected
+        # provider/account/model, exact price version, priced=true,
+        # wasted=false, expected input/output usage and exact decimal cost.
+        # The restored row is never held to weaker checks than the candidate.
+        _validate_rehearsal_settlement_row(cand_row, expected_amount, "candidate")
+        _validate_rehearsal_settlement_row(rb_row, expected_amount, "post-rollback")
+        if not str(rb_row.get("attempt_id") or "").strip() \
+                or rb_row.get("attempt_id") == cand_row.get("attempt_id"):
             raise ValueError(
-                "post-rollback settlement amount not verified: "
-                f"cost={rb_row['cost']}"
+                "candidate and post-rollback settlements must carry distinct "
+                f"nonempty attempt ids: {cand_row.get('attempt_id')!r} vs "
+                f"{rb_row.get('attempt_id')!r}"
             )
 
-        rb_gw.send_signal(signal.SIGTERM)
-        try:
-            rb_gw.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            rb_gw.kill()
-            rb_gw.wait(timeout=10)
-        rb_dash.send_signal(signal.SIGTERM)
-        try:
-            rb_dash.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            rb_dash.kill()
-            rb_dash.wait(timeout=10)
+        # A final wait timeout IS a cleanup failure (finding 03): record it
+        # in cleanup_errors instead of silently moving past a wedged child.
+        for child, grace, label in (
+            (rb_gw, 30, "rolled-back gateway"),
+            (rb_dash, 15, "rolled-back dashboard"),
+        ):
+            try:
+                child.send_signal(signal.SIGTERM)
+                child.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+                cleanup_errors.append(
+                    ValueError(
+                        f"{label} did not terminate within its {grace}s "
+                        "drain deadline after SIGTERM"
+                    )
+                )
+            except OSError as exc:
+                cleanup_errors.append(
+                    ValueError(f"{label} termination failed: {exc}")
+                )
 
     if cleanup_errors:
         # Cleanup failures must not mask the original error (finding 03):

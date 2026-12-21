@@ -3828,6 +3828,29 @@ def verify_rollback_qualification_gate(plan: Mapping[str, Any]) -> dict[str, Any
             raise DeployExecutorError(
                 f"rollback qualification receipt {outer_key} is not a 64-hex digest (LOC-R35-005)"
             )
+    # LOC-R35-005 (delta): the OUTER summary must agree with the verified
+    # inner evidence. An outer digest that differs from the rollback
+    # release's own artifact identity, or from the embedded rehearsal's
+    # bound rollback digest, is a contradiction that would let a forged
+    # outer summary qualify unrelated bytes.
+    outer_rb_digest = rb_qual.get("rollback_artifact_digest")
+    if outer_rb_digest is not None:
+        if rb.get("artifact_digest") and outer_rb_digest.lower() != str(
+            rb["artifact_digest"]
+        ).lower():
+            raise DeployExecutorError(
+                "rollback qualification receipt rollback_artifact_digest "
+                f"{outer_rb_digest!r} does not match the rollback release "
+                f"artifact_digest {rb['artifact_digest']!r} (LOC-R35-005)"
+            )
+        if isinstance(rb_qual.get("rehearsal_receipt"), Mapping):
+            inner = rb_qual["rehearsal_receipt"].get("rollback_artifact_digest")
+            if isinstance(inner, str) and inner.lower() != outer_rb_digest.lower():
+                raise DeployExecutorError(
+                    "rollback qualification receipt outer rollback_artifact_digest "
+                    f"{outer_rb_digest!r} contradicts the embedded rehearsal receipt "
+                    f"rollback_artifact_digest {inner!r} (LOC-R35-005)"
+                )
     # The embedded release-pair rehearsal receipt must be schema>=2 with
     # operational_rollback_verified=true (actual isolated rehearsal exercising
     # real gateway/dashboard readiness, authority protocol, and accounting
@@ -3959,10 +3982,16 @@ def verify_rollback_qualification_gate(plan: Mapping[str, Any]) -> dict[str, Any
                         f"embedded operational rehearsal receipt isolation {prod_flag} "
                         "is not false (LOC-R35-005)"
                     )
-        try:
-            rv = int(rehearsal.get("schema_version") or rehearsal.get("_rehearsal_schema_version") or 1)
-        except (TypeError, ValueError):
+        # The supported schema must be a LITERAL integer 2 in the ORIGINAL
+        # receipt. A planner-added internal field (e.g.
+        # ``_rehearsal_schema_version``) is derived evidence, never canonical
+        # input: an original receipt that lacks schema_version is a
+        # compatibility-only receipt, not an operational one (LOC-R35-005).
+        rv_raw = rehearsal.get("schema_version")
+        if isinstance(rv_raw, bool) or not isinstance(rv_raw, int) or rv_raw != 2:
             rv = 1
+        else:
+            rv = rv_raw
         rehearsal_ok = rv >= 2 and rehearsal.get("operational_rollback_verified") is True
         if rehearsal_ok:
             # LOC-R35-005 (follow-up): the standalone executor derives the
@@ -3998,6 +4027,35 @@ def verify_rollback_qualification_gate(plan: Mapping[str, Any]) -> dict[str, Any
                     f"but unverified operational observations present: {contradiction}"
                     f"{'' if scope_ok else '; rehearsal_scope is not operational'} "
                     "(LOC-R35-005)"
+                )
+            # An operational approval is only meaningful for a bounded time
+            # after the actual rehearsal. Reject missing, stale, or future
+            # ``rehearsed_unix`` timestamps: a receipt whose rehearsal time
+            # is unknown cannot be age-bound, and a future-dated one is
+            # forged (LOC-R35-005). Allowance: 30 days of rehearsal
+            # validity with a 10-minute clock-skew tolerance.
+            REHEARSAL_MAX_AGE_S = 30 * 24 * 3600
+            REHEARSAL_CLOCK_SKEW_S = 600
+            rehearsed = rehearsal.get("rehearsed_unix")
+            if isinstance(rehearsed, bool) or not isinstance(rehearsed, int):
+                raise DeployExecutorError(
+                    "embedded operational rehearsal receipt is missing a "
+                    "rehearsed_unix timestamp; the rehearsal age cannot be "
+                    "verified (LOC-R35-005)"
+                )
+            now_unix = int(time.time())
+            if rehearsed > now_unix + REHEARSAL_CLOCK_SKEW_S:
+                raise DeployExecutorError(
+                    f"embedded operational rehearsal receipt is dated in the "
+                    f"future (rehearsed_unix={rehearsed}); refusing an "
+                    "unreliable operational approval (LOC-R35-005)"
+                )
+            if now_unix - rehearsed > REHEARSAL_MAX_AGE_S:
+                raise DeployExecutorError(
+                    "embedded operational rehearsal receipt is stale: "
+                    f"rehearsed_unix={rehearsed} is older than the "
+                    f"{REHEARSAL_MAX_AGE_S}s operational-rehearsal validity "
+                    "window (LOC-R35-005)"
                 )
     if not rehearsal_ok:
         raise DeployExecutorError(

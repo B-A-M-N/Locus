@@ -147,6 +147,25 @@ def evaluate_candidate(
     # missing, malformed, or non-finite cost estimate makes the candidate
     # ineligible; the estimate must be parsed, never trusted. Without a
     # policy cap, metadata stays advisory and the prior behavior holds.
+    # Invalid PRESENT caps are a configuration/contract error, not "no
+    # limit" (review finding: direct Python calls with NaN policy or
+    # request caps still admitted the candidate). Absence (None) means no
+    # constraint; a present value that does not parse to a finite
+    # non-negative amount must be REJECTED before the strictest cap is
+    # selected — otherwise NaN silently poisons min() comparisons or
+    # disables the budget.
+    for cap_label, cap_value in (
+        ("policy max_cost_budget", getattr(policy, "max_cost_budget", None)),
+        ("request max_cost", max_cost),
+    ):
+        if cap_value is not None and _finite_nonnegative_amount(cap_value) is None:
+            return Rejection(
+                model_id=spec.model_id,
+                provider=spec.provider,
+                account=spec.account,
+                reason=REJECT_BUDGET,
+                detail=f"invalid {cap_label} {cap_value!r}: must be a finite non-negative amount",
+            )
     policy_cap = _finite_nonnegative_amount(policy.max_cost_budget)
     hard_cap = policy.max_cost_budget is not None
     meta_cap_raw = spec.capabilities.metadata.get("max_cost_budget")
