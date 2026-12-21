@@ -159,9 +159,35 @@ class DashboardModuleGraphTests(unittest.TestCase):
         node = shutil.which("node")
         if node is None:
             self.skipTest("node is not available")
+        # The dashboard sources use optional chaining and nullish
+        # coalescing, which the repository targets at the CI node line
+        # (node 22 in ci.yml). A node older than 14 cannot even PARSE that
+        # syntax, so running the check there reports a false syntax
+        # failure; skip it rather than fail on an unsupported interpreter.
+        required = (14, 0, 0)
+        node_version = tuple(
+            int(part) for part in re.match(
+                r"v(\d+)\.(\d+)\.(\d+)", subprocess.run(
+                    [node, "--version"], check=True, capture_output=True,
+                    text=True, timeout=30).stdout.strip()
+            ).groups()
+        )
+        if node_version < required:
+            self.skipTest(
+                f"node {node_version} predates the dashboard syntax floor "
+                f"{required}; the repository targets node 22"
+            )
         for path in [ENTRY] + _module_files():
-            subprocess.run([node, "--check", str(path)], check=True,
-                           capture_output=True, text=True, timeout=30)
+            # The dashboard modules are ES modules but carry a .js
+            # extension with no package.json scope, so `node --check
+            # <path>` parses them as CommonJS and fails on the import
+            # statement. Checking the SOURCE through stdin with an
+            # explicit module input type verifies the same syntax under
+            # the correct module goal on every supported node version.
+            subprocess.run(
+                [node, "--check", "--input-type=module"],
+                input=path.read_bytes(), check=True,
+                capture_output=True, timeout=30)
 
     def test_entry_assigns_the_late_bound_hooks(self):
         source = ENTRY.read_text(encoding="utf-8")
