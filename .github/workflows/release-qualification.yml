@@ -42,12 +42,17 @@ concurrency:
 jobs:
   qualify:
     name: ${{ inputs.profile }} qualification
-    if: github.repository == 'B-A-M-N/Locus'
+    if: github.repository == 'B-A-M-N/Locus' && github.ref == 'refs/heads/main'
+    environment: trusted-guard
+    defaults:
+      run:
+        working-directory: Locus
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          path: Locus
           ref: ${{ inputs.commit || github.sha }}
           fetch-depth: 0
           persist-credentials: false
@@ -79,36 +84,37 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "qualifying $sha"
 
+      - name: Resolve the reviewed guard commit
+        id: guard_pin
+        run: |
+          set -euo pipefail
+          pin="$(python3 -I -c 'import tomllib,pathlib;print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["tool"]["locus"]["runaway_guard-commit"])')"
+          [[ "$pin" =~ ^[a-f0-9]{40}$ ]]
+          echo "sha=$pin" >> "$GITHUB_OUTPUT"
+      - name: Check out the pinned private dependency for this job only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: B-A-M-N/runaway_guard
+          ref: ${{ steps.guard_pin.outputs.sha }}
+          path: runaway_guard
+          token: ${{ secrets.RUNAWAY_GUARD_MIRROR_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Check dependency identity before executing Locus
+        env:
+          GUARD_SHA: ${{ steps.guard_pin.outputs.sha }}
+        run: |
+          set -euo pipefail
+          test -d ../runaway_guard/runaway_guard
+          test "$(git -C ../runaway_guard rev-parse HEAD)" = "$GUARD_SHA"
+          test -z "$(git -C ../runaway_guard status --porcelain)"
+
       - name: Install the pinned test stack
         run: python3 -m pip install -r requirements-lock.txt
 
       - name: Go race suite
-        working-directory: concurrency
+        working-directory: Locus/concurrency
         run: go test -race -count=1 ./...
-
-      - name: Provision the pinned guard checkout
-        # LOC-R35-14: resolve the pin from pyproject.toml once; the runner
-        # materializes the pinned sibling from the authorized mirror ref
-        # configured at the repository level (RUNAWAY_GUARD_MIRROR). The
-        # archive step below re-verifies the commit, so a drifted sibling
-        # cannot enter the candidate snapshot.
-        env:
-          RUNAWAY_GUARD_MIRROR: ${{ vars.RUNAWAY_GUARD_MIRROR }}
-          MIRROR_TOKEN: ${{ secrets.RUNAWAY_GUARD_MIRROR_TOKEN }}
-        run: |
-          PIN="$(python3 -c 'import tomllib,pathlib;print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["tool"]["locus"]["runaway_guard-commit"])')"
-          if [ -z "$RUNAWAY_GUARD_MIRROR" ]; then
-            echo "RUNAWAY_GUARD_MIRROR is not configured: the pinned guard source cannot be provisioned" >&2
-            exit 1
-          fi
-          # Clone INTO the sibling path the build expects, then pin it.
-          rm -rf ../runaway_guard
-          git clone --no-tags --no-hardlinks \
-            "https://x-access-token:${MIRROR_TOKEN}@${RUNAWAY_GUARD_MIRROR#https://}" ../runaway_guard
-          git -C ../runaway_guard switch --detach "$PIN"
-          test -z "$(git -C ../runaway_guard status --porcelain)"
-          test "$(git -C ../runaway_guard rev-parse HEAD)" = "$PIN"
-          echo "guard pin $PIN provisioned"
 
       - name: Qualification profile
         run: |
@@ -137,11 +143,13 @@ jobs:
           fi
 
       - name: Private real-sidecar capacity qualification
+        if: inputs.profile == 'release_pair'
         run: |
           python3 ops/capacity_qualification.py \
             --output .qualification/capacity-evidence.json
 
       - name: Release attestation
+        if: inputs.profile == 'release_pair'
         run: |
           python3 ops/make_release_manifest.py \
             --commit "${{ steps.candidate.outputs.sha }}" \
@@ -149,6 +157,7 @@ jobs:
             --capacity-evidence .qualification/capacity-evidence.json
 
       - name: Verify the attestation against its commit
+        if: inputs.profile == 'release_pair'
         run: |
           python3 ops/verify_release_manifest.py \
             .qualification/release-attestation.json \
@@ -212,6 +221,6 @@ jobs:
           name: release-qualification-${{ steps.candidate.outputs.sha }}
           # Keep private stage bytes out of public artifacts.
           path: |
-            .qualification/release-attestation.json
-            .qualification/capacity-evidence.json
+            Locus/.qualification/release-attestation.json
+            Locus/.qualification/capacity-evidence.json
           if-no-files-found: error
