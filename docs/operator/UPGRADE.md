@@ -28,6 +28,15 @@ upgrade procedures.
    - `python3 ops/stage_release.py --commit <sha> --out .qualification/staged/<short> --wheel <gw-whl> --guard-wheel <guard-whl> --source-identity <src-id> --python /usr/bin/python3.12`
 3. **Rehearse release-pair rollback against the active release (unprivileged):**
    - `python3 ops/deploy_locus.py rehearse-rollback --candidate .qualification/staged/<short> --rollback /usr/local/share/locus/applications/<active-release-id> --output .qualification/rollback-rehearsal-<short>.json`
+   - The rehearsal receipt is stamped with `rehearsed_unix` and remains valid
+     as operational evidence for **30 days** (with a 10-minute clock-skew
+     allowance). A receipt that is missing its timestamp, future-dated, or
+     older than 30 days is REJECTED by the executor before any privileged
+     effect — rerun the rehearsal when the evidence goes stale. The receipt
+     must demonstrate zero production contact (private ports, sockets, state
+     directory, synthetic credentials) and an observed authority-protocol
+     exchange; a compatibility-only receipt qualifies the artifact as a
+     rollback TARGET but never satisfies the operational gate.
 4. **Generate and inspect Phase 1 (qualification) and Phase 2 (upgrade) plans (unprivileged):**
    - `python3 ops/deploy_locus.py plan --phase qualification --staged .qualification/staged/<short> --output .qualification/plan-phase1-qualify-<short>.json`
    - `python3 ops/deploy_locus.py plan --phase upgrade --staged .qualification/staged/<short> --rollback-rehearsal .qualification/rollback-rehearsal-<short>.json --expected-policy-fingerprint <live-policy-fingerprint> --output .qualification/plan-phase2-upgrade-<short>.json`
@@ -35,6 +44,13 @@ upgrade procedures.
 5. **Apply with the root-owned executor (privileged, operator-authorized):**
    - `/usr/bin/python3 ops/locus_deploy_executor.py install-executor`
    - `/usr/local/sbin/locus-deploy apply --plan <phase1-plan> --expect-plan-sha256 <sha1>`
+   - Verify the Phase 1 receipt and that the SERVING release identity is
+     unchanged before continuing.
+   - **Accounting preflight runs on the EXACT Phase 2 plan**, after Phase 1
+     verification and BEFORE the Phase 2 apply. The executor verifies the
+     running-versus-plan executor pin and the rollback qualification gate
+     BEFORE reading the candidate or issuing preflight evidence; a pin or
+     gate mismatch produces NO receipt.
    - `/usr/local/sbin/locus-deploy apply --plan <phase2-plan> --expect-plan-sha256 <sha2>`
    - `/usr/local/sbin/locus-deploy verify --expect-release-id <release-id>`
 6. **Verify operator access:**
