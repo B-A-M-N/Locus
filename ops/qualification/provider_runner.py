@@ -432,6 +432,7 @@ class ProviderQualificationRunner:
                     transport=self.transport,
                     budget=self.budget,
                     concurrency_ceiling=self.concurrency_ceiling,
+                    runtime_generation=self.spec.runtime_generation,
                 )
                 results[cap] = res
                 all_observations.extend(res.observations)
@@ -489,5 +490,18 @@ class ProviderQualificationRunner:
             capabilities=results,
             budget_summary=self.budget.summary(),
             observations=all_observations,
-            live_traffic_executed=(self.mode == "live" and self.budget.reserved_requests > 0),
+            # Dispatch accounting (review round 2, item 6): live traffic is
+            # evidenced by outcomes, never by reservations alone. A
+            # reserved-but-never-dispatched hold is not traffic; only a
+            # settled or retained-uncertain outcome proves a request
+            # reached (or may have reached) the provider.
+            live_traffic_executed=(
+                self.mode == "live"
+                and (
+                    self.budget.completed_requests > 0
+                    or self.budget.retained_uncertain_usd > 0
+                    or self.budget.retained_uncertain_input_tokens > 0
+                    or self.budget.retained_uncertain_output_tokens > 0
+                )
+            ),
         )

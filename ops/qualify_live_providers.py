@@ -296,6 +296,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.config:
         discovered = discover_qualification_targets(config_path=Path(args.config))
+        # An explicitly supplied configuration that yields NO targets is a
+        # configuration error, not an empty selection: falling through
+        # would let synthetic defaults or an unset environment silently
+        # bypass the selector contract (review round 2, item 5).
+        if not discovered:
+            print(
+                f"qualify_live_providers error: config {args.config!r} "
+                "yielded no qualification targets; refusing to run with "
+                "defaulted selectors",
+                file=sys.stderr,
+            )
+            return 2
 
         def _matches(t: Any) -> bool:
             return (

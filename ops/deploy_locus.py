@@ -1052,7 +1052,26 @@ def validate_rollback_rehearsal_receipt(
         isolation.get(flag) is False
         for flag in ("production_authority_touched", "production_ledger_touched")
     )
-    out["_satisfies_operational_gate"] = bool(strict_ok and isolation_ok)
+    # Planner/executor PARITY (review round 2, item 5): the rehearsal age
+    # bound the executor enforces applies to the planner's derived verdict
+    # too. The same 30-day validity window and 10-minute clock-skew
+    # allowance are defined once here and re-checked by the executor; a
+    # receipt whose timestamp is missing, future-dated, or stale fails the
+    # operational gate in BOTH components before any privileged effect.
+    REHEARSAL_MAX_AGE_S = 30 * 24 * 3600
+    REHEARSAL_CLOCK_SKEW_S = 600
+    rehearsed = rehearsal.get("rehearsed_unix")
+    if isinstance(rehearsed, bool) or not isinstance(rehearsed, int):
+        timestamp_ok = False
+    else:
+        now_unix = int(time.time())
+        timestamp_ok = (
+            rehearsed <= now_unix + REHEARSAL_CLOCK_SKEW_S
+            and now_unix - rehearsed <= REHEARSAL_MAX_AGE_S
+        )
+    out["_satisfies_operational_gate"] = bool(
+        strict_ok and isolation_ok and timestamp_ok
+    )
     return out
 
 

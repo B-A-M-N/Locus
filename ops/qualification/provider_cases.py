@@ -153,10 +153,37 @@ class HTTPProbeTransport:
                 if stream:
                     events: list[str] = []
                     chunks: list[bytes] = []
+                    # Bounded reads (review round 2, item 6): a slow-drip or
+                    # over-limit upstream can never accumulate unbounded
+                    # bytes, lines or events, and every read consumes the
+                    # REMAINING request deadline rather than a fresh
+                    # timeout per line.
+                    MAX_STREAM_TOTAL_BYTES = 1 << 20
+                    MAX_STREAM_EVENTS = 4096
+                    MAX_STREAM_LINE_BYTES = 1 << 16
+                    deadline = t0 + timeout_seconds
+                    total_bytes = 0
                     for raw_line in resp:
+                        if time.monotonic() > deadline:
+                            raise TimeoutError(
+                                "stream read exceeded the request deadline"
+                            )
+                        if len(raw_line) > MAX_STREAM_LINE_BYTES:
+                            raise ValueError(
+                                f"stream line exceeds {MAX_STREAM_LINE_BYTES} bytes"
+                            )
+                        total_bytes += len(raw_line)
+                        if total_bytes > MAX_STREAM_TOTAL_BYTES:
+                            raise ValueError(
+                                f"stream body exceeds {MAX_STREAM_TOTAL_BYTES} bytes"
+                            )
                         chunks.append(raw_line)
                         line = raw_line.decode("utf-8", errors="replace").strip()
                         if line.startswith("data:"):
+                            if len(events) >= MAX_STREAM_EVENTS:
+                                raise ValueError(
+                                    f"stream carries more than {MAX_STREAM_EVENTS} events"
+                                )
                             events.append(line[5:].strip())
                             if cancel_after_first_chunk:
                                 resp.close()
@@ -192,7 +219,15 @@ class HTTPProbeTransport:
                         cache_status=_normalize_cache(resp_headers.get("x-locus-cache-status")),
                         active_permits_after=self.query_active_permits(),
                     )
-                body = resp.read()
+                # Bounded non-stream body (review round 2, item 6): the
+                # success body is read with a hard byte cap; an over-limit
+                # body is a transport anomaly, not a larger context window.
+                MAX_BODY_BYTES = 1 << 20
+                body = resp.read(MAX_BODY_BYTES + 1)
+                if len(body) > MAX_BODY_BYTES:
+                    raise ValueError(
+                        f"response body exceeds {MAX_BODY_BYTES} bytes"
+                    )
                 elapsed = (time.monotonic() - t0) * 1000.0
                 return ProbeResponse(
                     status_code=resp.status,
@@ -209,7 +244,10 @@ class HTTPProbeTransport:
                 )
         except urllib.error.HTTPError as exc:
             elapsed = (time.monotonic() - t0) * 1000.0
-            body = exc.read() if exc.fp is not None else b""
+            # Error bodies are bounded identically (review round 2, item 6).
+            body = exc.read(MAX_BODY_BYTES + 1) if exc.fp is not None else b""
+            if len(body) > MAX_BODY_BYTES:
+                body = body[:MAX_BODY_BYTES]
             resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
             return ProbeResponse(
                 status_code=exc.code,
@@ -743,6 +781,7 @@ def run_capability_case(
     budget: QualificationBudgetGuard,
     concurrency_ceiling: int = 2,
     correlation_prefix: str = "qual",
+    runtime_generation: int | None = None,
 ) -> CapabilityResult:
     """Execute one bounded capability qualification case and return typed evidence."""
     if capability not in ALL_CAPABILITIES:
@@ -767,6 +806,12 @@ def run_capability_case(
         "X-Locus-Request-Id": req_id,
         "X-Locus-No-Fallback": "1",
     }
+    # Generation-bound evidence (review round 2): every capability case
+    # pins the expected serving generation into the request so the gateway
+    # can reject dispatch bound to a different generation, and the
+    # observation can carry the generation it was measured against.
+    if runtime_generation is not None:
+        base_headers["X-Locus-Runtime-Generation"] = str(int(runtime_generation))
 
     if capability == "concurrency":
         return _run_concurrency_case(
@@ -779,6 +824,7 @@ def run_capability_case(
             budget=budget,
             concurrency_ceiling=concurrency_ceiling,
             corr_id=corr_id,
+            runtime_generation=runtime_generation,
         )
 
     if capability == "native_batching":
@@ -1182,6 +1228,7 @@ def _run_concurrency_case(
     budget: QualificationBudgetGuard,
     concurrency_ceiling: int,
     corr_id: str,
+    runtime_generation: int | None = None,
 ) -> CapabilityResult:
     probe_count = min(concurrency_ceiling + 1, max(1, budget.max_requests - budget.reserved_requests))
     # LOC-R35 finding 07: the case only proves the ceiling when the budget can
@@ -1211,9 +1258,16 @@ def _run_concurrency_case(
         probe_count, estimated_input_tokens=16, estimated_output_tokens=16)
     responses: list[ProbeResponse | None] = [None] * probe_count
     errors: list[Exception] = []
+    # Synchronized release (review round 2): a start() loop lets the first
+    # thread finish before the last one starts, which serializes the case
+    # and starves the pressure evidence. Every worker blocks on a barrier
+    # that opens only when ALL threads are ready, then all dispatch
+    # together.
+    start_barrier = threading.Barrier(probe_count, timeout=10.0)
 
     def _worker(idx: int) -> None:
         try:
+            start_barrier.wait()
             responses[idx] = transport.send_probe(
                 capability="concurrency",
                 path=chat_path,
@@ -1234,6 +1288,11 @@ def _run_concurrency_case(
     for t in threads:
         remaining = max(0.0, join_deadline - time.monotonic())
         t.join(timeout=remaining)
+    # Cancellation verification (review round 2, item 6): after the shared
+    # deadline, workers still alive are recorded explicitly. A live worker
+    # holds a reservation whose side effects are unknown — its outcome can
+    # never be counted as a success and its hold stays retained.
+    live_workers = sum(1 for t in threads if t.is_alive())
 
     if errors:
         for res in reservations:
@@ -1304,8 +1363,12 @@ def _run_concurrency_case(
         )
     # Missing responses (deadline hit) are UNKNOWN outcomes, never successes:
     # each is retained as uncertain and suppresses the verified verdict.
+    # Workers still alive at the deadline are named explicitly: their holds
+    # are retained (never released as unsent) because their dispatch side
+    # effects are unknown, and a still-live worker is itself failure
+    # evidence for the cancellation contract.
     missing = sum(1 for resp in responses if resp is None)
-    if missing:
+    if missing or live_workers:
         for res in reservations:
             budget.retain_uncertain(res)
         return CapabilityResult(
@@ -1314,8 +1377,9 @@ def _run_concurrency_case(
             observations=tuple(observations),
             reason=(
                 f"{missing} of {probe_count} concurrency probes produced no "
-                "response before the shared deadline; outcomes are unknown, "
-                "not successes"
+                "response before the shared deadline "
+                f"({live_workers} worker(s) still alive); outcomes are "
+                "unknown, not successes"
             ),
             evidence={
                 "ceiling": concurrency_ceiling,
@@ -1323,6 +1387,7 @@ def _run_concurrency_case(
                 "succeeded": succeeded,
                 "local_rejections": local_rejections,
                 "missing_responses": missing,
+                "live_workers_after_deadline": live_workers,
             },
         )
     # Retained uncertainty (finding 08): a case whose responses are flagged
@@ -1346,12 +1411,33 @@ def _run_concurrency_case(
                 "uncertain_outcomes": uncertain_count,
             },
         )
-    # Overlap evidence (finding 08): a serialized harness completes every
-    # probe at a peak occupancy of 1 — no pressure was ever offered against
-    # the ceiling, so the case cannot verify it. Verification requires the
-    # observed simultaneous occupancy to actually EXCEED 1 (at least two
-    # probes genuinely in flight) AND the ceiling to hold.
-    offered_pressure = int(max_observed) > 1
+    # Pressure evidence (finding 08, round 2): the required peak depends on
+    # the ceiling being qualified. A ceiling of ONE is respected exactly
+    # when probes are forced to serialize — the peak MUST be 1 and the
+    # dispatch must have overlapped (more probes than permits), so the
+    # serialization itself is the evidence. For ceilings above one the
+    # case must observe AT LEAST TWO probes genuinely in flight: a peak of
+    # 1 never exercised the multi-permit path. In both cases the observed
+    # peak must never EXCEED the ceiling.
+    if concurrency_ceiling <= 1:
+        offered_pressure = int(max_observed) == 1 and probe_count > 1
+        pressure_reason = (
+            f"ceiling-1 serialization observed: peak={max_observed} with "
+            f"{probe_count} synchronized probes"
+            if offered_pressure
+            else f"ceiling-1 contract violated: peak={max_observed} "
+                 f"(expected exactly 1 with {probe_count} probes)"
+        )
+    else:
+        offered_pressure = int(max_observed) >= 2
+        pressure_reason = (
+            f"overlap observed: peak={max_observed} against ceiling "
+            f"{concurrency_ceiling}"
+            if offered_pressure
+            else f"no overlap evidence: peak={max_observed}; a serialized "
+                 f"dispatch never exercised the multi-permit ceiling "
+                 f"({concurrency_ceiling})"
+        )
     ceiling_respected = (
         int(max_observed) <= concurrency_ceiling
         and (succeeded > 0 or local_rejections > 0)
@@ -1362,11 +1448,7 @@ def _run_concurrency_case(
             capability="concurrency",
             status=CapabilityQualification.BLOCKED,
             observations=tuple(observations),
-            reason=(
-                f"no overlap evidence: peak simultaneous occupancy was "
-                f"{max_observed}; a serialized dispatch never exercised the "
-                f"ceiling ({concurrency_ceiling}) and cannot verify it"
-            ),
+            reason=pressure_reason,
             evidence={
                 "ceiling": concurrency_ceiling,
                 "max_observed_active": max_observed,
@@ -1390,6 +1472,10 @@ def _run_concurrency_case(
             "max_observed_active": max_observed,
             "succeeded": succeeded,
             "local_rejections": local_rejections,
+            # The generation every probe was dispatched against: pressure
+            # measured across a generation change is not target evidence
+            # (review round 2, item 3).
+            "runtime_generation": runtime_generation,
         },
     )
 
