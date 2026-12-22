@@ -274,11 +274,13 @@ jobs:
           repository: B-A-M-N/runaway_guard
           ref: ${{ steps.guard_pin.outputs.sha }}
           path: runaway_guard
-          # Environment-scoped credential: RUNAWAY_GUARD_MIRROR_TOKEN is
-          # defined ONLY on the protected `trusted-guard` environment —
+          # Environment-scoped credential: RUNAWAY_GUARD_MIRROR_TOKEN_ENV
+          # is defined ONLY on the protected `trusted-guard` environment —
           # never at repository level — so a job that does not declare this
           # environment (including any PR run) sees an empty secret and
-          # cannot reach the private mirror.
+          # cannot reach the private mirror. The release-qualification
+          # workflow's trusted job MUST reference the same secret name
+          # (enforced by the workflow contract test).
           token: ${{ secrets.RUNAWAY_GUARD_MIRROR_TOKEN_ENV }}
           persist-credentials: false
           fetch-depth: 1

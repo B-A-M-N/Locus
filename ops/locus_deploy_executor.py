@@ -5685,6 +5685,24 @@ def main(argv: list[str] | None = None) -> int:
             # LOC-R35-05: accounting preflight produces trusted evidence about
             # host state; it must only run under the executor the plan pins.
             _assert_running_executor_matches_plan(plan)
+            # UPGRADE.md contract (post-merge review, P1): accounting
+            # preflight evidence is promised only for the EXACT Phase 2
+            # plan, AFTER the rollback qualification gate verifies. The
+            # standalone preflight command previously checked the executor
+            # identity alone, contradicting the documented ordering —
+            # a missing, expired or contradictory rollback receipt could
+            # yield preflight evidence for a plan that can never be
+            # applied. Every rejection below happens BEFORE the candidate
+            # is read and BEFORE any receipt is written: a refused
+            # preflight produces NO receipt and runs no accounting
+            # subprocess.
+            if plan["phase"] not in {"cutover", "upgrade"}:
+                raise DeployExecutorError(
+                    "accounting preflight requires a Phase 2 plan "
+                    f"(cutover or upgrade); got phase {plan['phase']!r} "
+                    "(UPGRADE.md: preflight runs on the exact Phase 2 plan)"
+                )
+            verify_rollback_qualification_gate(plan)
             if not installed_app.is_dir():
                 raise DeployExecutorError(
                     f"candidate application is not installed: {installed_app}; "
