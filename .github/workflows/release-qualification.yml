@@ -97,7 +97,12 @@ jobs:
           repository: B-A-M-N/runaway_guard
           ref: ${{ steps.guard_pin.outputs.sha }}
           path: runaway_guard
-          token: ${{ secrets.RUNAWAY_GUARD_MIRROR_TOKEN }}
+          # Environment-scoped credential: RUNAWAY_GUARD_MIRROR_TOKEN_ENV
+          # is defined ONLY on the protected `trusted-guard` environment —
+          # never at repository level. This job declares that environment,
+          # so the secret resolves here; any job that does not declare it
+          # sees an empty secret and cannot reach the private mirror.
+          token: ${{ secrets.RUNAWAY_GUARD_MIRROR_TOKEN_ENV }}
           persist-credentials: false
           fetch-depth: 1
       - name: Check dependency identity before executing Locus
